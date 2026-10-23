@@ -11,10 +11,23 @@
 // callback. The assembly state is static per template instantiation, so every
 // device gets its own independent machine.
 
-// CSMA/CD timings at 460800 baud (1 byte = ~21.7us) and the shared retry/silence
-// constants (Docs/RSBus and Packets.md: silence = 8 + priority/8 + random bytes).
+// Bus rate. 460800 is the rate both devices shipped with; 1000000 is the
+// `exp/rsbus-1mbaud-ring` experiment. Both rates divide cleanly from the parts'
+// clocks (core: 80 MHz + 0/16 -> 1 MBaud exactly; DAS: USARTDIV 3.0 -> 1 MBaud
+// exactly), whereas 460800 carries +0.028 % (core) / +0.160 % (DAS) error.
+// The same tree builds either rate - the constant is a -D, so no source edit:
+//   pio run -e Tamu_v2_0A -e DAS_v0_1                                    (1 MBaud)
+//   PLATFORMIO_BUILD_FLAGS=-DRSBUS_BAUD=460800 pio run -e Tamu_v2_0A ...  (baseline)
+// Every rate-dependent constant below is derived from it.
+#ifndef RSBUS_BAUD
+#define RSBUS_BAUD 1000000
+#endif
+
+// CSMA/CD timings and the shared retry/silence constants (Docs/RSBus and Packets.md:
+// silence = 8 + priority/8 + random bytes). A wire byte is 10 bit times: 21.7us at
+// 460800 (rounded to the 22 the shipped constant used) and 10us at 1 MBaud.
 #define RS485_RETRIES 3
-#define RS485_BYTE_TIME_US     22
+#define RS485_BYTE_TIME_US     (RSBUS_BAUD >= 1000000 ? 10 : 22)
 #define RS485_SILENCE_BYTES    8
 #define RS485_SILENCE_TIMEOUT_MS 100
 

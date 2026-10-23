@@ -78,7 +78,9 @@ void SetupRS485()
     RCC_APB2PeriphResetCmd(RCC_APB2Periph_USART1, DISABLE);
 
     USART_InitTypeDef USART_InitStr = {0};
-    USART_InitStr.USART_BaudRate = 460800;
+    // Rate comes from Core/Functions/Bus.h (RSBUS_BAUD): at 1 MBaud USARTDIV is exactly
+    // 3.0 from the 48 MHz core clock (0.000 % error, vs +0.160 % at 460800).
+    USART_InitStr.USART_BaudRate = RSBUS_BAUD;
     USART_InitStr.USART_Mode = USART_Mode_Tx | USART_Mode_Rx;
     USART_Init(USART1, &USART_InitStr);
 
