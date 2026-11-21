@@ -10,6 +10,7 @@ library;
 import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/orientation.dart';
 import 'package:tamuapp/core/register_client.dart';
 import 'package:tamuapp/core/types.dart';
 
@@ -978,14 +979,21 @@ final List<HilTest> moduleTests = <HilTest>[
     body: (ctx) async {
       for (final d in ctx.devices(_accGyr)) {
         final reg = RegisterClient(deviceId: d.id);
-        final fields = await reg.enumerateFieldIndexes(
-          BlockType.accGyr.value,
-          0,
-        );
+        final fields =
+            await reg.enumerateFieldIndexes(BlockType.accGyr.value, 0) ??
+                const <int>[];
+        // Fields 0-6 are the settings and the two live vectors. Field 7 - the attitude
+        // quaternion - arrived with the attitude estimate, so a rig still running an older
+        // image reports seven fields; neither image may report anything else. Compared as
+        // an exact list, not as containsAll + length: that pair accepts a duplicate index
+        // (e.g. 0-6 plus a second 6) and then skips the field-7 checks below while passing.
         expect(
           fields,
-          equals([0, 1, 2, 3, 4, 5, 6]),
-          reason: '${d.label} acc/gyr has the documented fields',
+          anyOf(
+            equals(<int>[0, 1, 2, 3, 4, 5, 6]),
+            equals(<int>[0, 1, 2, 3, 4, 5, 6, 7]),
+          ),
+          reason: '${d.label} acc/gyr reports exactly the documented fields',
         );
 
         for (final f in [0, 1, 2]) {
@@ -1026,6 +1034,41 @@ final List<HilTest> moduleTests = <HilTest>[
           12,
           reason: 'Angular Velocity is a Vector<3>',
         );
+
+        if (fields.contains(7)) {
+          final orientation = await reg.readBlockField(
+            BlockType.accGyr.value,
+            0,
+            7,
+            0,
+          );
+          final read = orientation!;
+          expect(read.meta.dataType, DataType.vector);
+          expect(read.meta.readOnly, isTrue);
+          expect(
+            read.value.length,
+            16,
+            reason: 'Orientation is a Vector<4> (w, x, y, z)',
+          );
+          var squared = 0.0;
+          for (var i = 0; i < 4; i++) {
+            final c = numberFromBytes(read.value, i * 4);
+            squared += c * c;
+          }
+          expect(
+            math.sqrt(squared),
+            closeTo(1, 0.001),
+            reason: '${d.label} reports a unit quaternion',
+          );
+          final angles = eulerFromOrientationBytes(read.value);
+          expect(angles, isNotNull, reason: '${d.label} reports an attitude');
+          ctx.note(
+            '${d.label}: attitude roll '
+            '${angles!.roll.toStringAsFixed(1)} deg, pitch '
+            '${angles.pitch.toStringAsFixed(1)} deg, yaw (relative) '
+            '${angles.yaw.toStringAsFixed(1)} deg',
+          );
+        }
 
         ctx.note(
           '${d.label}: acc ${ax.toStringAsFixed(2)},'

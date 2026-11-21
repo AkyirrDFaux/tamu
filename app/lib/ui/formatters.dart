@@ -16,6 +16,7 @@ library;
 
 import '../core/app_active.dart'
     show appActiveBitsFromBytes, describeAppInterfaces;
+import '../core/orientation.dart' show EulerAngles, kGimbalLockPitchDeg;
 import '../core/render_dict.dart' show renderKeyFieldInfo;
 import '../core/script_file.dart' show ScriptField;
 import '../core/storage_client.dart' show normalizeFileName;
@@ -157,6 +158,30 @@ String formatValue(DataType type, List<int> bytes) {
 /// view and any other read-out go through this one mask, so a password has no display path
 /// that shows it by accident.
 const String kSecretMask = '••••••••';
+
+/// The Acc & Gyr block's attitude as one line of Euler angles, for the register row that holds
+/// the quaternion (core/orientation.dart owns the derivation; this owns only the wording).
+///
+/// Yaw is spelled `Yaw (relative)` in the string itself: accelerometer + gyroscope cannot
+/// observe absolute heading, so the readout must never be read as a compass bearing.
+///
+/// A null [angles] - no sample yet, or a quaternion that is not a rotation - prints a single
+/// dash. 0/0/0 would read as a level device, which is a measurement nobody took.
+///
+/// At gimbal lock (|pitch| past [kGimbalLockPitchDeg]) roll and yaw are not separable, so the
+/// line names the condition instead of printing two arbitrary angles; pitch is still exact.
+String formatEulerAngles(EulerAngles? angles) {
+  if (angles == null) return '-';
+  final pitch = _degreesFixed1(angles.pitch);
+  if (angles.gimbalLocked) {
+    return 'Pitch $pitch deg - roll/yaw not separable at gimbal lock';
+  }
+  return 'Roll ${_degreesFixed1(angles.roll)} deg - Pitch $pitch deg - '
+      'Yaw (relative) ${_degreesFixed1(angles.yaw)} deg';
+}
+
+/// One decimal of a degree, and never `-0.0` for an angle that rounds to zero.
+String _degreesFixed1(double v) => (v.abs() < 0.05 ? 0.0 : v).toStringAsFixed(1);
 
 /// Formats a System-block field, which needs a few overrides before the shared
 /// scalar formatter applies: App Active is a bit field, Capabilities is a

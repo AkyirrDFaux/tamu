@@ -726,6 +726,8 @@ extension on _RegisterPageState {
             BlockType.fromValue(block?.meta.type ?? 0),
           )?.field(fieldIndex);
 
+    final anglesText = _orientationAngles(blockType, fieldIndex, field.value);
+
     return ListTile(
       dense: true,
       contentPadding: Insets.nestedRow,
@@ -766,7 +768,8 @@ extension on _RegisterPageState {
       ),
       subtitle: Text(
         '${dataTypeLabel(field.meta.dataType)}'
-        '${!isSystemField && fieldInfo?.unit != null ? ' [${fieldInfo!.unit}]' : ''}',
+        '${!isSystemField && fieldInfo?.unit != null ? ' [${fieldInfo!.unit}]' : ''}'
+        '${anglesText == null ? '' : ' · $anglesText'}',
         style: theme.textTheme.labelSmall,
       ),
       trailing: field.meta.readOnly
@@ -783,6 +786,21 @@ extension on _RegisterPageState {
           ? () => _editValue(blockType, inst, block, fieldIndex)
           : null,
     );
+  }
+
+  /// The Euler-angles line for the Acc & Gyr block's `Orientation` field (7), or null for every
+  /// other row and for every other block.
+  ///
+  /// Field 7 is a unit quaternion (`Blocks/AccGyr.h`: read-only, body -> world, world Z up). The
+  /// tree keeps the quaternion as the row's value - that is what the device reports and what its
+  /// schema lists - and the angles are a derived reading of it, so they ride on the same row's
+  /// subtitle ([formatEulerAngles]). Nothing is written back and no field is invented for them.
+  ///
+  /// A quaternion that names no rotation (a device can answer 0,0,0,0 before its estimator's first
+  /// sample, and a short read names none either) renders a dash, not 0/0/0.
+  String? _orientationAngles(int blockType, int fieldIndex, List<int> value) {
+    if (blockType != BlockType.accGyr.value || fieldIndex != 7) return null;
+    return formatEulerAngles(eulerFromOrientationBytes(value));
   }
 
   /// The drag handle of a reorderable row, or null when the row is not being reordered.

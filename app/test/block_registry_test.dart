@@ -30,13 +30,18 @@ void main() {
     expect(ledButton.fields[0].name, 'Button Raw State');
     expect(ledButton.fields[3].name, 'LED State');
 
-    // Acc&Gyr: fields 0-4 settings, 5 Acceleration, 6 Angular Velocity (no deadzones).
+    // Acc&Gyr: fields 0-4 settings, 5 Acceleration, 6 Angular Velocity, 7 the Orientation
+    // quaternion (firmware Blocks/AccGyr.h; no deadzones).
     final accGyr = blockInfoFor(BlockType.accGyr)!;
-    expect(accGyr.fields.length, 7);
+    expect(accGyr.fields.length, 8);
     expect(accGyr.fields[3].name, 'Acceleration Filter');
     expect(accGyr.fields[4].name, 'Angular Filter');
     expect(accGyr.fields[5].name, 'Acceleration');
     expect(accGyr.fields[6].name, 'Angular Velocity');
+    // A quaternion is not a measurement in a unit, so field 7 is named and nothing else.
+    expect(accGyr.fields[7].name, 'Orientation');
+    expect(accGyr.fields[7].unit, isNull);
+    expect(accGyr.fields[7].enumValues, isNull);
 
     // LED Display: Brightness, Offset, Render index, Layout file, Refresh rate.
     final display = blockInfoFor(BlockType.vysiDisplay)!;

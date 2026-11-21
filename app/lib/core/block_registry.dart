@@ -144,6 +144,11 @@ const _accGyrFields = [
   FieldInfo('Angular Filter', min: 0, max: 1, step: 0.05),
   FieldInfo('Acceleration', unit: 'm/s^2'),
   FieldInfo('Angular Velocity', unit: 'rad/s'),
+  // The attitude estimate (firmware Blocks/AccGyr.h field 7): ONE unit quaternion (w, x, y, z),
+  // body -> world, world Z up, read-only. A quaternion is neither a single number nor a
+  // measurement in a unit, so this entry names the field and nothing else - the angles the
+  // register row shows beside it are derived (core/orientation.dart), never a second field.
+  FieldInfo('Orientation'),
 ];
 
 const _vysiDisplayFields = [

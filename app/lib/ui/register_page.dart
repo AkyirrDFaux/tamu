@@ -21,6 +21,7 @@ import '../core/storage_client.dart'
 import '../core/types.dart';
 import '../core/script_client.dart';
 import '../core/notice.dart';
+import '../core/orientation.dart' show eulerFromOrientationBytes;
 import '../core/unsaved_settings.dart';
 import 'dialogs.dart';
 import 'formatters.dart';
