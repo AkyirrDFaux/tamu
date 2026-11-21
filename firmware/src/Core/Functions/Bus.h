@@ -2,6 +2,7 @@
 
 #include "Core/Functions/Packet.h"
 #include "Core/Functions/BusDiag.h" // rejected-frame records, shared with the BUSGATE dump
+#include "Core/Functions/BusRate.h" // RSBUS_BAUD, the wire byte/frame time, the silence floor
 #include "Core/Types/Number.h" // RawRand() for CSMA backoff
 
 // Shared RS-485 bus receive assembler (Core/Functions/Bus.h).
@@ -11,34 +12,20 @@
 // UART, so the machine lives here and each device supplies a tiny byte-source
 // callback. The assembly state is static per template instantiation, so every
 // device gets its own independent machine.
+//
+// The bus RATE lives in BusRate.h, not here: the DAS bootloader includes that one and must not
+// pull this file's templates and counters in behind it (4 B of flash spare on that image).
 
-// Bus rate. 460800 is the rate both devices shipped with; 1000000 is the
-// `exp/rsbus-1mbaud-ring` experiment. Both rates divide cleanly from the parts'
-// clocks (core: 80 MHz + 0/16 -> 1 MBaud exactly; DAS: USARTDIV 3.0 -> 1 MBaud
-// exactly), whereas 460800 carries +0.028 % (core) / +0.160 % (DAS) error.
-// The same tree builds either rate - the constant is a -D, so no source edit:
-//   pio run -e Tamu_v2_0A -e DAS_v0_1                                    (1 MBaud)
-//   PLATFORMIO_BUILD_FLAGS=-DRSBUS_BAUD=460800 pio run -e Tamu_v2_0A ...  (baseline)
-// Every rate-dependent constant below is derived from it.
-#ifndef RSBUS_BAUD
-#define RSBUS_BAUD 1000000
-#endif
-
-// CSMA/CD timings and the shared retry/silence constants (Docs/RSBus and Packets.md:
-// silence = 8 + priority/8 + random bytes). A wire byte is 10 bit times: 21.7us at
-// 460800 (rounded to the 22 the shipped constant used) and 10us at 1 MBaud.
+// ---------------------------------------------------------------------------------------------
+// CSMA/CD timings. Docs/RSBus and Packets.md: the silence window is 8 + priority/8 + a random 0-3
+// bytes. A wire byte is 10 bit times (8N1) - see RS485_BYTE_TIME_US in BusRate.h.
+// ---------------------------------------------------------------------------------------------
 #define RS485_RETRIES 3
-#define RS485_BYTE_TIME_US     (RSBUS_BAUD >= 1000000 ? 10 : 22)
-#define RS485_SILENCE_BYTES    8
+#define RS485_SILENCE_BYTES 8
 #define RS485_SILENCE_TIMEOUT_MS 100
 
-// One whole frame on the line: sync byte (1) + header (12) + the longest payload (116) = 129 bytes
-// x 10 bit times / 460800 baud = 2.80 ms. This is the unit the retry backoff is built on.
-#define RS485_FRAME_US 2800
-// The same frame in whole milliseconds, rounded up: the backoff is expressed in ms because BOTH
-// targets sleep in milliseconds (the core's scheduler sleeps a tick, the node's `Sleep()` is a
-// SysTick ms wait), so a sub-millisecond figure could never be honoured by either.
-#define RS485_FRAME_MS ((RS485_FRAME_US + 999) / 1000)
+// RS485_SILENCE_FLOOR_US (10 us), RS485_FRAME_US and RS485_FRAME_MS all live in BusRate.h, next to
+// the rate they derive from.
 
 // The retry backoff, in milliseconds (cards t_763b4cde / t_d7802076).
 //
@@ -165,9 +152,9 @@ inline uint8_t RS485BackoffMs(uint16_t Addr, uint8_t Attempt, uint32_t Rand)
 //   * ONE deadline for the whole send (RS485_TX_STINT_MS): an attempt that starts after it never
 //     runs, and each attempt's silence window is clipped to what is left of it, so a continuously
 //     busy or shorted bus costs the task the stint and not three full attempts on top of it;
-//   * the echo and tx-done windows sized from the LINE: a 16-byte chunk at 460800 is 0.35 ms and
-//     the whole longest frame is 2.80 ms (RS485_FRAME_US), so 10 ms and 20 ms are 3.5x and 7x a
-//     frame - a missing echo is still detected, just not after 20 ms;
+//   * the echo and tx-done windows sized from the LINE: 3.5 and 7 whole frames (RS485_FRAME_US).
+//     The figures were 10 ms and 20 ms at 460800 and this derivation reproduces both exactly, so
+//     nothing changes at the shipping rate; at 2 MBaud they become 3 ms and 5 ms.
 //   * every wait inside the send serves the caller's link work instead of stopping it
 //     (RS485AppLinkTick on the core; the DAS has no link to serve), in slices: the silence wait
 //     yields every 1 ms, the tx-done poll is RS485_TX_DONE_SLICE_MS, the backoff sleeps in
@@ -181,19 +168,47 @@ inline uint8_t RS485BackoffMs(uint16_t Addr, uint8_t Attempt, uint32_t Rand)
 // test/native/tx_stint_test.cpp measures both figures off the helpers below; the device reports the
 // measured stint on the BUSGATE totals line as txstint=.
 #define RS485_TX_STINT_MS 300
-#define RS485_ECHO_TIMEOUT_MS 10
-#define RS485_TX_DONE_TIMEOUT_MS 20
-#define RS485_TX_DONE_SLICE_MS 2 // one uart_wait_tx_done() poll inside the tx-done wait
+
+// A floor under the two windows, in whole milliseconds, that does not scale with the rate: they are
+// TIMEOUTS, so their lower bound is the slowest legitimate appearance of the thing they wait for,
+// not a fraction of the frame. Two physical facts set it - one 16-byte chunk of echo is 347 us at
+// the slowest rate this tree supports (460800) plus the UHCI transaction-done wake, and a node's
+// own reply waits one silence window (~704 us at 460800); 2 ms covers both with margin. At 2 MBaud
+// the derived windows (3 ms / 5 ms) are already above it, so this changes nothing today - it is
+// what stops a future faster rate from shrinking a window below what the hardware can answer in.
+#define RS485_WINDOW_FLOOR_MS 2
+
+// 3.5 whole frames, rounded up, floored: 10 ms at 460800, 5 ms at 1 MBaud, 3 ms at 2 MBaud.
+#define RS485_ECHO_TIMEOUT_MS                                                          \
+    (((RS485_FRAME_US * 7u + 1999u) / 2000u) > RS485_WINDOW_FLOOR_MS                    \
+         ? ((RS485_FRAME_US * 7u + 1999u) / 2000u)                                      \
+         : RS485_WINDOW_FLOOR_MS)
+// 7 whole frames, rounded up, floored twice over: 20 ms at 460800, 10 ms at 1 MBaud, 5 ms at 2 MBaud.
+#define RS485_TX_DONE_TIMEOUT_MS                                                       \
+    (((RS485_FRAME_US * 7u + 999u) / 1000u) > (2 * RS485_WINDOW_FLOOR_MS)               \
+         ? ((RS485_FRAME_US * 7u + 999u) / 1000u)                                       \
+         : (2 * RS485_WINDOW_FLOOR_MS))
+#define RS485_TX_DONE_SLICE_MS 2 // one poll inside the tx-done wait
 #define RS485_BACKOFF_SLICE_MS 5 // one sleep inside the retry backoff
 // RS485BackoffMs draws 2..33 ms (2 + the low 5 bits). Named so the stint's budget is computed from
 // the same figure the draw obeys instead of restating it in a comment.
 #define RS485_BACKOFF_MAX_MS 33
 
+// The rate-derived constants are pinned per rate in BusRate.h. Here only the two windows, which are
+// this file's business because the helpers below are bounded by them.
+static_assert(RS485_ECHO_TIMEOUT_MS == (RSBUS_BAUD == 460800 ? 10 : RSBUS_BAUD == 1000000 ? 5 : 3),
+              "3.5 frames, floored - reproduces the 10 ms the constant always had at 460800");
+static_assert(RS485_TX_DONE_TIMEOUT_MS == (RSBUS_BAUD == 460800 ? 20 : RSBUS_BAUD == 1000000 ? 10 : 5),
+              "7 frames, floored twice - reproduces the 20 ms the constant always had at 460800");
+
 // No blocking call inside a send may stop the app link for longer than the card allows (50 ms).
 static_assert(2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_SLICE_MS <= 50,
               "the back-to-back echo windows plus one tx-done poll are the longest unserved stretch");
-// ... and the send as a whole is the deadline plus one attempt's non-wait work.
-static_assert(RS485_TX_STINT_MS + 2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_TIMEOUT_MS +
+// ... and the send as a whole is the deadline plus one attempt's non-wait work. The +1 is real, not
+// slack: the last attempt starts while the spent time is still under the deadline, so it can still
+// spend its remaining clipped silence window - (start + deadline - start) is the deadline again, and
+// the least a millisecond-gridded send can spend there is the grid's own 1 ms.
+static_assert(RS485_TX_STINT_MS + 1 + 2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_TIMEOUT_MS +
                       RS485_BACKOFF_MAX_MS <=
                   400,
               "the transmit stint's worst case outgrew the budget (see Issues E78/E81 neighbours)");
@@ -201,8 +216,8 @@ static_assert(RS485_TX_STINT_MS + 2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_TIME
 // frame is shorter than a packet - the longest is a 39-byte write request = 3 chunks of 16 - so its
 // attempt spends three echo windows instead of two, and the tx-done wait is a bounded spin on the
 // UART status (RS485RawTxStalls counts one that never drains). Same ceiling, one window more:
-// 300 + 3 x 10 + 20 + 33 = 383 ms.
-static_assert(RS485_TX_STINT_MS + 3 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_TIMEOUT_MS +
+// 384 ms at 460800 (300 + 1 + 30 + 20 + 33), 348 ms at 2 MBaud.
+static_assert(RS485_TX_STINT_MS + 1 + 3 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_TIMEOUT_MS +
                       RS485_BACKOFF_MAX_MS <=
                   400,
               "the raw send's stint (three echo windows) must stay inside the 400 ms budget too");
@@ -225,6 +240,10 @@ static void RS485WaitForSilence(uint8_t Priority, ActiveFn Active, NowUs NowUsCb
                                uint32_t CapMs = RS485_SILENCE_TIMEOUT_MS)
 {
     uint32_t SilenceUs = (RS485_SILENCE_BYTES + (Priority / 8) + (RawRand() % 4)) * RS485_BYTE_TIME_US;
+    // The protocol's window is scaled with the rate, but the physical turnaround inside it is not:
+    // below the floor a transmitter would key its driver before the previous one released the line.
+    if (SilenceUs < RS485_SILENCE_FLOOR_US)
+        SilenceUs = RS485_SILENCE_FLOOR_US;
     uint32_t IdleSince = NowUsCb();
     uint32_t WaitStart = IdleSince;
 

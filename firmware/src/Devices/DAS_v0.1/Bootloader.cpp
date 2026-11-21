@@ -73,7 +73,13 @@
 #define FLASH_CTRL_BASE 0x08000000u
 
 #define CYCLES_PER_US 48u // 48 MHz core clock (SystemInit)
-#define BL_BYTE_TIME_US 22u // 460800 baud, matching Docs/RSBus and Packets.md
+// The bus rate is Core/Functions/BusRate.h's ONE symbol, shared with both apps: the bootloader moves
+// with the whole bus (owner ruling 2026-11-21), because a bootloader pinned at another rate is a
+// recovery path a core at the new rate cannot use. Only that header is included - Bus.h would drag
+// its assembler templates and counters in behind it and this image has 4 B of flash spare.
+#include "Core/Functions/BusRate.h"
+#define BL_BYTE_TIME_US RS485_BYTE_TIME_US // 22 at 460800, 5 at 2 MBaud
+static_assert(BL_BYTE_TIME_US == RS485_BYTE_TIME_US, "the bootloader reads the bus byte time");
 
 // Bench-only carrier for the digest: a READ at this offset answers with the CRC32 of the whole
 // app region in the first four payload bytes. Only compiled with -DBL_DIGEST_READ_HOOK (the
@@ -89,6 +95,18 @@
 // block the reply forever.
 #define BL_SILENCE_BYTES 32u
 #define BL_SILENCE_MAX_US 10000u
+// A floor under that window, in microseconds, that does NOT scale with the rate: what it has to
+// clear is physical - the core's release of its TX enable after its last bit (its wire-empty poll
+// is a 10 us spin plus an app-link tick, then the transceiver's own disable, so tens of
+// microseconds) and this node's ISR entry. 50 us covers both; at 2 MBaud the protocol's own 32 byte
+// times are 160 us, already 3x the floor, and at 4 MBaud they would be 80 us and still clear it.
+// Without the floor a faster rate would let the bootloader answer while the core was still driving
+// the line - the exact collision the 32-byte window exists to avoid.
+#define BL_SILENCE_FLOOR_US 50u
+#define BL_SILENCE_US                                                                  \
+    ((BL_SILENCE_BYTES * BL_BYTE_TIME_US) > BL_SILENCE_FLOOR_US                         \
+         ? (BL_SILENCE_BYTES * BL_BYTE_TIME_US)                                        \
+         : BL_SILENCE_FLOOR_US)
 
 // ---------------------------------------------------------------------------
 // GPIO (direct register: CFGLR is 4 bits per pin; all DAS pins are < 8)
@@ -180,8 +198,13 @@ static void SetupUart()
     GPIOD->BCR = (1u << 4);
 
     // CTLR1/CTLR2/CTLR3 are at their reset values (frame: 8N1, no flow control) - the bootloader
-    // only ever runs straight out of reset, so only the baud rate is written.
-    USART1->BRR = (48000000u + 460800u / 2u) / 460800u; // 104 at 48 MHz
+    // only ever runs straight out of reset, so only the baud rate is written. The divider follows
+    // the bus rate like the app's does: 48 MHz / (16 x f), rounded - 104 (0x68) at 460800,
+    // 48 (0x30) at 1 MBaud, 24 (0x18) at 2 MBaud.
+    constexpr uint32_t BlBrr = (48000000u + RSBUS_BAUD / 2u) / RSBUS_BAUD;
+    static_assert(BlBrr == (RSBUS_BAUD == 460800 ? 0x68u : RSBUS_BAUD == 1000000 ? 0x30u : 0x18u),
+                  "the bootloader's BRR for the selected bus rate");
+    USART1->BRR = BlBrr;
     USART1->CTLR1 = USART_Mode_Rx | USART_Mode_Tx | 0x2000u /* UE */;
 }
 
@@ -236,7 +259,7 @@ static void SendRaw(const uint8_t *Data, size_t Len)
     // a request's last byte reaches us before the core drops its TX enable, so replying
     // immediately collides. Like the running nodes we count bus activity by draining RX and
     // time the quiet span with the tick counter, not a fixed delay.
-    const uint32_t SilenceCycles = BL_SILENCE_BYTES * BL_BYTE_TIME_US * CYCLES_PER_US;
+    const uint32_t SilenceCycles = BL_SILENCE_US * CYCLES_PER_US;
     const uint32_t SilenceMaxCycles = BL_SILENCE_MAX_US * CYCLES_PER_US;
     uint32_t WaitStart = SysTick->CNT;
     uint32_t IdleSince = WaitStart;

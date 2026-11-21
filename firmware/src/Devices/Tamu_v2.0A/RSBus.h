@@ -70,6 +70,11 @@ static uint8_t RxRing[RSBUS_RX_RING];
 static volatile uint32_t RxHead = 0;
 static volatile uint32_t RxTail = 0;
 static volatile uint32_t RxOverflows = 0; // bytes dropped because the ring was full
+// Times the DMA receive transaction could not be armed where it mattered (before a driver is keyed,
+// for the answer behind the echo, or when the re-arm task ran). At 2 MBaud a 129-byte echo is 645 us
+// of wire against a 128 B (640 us) FIFO, so an unarmed transaction loses the echo's tail and the
+// send reports a collision the wire never had. BUSGATE totals line prints it as rxarmfail=.
+uint32_t RS485RxArmFails = 0;
 static volatile bool RxNeedArm = false;   // set by the ISR, cleared by the re-arm task
 // True while a DMA transaction is armed. Cleared by the ISR when the transaction ends, set by
 // whoever successfully arms the next one. The window between the two is the only time the
@@ -140,7 +145,8 @@ static void RS485RxTask(void *)
         if (!RxNeedArm)
             continue;
         RxNeedArm = false;
-        RS485RxArm();
+        if (!RS485RxArm())
+            RS485RxArmFails = RS485RxArmFails + 1;
     }
 }
 
@@ -220,9 +226,17 @@ static void RS485AppLinkTick()
 // of a send.
 static bool RS485TxWaitWireEmpty(uint32_t TimeoutMs)
 {
-    if (uhci_wait_all_tx_transaction_done(BusUhci, TimeoutMs) != ESP_OK)
-        return false;
     const int64_t Deadline = esp_timer_get_time() + (int64_t)TimeoutMs * 1000;
+    // First the DMA's own completion, in RS485_TX_DONE_SLICE_MS polls so the app link is ticked
+    // between them: a busy poll here would be the send's longest unserved stretch.
+    for (;;)
+    {
+        if (uhci_wait_all_tx_transaction_done(BusUhci, RS485_TX_DONE_SLICE_MS) == ESP_OK)
+            break;
+        RS485AppLinkTick();
+        if (esp_timer_get_time() >= Deadline)
+            return false;
+    }
     for (;;)
     {
         if (UART1.status.txfifo_cnt == 0 && UART1.fsm_status.st_utx_out == 0)
@@ -233,6 +247,16 @@ static bool RS485TxWaitWireEmpty(uint32_t TimeoutMs)
         esp_rom_delay_us(10);
     }
 }
+
+// Drops the bus to a node's BOOTLOADER rate, or restores the app's.
+//
+// NOT USED on this branch, and kept out deliberately: the owner's ruling of 2026-11-21 is that the
+// DAS bootloader moves with RSBUS_BAUD like everything else, so there is no second rate to drop to.
+// The function below therefore only ever confirms the rate already in force. It stays because the
+// alternative - a core that must be re-flashed to reach an un-migrated node - is a state this code
+// has to be able to *name* if the rate ever has to be split again.
+static constexpr bool RS485SingleRate = true;
+static_assert(RS485SingleRate, "one rate for the whole bus: app, core and bootloader (Bus.h)");
 
 // Queues one transmit transaction and returns once the DMA has taken it (it does NOT wait for the
 // wire: the caller verifies the echo while the frame is still going out, and releases DE with
@@ -437,9 +461,17 @@ static bool RS485TransmitVerified(const PacketFrame &Data)
         // ever needed for.
         (void)RS485KeepBufferedRx();
 
-        // The echo has to be CAPTURED: the receive transaction is re-armed before the driver is
-        // keyed, or the first 128 B of a 2 MBaud echo would have to survive in the FIFO alone.
-        RS485RxArm();
+        // The echo has to be CAPTURED, so the receive transaction is armed BEFORE the driver is
+        // keyed - and the arm is CHECKED: at 2 MBaud a 129-byte echo is 645 us of wire against a
+        // 128 B (640 us) hardware FIFO, so an attempt that keys DE with no transaction armed loses
+        // the echo's tail to the FIFO and reports a collision the wire never had. RS485RxArm()
+        // retries while the previous transaction is closing; a refusal is this attempt's failure,
+        // not a reason to send into an unarmed receiver.
+        if (!RS485RxArm()) {
+            RS485RxArmFails = RS485RxArmFails + 1;
+            RS485BackoffSleep(RS485BackoffMs(DeviceStatus.ShortAddress, (uint8_t)Attempt, RawRand()));
+            continue;
+        }
 
         // Prepare bus for transmission
         gpio_set_level(RS485_EN_PIN, 1);
@@ -464,8 +496,11 @@ static bool RS485TransmitVerified(const PacketFrame &Data)
         const bool Drained = RS485TxWaitWireEmpty(RS485_TX_DONE_TIMEOUT_MS);
         gpio_set_level(RS485_EN_PIN, 0);
 
-        // The reply follows the echo: never leave the DMA unarmed for it.
-        RS485RxArm();
+        // The reply follows the echo: never leave the DMA unarmed for it. A refusal here is a lost
+        // ANSWER (not a lost echo) and is counted as one - the node answered on the wire and the
+        // core had no transaction to receive it into.
+        if (!RS485RxArm())
+            RS485RxArmFails = RS485RxArmFails + 1;
 
         if (Submitted && Drained && !Collided && Verified == TxLen) {
             // NOTE: no ESP_LOG here - the log goes to the USB console, and in USB APP
@@ -614,7 +649,13 @@ bool RS485SendRaw(const uint8_t *Data, size_t Len)
         RS485WaitForSilence(0,
                            LeftMs < RS485_SILENCE_TIMEOUT_MS ? LeftMs : RS485_SILENCE_TIMEOUT_MS);
         (void)RS485KeepBufferedRx();
-        RS485RxArm(); // the echo and the node's answer both have to be captured
+        // Checked, for the reason the packet path gives: at 2 MBaud the echo is longer than the
+        // FIFO, so an unarmed transaction is a lost echo and a phantom collision.
+        if (!RS485RxArm()) {
+            RS485RxArmFails = RS485RxArmFails + 1;
+            RS485BackoffSleep(RS485BackoffMs(DeviceStatus.ShortAddress, (uint8_t)Attempt, RawRand()));
+            continue;
+        }
         gpio_set_level(RS485_EN_PIN, 1);
 
         bool Collided = false;
@@ -655,7 +696,10 @@ bool RS485SendRaw(const uint8_t *Data, size_t Len)
         // collide with the line while we would still be driving it.
         const bool Drained = RS485TxWaitWireEmpty(RS485_TX_DONE_TIMEOUT_MS);
         gpio_set_level(RS485_EN_PIN, 0);
-        RS485RxArm(); // the answer that has not started yet must not miss the DMA
+        // The answer that has not started yet must not miss the DMA; a refusal is a reply the core
+        // will never see, and it is counted apart from a node that stayed silent.
+        if (!RS485RxArm())
+            RS485RxArmFails = RS485RxArmFails + 1;
         if (!Submitted || !Drained) {
             // The frame's tail never left: this attempt is dead whatever the node did, and it is a
             // timeout of the SEND, not a node that stayed silent.

@@ -175,10 +175,14 @@ static void TestRecordRefuses()
 // ------------------------------------------------------------------------------------------------
 static void TestBackoffRange()
 {
-    // One frame at 460800 8N1: (1 sync + 12 header + 116 payload) * 10 bits / 460800 = 2800 us,
-    // i.e. 3 ms as the backoff grid counts it (both targets sleep in whole milliseconds).
-    CHECK_EQ(RS485_FRAME_US, 2800);
-    CHECK_EQ(RS485_FRAME_MS, 3);
+    // One frame at the rate this tree is built for: (1 sync + 12 header + 116 payload) * 10 bits /
+    // RSBUS_BAUD. The per-rate figures (2800/1290/645 us) are what BusRate.h pins with
+    // static_assert; the hand arithmetic is repeated here so the test states it independently of the
+    // header it is checking, and follows the rate instead of pinning 460800.
+    const uint32_t WantFrameUs =
+        RSBUS_BAUD == 460800 ? 2800u : RSBUS_BAUD == 1000000 ? 1290u : 645u;
+    CHECK_EQ(RS485_FRAME_US, WantFrameUs);
+    CHECK_EQ(RS485_FRAME_MS, (WantFrameUs + 999) / 1000);
     // A backoff step must be wider than the silence window the retry waits out afterwards, or the
     // separation is absorbed and the pair re-collides. The window is 8 + (priority/8) + 0..3 byte
     // times = at most 12 * 22 us with the lowest priority of 15.
