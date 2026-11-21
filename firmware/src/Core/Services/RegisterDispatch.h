@@ -55,9 +55,15 @@ inline bool RegisterService::RegisterGetByBlockInfo(uint32_t Bi, ValueInfo &Meta
     Vsz = 0;
     if (!RegisterResolveByBlockInfo(Bi, Fr)) return false;
     Meta = Fr.Descriptor;
-    uint8_t Size = Fr.Descriptor.Size;
-    if (Size) memcpy(Vbuf, Fr.Data, Size);
-    Vsz = Size;
+    // A row with no bytes is not readable, however well it resolved (ValueReadable, MemoryTypes.h):
+    // an empty dynamic entry resolves to a descriptor with Size 0 and no data. Handing it back as a
+    // 0-length value of the row's own type moves the failure into the reader's assignment - a Number
+    // too short to decode there - and a script read of this row would surface as SCRIPT_ERR_TYPE,
+    // sending the reader after a type problem in the script when the row is what is empty. Failing
+    // the access instead carries SCRIPT_ERR_REGISTER (ScriptExec.h's read instruction).
+    if (!ValueReadable(Meta)) return false;
+    memcpy(Vbuf, Fr.Data, Meta.Size);
+    Vsz = Meta.Size;
     return true;
 }
 
@@ -94,6 +100,27 @@ inline bool RegisterService::Handle(const PacketFrame &Frame) {
 
     // Recall All / Save All - the whole device, no BlockInfo (Docs/Services/Register.md).
     // Partial saving/recall is the app's job (direct file writes / direct register writes).
+    //
+    // Save All is the one command here whose EXECUTION costs flash: it writes `.SV` as a staging
+    // create plus a rename, i.e. two file-table records, and an invalidated record is never reused
+    // (StorageBlockFS.h) - so a retransmission executed again walks a node's 8-slot table towards
+    // the full state that answers FLAG_FAIL (the 0x40/0x4E refusals measured on nodes 0.3/0.4).
+    // It is therefore answered from the repeat record instead of being executed twice
+    // (Core/Functions/BusRepeat.h). Recall All only reads the same store into RAM and is not
+    // guarded; register writes are RAM-only on a node, so only Save All persists them.
+    //
+    // The replay counter is core-only: AppBusRepeatsAnswered is declared in AppInterface.h's
+    // TYPE_CORE block, and the line that prints it is core-only too. A node that has an app link
+    // (the Valu app image) runs this same repeat guard, so the guard here needs both flags -
+    // gating it on USE_APP_INTERFACE alone did not compile there (t_33904a3b). See Storage.h's
+    // twin site.
+    if (BusRepeatGuarded(Frame.Cmd) && BusRepeatHit(Frame, (uint16_t)TimeFromBoot())) {
+        SendResponse(Frame, nullptr, 0, BusRepeatStatus());
+#if defined(USE_APP_INTERFACE) && defined(TYPE_CORE)
+        AppBusRepeatsAnswered = AppBusRepeatsAnswered + 1;
+#endif
+        return true;
+    }
     if (Cid == (uint8_t)RegisterCid::RecallAll) { HandleSaveRecallAll(Frame, false); return true; }
     if (Cid == (uint8_t)RegisterCid::SaveAll)    { HandleSaveRecallAll(Frame, true);  return true; }
 

@@ -80,19 +80,7 @@ extension on _RegisterPageState {
   ) {
     final theme = Theme.of(context);
     if (entry == null) {
-      return ListTile(
-        key: cardKey,
-        dense: true,
-        leading: const SizedBox(
-          width: IconSize.sm,
-          height: IconSize.sm,
-          child: CircularProgressIndicator(),
-        ),
-        title: Text(
-          '$name $key',
-          style: theme.textTheme.labelSmall?.copyWith(color: kTextDisabled),
-        ),
-      );
+      return _loadingTile(theme, cardKey: cardKey, label: '$name $key');
     }
     final editable = editableField && !entry.meta.readOnly;
     return ListTile(
@@ -158,12 +146,7 @@ extension on _RegisterPageState {
       isExpanded ? Icons.folder_open : Icons.folder,
       color: kOrange,
     );
-    final dragHandle = dragIndex == null
-        ? null
-        : ReorderableDragStartListener(
-            index: dragIndex,
-            child: const Icon(Icons.drag_handle, color: kTextDisabled),
-          );
+    final dragHandle = _dragHandle(dragIndex);
 
     return Card(
       key: cardKey,
@@ -352,19 +335,7 @@ extension on _RegisterPageState {
         for (final k in keys) (k, cache?[fieldIndex * 256 + k]),
       ];
       if (entries.every((e) => e.$2 == null)) {
-        return ListTile(
-          key: cardKey,
-          dense: true,
-          leading: const SizedBox(
-            width: IconSize.sm,
-            height: IconSize.sm,
-            child: CircularProgressIndicator(),
-          ),
-          title: Text(
-            '...',
-            style: theme.textTheme.labelSmall?.copyWith(color: kTextDisabled),
-          ),
-        );
+        return _loadingTile(theme, cardKey: cardKey);
       }
       final head = entries.firstOrNull?.$2;
       final isDict = head != null && isRenderDictType(head.meta.type);
@@ -379,12 +350,7 @@ extension on _RegisterPageState {
         return ListTile(
           key: cardKey,
           dense: true,
-          leading: dragIndex == null
-              ? null
-              : ReorderableDragStartListener(
-                  index: dragIndex,
-                  child: const Icon(Icons.drag_handle, color: kTextDisabled),
-                ),
+          leading: _dragHandle(dragIndex),
           title: Row(
             children: [
               SizedBox(
@@ -403,7 +369,8 @@ extension on _RegisterPageState {
             ],
           ),
           subtitle: Text(
-            dataTypeLabel(head.meta.dataType) + flagsSuffix(head.meta),
+            dataTypeLabel(head.meta.dataType) +
+                ValueFlags.suffix(head.meta.flags),
             style: theme.textTheme.labelSmall,
           ),
           trailing: _editMode
@@ -411,17 +378,17 @@ extension on _RegisterPageState {
                   icon: const Icon(Icons.more_vert, size: IconSize.sm),
                   onSelected: (action) {
                     if (action == 'edit' && !head.meta.readOnly) {
-                      _editDynamicEntry(blockType, inst, block, fieldIndex, 0);
+                      _editDynamicEntry(block, fieldIndex, 0);
                     } else if (action == 'type' && !head.meta.readOnly) {
-                      _changeDynamicType(blockType, inst, block, fieldIndex, 0);
+                      _changeDynamicType(block, fieldIndex, 0);
                     } else if (action == 'fidx' && !head.meta.readOnly) {
                       _changeFieldIndex(blockType, inst, block, fieldIndex);
                     } else if (action == 'flags') {
-                      _editEntryFlags(blockType, inst, block, fieldIndex, 0);
+                      _editEntryFlags(block, fieldIndex, 0);
                     } else if (action == 'delete') {
                       _deleteField(blockType, inst, block, fieldIndex);
                     } else if (action == 'addkey' && !head.meta.readOnly) {
-                      _addDynamicEntry(blockType, inst, block, fieldIndex);
+                      _addDynamicEntry(block, fieldIndex);
                     }
                   },
                   itemBuilder: (_) => [
@@ -455,7 +422,7 @@ extension on _RegisterPageState {
                 )
               : null,
           onTap: !head.meta.readOnly
-              ? () => _editDynamicEntry(blockType, inst, block, fieldIndex, 0)
+              ? () => _editDynamicEntry(block, fieldIndex, 0)
               : null,
         );
       }
@@ -465,12 +432,7 @@ extension on _RegisterPageState {
       return ExpansionTile(
         key: cardKey,
         dense: true,
-        leading: dragIndex == null
-            ? null
-            : ReorderableDragStartListener(
-                index: dragIndex,
-                child: const Icon(Icons.drag_handle, color: kTextDisabled),
-              ),
+        leading: _dragHandle(dragIndex),
         title: Row(
           children: [
             SizedBox(
@@ -487,15 +449,14 @@ extension on _RegisterPageState {
               IconButton(
                 tooltip: 'Add key to field $fieldIndex',
                 icon: const Icon(Icons.add, size: IconSize.md),
-                onPressed: () =>
-                    _addDynamicEntry(blockType, inst, block, fieldIndex),
+                onPressed: () => _addDynamicEntry(block, fieldIndex),
               ),
               PopupMenuButton<String>(
                 tooltip: 'Field actions',
                 icon: const Icon(Icons.more_vert, size: IconSize.sm),
                 onSelected: (action) {
                   if (action == 'type' && head != null && !head.meta.readOnly) {
-                    _changeDynamicType(blockType, inst, block, fieldIndex, 0);
+                    _changeDynamicType(block, fieldIndex, 0);
                   } else if (action == 'fidx') {
                     _changeFieldIndex(blockType, inst, block, fieldIndex);
                   } else if (action == 'delete') {
@@ -550,38 +511,21 @@ extension on _RegisterPageState {
                 ],
               ),
               subtitle: Text(
-                dataTypeLabel(ek.e.meta.dataType) + flagsSuffix(ek.e.meta),
+                dataTypeLabel(ek.e.meta.dataType) +
+                    ValueFlags.suffix(ek.e.meta.flags),
                 style: theme.textTheme.labelSmall,
               ),
               trailing: PopupMenuButton<String>(
                 icon: const Icon(Icons.more_vert, size: IconSize.sm),
                 onSelected: (action) {
                   if (action == 'edit' && !ek.e.meta.readOnly) {
-                    _editDynamicEntry(
-                      blockType,
-                      inst,
-                      block,
-                      fieldIndex,
-                      ek.key,
-                    );
+                    _editDynamicEntry(block, fieldIndex, ek.key);
                   } else if (action == 'type' && !ek.e.meta.readOnly) {
-                    _changeDynamicType(
-                      blockType,
-                      inst,
-                      block,
-                      fieldIndex,
-                      ek.key,
-                    );
+                    _changeDynamicType(block, fieldIndex, ek.key);
                   } else if (action == 'key' && !ek.e.meta.readOnly) {
-                    _changeDynamicKey(
-                      blockType,
-                      inst,
-                      block,
-                      fieldIndex,
-                      ek.key,
-                    );
+                    _changeDynamicKey(block, fieldIndex, ek.key);
                   } else if (action == 'flags') {
-                    _editEntryFlags(blockType, inst, block, fieldIndex, ek.key);
+                    _editEntryFlags(block, fieldIndex, ek.key);
                   } else if (action == 'delete' && !ek.e.meta.readOnly) {
                     _deleteDynamicEntry(
                       blockType,
@@ -622,13 +566,7 @@ extension on _RegisterPageState {
                 ],
               ),
               onTap: !ek.e.meta.readOnly
-                  ? () => _editDynamicEntry(
-                      blockType,
-                      inst,
-                      block,
-                      fieldIndex,
-                      ek.key,
-                    )
+                  ? () => _editDynamicEntry(block, fieldIndex, ek.key)
                   : null,
             ),
         ],
@@ -636,18 +574,7 @@ extension on _RegisterPageState {
     }
 
     if (field == null) {
-      return ListTile(
-        dense: true,
-        leading: const SizedBox(
-          width: IconSize.sm,
-          height: IconSize.sm,
-          child: CircularProgressIndicator(),
-        ),
-        title: Text(
-          '...',
-          style: theme.textTheme.labelSmall?.copyWith(color: kTextDisabled),
-        ),
-      );
+      return _loadingTile(theme);
     }
 
     final primaryFlags = ValueFlags.describe(field.meta.flags);
@@ -660,6 +587,13 @@ extension on _RegisterPageState {
       if (isSystemField) return formatValue(field.meta.dataType, field.value);
       final blockInfo = blockInfoFor(BlockType.fromValue(blockType));
       final fieldInfo = blockInfo?.field(fieldIndex);
+
+      // A secret field (the WiFi password) has no display path: the row prints the mask, and
+      // an empty value means the device does not read it back rather than "the password is
+      // empty".
+      if (fieldInfo?.secret == true) {
+        return field.value.isEmpty ? '-' : kSecretMask;
+      }
 
       if (blockType == BlockType.resistiveMeasure.value) {
         final sensorRaw = cache?[1];
@@ -705,13 +639,8 @@ extension on _RegisterPageState {
           keyedEntries.add((key: key, field: extraField));
         }
       }
-      if (!keyedEntries.any(
-        (e) => e.key == systemKeysForField(fieldIndex).first,
-      )) {
-        keyedEntries.insert(0, (
-          key: systemKeysForField(fieldIndex).first,
-          field: field,
-        ));
+      if (!keyedEntries.any((e) => e.key == keys.first)) {
+        keyedEntries.insert(0, (key: keys.first, field: field));
       }
     }
 
@@ -777,39 +706,14 @@ extension on _RegisterPageState {
             ),
             trailing: f.meta.readOnly
                 ? null
-                : PopupMenuButton<String>(
-                    icon: const Icon(Icons.more_vert, size: IconSize.sm),
-                    onSelected: (action) {
-                      if (action == 'edit') {
-                        _editValue(
-                          blockType,
-                          inst,
-                          block,
-                          fieldIndex,
-                          memberKey: key,
-                        );
-                      } else if (action == 'save') {
-                        _saveField(blockType, inst, block, fieldIndex);
-                      } else if (action == 'recall') {
-                        _recallField(blockType, inst, block, fieldIndex);
-                      }
-                    },
-                    itemBuilder: (_) => [
-                      const PopupMenuItem(
-                        value: 'edit',
-                        child: Text('Edit value'),
-                      ),
-                      if (f.meta.persistent) ...[
-                        const PopupMenuItem(
-                          value: 'save',
-                          child: Text('Save to backup'),
-                        ),
-                        const PopupMenuItem(
-                          value: 'recall',
-                          child: Text('Recall from backup'),
-                        ),
-                      ],
-                    ],
+                : _fieldActions(
+                    blockType,
+                    inst,
+                    block,
+                    fieldIndex,
+                    memberKey: key,
+                    persistent: f.meta.persistent,
+                    iconSize: IconSize.sm,
                   ),
           );
         }).toList(),
@@ -867,35 +771,85 @@ extension on _RegisterPageState {
       ),
       trailing: field.meta.readOnly
           ? null
-          : PopupMenuButton<String>(
-              icon: const Icon(Icons.more_vert, size: IconSize.md),
+          : _fieldActions(
+              blockType,
+              inst,
+              block,
+              fieldIndex,
+              persistent: field.meta.persistent,
               tooltip: 'Field actions',
-              onSelected: (action) {
-                if (action == 'edit') {
-                  _editValue(blockType, inst, block, fieldIndex);
-                } else if (action == 'save') {
-                  _saveField(blockType, inst, block, fieldIndex);
-                } else if (action == 'recall') {
-                  _recallField(blockType, inst, block, fieldIndex);
-                }
-              },
-              itemBuilder: (_) => [
-                const PopupMenuItem(value: 'edit', child: Text('Edit value')),
-                if (field.meta.persistent) ...[
-                  const PopupMenuItem(
-                    value: 'save',
-                    child: Text('Save to backup'),
-                  ),
-                  const PopupMenuItem(
-                    value: 'recall',
-                    child: Text('Recall from backup'),
-                  ),
-                ],
-              ],
             ),
       onTap: (!field.meta.readOnly)
           ? () => _editValue(blockType, inst, block, fieldIndex)
           : null,
+    );
+  }
+
+  /// The drag handle of a reorderable row, or null when the row is not being reordered.
+  ///
+  /// Three rows draw it (the block card's header, a dynamic field, a dictionary field) and the
+  /// only thing that ever differed was where it sits, so the listener lives here once.
+  Widget? _dragHandle(int? dragIndex) => dragIndex == null
+      ? null
+      : ReorderableDragStartListener(
+          index: dragIndex,
+          child: const Icon(Icons.drag_handle, color: kTextDisabled),
+        );
+
+  /// The row drawn for a value that has not been read yet: the small spinner and the label, in the
+  /// disabled ink. Three tiles showed this shape by hand (a script entry, a dynamic field, a static
+  /// field) and the label is the only thing that ever differed.
+  Widget _loadingTile(ThemeData theme, {Key? cardKey, String label = '...'}) {
+    return ListTile(
+      key: cardKey,
+      dense: true,
+      leading: const SizedBox(
+        width: IconSize.sm,
+        height: IconSize.sm,
+        child: CircularProgressIndicator(),
+      ),
+      title: Text(
+        label,
+        style: theme.textTheme.labelSmall?.copyWith(color: kTextDisabled),
+      ),
+    );
+  }
+
+  /// The trailing menu of a field row: edit the value, and - for a persistent field - save it to
+  /// the backup or recall it from there.
+  ///
+  /// The two rows that carry it differ in exactly two things, both parameters: the System member
+  /// row addresses its struct member ([memberKey]) and uses the smaller icon, the top-level field
+  /// row carries the tooltip that names the menu.
+  Widget _fieldActions(
+    int blockType,
+    int inst,
+    ({int type, int inst, ValueInfo meta, String name})? block,
+    int fieldIndex, {
+    int? memberKey,
+    required bool persistent,
+    double iconSize = IconSize.md,
+    String? tooltip,
+  }) {
+    return PopupMenuButton<String>(
+      icon: Icon(Icons.more_vert, size: iconSize),
+      tooltip: tooltip,
+      onSelected: (action) {
+        if (action == 'edit') {
+          _editValue(blockType, inst, block, fieldIndex, memberKey: memberKey);
+        } else if (action == 'save') {
+          _saveField(blockType, inst, block, fieldIndex);
+        } else if (action == 'recall') {
+          _recallField(blockType, inst, block, fieldIndex);
+        }
+      },
+      itemBuilder: (_) => [
+        const PopupMenuItem(value: 'edit', child: Text('Edit value')),
+        if (persistent) ...[
+          const PopupMenuItem(value: 'save', child: Text('Save to backup')),
+          const PopupMenuItem(value: 'recall', child: Text('Recall from backup')),
+        ],
+      ],
     );
   }
 }

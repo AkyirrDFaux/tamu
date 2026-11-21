@@ -10,6 +10,8 @@
 #include "Core/Functions/MemoryTypes.h"
 #include "Core/Services/Register.h"
 #include "Core/Services/Storage.h"
+#include "Core/Services/SubscriptionsEdge.h"   // the edge counter's wire encoding + the requester state
+#include "Core/Services/SubscriptionsLease.h" // SUB_TIMEOUT_MS/SubTimeoutFrom + the requester timing
 #include "Core/Types/Enums.h"
 
 // Subscription service (Docs/Services/Subscriptions.md).
@@ -19,6 +21,10 @@
 //                     foreign-origin flag and confirms with a hash.
 // Value updates carry the RAW value bytes (no TLFV header); the requester's confirmation
 // is the 4-byte FNV-1a hash of the received bytes.
+// An EDGE-triggered value update is the exception: its whole payload is the provider's edge counter
+// (u16 little-endian, 2 bytes), there is no value beside it, and the level travels as its parity
+// (odd = pressed, even = lifted). See Core/Services/SubscriptionsEdge.h for the layout, the
+// classification and the pulse the requester writes.
 // The subscription TRID range (TRID_SUB_BASE..TRID_SUB_MAX) is defined in Functions/Packet.h.
 
 // Packet priorities (Docs/RSBus and Packets.md: high-priority subscriptions sit above
@@ -69,11 +75,8 @@ static inline uint32_t SubMinTime(const SubscriptionTable &Table) {
     return (uint32_t)Table.MinTime[0] | ((uint32_t)Table.MinTime[1] << 8) | ((uint32_t)Table.MinTime[2] << 16);
 }
 
-// Docs: "Timeout 120s, renewed with new request." Both sides expire entries that stop being
-// renewed (a value update / re-registration refreshes the deadline).
-#define SUB_TIMEOUT_MS 120000u
-
-static inline uint32_t SubTimeoutFrom(uint32_t NowMs) { return NowMs + SUB_TIMEOUT_MS; }
+// SUB_TIMEOUT_MS ("Timeout 120s, renewed with new request") and SubTimeoutFrom live in
+// SubscriptionsLease.h, next to the keepalive cadence that has to stay inside that lease.
 
 // ---------------------------------------------------------------------------
 // Shared table search. The requester and provider tables are searched the same
@@ -98,33 +101,68 @@ static Value *SubTableFindByTrid(Value (&Table)[Size], uint16_t Trid, Occupied I
 #ifdef USE_SUB_REQUEST
 #define MAX_REQUESTER_SUBS 16
 
-// Docs "Requester table entry" (28 B wire): providerAddr, TRID, the shared subscription
-// table, target register, timeout. The timeout is local uptime and is not persistent.
+// Docs "Requester table entry" (32 B wire): providerAddr, TRID, the shared subscription
+// table, target register, timeout, hash/hashlike. The timeout is local uptime and the hash is
+// bookkeeping, so neither is persistent.
 struct RequesterEntry {
     uint16_t ProviderAddr = 0;
     uint16_t Trid = 0;
     SubscriptionTable Sub;
     uint32_t TargetReg = 0;      // local write target
-    uint32_t Timeout = 0;        // local uptime deadline (not persisted)
+    // The 120 s deadline the documented entry carries: local uptime, not persisted, and refreshed by
+    // the provider's answer. It is NOT enforced on this side - the requester keeps its rows (owner
+    // ruling t_eb35360c) and only the provider expires its own entry - so it is a wire field the app
+    // can read, not a lifetime.
+    uint32_t Timeout = 0;
+    // The row's Hash/Hashlike (Docs "Requester table entry"), the same named field the provider entry
+    // carries, but NOT the same thing: nothing here decides what is sent - the requester writes the
+    // value it is handed. It records what the row has SEEN, interpreted by its trigger: an edge row
+    // keeps the last counter it saw (the low 16 bits of the provider's counter, which is what the
+    // wire carries - see SubscriptionsEdge.h), and a value row keeps the last value it applied (the
+    // value itself little-endian when it fits these 4 bytes, its FNV-1a fingerprint otherwise). It is
+    // never written into the target.
+    //
+    // Wire only, by owner ruling (2026-10-27): it is in the 32 B Get-subscriptions prefix but NOT in
+    // the 24 B `.SUBREQ` record, so a recall or a reboot starts the row with no baseline - which is
+    // exactly what the edge accounting does with it: the first counter after a boot, a recall or an
+    // install is the row's zero point, so edges that happened while the device was off are NOT
+    // replayed as pulses (a persisted baseline would turn every gap across a power cycle into a
+    // burst). The provider side is non-persistent for the same reason.
+    uint32_t Hash = 0;
     bool Active = false;
-    // Initialization tracking (transient): the entry is "initialized" once a value update
-    // arrives; until then the requester re-sends the registration (CID 1) to wake the provider.
-    uint32_t LastRegisteredMs = 0; // last re-registration sent
-    uint32_t LastValueMs = 0;      // uptime of the last received value (0 = never served)
+    // Install/keepalive bookkeeping (transient, after the wire prefix): whether the provider last
+    // answered the install decides the retry cadence. See SubscriptionsLease.h. The counter is
+    // RAM-only - it is not part of the 32 B wire prefix and not part of the 24 B `.SUBREQ` entry - so
+    // every boot, recall and Set starts it at 0.
+    SubRequesterLease Lease;
+    // The edge trigger's counter accounting (Docs: an edge update carries the provider's edge
+    // counter; see SubscriptionsEdge.h). Transient like the lease, and for the same reason - it is
+    // neither streamed by Get subscriptions nor written to `.SUBREQ` - so an install, a recall and
+    // a boot all start the row with no baseline to compare a counter against. Parity carries the
+    // level (odd = pressed), so this is also the row's only copy of it. `Hash` above is the wire's
+    // copy of the counter this state has accounted up to (`Last`), kept in step on every push.
+    SubEdgeState Edge;
 };
 
-#define SUB_RETRY_MS          100   // re-registration interval while no value has arrived
-#define SUB_KEEPALIVE_MS      60000 // renew the provider's 120 s lease once values flow
-
 // The wire prefix of the entry IS the struct prefix, so serialization is a plain copy of the
-// first 28 bytes (Docs "Requester table entry"): providerAddr, trid, table, targetReg, timeout.
+// first 32 bytes (Docs "Requester table entry"): providerAddr, trid, table, targetReg, timeout,
+// hash. The file record ends BEFORE both the timeout and the hash (24 B), so the same prefix
+// copy persists exactly the fields the docs call persistent.
 static_assert(offsetof(RequesterEntry, ProviderAddr) == 0, "wire order: providerAddr first");
 static_assert(offsetof(RequesterEntry, Trid) == 2, "wire order: Trid after providerAddr");
 static_assert(offsetof(RequesterEntry, Sub) == 4, "wire order: subscription table after Trid");
 static_assert(offsetof(RequesterEntry, TargetReg) == 20, "wire order: targetReg after the table");
 static_assert(offsetof(RequesterEntry, Timeout) == 24, "wire order: timeout after targetReg");
-#define REQUESTER_ENTRY_WIRE_SIZE 28
-#define REQUESTER_FILE_ENTRY_SIZE 24 // the wire entry minus the timeout (not persisted)
+static_assert(offsetof(RequesterEntry, Hash) == 28, "wire order: hash after timeout");
+#define REQUESTER_ENTRY_WIRE_SIZE 32
+#define REQUESTER_FILE_ENTRY_SIZE 24 // the wire entry minus the timeout and the hash (neither persists)
+static_assert(REQUESTER_ENTRY_WIRE_SIZE == 32, "the requester wire entry is 32 B (Docs requester table)");
+static_assert(REQUESTER_FILE_ENTRY_SIZE == 24, "the .SUBREQ record is 24 B (Docs: a copy minus the timeout)");
+// The file record IS the wire prefix up to the timeout: a persisted field must never be one the
+// docs exclude (the timeout is local uptime, the hash is bookkeeping), so a new wire field cannot
+// land inside the record by accident.
+static_assert(REQUESTER_FILE_ENTRY_SIZE == offsetof(RequesterEntry, Timeout),
+              "the .SUBREQ record must end before the timeout/hash: neither is persisted");
 
 // The deferred re-registration queue capacity: a short address list (not a bitmask) keeps any
 // 10-bit node id addressable, sized to the device registry's capacity (SNDB_MAX_ENTRIES) so a
@@ -147,12 +185,16 @@ struct ProviderEntry {
     uint16_t Trid = 0;
     SubscriptionTable Sub;
     uint32_t LastSentMs = 0;
-    uint32_t Hash = 0;           // FNV-1a hash / edge counter / last value / subresolution
+    // Per trigger: FNV-1a hash / last value / subresolution pack, and for an EDGE trigger the packed
+    // counter - low 16 bits the local counter (the update's payload), high 16 bits the last counter
+    // the requester confirmed, so `high != low` IS "an edge update is unacknowledged and must be
+    // re-sent" (SubscriptionsEdge.h, SubEdgeAdvance/SubEdgeConfirm). That replaced the old EdgeDue
+    // flag, which was cleared at the send and therefore dropped a lost edge update.
+    uint32_t Hash = 0;
     uint32_t Timeout = 0;        // local uptime deadline
-    // Transient (not serialized): last boolean sample for edge detection and the last
-    // counter value that was transmitted.
+    // Transient (not serialized): the last boolean sample for edge detection. The send state of an
+    // edge row lives in `Hash` above, so there is no second flag to keep in step with it.
     bool LastBool = false;
-    uint32_t SentCounter = 0;
     // Last SENT vector for a delta subscription on a Vector source (up to 3 axes); the
     // scalar delta reuses `hash` for the same purpose.
     int32_t LastVec[3] = {0, 0, 0};

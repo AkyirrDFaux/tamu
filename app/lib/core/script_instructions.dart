@@ -102,6 +102,13 @@ class ScriptInstructionDef {
   /// Operand index that is a device address (Id), or -1.
   final int addressIndex;
 
+  /// Operand index that must be an integer-typed value (Index/Uint32), or -1.
+  ///
+  /// A Q16.16 Number is a fixed-point value, not an integer: in an integer slot its
+  /// raw fixed-point bits go on the wire (e.g. `Log`'s log code, a 32-bit code), and a
+  /// String/Vector has no integer at all.
+  final int integerOperandIndex;
+
   /// True when the operands form an infix expression (`Set`): values interleaved with
   /// `Math op` predefines and parentheses.
   final bool expression;
@@ -126,6 +133,7 @@ class ScriptInstructionDef {
     this.numeric = false,
     this.constantIndex = -1,
     this.addressIndex = -1,
+    this.integerOperandIndex = -1,
     this.expression = false,
     this.operandRoles = const [],
     this.destinationRole,
@@ -154,7 +162,6 @@ class ScriptInstructionDef {
 
 /// Predefine "Math op." values (Docs/Services/Script.md predefine subtypes). Values 0..17
 /// are the operator enum; 18/19 are the expression parentheses (inline in a `Set` line).
-/// Shifts (10/11) and Modulo (4) are not offered (no shift support; Modulo is an instruction).
 const List<(int, String)> scriptPredefineMathOps = [
   (0, 'Add'),
   (1, 'Subtract'),
@@ -201,6 +208,11 @@ const Map<int, int> expressionFunctions = {20: 2, 21: 2, 22: 1, 23: 1};
 /// whose result cannot be represented in a Q16.16 Number (see [ScriptInstructionDef
 /// .integerDestination], e.g. `Get time`).
 const Set<int> integerDestinationTypes = {0x05 /*Index*/, 0x0E /*Uint32*/};
+
+/// Data types an integer-typed operand must have (see [ScriptInstructionDef
+/// .integerOperandIndex], e.g. `Log`'s uint32 log code): the same whole-integer set as
+/// [integerDestinationTypes].
+const Set<int> integerOperandTypes = integerDestinationTypes;
 
 /// `Transform` instruction op (a 2x3 matrix from rot, ox, oy, sx, sy[, skew]).
 const int mathTransformOp = 11;
@@ -395,12 +407,19 @@ const List<ScriptInstructionDef> scriptInstructions = [
     destinationRole: 'time',
   ),
   // Service
+  // Log is a log entry, not a math log: its single operand is the log code, a 32-bit
+  // unsigned value (the Log Handler's `Log code` field is a uint32 and `MakeLog` takes it
+  // as uint32_t; Script.md: "its code a source-specific 32 bits"). A Q16.16 Number would
+  // put its fixed-point bits on the wire and a String/Vector has no integer at all, so the
+  // operand is typed to the whole-integer set (Index/Uint32): an inline Index literal
+  // carries the low 16 bits of the code, a Uint32 variable or constant the whole 32.
   ScriptInstructionDef(
     op: 0,
     category: catService,
     label: 'Log',
     minOperands: 1,
-    maxOperands: 4,
+    maxOperands: 1,
+    integerOperandIndex: 0,
     operandRoles: ['code'],
   ),
   ScriptInstructionDef(
@@ -456,8 +475,10 @@ const List<ScriptInstructionDef> scriptInstructions = [
   // Script (un)loading from within a script (Docs/Services/Script.md functions list). Same
   // operations as management CIDs 1/2: the caller picks the loaded slot, so load takes
   // (file id, loaded id). Both are external-facing, so their result code (0 = success) goes
-  // to a destination, as the spec requires; unloading a script that is not loaded does
-  // nothing. A script cannot (un)load itself.
+  // to a destination, as the spec requires. Unloading a slot that is out of range or not
+  // active does not "do nothing": the firmware stores `SCRIPT_ERR_BOUNDS` in the line's
+  // result, so the line advances but a script that checks the code sees the failure. A
+  // script cannot (un)load itself.
   ScriptInstructionDef(
     op: 7,
     category: catService,
@@ -707,7 +728,8 @@ bool scriptTypeIsNumeric(int type) => const {
 
 /// Block-end matching (Docs/Services/Script.md "Validation"): every Flow `If`/`While` must be
 /// closed by a Flow `End block`, and an `End block` with no opener is an error too. Returns the
-/// problems found (empty when the blocks balance).
+/// problems found (empty when the blocks balance). A message names its line by the 0-based
+/// instruction index - the same space a flow target and the instruction counter use.
 List<String> validateScriptBlocks(List<ScriptLine> lines) {
   final errors = <String>[];
   final open = <int>[]; // line indices of the open If/While blocks
@@ -718,7 +740,7 @@ List<String> validateScriptBlocks(List<ScriptLine> lines) {
       open.add(i); // If / While
     } else if (def.op == 2) {
       if (open.isEmpty) {
-        errors.add('Line ${i + 1} (End block): no matching If/While');
+        errors.add('Line $i (End block): no matching If/While');
       } else {
         open.removeLast();
       }
@@ -726,7 +748,7 @@ List<String> validateScriptBlocks(List<ScriptLine> lines) {
   }
   for (final start in open) {
     final label = lines[start].def?.label ?? 'If';
-    errors.add('Line ${start + 1} ($label): missing End block');
+    errors.add('Line $start ($label): missing End block');
   }
   return errors;
 }
@@ -742,7 +764,7 @@ List<String> validateScriptLines(
   for (var i = 0; i < lines.length; i++) {
     final line = lines[i];
     final def = line.def;
-    final where = 'Line ${i + 1}';
+    final where = 'Line $i';
     if (def == null) {
       errors.add('$where: unknown instruction');
       continue;
@@ -802,6 +824,22 @@ List<String> validateScriptLines(
         );
       }
     }
+    if (def.integerOperandIndex >= 0 &&
+        line.operands.length > def.integerOperandIndex) {
+      final o = line.operands[def.integerOperandIndex];
+      final t = context.typeOf(o);
+      // An Index predefine carries its code as a plain integer literal; any other
+      // predefine (Number/Char/Bool/...) or a non-integer typed symbol is refused.
+      final ok = t == null
+          ? o.type == symPredefine && o.subtype == preIndex
+          : integerOperandTypes.contains(t);
+      if (!ok) {
+        errors.add(
+          '$where (${def.label}): operand ${def.integerOperandIndex + 1} must be an '
+          'integer (Index/Uint32)',
+        );
+      }
+    }
     if (def.numeric) {
       for (final o in line.operands) {
         final t = context.typeOf(o);
@@ -822,7 +860,7 @@ List<String> validateScriptLines(
 List<String> _validateExpression(ScriptLine line, int lineIndex) {
   final toks = line.operands;
   final n = toks.length;
-  final where = 'Line ${lineIndex + 1}';
+  final where = 'Line $lineIndex';
   var i = 0;
 
   bool isMathOpAt(int idx) =>

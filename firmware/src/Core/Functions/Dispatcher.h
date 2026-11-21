@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/Functions/Packet.h"
+#include "Core/Functions/BusRepeat.h" // repeat guard: a retransmission must not execute twice
 #ifdef USE_APP_INTERFACE
 #include "Core/Functions/AppInterface.h"
 #endif
@@ -33,10 +34,10 @@ void DispatchPacket(const PacketFrame &Frame)
     if (Frame.IdTgt == ADDR_INVALID)
         return;
 
-    // TODO (Router): multi-bus tree topology is NOT implemented - see
+    // Router: single-bus topology is implemented (self/forward handling below).
+    // Multi-bus tree topology is future work - see
     // Docs/Services/Router.md:9 ("Not to be implemented yet, no multi-bus device
-    // available"). The bus is a single shared medium, so only self/forward handling
-    // below exists: a per-RSBus-port ID table and broadcast-to-all-directions would
+    // available"). A per-RSBus-port ID table and broadcast-to-all-directions would
     // be added here if a multi-bus device appears.
 
     // 2. Determine "Local Interest"
@@ -55,6 +56,20 @@ void DispatchPacket(const PacketFrame &Frame)
         uint8_t Cid = GetServiceCID(Frame.Cmd);
         DeviceLog("DISP", "local interest IdTgt=%d IdSrc=%d Cmd=0x%04X Trid=0x%04X -> service=%d cid=%d",
                   Frame.IdTgt, Frame.IdSrc, Frame.Cmd, Frame.Trid, TargetSrv, Cid);
+#ifdef USE_APP_INTERFACE
+        // A response from another device is the answer the open transaction was waiting for (a
+        // reply, or the confirmation a confirm-required value update asked for): it ends the
+        // transaction slot (AppInterface.h AppBusForwardPending), which is what lets the next
+        // queued frame go out. The TRID match inside the call decides, so this is asked for every
+        // frame from another device - not only a FLAG_TYPE one, or a value update's confirmation
+        // would leave the slot open until its window expired. The CMD has to match as well
+        // (BusGateIsAnswer): a provider's value update echoes the subscription TRID of the
+        // 040x/1 Change that is still owed its answer, and closing the slot on that push would put
+        // the next frame on the wire on top of the Change's real answer.
+        if (Frame.IdSrc != DeviceStatus.ShortAddress)
+            AppBusForwardSawReply(Frame.Trid, Frame.Cmd, Frame.IdSrc, PayloadBytes(Frame),
+                                  Frame.Flags);
+#endif
         // Only the gated routing blocks below read this, so declare it under the same guard;
         // a target with none of them enabled (a DAS node) must not carry an unused local.
 #if defined(USE_SUB_REQUEST) || defined(USE_APP_INTERFACE) || defined(USE_SCRIPTS)
@@ -139,9 +154,70 @@ void DispatchPacket(const PacketFrame &Frame)
     if (NetQualifyLocal(Frame.IdTgt, DeviceStatus.NetId) != DeviceStatus.ShortAddress &&
         Frame.IdSrc == DeviceStatus.ShortAddress)
     {
-        SendAndVerifyPacket(Frame);
+        // One bus transaction at a time, whoever started it: SendAndVerifyPacket asks the gate
+        // before it puts the frame on the wire (AppInterface.h AppBusGateOffer), so an app forward
+        // and the core's own request enter the medium through the same door. A frame that would
+        // collide with an answer still owed is held there and sent by AppBusDeferredDrain when
+        // that answer lands - the gate's scope is the wire, not the frame's origin, so nothing
+        // has to know here whether this frame came from the app.
+        //
+        // A false return means the frame never got onto the wire (a gate-held frame reports true and
+        // is sent later by AppBusDeferredDrain). For a frame the CORE originated - a subscription
+        // install, a script's foreign register access, a confirm-required value update - nothing
+        // else records the loss: the gate ring tracks app forwards only, so the request simply never
+        // existed while its caller believes it was sent. Counted beside AppBusSendFails.
+        const bool Sent = SendAndVerifyPacket(Frame);
+        // Core only: AppBusCoreRequestLost is declared in AppInterface.h's TYPE_CORE block and
+        // reported by the core's BUSGATE line. The Valu app image has the app link here too, but
+        // no bus and no counter - a USE_APP_INTERFACE-only guard failed to compile there
+        // (t_33904a3b). TYPE_CORE is a build flag, so this does not depend on include order.
+#if defined(USE_APP_INTERFACE) && defined(TYPE_CORE)
+        if (!Sent && AppFrameSource == AppLinkSource::None)
+            AppBusCoreRequestLost = AppBusCoreRequestLost + 1;
+#else
+        (void)Sent;
+#endif
     }
 }
+
+#ifdef TYPE_CORE
+// Sends the frames the core held back while the medium was owed an answer (AppInterface.h
+// AppBusDefer). Called from the app pump (AppInterfaceService::Pump) every pass, which runs on the
+// core's main task whether or not an app is attached.
+//
+// One answered frame at a time: a frame that opens the transaction slot (BusGateNeedsAnswer)
+// closes the loop, because the condition is re-tested before the next frame goes out. So the run
+// a closed window releases is never a burst of answered unicasts - exactly the shape the gate
+// exists to stop. What the drain CAN emit back to back is a run of frames that expect no answer (a
+// value update, a log record): they open no slot, so nothing stops the next one. That is a property
+// of this loop, not of the gate - the gate holds EVERY frame while an answer is owed, answer-less
+// ones included, because a half-duplex wire in the middle of an answer has no idle moment to slip
+// one into. Those holds are counted separately (AppBusDeferredNoAnswer, `noreply=` in the BUSGATE
+// totals line) so a value update delayed by a Save All's window is visible rather than silent.
+inline void AppBusDeferredDrain()
+{
+    while (AppBusDeferredCount > 0 && !AppBusForwardPending())
+    {
+        PacketFrame Frame = AppBusDeferred[0];
+        // The link it ARRIVED on travels with it: the gate classifies the transaction by
+        // AppFrameSource (BusGateWindowMs - 600 ms for an app forward, 250 ms for a core-origin
+        // request), and the lost-request counter below is core-origin only. Dispatching with None
+        // would give the same app request a different deadline depending on whether it had to
+        // queue, and would count a lost app forward as a lost core request.
+        const AppLinkSource From = AppBusDeferredFrom[0];
+        for (uint8_t i = 1; i < AppBusDeferredCount; i++)
+        {
+            AppBusDeferred[i - 1]     = AppBusDeferred[i];
+            AppBusDeferredFrom[i - 1] = AppBusDeferredFrom[i];
+        }
+        AppBusDeferredCount--;
+        const AppLinkSource Saved = AppFrameSource;
+        AppFrameSource = From;
+        DispatchPacket(Frame);
+        AppFrameSource = Saved;
+    }
+}
+#endif
 
 // Processes the bus input queue, dispatching one received frame per call to the local
 // handlers (the main loop calls this repeatedly to drain the queue).

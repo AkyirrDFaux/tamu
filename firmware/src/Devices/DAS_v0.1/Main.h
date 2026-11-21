@@ -10,6 +10,7 @@
 void LoadAllBackups();
 
 #include "Base.h"
+#include "ResetCause.h"
 #include "RSBus.h"
 #include "Log.h"
 #include "Storage.h"
@@ -17,13 +18,21 @@ void LoadAllBackups();
 #include "Blocks/Button.h"
 #include "Blocks/LED.h"
 #include "Core/Functions/Device.h"
+#include "Core/Functions/Bootloader.h" // Bootloader::BL_ENTRY_ADDR, the jump contract
 #include "Core/Services/StaticMemory.h"
+
+// ResetCause.h is host-clean, so it cannot include the chip header: tie its constants to the
+// real RSTSCKR definitions here instead. If the SPL ever renumbers a flag, this build stops.
+static_assert(DAS_RST_PIN == RCC_PINRSTF && DAS_RST_POR == RCC_PORRSTF &&
+                  DAS_RST_SW == RCC_SFTRSTF && DAS_RST_IWDG == RCC_IWDGRSTF &&
+                  DAS_RST_WWDG == RCC_WWDGRSTF && DAS_RST_LPWR == RCC_LPWRRSTF,
+              "ResetCause.h must match ch32v00x.h's RSTSCKR flags");
 
 #define CHIP_ID_ADDR  0x1FFFF7E8 // Fixed memory-mapped location of the chip's unique ID
 
-// Node time-sync interval. The docs say "repeated at random within the next 2-3 minutes";
-// the 60-75 s cadence (after the 30 s warm-up) keeps the holdover within the required
-// <10 ms. The DAS's internal RC oscillator drifts ~1% (see Core/Functions/SysFunctions.h);
+// Node time-sync interval. Docs/Devices.md:70 specifies 60 s (+0-15 s jitter) for this
+// device; the 60-75 s cadence (after the 30 s warm-up) keeps the holdover within the
+// required <10 ms. The DAS's internal RC oscillator drifts ~1% (see Core/Functions/SysFunctions.h);
 // the two-point drift estimate cancels that first-order term, leaving the residual change in
 // the drift rate (~0.02% across the interval, i.e. ~10 ms per 60 s).
 #define NODE_TIME_SYNC_INTERVAL_MS 60000u
@@ -101,6 +110,31 @@ const size_t StaticBlockNum = sizeof(StaticBlockRegistry) / sizeof(StaticBlockDe
 #include "LED.h"
 #include "MeasuringRun.h"
 
+// Hands the node back to its bootloader without a reset (Device service CID 4). The bootloader
+// publishes its entry as a fixed address, Bootloader::BL_ENTRY_ADDR, so the app jumps to a
+// CONSTANT: nothing here reads the bootloader's image or its symbols, and the address cannot drift
+// between the two builds (the bootloader's link fails if its stub is not there - see
+// firmware/scripts/bootloader_entry_check.py).
+//
+// The jump is a plain call into the bootloader's published entry, which re-initialises its own RAM
+// statics and its UART before serving. The app's own state does not need to be cleaned up: the
+// bootloader's entry resets what it uses. Called by the Device service handler (Core/Services/
+// Device.h case 4) AFTER it has sent the reply - that send is complete when it returns, so the ack
+// is on the wire and the RS485 driver is back in RX before this runs.
+//
+// This does not return. It is a plain function rather than an inline helper in the main loop on
+// purpose: a per-iteration call to an absolute address in the main loop measured 20-28 B of
+// .text (the loop's register allocation is what pays), while the handler path costs the call plus
+// the entry setup only - 16 B, which the storage diet in Core/Functions/StorageBlockFS.h paid for.
+//
+// Compiled only with DEVICE_HAS_BOOTLOADER_ENTRY (platformio.ini), which the DAS app defines.
+#ifdef DEVICE_HAS_BOOTLOADER_ENTRY
+extern "C" __attribute__((noreturn)) void DeviceEnterBootloaderJump(void)
+{
+    ((void (*)(void))Bootloader::BL_ENTRY_ADDR)();
+}
+#endif
+
 // Converts a configured sampling rate (Hz) into the loop interval in ms (>= 1 ms).
 // Memoised per channel: the 32-bit software divide runs only when the stored rate changes,
 // so polling both channels every loop costs a compare instead of two divides. The cache is
@@ -124,8 +158,22 @@ static inline uint32_t SampleIntervalMs(uint8_t Channel)
 // Device entry point: initialises hardware, discovers its short address over RS485, then blinks the status LED.
 int main(void)
 {
-    // Initialize system
-    SystemCoreClockUpdate();
+    // Reset cause, latched first - before anything else can touch RCC. RSTSCKR describes the
+    // LAST reset: the bootloader only jumps here (it never writes this register), so the flags
+    // are still the original cause. Cleared straight after the read (RMVF is write-1-to-clear;
+    // |= and not = so LSION in bit 0 survives - the SPL's RCC_ClearFlag does the same) so the
+    // NEXT boot reports its own cause instead of an accumulation of every reset so far.
+    // Reported once per boot below, as a log code: the flag byte, bit 0 = RSTSCKR bit 26
+    // (see ResetCause.h).
+    uint8_t ResetCause = DasResetCauseFlags(RCC->RSTSCKR);
+    RCC->RSTSCKR |= RCC_RMVF;
+
+    // Initialize system. SystemCoreClockUpdate() is NOT needed: the clock configuration is part of
+    // the build (hsi+pll -> SYSCLK_FREQ_48MHZ_HSI, System/ch32v00x SetSysClockTo_48MHZ_HSI runs from
+    // SystemInit) and nothing reprograms RCC afterwards, so the framework's own initial value,
+    // `uint32_t SystemCoreClock = SYSCLK_FREQ_48MHZ_HSI;`, is already what the update recomputes
+    // (SWS=PLL, PLLSRC=HSI -> HSI_VALUE*2, HPRE=Div1 -> /1 = 48 MHz). Calling it cost the 16 B
+    // AHBPrescTable in .data plus the division and register reads on every boot.
     Delay_Init();
     SysTick->CTLR |= 0x05;
 
@@ -186,9 +234,12 @@ int main(void)
     PinLow(LEDR);
 
     // TimeSync is synchronized-device initiated: this node syncs ITSELF to the core by
-    // sending Device service CID 3 and computing the offset locally from the reply. Repeat
-    // every 2-3 minutes, jittered so devices do not all burst at once
-    // (Docs/Services/System Block and Device Commands.md).
+    // sending Device service CID 3 and computing the offset locally from the reply. Repeated
+    // every 60 s plus 0-15 s of jitter, the cadence Docs/Devices.md:70 specifies for this
+    // device ("Clock re-sync interval: 60 s (+0-15 s jitter)"); the generic rule is
+    // Docs/Services/System Block and Device Commands.md:46 ("a device-specific interval (see
+    // [[Devices]])"). The base is NODE_TIME_SYNC_INTERVAL_MS, defined above; the jitter is
+    // the RawRand() term in the re-sync branch below.
     auto SendTimeSync = []() {
         // NTP-like: send the SYNCHRONIZED local time (Now()), so the reply's offset is a
         // correction (delta) to add to TimeOffsetMs, not an absolute value to overwrite.
@@ -210,16 +261,34 @@ int main(void)
     // changes DeviceStatus.UptimeMs, and measuring against it would let the correction
     // itself satisfy the interval (a TimeSync storm).
     uint32_t LastSyncMs = TimeFromBoot();
-    // Warm-up first (seed the drift estimate), then the documented 2-3 minute cadence.
+    // Warm-up first (seed the drift estimate), then the 60-75 s jittered cadence.
     uint32_t NextSyncMs = NODE_TIME_SYNC_WARMUP_MS;
 
     uint32_t LastSampleMs[2] = {0, 0};
     static const uint8_t MeasAdcCh[2] = {MEAS1_ADC_CH, MEAS2_ADC_CH};
 
+    // The reset-cause report goes out once, on the first main-loop pass: ReportLog stamps
+    // DeviceStatus.UptimeMs, which is 0 until the first TimeUpdate() and only means absolute
+    // time once the TimeSync reply sent above has been applied by ProcessBus() - so this is
+    // the earliest point where the log carries a synced timestamp. A stack local, not a
+    // static: the DAS has no spare RAM (statics + stack are exactly the 2 KB).
+    // The code is the reset-cause flag byte (ResetCause.h). The core's log database counts
+    // repeats of the same (device, source, code) in its Count field (LogHandler.h), so that
+    // Count is the boot count for this cause - the CH32V003 has no retained RAM to keep one
+    // locally. After the first pass this costs the loop one always-false test.
+    bool BootReported = false;
+
     while (1)
     {
         TimeUpdate();
         ProcessBus();
+
+        if (!BootReported)
+        {
+            BootReported = true;
+            ReportLog(MakeLog(false, (uint16_t)ServiceType::Device, ResetCause, 0), PRIORITY_LOG);
+        }
+
         Subscriptions.Tick(DeviceStatus.UptimeMs); // periodic provider triggers (main loop)
 
         // Re-sync to the core every ~60-75 s (synchronized-device initiated, jittered so

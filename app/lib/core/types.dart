@@ -15,16 +15,31 @@ String serialNumberToHex(List<int> sn) =>
 /// Device ID: 16 bit (6 bit net + 10 bit device) per Data Formats.md and Packet.h.
 int idNet(int id) => (id >> 10) & 0x3F;
 int idDevice(int id) => id & 0x3FF;
+
+/// The printed form of an address: `net.device`, BOTH fields DECIMAL - `39.3` is net 39, device 3,
+/// i.e. the id `39 << 10 | 3`, and never `0x39`.
+///
+/// Decimal because this string is the archive's own form: a semantic backup is words and plain
+/// numbers, and every address an archive carries (`address`, `subscriptions.requester[].provider`,
+/// `sndb[].address`) is produced by this function and read back by [idFromString]. ONE radix for
+/// the pair is what makes that round trip exact - printing decimal while parsing hex stored an
+/// archived `"39.3"` on a device as net `0x39` = 57, so a read-back of the core's own requester row
+/// reported `57.3` where the archive said `39.3` (card t_82b4537e). The wire form is not the
+/// question: on the wire an address is the 16-bit integer, never text.
 String idToString(int id) => '${idNet(id)}.${idDevice(id)}';
 
-/// Parses a "net.device" address (both fields hex) into a 16-bit ID, or null.
+/// Parses a "net.device" address printed by [idToString]: BOTH fields DECIMAL, each inside its
+/// field's width (net 0..63, device 0..1023). Anything else - a hex field (`1a.2`), a sign, a field
+/// wider than its bits - is null, rather than an address silently re-read in another radix or
+/// truncated into range.
 int? idFromString(String text) {
   final parts = text.split('.');
   if (parts.length != 2) return null;
-  final net = int.tryParse(parts[0], radix: 16);
-  final dev = int.tryParse(parts[1], radix: 16);
+  final net = int.tryParse(parts[0], radix: 10);
+  final dev = int.tryParse(parts[1], radix: 10);
   if (net == null || dev == null) return null;
-  return ((net & 0x3F) << 10) | (dev & 0x3FF);
+  if (net < 0 || net > 0x3F || dev < 0 || dev > 0x3FF) return null;
+  return (net << 10) | dev;
 }
 
 /// Decodes a fixed-width, space/NUL-padded string field (a block name or the System Name):
@@ -37,6 +52,16 @@ String decodePaddedString(List<int> bytes) {
 
 /// Rounds [v] up to the next 4-byte boundary (the wire/backup alignment).
 int align4(int v) => (v + 3) & ~3;
+
+/// Whether two byte lists are identical - the one byte comparison in the tree (a restore's diff
+/// classification, the flashing client's read-back check).
+bool sameBytes(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
 
 /// Sign-extends a 32 bit little-endian value (Dart ints are 64 bit, so the
 /// sign bit must be expanded manually).
@@ -241,6 +266,19 @@ DataType? dataTypeFromWord(String word) {
   return null;
 }
 
+/// Whether [type] is a DICTIONARY MARKER type: a keyed dictionary's key 0 declares one of these and
+/// "has no value of its own" (`Docs/Data Formats.md` "Dictionaries"; firmware `DataType::Geometry`,
+/// `Texture` and `UnknownKeyed`).
+///
+/// A size-0 row of one of these is the ONE empty write the firmware accepts: it CREATES the row with
+/// the declared type and Size 0 (`ValueMarkerCreatable` in `Core/Functions/MemoryTypes.h`), and that
+/// marker is the only place the renderer learns what a field's part is (`Blocks/Vysi1Render.h`).
+/// Every other empty write is still refused.
+bool isDictionaryMarkerType(DataType type) =>
+    type == DataType.geometry ||
+    type == DataType.texture ||
+    type == DataType.unknownKeyed;
+
 /// The System block is type 0 instance 0 in the Register service; it shares the numeric
 /// value with the dynamic "None" tombstone, so it is not a [BlockType] member (that would
 /// duplicate the enum value). Use this constant for system-block comparisons.
@@ -280,6 +318,15 @@ enum BlockType {
   resistiveMeasure(0x08),
   button(0x09),
   led(0x0A),
+
+  /// `BLE Settings` (firmware `Blocks/BleSettings.h`). Only the type is named here: the field
+  /// metadata belongs to the BLE Settings app card, so a device carrying the block renders its
+  /// fields unnamed until that entry lands.
+  bleSettings(0x0B),
+
+  /// `WiFi Settings` (core/wifi_settings.dart). A compile-in firmware option, off by
+  /// default, so a device usually reports no block of this type at all.
+  wifiSettings(0x0C),
   script(0x3FE), // app marker for the Scripts service (wire range 0x3F4-0x3F7)
   dynamic(0x3FF); // app marker for the Dynamic service (wire range 0x3F0-0x3F3)
 
@@ -304,6 +351,8 @@ enum BlockType {
     BlockType.resistiveMeasure => 'Resistive Measure',
     BlockType.button => 'Button',
     BlockType.led => 'LED',
+    BlockType.bleSettings => 'BLE Settings',
+    BlockType.wifiSettings => 'WiFi Settings',
     BlockType.script => 'Script',
     BlockType.dynamic => 'Dynamic',
   };
@@ -402,6 +451,19 @@ class ValueFlags {
     if (flags & trigger != 0) names.add('TR');
     return names;
   }
+
+  /// The ` · RO · P · TR` suffix a one-line label carries, or an empty string.
+  ///
+  /// Built from [describe], so a surface that has one line for the flags can never show a
+  /// reduced set: `TR` is the flag that explains why a write sometimes behaves differently
+  /// (it fires the field's trigger), so nothing that can show it may hide it. The two call
+  /// sites are both in `register_page_tiles.dart`'s `_fieldTile`: the plain dynamic field's
+  /// subtitle and a dictionary's keyed row's subtitle. Every other surface prints [describe]
+  /// itself, as chips (`_blockCard`) or as a value column (`file_viewers.dart`).
+  static String suffix(int flags) {
+    final names = describe(flags);
+    return names.isEmpty ? '' : ' · ${names.join(' · ')}';
+  }
 }
 
 /// Capability bitfield (matches firmware Enums.h).
@@ -453,6 +515,14 @@ class ValueInfo {
 
   DataType get dataType => DataType.fromValue(type);
   BlockType get blockType => BlockType.fromValue(type);
+
+  /// The same type, flags and key, declaring [size] bytes.
+  ///
+  /// A write declares the value it actually sends, never the field's declared Size: a shorter value
+  /// (a trimmed String) under the field's own Size makes the device copy stale payload bytes, and
+  /// the firmware pads the value itself.
+  ValueInfo withSize(int size) =>
+      ValueInfo(type: type, flags: flags, size: size, key: key);
 
   bool get readOnly => flags & ValueFlags.readOnly != 0;
   bool get persistent => flags & ValueFlags.persistent != 0;
@@ -625,25 +695,18 @@ class ProviderSubscription {
   /// Wire layout for the provider-change request: the subscription table alone (16 B). The
   /// device takes the TRID from the packet header and the requester's address from the packet's
   /// source, so neither is in the payload. A trigger of None cancels the entry.
+  ///
+  /// There is no full-entry encoder (the 32 B form ProviderSet 0x21 carries): the app does not
+  /// send that command - see [SubscriptionClient]'s note beside `_cidSetProvider`.
   List<int> toChangePayload() => table.toBytes();
-
-  /// The full 32-byte entry (Docs "Provider table entry") for the provider-set command
-  /// (CID 0x21), which carries the requester's address in the payload and takes the TRID from
-  /// the packet header. Unlike [toChangePayload], this can name a requester other than the
-  /// packet's source, so it is how the app reaches an entry for a requester that is not here.
-  List<int> toBytes() {
-    final buf = <int>[];
-    buf.addAll([requesterAddr & 0xFF, (requesterAddr >> 8) & 0xFF]);
-    buf.addAll([trid & 0xFF, (trid >> 8) & 0xFF]);
-    buf.addAll(table.toBytes());
-    buf.addAll(uint32ToBytes(lastSentMs));
-    buf.addAll(uint32ToBytes(hash));
-    buf.addAll(uint32ToBytes(timeout));
-    return buf;
-  }
 }
 
-/// Requester-side subscription entry (Docs "Requester table entry", 28 B wire).
+/// Requester-side subscription entry (Docs "Requester table entry", 32 B wire: providerAddr,
+/// TRID, the subscription table, target register, timeout, hash/hashlike).
+///
+/// The Set command's payload is only the first 28 B ([toCreatePayload]): the device accepts any
+/// payload of 28 B or more and zeroes the hash on Set, so the hash is read off a Get reply and
+/// never carried in a Set.
 class RequesterSubscription {
   final int index;
   final int providerAddr;
@@ -652,6 +715,11 @@ class RequesterSubscription {
   final int targetReg; // BlockInfo (local write)
   final int timeout;
 
+  /// The row's Hash/Hashlike (wire offset 28), bookkeeping the device keeps and the app only
+  /// reads: for an edge trigger it is the last counter the row saw, for a value trigger the last
+  /// value it applied. Always 0 on an entry the app builds for a Set, because the device zeroes it.
+  final int hash;
+
   const RequesterSubscription._({
     required this.index,
     required this.providerAddr,
@@ -659,6 +727,7 @@ class RequesterSubscription {
     required this.table,
     required this.targetReg,
     required this.timeout,
+    this.hash = 0,
   });
 
   /// Convenience constructor from the flat fields (the UI/tests build entries this way).
@@ -673,6 +742,7 @@ class RequesterSubscription {
     required int minTimeMs,
     double deadzone = 0,
     this.timeout = 0,
+    this.hash = 0,
   }) : table = SubscriptionTable(
          sourceReg: sourceReg,
          trigger: trigger,
@@ -714,6 +784,12 @@ class RequesterSubscription {
     final targetReg = uint32FromBytes(bytes, offset);
     offset += 4;
     final timeout = uint32FromBytes(bytes, offset);
+    offset += 4;
+    // The hash fills the entry's last 4 bytes and exists only on the wire's Get form. A Set payload
+    // is the 28 B prefix, so an entry decoded from one carries no hash rather than reading past its
+    // end.
+    var hash = 0;
+    if (offset + 4 <= bytes.length) hash = uint32FromBytes(bytes, offset);
     return RequesterSubscription._(
       index: index,
       providerAddr: providerAddr,
@@ -721,6 +797,7 @@ class RequesterSubscription {
       table: table,
       targetReg: targetReg,
       timeout: timeout,
+      hash: hash,
     );
   }
 
@@ -737,7 +814,8 @@ class RequesterSubscription {
   int get blockKeyS => sourceReg & 0xFF;
 
   /// Wire layout for the 0x11 set request (providerAddr, trid, subscription table, targetReg,
-  /// timeout). The TRID is also echoed in the packet header.
+  /// timeout - 28 B). The TRID is also echoed in the packet header. The entry's hash is NOT part
+  /// of it: the device accepts any payload of 28 B or more and zeroes the hash on Set.
   List<int> toCreatePayload() {
     final buf = <int>[];
     buf.addAll([providerAddr & 0xFF, (providerAddr >> 8) & 0xFF]);
@@ -747,4 +825,9 @@ class RequesterSubscription {
     buf.addAll(uint32ToBytes(timeout));
     return buf;
   }
+
+  /// The full 32-byte entry the device streams for *Get requester subscriptions* (CID 0x10):
+  /// [toCreatePayload] plus the row's Hash/Hashlike. The mirror of
+  /// [ProviderSubscription.toBytes], and the only form that round-trips [hash].
+  List<int> toWireBytes() => [...toCreatePayload(), ...uint32ToBytes(hash)];
 }

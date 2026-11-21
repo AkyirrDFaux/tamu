@@ -17,7 +17,7 @@ class SubscriptionsService
 {
 public:
     bool Handle(const PacketFrame &Frame); // CID dispatch; true if consumed
-    void Tick(uint32_t NowMs);             // main-loop trigger evaluation + expiry
+    void Tick(uint32_t NowMs);             // main-loop provider triggers/timeout + requester retries
 
 #ifdef USE_SUB_REQUEST
     // Provider-side re-registration of every (or one node's) restored requester entry.
@@ -44,6 +44,7 @@ private:
     ProviderEntry* ProviderInstall(uint16_t Trid, uint16_t RequesterAddr,
                                    const SubscriptionTable &Table, bool Reset = false);
     void HandleProviderConfirmation(const PacketFrame &Frame);
+    uint8_t ProviderEdgePayload(uint16_t Counter);
     uint32_t SubscriptionsDeltaHash(const FieldResult &Fr, uint32_t Deadzone);
     uint32_t SubscriptionsAbsDelta(int32_t NowMs, int32_t Last);
     bool SubscriptionsIsScalar(const FieldResult &Fr);
@@ -77,8 +78,14 @@ private:
     void RequesterRemove(RequesterEntry* Entry);
     RequesterEntry* RequesterAlloc(uint16_t Trid);
     RequesterEntry* RequesterUpsert(uint16_t Trid);
-    void ApplyRequesterValue(RequesterEntry *Entry, const uint8_t *Val, uint8_t Vlen, bool Confirm);
+    bool WriteRequesterTarget(RequesterEntry *Entry, const uint8_t *Val, uint8_t Vlen);
+    bool ApplyRequesterValue(RequesterEntry *Entry, const uint8_t *Val, uint8_t Vlen, bool Confirm);
+    void ApplyRequesterEdge(RequesterEntry *Entry, uint16_t Counter);
+    void SubscriptionsConfirmEdge(RequesterEntry *Entry, uint16_t Counter);
     void HandleRequesterValueUpdate(const PacketFrame &Frame);
+    // The edge targets' pulse, once per main-loop pass: one TRUE per edge owed, then the FALSE that
+    // closes it. Whole table, no cursor - every row with a pulse gets its pass in the same loop.
+    void SubscriptionsPulseTargets();
     bool SaveRequesterTable(bool KeepFileEntries = false); // false when a write failed
     void RegisterRequesterProvider(RequesterEntry* Entry);
     void SubscriptionsReRegisterPending();

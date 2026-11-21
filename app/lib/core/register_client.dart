@@ -54,6 +54,10 @@ class RegisterClient {
 
   RegisterClient({required this.deviceId, this.readAttempts = 1});
 
+  /// The first failure of this client's requests since the caller last cleared it, so a caller that
+  /// must report WHY a write did not land can say what the device answered (see [RequestTrace]).
+  final RequestTrace trace = RequestTrace();
+
   /// How many times a READ is re-sent before the caller treats the reply as lost.
   ///
   /// Default 1 - a read is sent once, as it always was, and no timer is scheduled - because the
@@ -94,6 +98,7 @@ class RegisterClient {
     timeout: timeout,
     defaultTimeout: _requestTimeout,
     tag: 'register',
+    trace: trace,
   );
 
   /// Sends a READ - a CID that returns data and changes nothing - and re-sends it while no reply
@@ -129,6 +134,7 @@ class RegisterClient {
     timeout: timeout,
     defaultTimeout: _requestTimeout,
     tag: 'register',
+    trace: trace,
   );
 
   /// True when a flag-answering command replies FLAG_SUCCESS; a transport failure or a
@@ -188,7 +194,10 @@ class RegisterClient {
   Future<List<({int type, int maxInstance})>?> enumerateBlockTypes() async {
     final cached = _blockTypesCache;
     if (cached != null) return cached;
-    final reply = await requestRead(RegisterCid.enumerateBlocks, payload: const []);
+    final reply = await requestRead(
+      RegisterCid.enumerateBlocks,
+      payload: const [],
+    );
     if (reply == null) return null;
     final types = [
       for (final w in _streamWords(reply))
@@ -401,37 +410,14 @@ class RegisterClient {
     final blocks = <ReportedBlock>[];
     final unread = <int>{};
 
-    // System block (type 0, inst 0): a virtual block not present in the static registry.
-    final sysBlock = await readBlockMeta(systemBlockTypeValue, 0);
-    if (sysBlock != null) {
-      blocks.add((
-        type: systemBlockTypeValue,
-        inst: 0,
-        meta: sysBlock.meta,
-        name: 'System',
-      ));
-    } else {
-      unread.add(systemBlockTypeValue);
-    }
-
-    // Use the already-fetched type list; static instances are dense (0..maxInstance),
-    // so no per-type re-enumeration is needed.
-    Future<void> addType(({int type, int maxInstance}) t) async {
-      for (var inst = 0; inst <= t.maxInstance; inst++) {
-        final block = await readBlockMeta(t.type, inst);
-        if (block == null) {
-          unread.add(t.type);
-          continue;
-        }
-        blocks.add((
-          type: t.type,
-          inst: inst,
-          meta: block.meta,
-          name: block.name,
-        ));
-      }
-    }
-
+    // The addresses to read, in the order the blocks are shown in. The reads themselves go out
+    // in batches (see [_readBlockMetas]): one round trip per block in sequence is what made the
+    // register page - and with it the block/field descriptor list of the LED display's emote
+    // blocks - take seconds to open over Bluetooth.
+    final addresses = <({int type, int inst, String? name})>[
+      // System block (type 0, inst 0): a virtual block not present in the static registry.
+      (type: systemBlockTypeValue, inst: 0, name: 'System'),
+    ];
     // The type list is the registry's first-seen order, which the static `.SV` layout depends
     // on - keep it, then append the dynamic and script memories the firmware omits.
     // The type list carries every static type *and* the dynamic memory when it has instances;
@@ -443,44 +429,66 @@ class RegisterClient {
       if (isDynamicType(t.type)) {
         // The banked range: iterate the global indices; a block's `inst` is its global index.
         for (var g = 0; g <= t.maxInstance; g++) {
-          final block = await readBlockMeta(
-            dynamicTypeForIndex(g),
-            dynamicInstanceForIndex(g),
-          );
-          if (block == null) {
-            unread.add(t.type);
-            continue;
-          }
-          blocks.add((
-            type: dynamicTypeForIndex(g),
-            inst: g,
-            meta: block.meta,
-            name: block.name,
-          ));
+          addresses.add((type: dynamicTypeForIndex(g), inst: g, name: null));
         }
         continue;
       }
-      await addType(t);
+      // Use the already-fetched type list; static instances are dense (0..maxInstance),
+      // so no per-type re-enumeration is needed.
+      for (var inst = 0; inst <= t.maxInstance; inst++) {
+        addresses.add((type: t.type, inst: inst, name: null));
+      }
     }
     // Loaded scripts: addressed by their global slot (the Script service owns the file↔slot map).
     for (final slot in scriptSlots ?? const []) {
-      final block = await readBlockMeta(
-        scriptTypeForIndex(slot),
-        scriptInstanceForIndex(slot),
-      );
+      addresses.add((type: scriptTypeForIndex(slot), inst: slot, name: null));
+    }
+
+    final metas = await _readBlockMetas(addresses);
+    for (var i = 0; i < addresses.length; i++) {
+      final a = addresses[i];
+      final block = metas[i];
       if (block == null) {
-        unread.add(scriptTypeForIndex(slot));
+        unread.add(a.type);
         continue;
       }
       blocks.add((
-        type: scriptTypeForIndex(slot),
-        inst: slot,
+        type: a.type,
+        inst: a.inst,
         meta: block.meta,
-        name: block.name,
+        // The script slot is the global index; the dynamic bank's `inst` is the global index
+        // too, while its block type is derived from it.
+        name: a.name ?? block.name,
       ));
     }
-
     return (blocks: blocks, unreadTypes: unread);
+  }
+
+  /// How many block-meta reads are in flight at once. The core dispatches one frame at a time,
+  /// so a large batch buys nothing but its receive queue (12 deep) is the limit worth staying
+  /// under.
+  static const int blockReadBatch = 8;
+
+  /// Reads the meta of every address, in batches, keeping the input order in the result.
+  Future<List<({ValueInfo meta, String name})?>> _readBlockMetas(
+    List<({int type, int inst, String? name})> addresses,
+  ) async {
+    final out = List<({ValueInfo meta, String name})?>.filled(
+      addresses.length,
+      null,
+    );
+    for (var start = 0; start < addresses.length; start += blockReadBatch) {
+      final end = (start + blockReadBatch).clamp(0, addresses.length);
+      final batch = [
+        for (var i = start; i < end; i++)
+          readBlockMeta(addresses[i].type, addresses[i].inst),
+      ];
+      final results = await Future.wait(batch);
+      for (var i = 0; i < results.length; i++) {
+        out[start + i] = results[i];
+      }
+    }
+    return out;
   }
 
   /// The persistent fields of each static block type, read from the device (CID 1 field list
@@ -497,11 +505,24 @@ class RegisterClient {
         continue;
       }
       final fields = await enumerateFieldIndexes(t.type, 0) ?? const <int>[];
+      if (fields.isEmpty) continue;
+      // The per-field ValueInfo reads are independent, so they are batched like the block
+      // metas: this layout is what a `.SV` view and the register page's backup view wait on.
+      final reads = <({ValueInfo meta, List<int> value})?>[];
+      for (var start = 0; start < fields.length; start += blockReadBatch) {
+        final end = (start + blockReadBatch).clamp(0, fields.length);
+        reads.addAll(
+          await Future.wait([
+            for (var i = start; i < end; i++)
+              readBlockField(t.type, 0, fields[i], 0),
+          ]),
+        );
+      }
       final list = <({int field, int size, int type})>[];
-      for (final f in fields) {
-        final r = await readBlockField(t.type, 0, f, 0);
+      for (var i = 0; i < fields.length; i++) {
+        final r = i < reads.length ? reads[i] : null;
         if (r == null || !r.meta.persistent) continue;
-        list.add((field: f, size: r.meta.size, type: r.meta.type));
+        list.add((field: fields[i], size: r.meta.size, type: r.meta.type));
       }
       if (list.isNotEmpty) out[t.type] = list;
     }
@@ -547,7 +568,10 @@ class RegisterClient {
     int block, {
     bool withName = true,
   }) async {
-    final reply = await requestRead(RegisterCid.read, payload: _dynBi(block, 0xFF));
+    final reply = await requestRead(
+      RegisterCid.read,
+      payload: _dynBi(block, 0xFF),
+    );
     if (reply == null || reply.length < 8) return null;
     final meta = ValueInfo.fromBytes(reply, 4);
 
@@ -689,18 +713,108 @@ class RegisterClient {
     );
   }
 
+  /// Creates a field's key-0 dictionary MARKER (CID 3): an EMPTY write whose type is that field's
+  /// dictionary (`Geometry`, `Texture` or `UnknownKeyed`), which the firmware stores as a size-0 row.
+  ///
+  /// This is the only way a field APPENDED to a block can be told apart by the renderer: a part's
+  /// kind comes from the type on its field's key-0 marker and from nowhere else
+  /// (`Blocks/Vysi1Render.h`), so a field with value keys but no key-0 row is classified as nothing
+  /// and never paints. The firmware accepts exactly this shape (`ValueMarkerCreatable` in
+  /// `Core/Functions/MemoryTypes.h`: an empty write of a dictionary type creates the row at Size 0
+  /// and keeps the declared type) and treats a re-send over an existing marker as a no-op success,
+  /// so a restore that repeats it is idempotent. Every OTHER empty write is refused, and so is one
+  /// over a row that already holds bytes - which this client cannot see, so a caller must not use it
+  /// to overwrite a value row ([writeDynamicEntry] still refuses every empty write).
+  Future<List<int>?> createDictionaryMarker(
+    DynBlock block,
+    int field,
+    int key,
+    ValueInfo meta,
+  ) => _writeDynamicValue(
+    _dynBi(block.index, field, key),
+    ValueInfo(type: meta.type, flags: meta.flags, key: key, size: 0),
+    const [],
+    markerCreate: true,
+  );
+
+  /// True when [entries] hold a row with NO value of its own: a keyed dictionary's MARKER
+  /// (`Geometry`/`Texture` at key 0 - see `Blocks/Render.h`) or any other zero-length row.
+  ///
+  /// The one rule behind both the write guard ([_writeDynamicValue]) and the reorder refusals: a
+  /// zero-length row is structure the device owns, and no ordinary host write (a value, a moved
+  /// address) can carry one across a rebuild - only a marker CREATE can make one
+  /// ([createDictionaryMarker]).
+  static bool _holdsMarkers(
+    Iterable<({int field, int key, ValueInfo meta, List<int> value})> entries,
+  ) =>
+      entries.any((e) => e.value.isEmpty && e.meta.type != DataType.none.value);
+
   Future<List<int>?> _writeDynamicValue(
     Uint8List bi,
     ValueInfo meta,
     List<int> value, {
     Duration? timeout,
+    bool markerCreate = false,
   }) async {
-    final reply = await request(
+    // A write carrying NO value bytes is not a value. Storing one would set the row's Size to 0, and
+    // a size-0 row resolves to no data - every later write to that address is dropped until a write
+    // that carries a size comes along. A refused write answers FLAG_FAIL with no payload, so a caller
+    // can only ever report "FAIL". The app spent 18 of those per restore on the eye blocks' dictionary
+    // MARKERS, which have no value by design (`Blocks/Render.h`: key 0 "has no value of its own";
+    // `Docs/Data Formats.md` "Dictionaries": "a length of 0 ... which makes it a marker").
+    //
+    // TWO requests are the exception, both meaning something:
+    //  - a DELETE travels as type None, which the firmware handles before the length gate;
+    //  - a dictionary MARKER's CREATE ([createDictionaryMarker]) is an empty write of a dictionary
+    //    type, which the firmware stores as the size-0 row the renderer classifies a part by
+    //    (`ValueMarkerCreatable`). It refuses every other type, and it refuses to empty a row that
+    //    already holds bytes - which this client cannot see, so the flag is passed explicitly by the
+    //    one caller that knows the address carries no value.
+    if (value.isEmpty && meta.type != DataType.none.value) {
+      final markerType = isDictionaryMarkerType(DataType.fromValue(meta.type));
+      if (!markerCreate || !markerType) {
+        trace.notSent(
+          deviceId,
+          service: ServiceType.register,
+          cid: RegisterCid.write,
+          detail: markerCreate
+              ? 'a write with no value bytes only creates a dictionary marker: '
+                    'type ${meta.type} is not one, and the firmware refuses it'
+              : 'a write with no value bytes is not a value: storing it would '
+                    'set the row\'s size to 0 and every later write to it would '
+                    'be refused',
+        );
+        return null;
+      }
+    }
+    // Asked WITH the packet flags on purpose: a register write answers FAIL - and carries no payload
+    // at all when it does (`RespondStatus(Frame, false)` in the firmware) - so the flag is the only
+    // place the refusal is visible. `request` is this same call minus the flags, so nothing about the
+    // accepted path changes; what changes is that a refused write can say so (see [RequestTrace]).
+    final response = await requestWithFlags(
       RegisterCid.write,
       payload: [...bi, ...meta.toBytes(), ...value],
       timeout: timeout ?? const Duration(seconds: 4),
     );
-    if (reply == null || reply.length < 8) return null;
+    // No link or no reply: the request layer has already recorded which.
+    if (response == null) return null;
+    final reply = response.payload;
+    // The device refused it, and the flag - recorded on the trace - is its answer.
+    if (response.fail) return null;
+    if (reply.length < 8) {
+      // The device echoes the ValueInfo of an accepted write, so an answer with no usable ValueInfo
+      // is a refusal the flag did not mark.
+      trace.unusable(
+        deviceId,
+        service: ServiceType.register,
+        cid: RegisterCid.write,
+        payload: reply,
+        detail:
+            'an accepted write echoes the ValueInfo; this reply has '
+            '${reply.length} byte(s)',
+      );
+      return null;
+    }
     final echoMeta = ValueInfo.fromBytes(reply, 4);
     return valueSlice(reply, echoMeta.size);
   }
@@ -789,6 +903,12 @@ class RegisterClient {
   /// block indexes) using position ops: reads every block's content, tombstones all
   /// dynamic positions, then recreates them at positions 0..L-1 in the new order
   /// (tombstone slots are filled; leftover tombstones stay at the end).
+  ///
+  /// Refuses (returns false) when any block holds a row with no value of its own - a keyed
+  /// dictionary's MARKER, `Geometry`/`Texture` at key 0. Tombstoning and recreating the block
+  /// destroys such a row and no write can put it back: the firmware refuses every write with no
+  /// value bytes, so the display would silently stop reading that field as a dictionary. A refusal
+  /// is the honest answer; a reorder that quietly loses the structure is not.
   Future<bool> reorderDynamicBlocks(List<int> newOrder) async {
     final live =
         <
@@ -814,6 +934,18 @@ class RegisterClient {
         }
       }
       live.add((name: meta.name, type: meta.meta.blockType, entries: entries));
+    }
+    // A marker row cannot survive a rebuild (see the doc comment), so nothing is tombstoned yet.
+    if (live.any((b) => _holdsMarkers(b.entries))) {
+      trace.notSent(
+        deviceId,
+        service: ServiceType.register,
+        cid: DynamicCid.create,
+        detail:
+            'the reorder would rebuild a block that holds rows with no value '
+            '(dictionary markers), and they cannot be written back',
+      );
+      return false;
     }
     final count = (await enumerateDynamicIndices())?.length ?? 0;
     for (var i = 0; i < count; i++) {
@@ -842,6 +974,9 @@ class RegisterClient {
   /// Reorders a block's FIELDS: [newOrder] is the desired field order (old field
   /// indexes). Reads every entry, deletes all fields, then rewrites each entry under
   /// the remapped field index (position in newOrder).
+  ///
+  /// Refuses when the block holds a marker row (`Geometry`/`Texture` at key 0): deleting the
+  /// fields destroys it and a zero-length write cannot recreate it (see [reorderDynamicBlocks]).
   Future<bool> reorderDynamicFields(DynBlock block, List<int> newOrder) async {
     final all = <({int field, int key, ValueInfo meta, List<int> value})>[];
     for (final f in await getDynamicFields(block.index) ?? <int>[]) {
@@ -851,6 +986,17 @@ class RegisterClient {
           all.add((field: f, key: k, meta: e.meta, value: e.value));
         }
       }
+    }
+    if (_holdsMarkers(all)) {
+      trace.notSent(
+        deviceId,
+        service: ServiceType.register,
+        cid: DynamicCid.create,
+        detail:
+            'the reorder would rebuild a field that holds rows with no value '
+            '(dictionary markers), and they cannot be written back',
+      );
+      return false;
     }
     for (final f in await getDynamicFields(block.index) ?? <int>[]) {
       await deleteDynamic(block: block.index, field: f);
@@ -884,7 +1030,9 @@ class RegisterClient {
   }
 
   /// Re-numbers a field from [oldField] to [newField] (rewrites every entry at the new
-  /// index and removes the old). Returns false when newField collides.
+  /// index and removes the old). Returns false when newField collides, and when the field holds a
+  /// marker row - a zero-length row cannot be rewritten, so re-numbering it would drop it (see
+  /// [reorderDynamicBlocks]).
   Future<bool> setDynamicFieldIndex(
     DynBlock block,
     int oldField,
@@ -893,10 +1041,23 @@ class RegisterClient {
     if (oldField == newField) return true;
     final existing = await getDynamicFields(block.index) ?? <int>[];
     if (existing.contains(newField)) return false;
-    final all = <({int key, ValueInfo meta, List<int> value})>[];
+    final all = <({int field, int key, ValueInfo meta, List<int> value})>[];
     for (final k in await getDynamicKeys(block.index, oldField) ?? <int>[]) {
       final e = await readDynamicField(block, oldField, k);
-      if (e != null) all.add((key: k, meta: e.meta, value: e.value));
+      if (e != null) {
+        all.add((field: oldField, key: k, meta: e.meta, value: e.value));
+      }
+    }
+    if (_holdsMarkers(all)) {
+      trace.notSent(
+        deviceId,
+        service: ServiceType.register,
+        cid: DynamicCid.create,
+        detail:
+            'the field holds a row with no value (a dictionary marker), which '
+            'cannot be written under the new index',
+      );
+      return false;
     }
     for (final e in all) {
       if (await writeDynamicEntry(block, newField, e.key, e.meta, e.value) ==
@@ -910,21 +1071,18 @@ class RegisterClient {
     return true;
   }
 
-  /// Saves the whole device to its backup (CID 4 "Save All"): the System block's persistent
+  /// Saves the whole device to its backup (CID 5 "Save All"): the System block's persistent
   /// fields, every static block, and every dynamic block's .DT_/.DV_ files. Per
-  /// Docs/Services/Register.md the command carries no BlockInfo; partial saving is the app's
-  /// job (direct file writes - see `saveFieldToBackup`).
-  Future<bool> saveAll() async {
+  /// Docs/Services/Register.md the command carries no BlockInfo; a single field is saved by
+  /// rewriting the backup file the app holds (`device_backup.dart` `svSaveField`/`dvSaveField`)
+  /// and writing it back, which is the register page's path.
+  Future<bool> saveAll({Duration timeout = const Duration(seconds: 25)}) async {
     // Writing every dynamic block runs the 64-slot orphan cleanup (flash page erases), which
     // can exceed the default request timeout.
-    return _requestOk(
-      RegisterCid.saveAll,
-      payload: const [],
-      timeout: const Duration(seconds: 25),
-    );
+    return _requestOk(RegisterCid.saveAll, payload: const [], timeout: timeout);
   }
 
-  /// Recalls the whole device from its backup (CID 3 "Recall All"), the counterpart of
+  /// Recalls the whole device from its backup (CID 4 "Recall All"), the counterpart of
   /// [saveAll]. Partial recall is the app's job (register writes of the stored values).
   Future<bool> recallAll() async {
     return _requestOk(

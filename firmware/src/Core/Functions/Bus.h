@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/Functions/Packet.h"
+#include "Core/Functions/BusDiag.h" // rejected-frame records, shared with the BUSGATE dump
 #include "Core/Types/Number.h" // RawRand() for CSMA backoff
 
 // Shared RS-485 bus receive assembler (Core/Functions/Bus.h).
@@ -31,15 +32,197 @@
 #define RS485_SILENCE_BYTES    8
 #define RS485_SILENCE_TIMEOUT_MS 100
 
-// Waits for the line to be silent for 8 bytes + Priority/8 + random 0-3 bytes, bounded by
-// RS485_SILENCE_TIMEOUT_MS so a continuously-busy or shorted bus cannot wedge the caller.
-// Shared by both devices - they only differ in how a byte is drained, how time is read and
+// One whole frame on the line: sync byte (1) + header (12) + the longest payload (116) = 129 bytes
+// x 10 bit times / 460800 baud = 2.80 ms. This is the unit the retry backoff is built on.
+#define RS485_FRAME_US 2800
+// The same frame in whole milliseconds, rounded up: the backoff is expressed in ms because BOTH
+// targets sleep in milliseconds (the core's scheduler sleeps a tick, the node's `Sleep()` is a
+// SysTick ms wait), so a sub-millisecond figure could never be honoured by either.
+#define RS485_FRAME_MS ((RS485_FRAME_US + 999) / 1000)
+
+// The retry backoff, in milliseconds (cards t_763b4cde / t_d7802076).
+//
+// The original expression was `(RawRand() % 16) + 1` ms, and it was a lockstep generator rather
+// than jitter:
+//   * RANGE - 1..16 ms against a 2.80 ms frame: a 1 ms draw is under half a frame, which the
+//     silence window afterwards (174-264 us) absorbs, so the retry could re-enter the collision it
+//     was backing off from.
+//   * PHASE - RawRand() is the LCG s' = 13s + 9 (mod 16) in its low nibble, a cycle of length
+//     exactly 16 (14,15,12,5,10,11,8,1,6,7,4,13,2,3,0,9 repeating). Two nodes drawing at the same
+//     call index re-drew the SAME delay on attempts 2 and 3, so a collision repeated in lockstep.
+//
+// The first replacement (t_763b4cde) grouped the delay as `(Addr * 5 + Attempt) & 7` and was still
+// a lockstep generator, only with a longer period: the group read the address only through
+// `Addr mod 8` and the sub term through `Addr mod 4`, so two nodes whose addresses differ by a
+// multiple of 8 - 0.1 and 0.9 on one net, any two nets' node 1 - drew an identical group AND an
+// identical sub term, and stayed in phase for ever. (Measured: the degenerate set was exactly the
+// multiples of 8, the smallest 8.)
+//
+// The delay is now a 5-bit ADDRESS PHASE XORed with a draw:
+//     phase = (Addr & 31) ^ ((Addr >> 5) & 31) ^ ((Addr >> 10) & 31)   -- 15 of the 16 bits
+//     draw  = ((Rand >> 16) & 31) ^ Attempt
+//     delay = 2 + (phase ^ draw) ms                                    = 2 .. 33 ms
+//
+// (The middle term is bits 5-9 and the last is bits 10-14, so bit 15 - net bit 5 - is not read: a
+// pair whose addresses differ only in it, net 0 against net 32, is a kernel member as well. Those
+// two devices are in different nets and a bus does not cross nets (Docs/RSBus and Packets.md,
+// Network Structure), so no such pair ever contends for this medium.)
+//
+// * Why the pair separates within ONE attempt. XOR is a bijection, so two nodes that are still in
+//   phase (same PRNG state and attempt, hence the same draw) keep exactly the difference their
+//   ADDRESSES give them: the delays are equal only when phase(A) == phase(B). The phase is linear
+//   over GF(2), so phase(A) ^ phase(B) == phase(A ^ B) and the fold's KERNEL is the whole story.
+//   The kernel holds 2047 of the 65535 differences and its smallest member is 33, so the guarantee
+//   is exactly this, and nothing wider:
+//
+//     two addresses whose XOR difference is 1..32 always draw different delays,
+//     for every draw and every attempt.
+//
+//   The class it CANNOT tell apart is the kernel itself: the differences 33, 66, 99 ... i.e. pairs
+//   that are 32, 96, 288 ... apart inside one net (10 address bits). Node 1 against node 32 is the
+//   smallest (1 ^ 32 = 33); 0.3 against 0.34 is one a two-block net can really hold. Such a pair
+//   draws identically whenever both PRNG states agree. (Card t_e707d153, E80. This comment used to
+//   claim that "two nodes whose addresses differ in the low 5 bits never draw the same delay" -
+//   false, and a rig-plausible pair: 3 & 31 = 3 and 34 & 31 = 2 differ there and still collide
+//   (3 ^ 34 = 33). The XOR difference is the guarantee; the low bits are not.)
+//
+//   Card t_cafa3e7b asked whether that class is distinguishable after all - by address range,
+//   register type, node role or transaction metadata - and whether a separating branch is missing
+//   here. It is not distinguishable, and no branch is missing: there is nothing to remove, because
+//   no code here ever claimed to separate it (the artifacts that used to hide the class were a false
+//   sentence in this comment and a `if (B == 32) continue;` skip in the test, both gone). Each of
+//   the four dimensions fails for its own reason:
+//
+//   * ADDRESS RANGE. The address is the INPUT of this map and the map has 32 slots, so a net's 1024
+//     device numbers must share those 32 slots however the fold is arranged (pigeonhole): a class is
+//     unavoidable for ANY 32-slot address schedule. The only schedule that separates a net needs a
+//     distinct delay per device number - 1024 slots = 1024 ms of window - against a 300 ms transmit
+//     stint (RS485_TX_STINT_MS) that three attempts share and a DAS whose Sleep() is a whole
+//     millisecond. Widening the window MOVES the class instead of removing it: a 5-bit phase's
+//     smallest kernel member is 33, a 6-bit phase's would be 65, and so on.
+//   * NODE ROLE. A core is always its net's device 1 (NetId.h ApplyArmedNetId) and nodes are
+//     allocated from 2 upwards, so the role is a FUNCTION of the address, not a field beside it. As
+//     a non-linear term it does split off the members that straddle the role boundary - the core
+//     against a node, 1/32, the smallest member - but the class's remaining members are two NODES
+//     (3/34, 2/35, ...), where both sides have the same role and every role-derived term is equal. A
+//     term that removes some members has not separated the class - and the class is reachable long
+//     before a bus is exotic: device 32 is the first number that makes one possible (1 ^ 32 = 33),
+//     i.e. 32 devices on ONE net is enough. (This rig's device numbers are 2, 3, 4, so it has no
+//     degenerate pair at all: the phase separates every pair inside a 32-address block.)
+//   * REGISTER TYPE. A frame's Cmd says what its SENDER is asking for; the other party in a
+//     collision is whoever else was driving the line, and a sender cannot read that party's Cmd. The
+//     ordinary collision is two contenders sending the SAME kind - two nodes answering, two nodes
+//     installing a subscription - where any kind-derived term is equal on both sides.
+//   * TRANSACTION METADATA. Priority, TrID, the target ID and the flags describe the sender's own
+//     frame for the same reason. Priority is the one field the PROTOCOL itself shapes, and it is
+//     already spent upstream: RS485WaitForSilence above scales the silence window by it
+//     (8 + priority/8 + 0..3 bytes, Docs/RSBus and Packets.md), and it is equal on two contenders
+//     sending the same priority - the default 8 for almost everything.
+//
+//   What the class actually costs on a bus whose PRNG states differ (the core seeds from esp_random,
+//   the DAS from SysTick at boot) is the draw's own grid: a separated pair still lands on the same
+//   slot in 1 draw of 32 per attempt, 1/1024 over both retries - not a lockstep, and the reason
+//   nothing in the delay needed changing. The one device-unique term a node could fold into the draw
+//   does not exist before it is addressed: `ShortAddress` stays 0 until the discover loop answers
+//   (Devices/DAS_v0.1/Main.h), and the address it does have is the input the phase already reads.
+//   test/native/bus_repeat_test.cpp TestBackoffClassNotSeparable measures the four dimensions, the
+//   role split and the reachability above instead of trusting this paragraph.
+
+// * The draw reads the TOP half of the PRNG state, whose period is the full 2^32, so the 16-step
+//   low nibble never reaches the delay; XORing it over the phase moves the value uniformly over all
+//   32 slots (every slot is reachable from every address) without disturbing the difference above.
+// * Numbers. One frame is 129 bytes x 10 bit times / 460800 = 2.800 ms. The window is 2..33 ms =
+//   0.71 .. 11.8 frames, chosen in whole milliseconds because both targets sleep in ms (the core's
+//   scheduler tick, the node's `Sleep`). A separated pair is at least 1 ms apart = 0.36 frame =
+//   3.8x the longest silence window (8 + 15/8 + 3 = 12 byte times = 264 us), so the earlier node is
+//   still driving the line when the later one's silence wait ends; two independent draws differ by
+//   10.7 ms on average, ((32^2 - 1) / (3 * 32)), i.e. 3.8 frames.
+// * Budget. The window is UNCHANGED (2..33 ms), so RS485_TX_STINT_MS' worst case does not move: a
+//   send draws at most 3 x 33 = 99 ms of backoff, and the 2 ms floor cannot starve a busy bus -
+//   waiting for the line is the silence wait's job, not the backoff's.
+//
+// Deliberately NOT used: a real timer or a per-node seed. Either would also decorrelate two nodes,
+// but a per-node term inside the draw lets it CANCEL the 1 ms address separation (equality becomes
+// 1-in-32 for every pair instead of impossible), and the DAS cannot seed from its own address at
+// boot anyway - `ShortAddress` stays 0 until the discover loop answers (Devices/DAS_v0.1/Main.h),
+// so nothing device-unique exists before the first backoff is drawn.
+inline uint8_t RS485BackoffMs(uint16_t Addr, uint8_t Attempt, uint32_t Rand)
+{
+    const uint32_t Phase = ((uint32_t)Addr & 0x1Fu) ^ (((uint32_t)Addr >> 5) & 0x1Fu)
+                         ^ (((uint32_t)Addr >> 10) & 0x1Fu);
+    const uint32_t Draw = ((Rand >> 16) & 0x1Fu) ^ (uint32_t)Attempt;
+    return (uint8_t)(2u + ((Phase ^ Draw) & 0x1Fu));
+}
+
+// The transmit stint (cards t_4c9c5fa8 / t_45490cbe).
+//
+// One send is 1..RS485_RETRIES attempts on the device's MAIN task - on the core the same task that
+// runs AppInterface.Pump, the display, the scripts and the radios - so every ms it blocks is a ms
+// the app link is not served. Before this it could hold that task for ~770 ms: 3 attempts x
+// (100 ms silence + 20 ms sync echo + 20 ms first-chunk echo + 100 ms tx-done + up to 16 ms
+// backoff), and the app was mid-transaction. Three things bound it:
+//
+//   * ONE deadline for the whole send (RS485_TX_STINT_MS): an attempt that starts after it never
+//     runs, and each attempt's silence window is clipped to what is left of it, so a continuously
+//     busy or shorted bus costs the task the stint and not three full attempts on top of it;
+//   * the echo and tx-done windows sized from the LINE: a 16-byte chunk at 460800 is 0.35 ms and
+//     the whole longest frame is 2.80 ms (RS485_FRAME_US), so 10 ms and 20 ms are 3.5x and 7x a
+//     frame - a missing echo is still detected, just not after 20 ms;
+//   * every wait inside the send serves the caller's link work instead of stopping it
+//     (RS485AppLinkTick on the core; the DAS has no link to serve), in slices: the silence wait
+//     yields every 1 ms, the tx-done poll is RS485_TX_DONE_SLICE_MS, the backoff sleeps in
+//     RS485_BACKOFF_SLICE_MS.
+//
+// Worst case: RS485_TX_STINT_MS + the last attempt's non-wait work = 300 + (2 echo windows +
+// tx-done + the largest backoff) = 373 ms. The longest stretch the app link goes unserved is one
+// attempt's two echo windows plus the first tx-done poll (2 x RS485_ECHO_TIMEOUT_MS +
+// RS485_TX_DONE_SLICE_MS = 22 ms): the echoes are the only blocking calls left in a send, they are
+// back to back, and a tick between them would put a gap INSIDE the frame for the receiver.
+// test/native/tx_stint_test.cpp measures both figures off the helpers below; the device reports the
+// measured stint on the BUSGATE totals line as txstint=.
+#define RS485_TX_STINT_MS 300
+#define RS485_ECHO_TIMEOUT_MS 10
+#define RS485_TX_DONE_TIMEOUT_MS 20
+#define RS485_TX_DONE_SLICE_MS 2 // one uart_wait_tx_done() poll inside the tx-done wait
+#define RS485_BACKOFF_SLICE_MS 5 // one sleep inside the retry backoff
+// RS485BackoffMs draws 2..33 ms (2 + the low 5 bits). Named so the stint's budget is computed from
+// the same figure the draw obeys instead of restating it in a comment.
+#define RS485_BACKOFF_MAX_MS 33
+
+// No blocking call inside a send may stop the app link for longer than the card allows (50 ms).
+static_assert(2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_SLICE_MS <= 50,
+              "the back-to-back echo windows plus one tx-done poll are the longest unserved stretch");
+// ... and the send as a whole is the deadline plus one attempt's non-wait work.
+static_assert(RS485_TX_STINT_MS + 2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_TIMEOUT_MS +
+                      RS485_BACKOFF_MAX_MS <=
+                  400,
+              "the transmit stint's worst case outgrew the budget (see Issues E78/E81 neighbours)");
+// The RAW (bootloader passthrough) send is bounded by the same deadline (card t_5eb19a27, E83). Its
+// frame is shorter than a packet - the longest is a 39-byte write request = 3 chunks of 16 - so its
+// attempt spends three echo windows instead of two, and the tx-done wait is a bounded spin on the
+// UART status (RS485RawTxStalls counts one that never drains). Same ceiling, one window more:
+// 300 + 3 x 10 + 20 + 33 = 383 ms.
+static_assert(RS485_TX_STINT_MS + 3 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_TIMEOUT_MS +
+                      RS485_BACKOFF_MAX_MS <=
+                  400,
+              "the raw send's stint (three echo windows) must stay inside the 400 ms budget too");
+
+// Waits for the line to be silent for 8 bytes + Priority/8 + random 0-3 bytes, bounded by `CapMs`
+// (RS485_SILENCE_TIMEOUT_MS unless the caller is inside a stint that has already spent part of its
+// budget) so a continuously-busy or shorted bus cannot wedge the caller.
+// Shared by both devices - they only differ in how the line is observed, how time is read and
 // how the loop yields (DAS busy-waits, Tamu sleeps 1 ms):
-//   drain()  - drains any pending bus bytes; returns true when the bus was active.
+//   active() - takes whatever the UART holds and returns true when the bus was active. A caller
+//              that can keep the bytes (the Tamu's keep ring) MUST: a reply that is still arriving
+//              has to survive the wait and reach the assembler. The old contract here was
+//              "drain", and draining is what ate the node's answer and made a restore report a
+//              silent node (card t_4c9c5fa8). The DAS still drains: its 2048 B of RAM has no room
+//              for a keep ring and its echo check reads the same ring, so that half is not done.
 //   now_us() - a microsecond clock (may wrap; only short spans are compared).
 //   yield()  - a short cooperative pause for the tight retry loop.
-template <typename DrainFn, typename NowUs, typename YieldFn>
-static void RS485WaitForSilence(uint8_t Priority, DrainFn Drain, NowUs NowUsCb, YieldFn YieldCb)
+template <typename ActiveFn, typename NowUs, typename YieldFn>
+static void RS485WaitForSilence(uint8_t Priority, ActiveFn Active, NowUs NowUsCb, YieldFn YieldCb,
+                               uint32_t CapMs = RS485_SILENCE_TIMEOUT_MS)
 {
     uint32_t SilenceUs = (RS485_SILENCE_BYTES + (Priority / 8) + (RawRand() % 4)) * RS485_BYTE_TIME_US;
     uint32_t IdleSince = NowUsCb();
@@ -47,23 +230,157 @@ static void RS485WaitForSilence(uint8_t Priority, DrainFn Drain, NowUs NowUsCb, 
 
     for (;;)
     {
-        if (Drain())
+        if (Active())
             IdleSince = NowUsCb(); // bus activity: restart the silence window
         if ((NowUsCb() - IdleSince) >= SilenceUs)
             return;
-        if ((NowUsCb() - WaitStart) >= (uint32_t)RS485_SILENCE_TIMEOUT_MS * 1000u)
+        if ((NowUsCb() - WaitStart) >= CapMs * 1000u)
             return; // Give up: transmit into the best window we had
         YieldCb();
     }
 }
 
+// Waits that keep the caller's link alive (card t_45490cbe).
+//
+// The retry backoff was one vTaskDelay() and the tx-done wait one uart_wait_tx_done() for its whole
+// timeout (100 ms before that window was sized from the line), and either one stopped the whole
+// task - the app link is mid-transaction during a send. They are loops here, with the chip-specific
+// calls injected - the same shape as RS485WaitForSilence above, which is what lets
+// test/native/tx_stint_test.cpp drive the real code on the host with a virtual clock instead of
+// checking a comment:
+//   now_us()   - a microsecond clock (may wrap; only short spans are compared).
+//   tick()     - the link work: the core passes RS485AppLinkTick, which moves queued reply bytes
+//                and ticks the radios and deliberately dispatches NOTHING (the send that is running
+//                owns the wire; a dispatch could start a second transmit).
+//   sleep_ms() - a short pause in whole milliseconds.
+//
+// `SliceMs` 0 means the poll itself already blocked (uart_wait_tx_done with a 2 ms timeout), so the
+// loop adds no sleep of its own and the pacing is exactly what it was before this card.
+
+// Polls `Done` until it answers true or `TimeoutMs` elapsed, ticking the link after every poll.
+template <typename DoneFn, typename NowUs, typename TickFn, typename SleepMsFn>
+static bool RS485WaitTicking(DoneFn Done, NowUs NowUsCb, TickFn TickCb, SleepMsFn SleepMsCb,
+                             uint32_t TimeoutMs, uint32_t SliceMs)
+{
+    const uint32_t Start = NowUsCb();
+    for (;;)
+    {
+        if (Done())
+            return true;
+        TickCb();
+        if ((uint32_t)(NowUsCb() - Start) >= TimeoutMs * 1000u)
+            return false;
+        if (SliceMs != 0)
+            SleepMsCb(SliceMs);
+    }
+}
+
+// Sleeps `Ms`, ticking the link before the sleep and after every slice of it.
+template <typename NowUs, typename TickFn, typename SleepMsFn>
+static void RS485SleepTicking(NowUs NowUsCb, TickFn TickCb, SleepMsFn SleepMsCb, uint32_t Ms)
+{
+    const uint32_t Start = NowUsCb();
+    for (;;)
+    {
+        TickCb();
+        const int32_t LeftUs = (int32_t)(Ms * 1000u) - (int32_t)(uint32_t)(NowUsCb() - Start);
+        if (LeftUs <= 0)
+            return;
+        SleepMsCb(LeftUs > RS485_BACKOFF_SLICE_MS * 1000
+                      ? (uint32_t)RS485_BACKOFF_SLICE_MS
+                      : (uint32_t)((LeftUs + 999) / 1000));
+    }
+}
+
+// How much a keep ring must hold (card t_5eb19a27, E82).
+//
+// Across ONE transmit the protocol's worst case is TWO whole frames, not one: a bootloader
+// passthrough request carries no address (Docs/Services/Bootloader.md), so it is a BROADCAST and
+// every node in bootloader mode on the segment answers it - two answers can be on the wire before
+// the caller drains this ring. Each answer is a longest frame with its sync byte:
+// 1 + 12 + MAX_PAYLOAD_SIZE = 129 B, so the requirement is 2 x 129 = 258 B. The old one-frame
+// figure (129) let the second answer's head be refused, and a refused byte was an answer the
+// assembler could never complete.
+#define RS485_RX_KEEP_REQUIRED (2 * (1 + 12 + MAX_PAYLOAD_SIZE))
+
+// Bytes taken off the UART while a transmitter is waiting for the line, kept for the assembler.
+//
+// A silence wait has to READ the UART: its job is to know whether bytes are still arriving, and
+// the driver's ring (1024 B = 22 ms of line at 460800) is far too small to leave a whole reply in
+// while the caller also waits out a silence window - a maximally long frame is 129 bytes, and a
+// waiting sender that keeps reading is exactly what a busy bus produces. So the bytes are put here
+// and ReceivePacket()'s byte source reads this ring FIRST: its bytes are older than anything the
+// driver still holds, so frame order is preserved across the two sources.
+//
+// Host-clean (no UART, no RTOS) so the native tests drive the real type: order across the wrap,
+// full detection, and - the point of the whole card - that a byte it cannot hold is REFUSED to
+// its caller (which counts it) rather than silently dropped on the floor.
+template <uint16_t Size>
+struct BusRxKeepRing
+{
+    static_assert(Size > 0 && Size <= 4000, "a keep ring is a small byte FIFO");
+    uint8_t Buf[Size];
+    uint16_t Head = 0; // free-running; wrapped on access, so 16-bit subtraction detects full/empty
+    uint16_t Tail = 0;
+
+    uint16_t Count() const { return (uint16_t)(Head - Tail); }
+
+    // Returns false when the ring is full: the caller must count that byte as destroyed. The
+    // contents already kept are untouched (the older bytes are the older frame).
+    bool Push(uint8_t Byte)
+    {
+        if (Count() >= Size)
+            return false;
+        Buf[Head % Size] = Byte;
+        Head = (uint16_t)(Head + 1);
+        return true;
+    }
+
+    bool Pop(uint8_t &Byte)
+    {
+        if (Head == Tail)
+            return false;
+        Byte = Buf[Tail % Size];
+        Tail = (uint16_t)(Tail + 1);
+        return true;
+    }
+};
+
 // CRC + length validation for a fully-assembled frame (RX side).
 // CRC covers everything from flags through the end of the payload (the payload_len field is
 // the byte count, so the covered length is 11 + PayloadBytes()).
+#ifdef TYPE_CORE
+// Counted on the core only: it is the number that tells "the node's answer never reached this
+// core" from "it reached it corrupted" when an app transaction times out (AppInterface.h's gate
+// ring reports it). A node has no room for a diagnostic it cannot show (DAS RAM is 2048/2048 B).
+uint32_t BusRxCrcRejects = 0;
+// Every byte the RX path had to DROP since boot (card t_4c9c5fa8). Zero here means no received
+// byte was ever thrown away, so "the node never answered" cannot be this core eating its answer:
+// before this counter existed the silence wait drained replies into a 32-byte scratch array and
+// nothing anywhere recorded it. It is reported in the BUSGATE totals line beside rxrejects.
+uint32_t BusRxDestroyed = 0;
+// Every byte the keep ring ACCEPTED (card t_5eb19a27, E82). The pair is what makes the drop
+// readable rather than inferred: `kept` says the transmit window really did carry bytes that would
+// have been binned, `rxdestroyed` says how many it could not hold, and their sum is what the core
+// took off the line while a send blocked. One increment, in the keep ring's acceptance branch - the
+// byte at that site is the one that survived.
+uint32_t BusRxKept = 0;
+#endif
+
 inline int RxValidateFrame(PacketFrame *Data)
 {
     if (Crc8(&Data->Flags, (uint16_t)(11 + PayloadBytes(*Data))) != Data->Crc8)
+    {
+#ifdef TYPE_CORE
+        BusRxCrcRejects = BusRxCrcRejects + 1;
+        // Name the frame the CRC refused: a window that expired with `rej=1` can then be matched
+        // by TRID to the request it was answering (Core/Functions/BusDiag.h).
+        BusRxRejectNote(Data->IdSrc, Data->Trid, Data->Cmd, (uint16_t)PayloadBytes(*Data));
+#else
+        (void)Data;
+#endif
         return 0; // corrupted: keep scanning for the next 0xAA
+    }
     return (int)(1 + 12 + PayloadBytes(*Data));
 }
 
@@ -127,7 +444,13 @@ int ReceivePacketFrame(PacketFrame *Data, ReadByte ReadByteCb)
                 // Zero-payload frames finish here.
                 Stage = RX_SYNC;
                 int Total = RxValidateFrame(Data);
-                if (Total > 0) return Total;
+                if (Total > 0)
+                {
+#ifdef TYPE_CORE
+                    BusRxAsmNote(0, 0, 0);
+#endif
+                    return Total;
+                }
             }
             break;
 
@@ -138,10 +461,21 @@ int ReceivePacketFrame(PacketFrame *Data, ReadByte ReadByteCb)
                 Stage = RX_SYNC;
                 Got = 0;
                 int Total = RxValidateFrame(Data);
-                if (Total > 0) return Total;
+                if (Total > 0)
+                {
+#ifdef TYPE_CORE
+                    BusRxAsmNote(0, 0, 0);
+#endif
+                    return Total;
+                }
             }
             break;
         }
     }
+#ifdef TYPE_CORE
+    // Publish the assembler's state (BusDiag.h): a window that expires while this is holding a
+    // frame's head is a truncated answer, not silence.
+    BusRxAsmNote(Stage, Got, (Stage == RX_PAYLOAD) ? PayloadBytes(*Data) : 0);
+#endif
     return 0; // incomplete: more bytes may arrive later
 }

@@ -13,15 +13,18 @@
 #ifdef USE_SUB_REQUEST
 
 // Docs: "recalls values from a file, which is a 1:1 copy of the table except timeout value."
-// Entry: the requester wire prefix minus the timeout = providerAddr(2) + trid(2) + table(16)
-// + targetReg(4) = 24 B, so it is copied whole.
+// Entry: the requester wire prefix minus the timeout and the hash = providerAddr(2) + trid(2)
+// + table(16) + targetReg(4) = 24 B, so it is copied whole. The hash is deliberately NOT in the
+// record (owner ruling, 2026-10-27): it is row bookkeeping, and a baseline from before a power
+// cycle would turn every gap across it into a burst of pulses on the first push after the recall.
 //
 // `KeepFileEntries` is what a save driven by an unrelated change (a set, which persists only its
-// own entry) passes: the file then keeps the entries it already holds that the live table no
-// longer does. A lease expiry drops an entry from the table but must not lose it from the saved
-// setup - the expiry is a FAILURE (no value ever arrived), not a removal - so the entry stays in
-// `.SUBREQ` and the next boot restores it. Only a deliberate cancel or Save All rewrites the file
-// from the table alone, and only those may remove the file when the table empties.
+// own entry) passes: the file then keeps the entries it already holds that the live table no longer
+// does. Nothing on the requester side drops a row on time any more (owner ruling t_eb35360c), but a
+// row can still be absent from the live table without having been removed - a restore that hit the
+// table's capacity, or a recall from a file that held more entries than fit - and that is not a
+// removal: it stays in `.SUBREQ` so the next boot restores it. Only a deliberate cancel or Save All
+// rewrites the file from the table alone, and only those may remove the file when the table empties.
 inline bool SubscriptionsService::SaveRequesterTable(bool KeepFileEntries) {
     uint8_t Buf[1 + MAX_REQUESTER_SUBS * REQUESTER_FILE_ENTRY_SIZE];
     // Count and copy in one walk (the count byte is filled in last).
@@ -53,7 +56,7 @@ inline bool SubscriptionsService::SaveRequesterTable(bool KeepFileEntries) {
             }
         } else if (Storage.FileExists(SubscriptionsRequesterFile) != 0xFFFFFFFF) {
             // A present-but-unreadable .SUBREQ is a failed read, not an absent file: the carry-over
-            // above could not run, so writing now would drop the lease-expired entries it exists to
+            // above could not run, so writing now would drop the file-only entries it exists to
             // preserve. Same absence-vs-unreadable split RegisterPersist uses for .SV - leave the
             // file as it is and report the save as failed.
             DeviceLog("SUB", "requester save: .SUBREQ unreadable, left as it is");
@@ -123,9 +126,12 @@ inline void SubscriptionsService::LoadRequesterTable() {
         memcpy((void *)Entry, Buf + Off, REQUESTER_FILE_ENTRY_SIZE);
         Off += REQUESTER_FILE_ENTRY_SIZE;
         Loaded++;
-        Entry->Timeout = SubTimeoutFrom(DeviceStatus.UptimeMs);
-        Entry->LastRegisteredMs = 0;
-        Entry->LastValueMs = 0;
+        Entry->Timeout = SubTimeoutFrom(DeviceStatus.UptimeMs); // wire field, not enforced
+        Entry->Lease = SubRequesterLease{};   // unserved again: fast retry until a value arrives
+        // A recall starts the row with no baseline (the `.SUBREQ` record does not carry the hash,
+        // owner ruling 2026-10-27): the next counter/value the row sees is its first, so nothing that
+        // happened while the device was off is replayed as pulses.
+        Entry->Hash = 0;
     }
     DeviceLog("SUB", "requester recall: %u of %u entries from %u B",
               (unsigned)Loaded, (unsigned)Count, (unsigned)Len);
@@ -140,8 +146,30 @@ inline void SubscriptionsService::RegisterRequesterProvider(RequesterEntry* Entr
     // Re-qualified against the current net, not the net the entry was written under.
     uint16_t ProviderAddr = RequesterProviderAddr(*Entry);
 
-    Entry->Timeout = SubTimeoutFrom(DeviceStatus.UptimeMs);
-    Entry->LastRegisteredMs = DeviceStatus.UptimeMs;
+    // The row's 120 s deadline is NOT renewed here: an install only counts once the provider
+    // confirms it, so an unanswered send leaves that deadline where the last answer put it
+    // (ApplyRequesterValue refreshes it). The deadline no longer removes the row - the requester
+    // keeps it until an explicit cancel (owner ruling t_eb35360c) - so this only moves the retry
+    // clock and the unanswered count that decides the next attempt (SubRequesterLease::Interval:
+    // fast while the installs go unanswered, capped, then the keepalive).
+    Entry->Lease.OnSend(DeviceStatus.UptimeMs);
+
+    // The fast window is spent: this is the send that spends the fifth (and last) short renewal and
+    // nothing has answered the row, so from here it is retried at the keepalive cadence. Say so
+    // once per episode - before this line existed, a row that went quiet left no trace at all and
+    // its failure had to be guessed from the app's subscription table. The row is NOT dropped, so
+    // the message says it is kept; the provider address is the one actually being sent to (already
+    // re-qualified above), and the uptime is when the give-up happened.
+    if (Entry->Lease.ShouldReportGaveUp()) {
+        Entry->Lease.OnGaveUpReported();
+        char Line[SUB_GAVE_UP_TEXT_MAX];
+        // The count is the cap, not Lease.Unanswered: that counter also holds the send that opened
+        // the episode (the keepalive of a served row, or the initial install), so it reads one
+        // higher than the short renewals this line is about.
+        SubFormatGaveUp(Line, sizeof(Line), Entry->Trid, ProviderAddr, Entry->TargetReg,
+                        SUB_FAST_ATTEMPTS, DeviceStatus.UptimeMs);
+        DeviceLog(SUB_GAVE_UP_TAG, "%s", Line);
+    }
 
 #ifdef USE_SUB_PROVIDE
     if (ProviderAddr == DeviceStatus.ShortAddress) {
@@ -182,7 +210,7 @@ inline void SubscriptionsService::ReRegisterForNode(uint16_t Addr) {
         // The node has just appeared, so whatever it held is gone (its table is RAM-only): treat
         // these entries as un-served again, so they re-enter the fast retry window for the node's
         // whole start-up instead of sitting on the slow keepalive after a single push.
-        Entry.LastValueMs = 0;
+        Entry.Lease.OnProviderGone();
         RegisterRequesterProvider(&Entry);
     }
 }
@@ -209,18 +237,21 @@ inline void SubscriptionsService::SubscriptionsReRegisterPending() {
         ReRegisterForNode(ReRegisterPending[i]);
 }
 
-// Keeps the provider side alive: until the first value arrives the entry re-registers on a
-// short retry interval; afterwards it renews the provider's 120 s lease on a slow keepalive
+// Keeps the provider side alive: an install the provider does not answer is re-sent on a short
+// retry interval, and an answered entry renews the provider's 120 s lease on a slow keepalive
 // (a value update only travels provider -> requester, so the requester must renew the
 // provider explicitly - Docs "Timeout 120s, renewed with new request").
 //
-// The fast interval is keyed to the entry not being served, not to uptime: an un-served entry
-// (restored at boot, or whose node just re-appeared and had LastValueMs cleared) keeps retrying
-// until a value arrives, because its provider's table is RAM-only and may still be empty. The
-// old uptime-keyed window collapsed to 60 s ten seconds after boot, so a node that came back
-// later had no fast window left and its subscription stayed dead until the app re-applied the
-// setup. The cost is that a requester whose provider never answers retries at SUB_RETRY_MS
-// instead of once a minute; the entry still stops as soon as it is served.
+// The cadence itself is SubRequesterLease::Interval (SubscriptionsLease.h), so the host test can
+// drive it: fast while the last installs went unanswered - served before or never served, the
+// ruling makes no difference between them - capped at SUB_FAST_ATTEMPTS, then the keepalive until
+// an install is answered. An unanswered keepalive must not wait the keepalive - the provider's lease
+// runs out meanwhile and the node silently drops the entry, which is the "switch dies at random,
+// comes back after a while" failure - and the cap is what keeps a node that is simply gone from
+// being retried at 100 ms for ever, now that nothing expires the row that keeps trying.
+//
+// Nothing here is optimistic: neither lease is extended because we sent something. The row's own
+// deadline moves only when the provider answers, and the provider's only when the Change arrives.
 inline void SubscriptionsService::RequesterInitCheck(uint32_t NowMs) {
     // ONE re-registration per call, round-robin. The bus is half-duplex and a transmit is
     // silence-gated then echo-verified, so re-registering every due entry in one pass put several
@@ -233,8 +264,7 @@ inline void SubscriptionsService::RequesterInitCheck(uint32_t NowMs) {
         if (++ReRegisterCursor >= MAX_REQUESTER_SUBS) ReRegisterCursor = 0;
         RequesterEntry* Entry = &RequesterTable[ReRegisterCursor];
         if (!Entry->Active) continue;
-        uint32_t Interval = (Entry->LastValueMs == 0) ? SUB_RETRY_MS : SUB_KEEPALIVE_MS;
-        if (NowMs - Entry->LastRegisteredMs < Interval) continue;
+        if (!Entry->Lease.Due(NowMs)) continue;
         RegisterRequesterProvider(Entry);
         return;
     }

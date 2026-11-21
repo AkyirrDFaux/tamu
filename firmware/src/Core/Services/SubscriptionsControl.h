@@ -90,7 +90,8 @@ inline void SubscriptionsService::ProviderStreamTable(const PacketFrame &Frame) 
 inline bool SubscriptionsService::RequesterEntryLive(const uint8_t *Entry) {
     return ((const RequesterEntry *)Entry)->Active;
 }
-// Streams the requester table (u8 count, then 28 B entries).
+// Streams the requester table (u8 count, then 32 B entries: the wire entry carries the row's
+// hash/hashlike after the timeout, so *Get subscriptions* reports it).
 inline void SubscriptionsService::RequesterStreamTable(const PacketFrame &Frame) {
     StreamSubscriptionTable(Frame, (const uint8_t *)RequesterTable, MAX_REQUESTER_SUBS,
                             REQUESTER_ENTRY_WIRE_SIZE, sizeof(RequesterEntry), RequesterEntryLive);
@@ -144,14 +145,34 @@ __attribute__((noinline)) inline bool SubscriptionsService::Handle(const PacketF
 
             SubscriptionTable Table;
             memcpy((void *)&Table, Frame.Payload, SUB_TABLE_WIRE_SIZE);
-            // Reuse the entry found above (no second search). An explicit Set resets its trigger
-            // state so a retargeted subscription sends its first value immediately.
+            // Reuse the entry found above (no second search).
+            //
+            // Reset is FALSE here on purpose: this is the command a subscription is kept alive with
+            // (Docs/Services/Subscriptions.md: "kept alive by repeating the Set Subscription command
+            // (041x/1) with the same entry; there is no separate renewal command"), so an entry that
+            // is already there is EXTENDED - its timeout, in ProviderApply - and nothing else. Per
+            // the owner's ruling (2026-10-25) a renewal resets no hash/counter, no value, no
+            // last-sent time and no trigger state: resetting the edge counter here restarted it
+            // under the requester and made every press around a renewal a re-baseline instead of a
+            // press. ProviderApply still resets a NEW entry and a retargeted source (its own
+            // TargetChanged test), which is all a renewal must never be; an app-driven Set (0421,
+            // below) keeps Reset = true because that one is a deliberate re-install.
             if (!Entry) Entry = ProviderFindFree();
             if (!Entry) { SubReply(Frame, nullptr, 0, FLAG_FAIL); break; }
-            ProviderApply(Entry, Frame.Trid, Frame.IdSrc, Table, true);
+            ProviderApply(Entry, Frame.Trid, Frame.IdSrc, Table, false);
             // Docs CID 1: the response to a change subscription is the CURRENT VALUE (so the
             // requester starts from a known state). Fall back to a 1-byte ack when the source
             // register does not resolve (yet).
+            //
+            // For an edge trigger this answer stays VALUE-ONLY - it does not carry the edge counter
+            // that a push does (a push is exactly the 2-byte counter). What the requester does with
+            // it depends on whether the row has been served before (SubEdgeAnswer,
+            // SubscriptionsRequester.h): the FIRST answer is the install and starts the row from
+            // this level, while the answer to a renewal only extends the deadlines and touches
+            // nothing else, because the level here is the one the source had when the request was
+            // made - writing it would undo a press that landed in the same round trip.
+            // It is also the whole DAS flash difference, since carrying the counter here too cost
+            // ~120 B on a part with well under a hundred free.
             {
                 FieldResult Cur = SubscriptionsGetField(Table.SourceReg);
                 if (Cur.Data) {
@@ -231,14 +252,19 @@ __attribute__((noinline)) inline bool SubscriptionsService::Handle(const PacketF
             Entry->ProviderAddr = NetQualifyLocal(ProviderAddr, DeviceStatus.NetId);
             Entry->Sub = Table;
             Entry->TargetReg = TargetReg;
-            Entry->Timeout = SubTimeoutFrom(DeviceStatus.UptimeMs);
-            Entry->LastRegisteredMs = 0;
-            Entry->LastValueMs = 0;
-            // Persist this set's own entry, but must not rewrite the file from the live table: an
-            // entry another subscription lost to a lease expiry is not a deliberate removal, so it
-            // has to survive in `.SUBREQ` for the next boot (and an empty table must not delete the
-            // file at all). The write result decides the reply below: a failed persistence must not
-            // read as a successful set.
+            Entry->Timeout = SubTimeoutFrom(DeviceStatus.UptimeMs); // wire field, not enforced
+            Entry->Lease = SubRequesterLease{}; // unserved again: fast retry until a value arrives
+            Entry->Edge = SubEdgeState{};       // no counter baseline: the next one is the zero point
+            // The row's Hash/Hashlike starts empty for the same reason: this Set may name a
+            // different provider or source, so the counter/value the old row had seen is not a
+            // baseline for the new one. Wire only (no `.SUBREQ` write below carries it).
+            Entry->Hash = 0;
+            // Persist this set's own entry, but must not rewrite the file from the live table: a
+            // row that is missing from the live table is not a deliberate removal (an entry that
+            // could not be restored because the table was full still belongs to the saved setup),
+            // so it has to survive in `.SUBREQ` for the next boot - and an empty table must not
+            // delete the file at all. The write result decides the reply below: a failed
+            // persistence must not read as a successful set.
             bool Saved = SaveRequesterTable(true);
 
             // Respond first (the app waits on the transaction ID), then register the provider
@@ -315,27 +341,20 @@ inline void SubscriptionsService::Tick(uint32_t NowMs) {
     EvaluateProviderTriggers(NowMs);
 #endif
 #ifdef USE_SUB_REQUEST
-    uint16_t Expired = 0;
-    for (int i = 0; i < MAX_REQUESTER_SUBS; i++) {
-        RequesterEntry* Entry = &RequesterTable[i];
-        if (Entry->Active && Entry->Timeout != 0 && (int32_t)(NowMs - Entry->Timeout) >= 0) {
-            uint16_t Provider = Entry->ProviderAddr;
-            uint16_t Trid = Entry->Trid;
-            RequesterRemove(Entry);          // compacts the table, shifting the tail left
-            Expired++;
-            SubscriptionsCancelProvider(Provider, Trid);
-            i--;                         // re-check the entry shifted into slot i
-        }
-    }
-    // Persist deliberate changes only. An expiry is a FAILURE - no value arrived, so the lease was
-    // never renewed - and a failure must not delete anything: with the table empty the save removes
-    // .SUBREQ, destroying the setup that a later boot would have restored. The entry is dropped
-    // from the table so it stops retrying, but the file keeps the last known-good state; an
-    // explicit cancel is what persists a removal.
-    if (Expired)
-        DeviceLog("SUB", "tick: %d requester entr(ies) expired, file kept",
-                  (int)Expired);
+    // No requester-side expiry (owner ruling t_eb35360c, 2026-10-24): a row lives until an explicit
+    // cancel, an orphan announcement from the node, or a new setup. The provider keeps its 120 s
+    // timeout and drops its OWN entry - the asymmetry is deliberate, because a missing provider is a
+    // provider problem and must not destroy the requester's configuration. Dropping the row here (and
+    // cancelling the provider with it) is what made a node that was off for more than two minutes
+    // need a core reboot or a setup re-apply, since nothing re-installed the subscription when the
+    // node came back. What keeps an unanswered subscription from turning into a busy loop is the
+    // cadence, not a lifetime: SubRequesterLease retries fast, capped at SUB_FAST_ATTEMPTS, then
+    // falls back to the keepalive until an install is answered.
     RequesterInitCheck(NowMs);
+    // The edge targets' pulse: one TRUE pass per edge the row is owed, then the FALSE that closes it,
+    // once per main-loop pass (see SubscriptionsRequester.h / SubscriptionsEdge.h), so a counting
+    // script behind a target reads one loop per press instead of a level it has to remember.
+    SubscriptionsPulseTargets();
     SubscriptionsReRegisterPending();
 #endif
 }

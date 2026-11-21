@@ -12,11 +12,13 @@ import 'package:flutter/material.dart';
 
 import '../core/script_client.dart';
 import '../core/script_draft.dart';
+import '../core/script_fault.dart';
 import '../core/script_file.dart';
 import '../core/script_functions.dart';
 import '../core/script_instructions.dart';
 import '../core/storage_client.dart';
 import '../core/types.dart';
+import '../core/notice.dart';
 import 'dialogs.dart';
 import 'formatters.dart';
 import 'script_instruction_picker.dart';
@@ -25,6 +27,7 @@ import 'script_value_dialog.dart';
 import 'script_widgets.dart';
 import 'theme.dart';
 import 'viewer_kit.dart';
+import 'wait.dart';
 import 'widgets.dart';
 
 part 'script_editor_view.dart';
@@ -61,6 +64,10 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   ScriptDraft? _draft;
   bool _loading = true;
   String? _loadError;
+
+  /// The load as the shell shows it: which script is being read / decoded, and the fragment count
+  /// while its file streams in.
+  WaitProgress? _wait;
   bool _busy = false;
   bool _dirty = false;
   bool _refreshFailed = false;
@@ -122,17 +129,21 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     setState(() {
       _loading = true;
       _loadError = null;
+      _wait = WaitProgress('Reading the file table');
     });
     try {
-      // `readFile` returns null for both a missing file and a transport failure, so the
-      // file table is consulted to tell them apart: a missing entry means "new script",
-      // but a file that is listed yet cannot be read is a load error - never overwrite it
-      // with a blank draft.
-      final table = await _storage.readFileTable();
-      if (table == null) {
-        throw const FormatException('Could not read the file table');
+      // The shared whole-table reader keeps the three cases apart: a table that could not be read
+      // is a load error (never "the script is gone"), an absent table or an unmatched name means
+      // "new script", and a listed file that will not read is a load error - never a blank draft
+      // that would overwrite it.
+      final table = await _storage.readFileTableResult(
+        onProgress: (received, total) =>
+            _waitStep('Reading the file table', received, total),
+      );
+      if (!table.ok && !table.absent) {
+        throw FormatException(table.detail ?? 'Could not read the file table');
       }
-      final present = table.any(
+      final present = table.recordsOrEmpty.any(
         (f) =>
             normalizeFileName(f.name).toUpperCase() == _fileName.toUpperCase(),
       );
@@ -140,16 +151,24 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       if (!present) {
         draft = ScriptDraft(functionName: widget.name);
       } else {
-        final bytes = await _storage.readFile(_fileName);
-        if (bytes == null) {
-          throw FormatException('Could not read $_fileName');
+        final read = await _storage.readFileWhole(
+          _fileName,
+          onProgress: (received, total) =>
+              _waitStep('Reading $_fileName', received, total),
+        );
+        if (!read.ok) {
+          throw FormatException(read.detail ?? 'Could not read $_fileName');
         }
-        draft = ScriptDraft.fromFile(ScriptFileData.parse(bytes));
+        if (mounted) {
+          setState(() => _wait = WaitProgress('Decoding $_fileName'));
+        }
+        draft = ScriptDraft.fromFile(ScriptFileData.parse(read.bytes!));
       }
       if (!mounted) return;
       setState(() {
         _draft = draft;
         _loading = false;
+        _wait = null;
       });
       await _refresh();
     } catch (e) {
@@ -159,8 +178,22 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       setState(() {
         _loading = false;
         _loadError = '$e';
+        _wait = null;
       });
     }
+  }
+
+  /// Updates the load's own line while its file streams in (fragments received of expected).
+  void _waitStep(String label, int received, int total) {
+    if (!mounted) return;
+    setState(
+      () => _wait = WaitProgress(
+        label,
+        completed: received,
+        total: total,
+        note: 'fragment $received of $total',
+      ),
+    );
   }
 
   Future<void> _refresh() async {
@@ -251,7 +284,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       _busy = false;
       if (ok) _dirty = false;
     });
-    showSnack(context, ok ? 'Uploaded $_fileName' : 'Upload failed');
+    showNotice(ok ? 'Uploaded $_fileName' : 'Upload failed');
     if (ok && widget.loaded && mounted) {
       final reload = await confirmDialog(
         context,
@@ -263,19 +296,22 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     }
   }
 
-  /// Runs the assemble-time validation (Docs/Services/Script.md "Validation": block-end
-  /// matching and type/size correctness). Returns true when clean; otherwise records the
-  /// problems, surfaces them, and returns false so the script is not assembled/uploaded.
+  /// The assemble-time validation (Docs/Services/Script.md "Validation": block-end matching and
+  /// type/size correctness, plus the assembly-time function checks - a cyclic call graph or
+  /// nesting past the call-depth cap, Docs "Functions and Macros"). One list for both callers: the
+  /// Check action that reports it and the upload path that refuses on it.
+  List<String> _validate(ScriptDraft draft) => [
+    ...validateScriptLines(draft.lines, draft.validationContext),
+    ...validateScriptFunctions(
+      mainLines: draft.lines,
+      functions: draft.functions,
+    ),
+  ];
+
+  /// Runs [_validate]. Returns true when clean; otherwise records the problems, surfaces them,
+  /// and returns false so the script is not assembled/uploaded.
   Future<bool> _ensureValid(ScriptDraft draft) async {
-    final errors = [
-      ...validateScriptLines(draft.lines, draft.validationContext),
-      // Assembly-time function checks: a cyclic call graph or nesting past the call-depth cap
-      // (Docs/Services/Script.md "Functions and Macros").
-      ...validateScriptFunctions(
-        mainLines: draft.lines,
-        functions: draft.functions,
-      ),
-    ];
+    final errors = _validate(draft);
     setState(() => _errors = errors);
     if (errors.isEmpty) return true;
     if (!mounted) return false;
@@ -307,7 +343,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       final written = await _storage.writeFile(_fileName, draft.toImage());
       if (!mounted) return;
       if (!written) {
-        showSnack(context, 'Upload failed');
+        showNotice('Upload failed');
         return;
       }
       setState(() => _dirty = false);
@@ -315,14 +351,14 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     await _client.unload(_slot);
     final ok = await _client.load(widget.fileId, _slot);
     if (!mounted) return;
-    showSnack(context, ok ? 'Reloaded' : 'Reload failed');
+    showNotice(ok ? 'Reloaded' : 'Reload failed');
     await _refresh();
   }
 
   Future<void> _unloadScript() async {
     final ok = await _client.unload(_slot);
     if (!mounted) return;
-    showSnack(context, ok ? 'Unloaded' : 'Unload failed');
+    showNotice(ok ? 'Unloaded' : 'Unload failed');
     if (ok && mounted) {
       setState(() => _dirty = false);
       Navigator.of(context).pop();
@@ -332,16 +368,9 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   void _check() {
     final draft = _draft;
     if (draft == null) return;
-    final errors = [
-      ...validateScriptLines(draft.lines, draft.validationContext),
-      ...validateScriptFunctions(
-        mainLines: draft.lines,
-        functions: draft.functions,
-      ),
-    ];
+    final errors = _validate(draft);
     setState(() => _errors = errors);
-    showSnack(
-      context,
+    showNotice(
       errors.isEmpty ? 'Script is valid' : '${errors.length} problem(s) found',
     );
   }
@@ -350,7 +379,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     if (reset) await _client.moveToInstruction(_slot, 0);
     final ok = await _client.setAction(_slot, action);
     if (!mounted) return;
-    showSnack(context, ok ? ScriptAction.label(action) : 'Command failed');
+    showNotice(ok ? ScriptAction.label(action) : 'Command failed');
     await _refresh();
   }
 
@@ -416,6 +445,9 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         state: _loadError != null
             ? StateKind.error
             : (_loading || draft == null ? StateKind.loading : null),
+        stateProgress: _loadError != null
+            ? null
+            : (_wait ?? const WaitProgress('Preparing the editor')),
         stateMessage: _loadError == null ? null : 'Could not load $_fileName',
         stateDetails: _loadError,
         stateAction: _loadError == null

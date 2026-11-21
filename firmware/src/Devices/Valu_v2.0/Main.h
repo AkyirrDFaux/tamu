@@ -9,6 +9,14 @@ void LoadAllBackups();
 #include "Base.h"
 #include "Bus.h"
 #include "Log.h"
+// The App Interface core comes FIRST, before any service header: the services carry guarded
+// bookkeeping that lives in it (Storage.h / RegisterDispatch.h bump AppBusRepeatsAnswered,
+// Dispatcher.h bumps AppBusCoreRequestLost), and the pump in it is what drives this board's only
+// link. The core's own Main.h does the same (Devices/Tamu_v2.0A/Main.h:15). Including it here
+// rather than relying on Devices/Valu_v2.0/AppUSB.h - which is included far below, after the
+// blocks and the registry - is what the TU needs: a counter used before its declaration does not
+// compile, and an `extern` forward declaration would only move the failure to the link.
+#include "Core/Functions/AppInterface.h"
 #include "Storage.h"
 #include "Measuring.h"
 #include "Blocks/Button.h"
@@ -146,13 +154,14 @@ int main(void)
     Storage.Init();
     LoadAllBackups();
 
-    // LED displays: preload the default layout file (LAY_1) if absent, then apply the
-    // (restored) LayoutFile to each display. The boot recall restores the LayoutFile RAM
-    // field but does not re-run its write trigger, so the layout must be applied explicitly
-    // (mirrors the core's boot sequence).
+    // LED displays: each panel's map is the FILE its Layout File Name register names - never a
+    // compiled-in table (owner rule, 2026-11-03). PreloadVysiLayout() only writes that file into
+    // STORAGE when absent, so the register's name resolves on a fresh board; the map itself comes
+    // from loading it, exactly as a register write does. The boot recall restores the field but
+    // does not re-run its write trigger, so the load is run once here.
     PreloadVysiLayout();
-    Vysi1BootLayout(Display1);
-    Vysi1BootLayout(Display2);
+    ApplyLayoutFromStorage(Display1);
+    ApplyLayoutFromStorage(Display2);
 
     ButtonsInit();
     MeasuringInit();

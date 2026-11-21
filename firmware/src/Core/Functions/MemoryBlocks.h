@@ -3,8 +3,12 @@
 // The runtime block descriptors and the generic registry
 //
 // Part of Memory.h, split for readability; included from there.
+//
+// Only the value model is needed here (ValueInfo/DataType, MakeFieldKey, AlignValue), so the
+// header stays free of the packet/storage layer and the native tests can drive a block directly
+// (test/native/value_update_test.cpp). Memory.h includes MemoryBackup.h before this.
 
-#include "Core/Functions/MemoryBackup.h"
+#include "Core/Functions/MemoryTypes.h"
 #include <cstdlib>
 
 // Value alignment (Docs/Services/Register.md "Memory with 32-bit alignment"): a value is
@@ -162,6 +166,19 @@ struct DynamicBlockDescriptor
 
         if (ValueInfoType(Desc) == (uint16_t)DataType::None)
             return DeleteEntry(Field, Key);
+
+        // A value with no value bytes is refused: storing it would set the entry's Size to 0 and
+        // make the key unresolvable for every later write (GetKey then hands back DataPtr =
+        // nullptr), so the target would stay dead until the block is reloaded. The entry keeps its
+        // previous value and descriptor. See ValueUpdateApplicable (MemoryTypes.h).
+        //
+        // The one exception is a dictionary marker (see ValueMarkerCreatable): an empty write of a
+        // Geometry/Texture/UnknownKeyed type CREATES the field's key-0 row, which is how a field
+        // appended by a setup restore reaches the renderer. It creates only - a row that already
+        // holds bytes keeps them, because zeroing those is the poisoning case above.
+        if (!ValueUpdateApplicable(Len) &&
+            !ValueMarkerCreatable(Desc.Type, Exists, Exists ? Table[i].Info.Size : 0))
+            return false;
 
         ValueInfo Info = Desc;
         Info.Size = Len;              // the stored length is the bytes actually present

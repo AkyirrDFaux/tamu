@@ -77,9 +77,9 @@ class ScriptReport {
 
   /// Decodes the [instruction] encoding `1 + ((category << 8) | opcode)` back into
   /// `(category, opcode)`, so the UI can look the instruction up. Returns null when the encoding
-  /// is 0 - a fault not attributable to an instruction (engine-level), or no fault at all - so
-  /// the caller shows the raw error code alone. This maps the encoding only; it does not name
-  /// error codes (that catalogue is undecided - keep the raw code).
+  /// is 0 - a fault not attributable to an instruction (engine-level), or no fault at all.
+  /// This maps the encoding only; naming the instruction, its register and the error is
+  /// [ScriptFault]'s job (`script_fault.dart`).
   static (int category, int opcode)? decodeInstruction(int instruction) {
     if (instruction == 0) return null;
     final encoded = instruction - 1;
@@ -91,6 +91,11 @@ class ScriptClient {
   final int deviceId;
 
   ScriptClient({required this.deviceId});
+
+  /// The first failure of this client's requests since the caller last cleared it, so a caller that
+  /// must report WHY a load, an unload or a script-file write did not land can say what the device
+  /// answered (see [RequestTrace]).
+  final RequestTrace trace = RequestTrace();
 
   Future<List<int>?> _request(
     ServiceType service,
@@ -104,6 +109,7 @@ class ScriptClient {
     payload: payload,
     timeout: timeout,
     tag: 'script',
+    trace: trace,
   );
 
   /// True when a management command replies FLAG_SUCCESS. These commands carry no status
@@ -123,24 +129,33 @@ class ScriptClient {
         payload: payload,
         timeout: timeout,
         tag: 'script',
+        trace: trace,
       ))?.ok ??
       false;
 
   // ---- Management commands (0x0500-0x0507) ----
 
   /// CID 0: the whole slot map, in slot order - one uint16 file id per slot, [scriptSlotEmpty]
-  /// (`0xFFFF`) for an empty slot. The payload length is what tells the app the device's slot
-  /// count, so nothing assumes 256 (Docs/Services/Script.md CID 0: "the stream length gives the
-  /// slot count"; Stage 4: the app learns which slots are empty here, with no separate
-  /// slot-request command). Returns an empty list when the device does not answer.
-  Future<List<int>> slotMap() async {
+  /// (`0xFFFF`) for an empty slot.
+  ///
+  /// The payload length IS the device's slot count (Docs/Services/Script.md CID 0: "the stream
+  /// length gives the slot count"), so a caller that has to PICK a slot needs this form:
+  /// [slotMap] folds "no reply" into an empty list, and a page that then says "no free script
+  /// slot" is presenting a failed read as device state (Akyirr, 2026-11-05).
+  Future<List<int>?> readSlotMap() async {
     final reply = await _request(ServiceType.script, 0);
-    if (reply == null || reply.isEmpty) return const [];
-    final count = reply.length ~/ 2;
+    if (reply == null) return null;
     return [
-      for (var i = 0; i < count; i++) reply[2 * i] | (reply[2 * i + 1] << 8),
+      for (var i = 0; i + 1 < reply.length; i += 2)
+        reply[i] | (reply[i + 1] << 8),
     ];
   }
+
+  /// [readSlotMap] with "the device did not answer" folded into an empty list.
+  ///
+  /// Only for callers whose answer to "no reply" and "no slots" is the same. A page must read
+  /// [readSlotMap] (or [readLoadedSlotMap]) so it can say which of the two it saw.
+  Future<List<int>> slotMap() async => await readSlotMap() ?? const [];
 
   /// CID 0: the file ids of the currently loaded scripts, in slot order (empty slots dropped).
   /// Built from [slotMap], so the count follows the device rather than [maxScripts].
@@ -154,8 +169,18 @@ class ScriptClient {
 
   /// CID 0: the occupied slots as `slot -> file id`. The complement of this set within
   /// [slotMap] is the free slots a load may take.
-  Future<Map<int, int>> loadedSlotMap() async {
-    final map = await slotMap();
+  Future<Map<int, int>> loadedSlotMap() async =>
+      await readLoadedSlotMap() ?? const {};
+
+  /// CID 0 as [loadedSlotMap], but NULL when the device did not answer.
+  ///
+  /// [slotMap] folds "no reply" and "an empty reply" into the same empty list, which is fine for
+  /// a caller that only wants to know whether it can load. A caller that has to tell "the device
+  /// holds nothing loaded" from "the device could not be asked" - a sweep that would otherwise
+  /// report a clean device it never read - needs the difference, and this is it.
+  Future<Map<int, int>?> readLoadedSlotMap() async {
+    final map = await readSlotMap();
+    if (map == null) return null;
     return {
       for (var slot = 0; slot < map.length; slot++)
         if (map[slot] != scriptSlotEmpty) slot: map[slot],

@@ -6,6 +6,7 @@ import 'dart:async';
 import 'diagnostics.dart';
 import 'protocol.dart';
 import 'request_channel.dart';
+import 'request_gate.dart';
 import 'types.dart';
 
 class SubscriptionClient {
@@ -14,6 +15,13 @@ class SubscriptionClient {
   final _valueUpdateController = StreamController<List<int>>.broadcast();
 
   SubscriptionClient({required this.deviceId});
+
+  /// The first failure of this client's requests since the caller last cleared it, so a restore can
+  /// report the code a refused requester write answered with (see [RequestTrace]).
+  final RequestTrace _trace = RequestTrace();
+
+  /// This client's request faults, for a caller that reports WHY a requester row did not land.
+  RequestTrace get trace => _trace;
 
   ServiceType get service => ServiceType.subscriptions;
 
@@ -29,15 +37,17 @@ class SubscriptionClient {
   static const int _cidGetProvider = 0x20;
 
   /// SubCid::Change (0x01): the requester installs/cancels a provider entry on a node. This is
-  /// the install command - `ProviderSet` (0x21) is a different one and is not it.
+  /// the install command the app uses.
   static const int _cidSetProvider = 0x01;
 
-  /// SubCid::ProviderSet (0x21): installs a FULL provider-table entry on a node, carrying the
-  /// requester's address in the payload (the payload is the 32-byte entry, and the TRID rides the
-  /// packet header). Change (0x01) is the requester's own install - its requester address is the
-  /// packet source, so the app cannot name a requester that is not on the link; ProviderSet is
-  /// what lets a restore rebuild a provider entry for a remote requester.
-  static const int _cidProviderSet = 0x21;
+  // SubCid::ProviderSet (0x21) is deliberately NOT exposed to the app (Akyirr, 2026-11-12). It
+  // installs a FULL provider-table entry for a requester that is not on the link, which is what a
+  // restore would need to rebuild the provider half - but that half belongs to the CORE: the
+  // requester puts the provider entry in place from its own rows (the E79 rule, one writer - the
+  // core), and that install travels as Change (0x01) above, with the requester's address taken
+  // from the packet source. An app-side ProviderSet would be a second writer for the same row,
+  // and a node's provider table is RAM-only besides (`Docs/Services/Subscriptions.md` "Provider").
+  // The comment on the recall CID below records the same decision for the persistence half.
 
   /// Registers the client as the receiver of firmware-pushed subscription value
   /// updates (service Subscriptions CID 0). Must be called while connected; call
@@ -68,10 +78,18 @@ class SubscriptionClient {
     final channel = requestChannel;
     if (channel == null) {
       AppDiagnostics.log('subscriptions', 'no link');
+      _trace.record(
+        RequestFault(
+          kind: RequestFaultKind.noLink,
+          deviceId: toDevice ?? deviceId,
+          service: service,
+          cid: cid,
+        ),
+      );
       return null;
     }
     try {
-      return await channel.requestWithFlags(
+      final response = await channel.requestWithFlags(
         toDevice ?? deviceId,
         service,
         cid,
@@ -79,15 +97,55 @@ class SubscriptionClient {
         timeout: timeout ?? _requestTimeout,
         transactionId: transactionId,
       );
+      // A FAIL with the packet flags is the device refusing this entry; recording it is what lets
+      // a restore report the code instead of only that the cancel did not land.
+      if (response.fail) {
+        _trace.refused(
+          toDevice ?? deviceId,
+          service: service,
+          cid: cid,
+          payload: response.payload,
+        );
+      }
+      return response;
+    } on RequestQueueTimeout catch (error) {
+      // The link held every slot for the whole queue bound: this request was never sent, so the
+      // device was never asked (see [RequestQueueTimeout]). Reporting it as an unanswered node is
+      // a device verdict the app never measured.
+      AppDiagnostics.log(
+        'subscriptions',
+        'dev ${idToString(toDevice ?? deviceId)} $service/$cid not sent - '
+            'the link is busy: $error',
+      );
+      _trace.record(
+        RequestFault(
+          kind: RequestFaultKind.busy,
+          deviceId: toDevice ?? deviceId,
+          service: service,
+          cid: cid,
+          detail: '$error',
+        ),
+      );
+      return null;
     } catch (error) {
       AppDiagnostics.log('subscriptions', 'request failed: $error');
+      _trace.record(
+        RequestFault(
+          kind: RequestFaultKind.noReply,
+          deviceId: toDevice ?? deviceId,
+          service: service,
+          cid: cid,
+          detail: '$error',
+        ),
+      );
       return null;
     }
   }
 
   /// Reads a fixed-size-entry table, or null when it could NOT be read: no link, no reply within
-  /// the timeout, or a FAIL answer. The provider table is 32-byte entries and the requester table
-  /// 28-byte ones (CIDs 0x20 and 0x10 respectively). Entries fill the stream.
+  /// the timeout, or a FAIL answer. Both tables are 32-byte entries (provider CID 0x20, requester
+  /// CID 0x10) - a requester row is providerAddr, TRID, the table, the target register, the
+  /// timeout and its hash. Entries fill the stream.
   ///
   /// The null is what lets a caller that DELETES rows tell "the device holds nothing" from "I
   /// could not look". An empty table is a real answer - the firmware streams one empty fragment
@@ -125,17 +183,27 @@ class SubscriptionClient {
 
   /// CID 0x20: Get provider subscriptions (device as provider). Empty when the read fails.
   Future<List<ProviderSubscription>> getProviderSubscriptions() async =>
-      await _readSubscriptionList(
+      await readProviderSubscriptions() ?? const [];
+
+  /// CID 0x20 as a read that can say "no answer": the target's provider table, or null when the
+  /// device did not return it (no link, timeout, or a FAIL answer). `[]` is a real, empty table -
+  /// the firmware streams one empty fragment for a count of zero.
+  ///
+  /// The distinction is what a reader of the PROVIDER half needs as much as a reader of the
+  /// requester half: the table is RAM-only and churns with the requesters' own installs, so "the
+  /// node holds no entry" and "the node did not answer" are different facts about a restore.
+  Future<List<ProviderSubscription>?> readProviderSubscriptions() =>
+      _readSubscriptionList(
         _cidGetProvider,
         32,
         ProviderSubscription.fromBytes,
-      ) ??
-      const [];
+      );
 
-  /// CID 0x21: change a provider subscription on a node, telling it to send [entry]'s source
-  /// register to the requester that asked. The entry is keyed by its TRID, and a table whose
+  /// SubCid::Change (0x01): change a provider subscription on a node, telling it to send [entry]'s
+  /// source register to the requester that asked. The entry is keyed by its TRID, and a table whose
   /// trigger is None cancels it. This is the half that makes a restored subscription live: the
-  /// requester table alone leaves the node with nothing to send.
+  /// requester table alone leaves the node with nothing to send. It is NOT ProviderSet (0x21), which
+  /// the app deliberately does not send - see the note beside [_cidSetProvider].
   /// Reads the reply as acceptance. The device answers a provider change with the source's
   /// CURRENT VALUE (so the requester starts from a known state), or with a short ack when the
   /// source does not resolve - either way a reply means the entry was accepted; only a timeout
@@ -149,20 +217,6 @@ class SubscriptionClient {
     return reply != null;
   }
 
-  /// CID 0x21 (ProviderSet): installs a full provider-table [entry] on the node, addressed by
-  /// its TRID (in the packet header) and its requester's address (in the payload). Unlike
-  /// [setProviderSubscriptionEntry], the requester's address is carried rather than taken from
-  /// the packet source, so the app can rebuild the entry a remote requester installed. The node
-  /// answers with the SUCCESS/FAIL flag, so `ok` is the acceptance signal.
-  Future<bool> setProviderTableEntry(ProviderSubscription entry) async {
-    final reply = await _request(
-      _cidProviderSet,
-      payload: entry.toBytes(),
-      transactionId: entry.trid,
-    );
-    return reply?.ok ?? false;
-  }
-
   /// CID 0x10: Get requester subscriptions (device as requester - Tamu only). Empty when the read
   /// fails, which keeps every pre-existing caller's behaviour; a caller that DELETES rows uses
   /// [readRequesterSubscriptions] instead, because it must never read a failed read as an empty
@@ -172,10 +226,11 @@ class SubscriptionClient {
 
   /// CID 0x10 as a read that can say "no answer": the target's requester table, or null when the
   /// device did not return it (no link, timeout, or a FAIL answer). `[]` is a real, empty table.
+  /// Its entries are 32 B on the wire (the requester table's Hash/Hashlike at offset 28 included).
   Future<List<RequesterSubscription>?> readRequesterSubscriptions() =>
       _readSubscriptionList(
         _cidGetRequester,
-        28,
+        32,
         RequesterSubscription.fromBytes,
       );
 
@@ -258,10 +313,11 @@ class SubscriptionClient {
     return setRequesterSubscriptionEntry(e);
   }
 
-  // The persisting recall CID (0x12) and the direct provider-set CID (0x21) are firmware
-  // management commands the app does not currently expose: the Subscriptions page only edits the
-  // requester table, and only the restore persists it (see [saveRequesterSubscriptions]). Add
-  // them here if a UI needs table persistence or direct provider management.
+  // The persisting recall CID (0x12) is a firmware management command the app does not currently
+  // expose: the Subscriptions page only edits the requester table, and only the restore persists
+  // it (see [saveRequesterSubscriptions]). Provider management is READ here (0x20) and installed
+  // by the CORE, never by the app: ProviderSet (0x21) is deliberately absent - see the note beside
+  // [_cidSetProvider]. Add the recall here if a UI needs table persistence.
 
   void dispose() {
     _valueUpdateController.close();

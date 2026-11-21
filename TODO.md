@@ -452,11 +452,21 @@ Still open:
 
 - **The per-instruction error-code catalogue** - the engine-level codes that report with instruction
   0, the codes for each instruction that can fault, and the result codes the external-facing
-  instructions return. `Pow`'s failure detail is the only one settled.
+  instructions return. `Pow`'s failure detail is the only one settled. The generic `SCRIPT_ERR_*`
+  names (1..8) are now the app's (`app/lib/core/script_errors.dart`, guarded against
+  `ScriptDefs.h`), and a fault report decodes to line + instruction + register + error name
+  (`app/lib/core/script_fault.dart`); what is still missing is a code's *meaning* per instruction.
 - **The Valu's script flash headroom** - its 16-slot registry costs ~9 KB flash to restore the tick
   path (32 788 -> 42 176, 93.6 %), parked. See `Issues.md` E29.
 - **Whether the editor pre-checks a script** against the device's free memory and slot count before
   upload, and how a memory-bound load failure surfaces (reporting belongs with the catalogue above).
+- **The two setups still store their small literals as constants** - the app encoder now emits a
+  small literal as a predefine in its operand position (`app/lib/core/script_literals.dart`: `Bool`,
+  `Index` 0..32767, `Char`, and a Q8.8 `Number` only when it is exact), so a re-saved script drops
+  those constants; akyirr 113 -> 77 and bambi 120 -> 84 once re-saved, 8 bytes of constant space
+  per literal. Until the archives are re-saved and uploaded the device keeps paying for the old
+  form. The 8/9 near-miss values per setup (`0.1999969482421875` and friends) cannot convert at all
+  - they are not multiples of 1/256 - and stay constants by design.
 
 ## Beta window plan (2026-10-07) - Tamu core/DAS + app; Valu v2 parked
 
@@ -465,11 +475,11 @@ delivered target. No hard date.
 
 **Proposed acceptance criteria:** host gate exit 0 with zero failures; both firmware envs build with
 no size regression — for DAS the ceiling is 13824 B of code space (`0x800`-`0x3E00`) and 2048 B RAM
-(1048 B statics + 1000 B stack, full by design), against a current image of 13752 B, i.e. 72 B of
+(984 B statics + 1064 B stack, full by design), against a current image of 13300 B, i.e. 524 B of
 headroom. Platformio's 14336 B denominator is the storage-inclusive App size (`0x800`-`0x4000`), not
-code space, so its 95.9 % is not a fullness figure; the image occupies ~99.5 % of code space (13752
-of 13824 B, 99.48 %; platformio reports 13748 B, 99.45 %). The `<= 13440 B flash / <= 2028 B RAM`
-pair this criterion carried from 2026-10-11 was a measurement, not a budget - see `Issues.md` E30.
+code space, so its 92.7 % is not a fullness figure; the image occupies 96.21 % of code space (13300
+of 13824 B). The `<= 13440 B flash / <= 2028 B RAM` pair this criterion carried from
+2026-10-11 was a measurement, not a budget - see `Issues.md` E30.
 The rest: the Android APK installs and connects to the rig; the update flow completes end to end on
 Android.
 
@@ -481,10 +491,64 @@ Open:
   section above. The older ranked fix order and its audit
   (`~/.hermes/notes/tamu-ui-audit-2026-10-08.md`) are historical: phase 1 was approved 2026-10-15,
   phase 2 is planned, phase 3 is open.
-- **Phase 5 - optimization + final verification**: DAS headroom (~99.5 % of the 13824 B code space,
-  72 B left; RAM full by design), a final gate run, and the release checklist.
+- **Phase 5 - optimization + final verification**: DAS headroom (96.2 % of the 13824 B code space,
+  524 B left; RAM full by design), a final gate run, and the release checklist.
 
 ## Open work
+
+- **Packaged images with a manifest — tooling done 2026-11-12 (kanban t_676cffeb); the flashers do
+  not read it yet.** `firmware/tools/pack_firmware.py` writes `binaries/<env>-<version>.fw.zip` next
+  to the loose `.bin`: the image plus a `manifest.json` (format 1) naming its address, size, sha256,
+  crc32 and the padded length/crc32 of the 32-byte-`0xFF`-padded image the loaders actually write.
+  Packages are deterministic (stored, sorted, 1980-01-01 timestamps) and `--verify` re-checks a
+  package against its own bytes (a mismatch names the file and, with the loose `.bin` beside it, the
+  byte offset). `collect_binaries.sh` produces them in the same one command as the `.bin`s, and
+  `MANIFEST.txt` carries each package's full sha256. `upload.sh bin tamu` reads the manifest now
+  (`scripts/load_address.py`, card `t_9c6dbc90`): it flashes the packaged image at the address the
+  manifest names and refuses an offset the manifest does not. Open: the app's flashing paths still
+  do not require a package — that is the next layer (other workers' areas) — and `binaries/` stays
+  git-ignored, so a package is a build output, not a committed artifact.
+
+- **Pairing-free BLE updater in the `factory` image - implemented and demonstrated on the rig
+  2026-11-06 (kanban t_3d74f8d1; the measurement was t_79a194d5).** The factory image
+  (`Bootloader/CoreBootloader.cpp`, `[env:Tamu_bootloader]`) now carries both transports: the USB
+  Serial/JTAG frames and a NimBLE GATT write/notify service with no security manager and no bonds.
+  It is **431,498 B of the live 500 KiB `factory` partition** (84.3 %), built against
+  `partitions.csv` - the only partition table; `partitions_updater.csv` and the size probe env are
+  gone (the 1 MB proposal was never needed once the applied table gave `factory` 0x7D000).
+  Admission is still physical presence + a 300 s window; recovery is the boot budget plus
+  `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` in both sdkconfigs, and the app refunds the budget after
+  3 s of its main loop. **Rig pass:** a broken image in `ota_0` (aborts in a static initialiser)
+  is rolled back, the slot reads ABORTED, the factory refuses it and parks in update mode with the
+  BLE updater advertising; a 699,536 B app was then written back over the updater at 33.2 KiB/s and
+  read back byte-identical. Numbers, the mechanism and the recipe: `firmware/STUDY-ble-updater-size.md`
+  section 8. Open follow-ups: the transfer is still raw `0xCA ... 0xBC` frames over GATT (a
+  length-prefixed protocol is unbuilt), and a *raw* esptool write into `ota_0` does not clear the
+  budget or a rollback state - the repair path is the updater's offset-0 pass (Issues.md,
+  2026-11-06).
+
+- **The GAP Device Name (`0x2A00`) follows the advertised name - implemented 2026-11-06, device pass
+  pending (kanban t_2983d5c5).** A bonded peer showed `nimble` (the NimBLE config default) because the
+  server's first start re-initialises the GAP service from `CONFIG_BT_NIMBLE_SVC_GAP_DEVICE_NAME`,
+  discarding the name `NimBLEDevice::init()` was given. The fix sets the characteristic from the same
+  string as the advertisement, after `Adv->start()`, and on rename (one helper, `BleSetGapName` in
+  `Devices/Tamu_v2.0A/AppBLE.h`). Host-tested (source guard in `test/native/run.sh`, RED-checked);
+  both envs build. **The rig pass is not run:** it needs a flash (Akyirr's), and an already-bonded peer
+  keeps its cached name until it is forgotten and re-paired. Measurements, mechanism and the recipe
+  are in Issues.md ("a bonded peer shows `nimble`").
+
+- **Auto-name on the first bond - implemented 2026-11-06, rig pass DONE (kanban t_2105ced6).**
+  `Blocks/AutoName.h` (the rule) + `Devices/Tamu_v2.0A/BleAutoName.h` (the write) give a device the
+  name "<Prefix>-<serial tail>" ("Tamu-2070" from serial E4B063C82070) on its first bond, and only
+  while System `Name` is empty or still at the factory value - so an app-written name, or one a setup
+  restore pushes, wins whichever side of the pairing it lands on. Host-tested
+  (`test/native/auto_name_test.cpp` + a source guard in `test/native/run.sh`); both envs build.
+  **Measured on the rig (image 26.11.6.8)**: bonds erased -> pair -> `Tamu-2070`; two reconnects ->
+  unchanged; chip reset -> still `Tamu-2070` and the advertisement carries it; name 'Akyirr' and name
+  'Bench' both survive a first bond untouched. What the pass could **not** give: the new name on the
+  air without a restart - `BleEffectiveName` falls back to a boot-time copy of the System name, so a
+  mid-run `System/Name` write stays off the air until the next boot (Issues.md, "System `Name`
+  written mid-run never reaches the air").
 
 - **Autorefresh on Devices and Device View** - `Docs/App/Devices.md` specifies it on both pages, but it
   exists only in `connection_page.dart` and `widgets.dart` today. The 1b library now provides it
@@ -492,8 +556,6 @@ Open:
   UX pass (doc-conformance gap, not a plan change).
 
 - Router capability bit: reserve one for the router service so the documented capability can be set.
-- App Active enum: add `WiFi` (`Enums.h:34-38`) when that work starts. E10 dropped `LegacyBt` from
-  the documents, so it is no longer listed as a planned state.
 - [ ] **Valu app works standalone but NOT when launched by the bootloader (open; candidate fix
       applied, unverified).** Verified
       2026-10-07: the identical app image, ISP-flashed at 0x0 (no bootloader), runs and enumerates
@@ -519,7 +581,11 @@ Open:
       brings up the USB CDC App Interface (same `0xFA..0xBF` link protocol as the core), the
       LED-Button (PA2), three pull-down buttons (PB13-15), one fan PWM (PA8/TIM1) and three
       resistive inputs (PA6/PA1/PA0), and runs the mandatory + Dynamic-memory + Script services
-      over an 8 kB storage region at `0xE000`. It BUILDS (29 KB flash / 16.5 KB RAM); nothing is
+      over an 8 kB storage region at `0xE000`. It BUILDS: `pio run -e Valu_v2_0` links the app link
+      in as well - Flash 44440 B of 45056 B (98.6 %, 616 B spare), RAM 18364 B of 20480 B (89.7 %) -
+      after t_33904a3b fixed the env (it did not compile at `7d90a7f`: the services' repeat counters
+      and `AppUsbTxStalled()` were reached without the core-only declarations, and the Valu's AppUSB
+      had no stall test at all). Nothing is
       flashed on the rig (no hardware attached, and it still does not reach `main` when launched by
       the bootloader - above). Two unverifiable facts to
       settle on hardware: (a) the app's flash writes run at the framework's 144 MHz HCLK, where
@@ -547,10 +613,83 @@ Open:
       **Deferred to the display/rig batch.**
 - [ ] **Rig looks.** `Polygon`/`Star` after the `atan2` fix; a rounded `Square`/`Rectangle`
       (eye-only; the evaluation scene sets no `Rounding`). Needs the display rig.
+- [ ] **E73 phone acceptance is outstanding (owner).** The device refuses an unbonded peer at the
+      link now (firmware in the tree, image `26.10.29` iteration 6 flashed and verified), and case (c)
+      - bonded phone, `Window 0`, no prompt - is measured on the rig. What has not been seen from a
+      PHONE is (a) an unbonded peer outside a window getting a failure with no pairing dialog, and (b)
+      the same peer pairing normally inside a window. Recipe and expected lines are in `Issues.md`
+      E73. Case (a) is not stageable on the rig: one controller, a public address, no CAP_NET_ADMIN.
 - **BLE large-reply drain (B11, fixed 2026-10-15).** `AppInterfaceService::TxFlush` now pumps the
       BLE tick mid-stream (`TxPeek`/`TxCommit` in `AppBLETick`) when BLE is the active link, so a
       reply larger than the TX ring can complete instead of losing its tail fragments. Builds +
       native gate pass; **needs a rig run to confirm a whole-file read completes over BLE.**
+
+## Firmware cleanup pass 3 (t_dbfb5bec, from t_6566051b / commit ecd7e88)
+
+Pass 3 read the files pass 2 had only scanned - every file under `Blocks/`, `Bootloader/`, `Core/`,
+`Devices/{Tamu_v2.0A,DAS_v0.1,Valu_v2.0}` plus `Main.cpp` and `Test/` (142 files at HEAD) - line by
+line, and deleted the one dead definition the scan had found: `BootloaderHost::HostLoop` (nothing
+called it) together with `ReceiveFrame`, its only callee. The dead-symbol scan now reports 0 of 502
+definitions on the committed tree (503 in the shared working tree, which also carries another card's
+uncommitted `Core/` edits).
+
+Fixed (comment-only unless noted - no behaviour, protocol or size change):
+
+- `Blocks/Render.h`: "ShapeAlpha implements every entry" - it has no `Mesh` case (falls to 0); the
+  pointer now names `Blocks/GeometryMath.h` (where the switch is), not `Vysi1Render.h` (which only
+  calls it).
+- `Core/Functions/Crc8.h`: dropped the citation of `TODO A9`, which no longer exists.
+- `Core/Services/ScriptProgram.h`: the v1 UI-info note contradicted the next line's "v1 is no longer
+  supported".
+- `Core/Services/SubscriptionsLease.h`, `SubscriptionsEdge.h` and `test/native/{lease,renewal}_test.cpp`:
+  the requester wire entry is 32 B (2+2+16+4+4+4), not 28 B.
+- `Core/Services/Device.h`: the service does not carry Type/SN/Version/Capability/Name/Uptime - those
+  are System-block fields read through Register. The CIDs are Discover/Ping/Identify/TimeSync/0x10/
+  SNDB, plus the 0x20-0x22 passthrough the CID table files under Bootloader.
+- `Devices/DAS_v0.1/Main.h`: the TimeSync cadence is 60 s + 0-15 s jitter, which is what
+  `Docs/Devices.md:70` specifies for the DAS; the three comments claiming the docs say "2-3 minutes"
+  (the `#define` block, `SendTimeSync`, the warm-up line) were wrong, and `:212` pointed at the
+  `#define` "below" when it sits above. The same false attribution was fixed in
+  `Core/Functions/TimeSync.h` (the core's 150 s, `Docs/Devices.md:42`) and
+  `Core/Functions/SysFunctions.h` (the drift-extrapolation note, which now quotes the per-device
+  cadences instead of a doc number).
+- `Devices/Tamu_v2.0A/Storage.h`: an orphan "returns the size of the storage partition" comment
+  above `Read`.
+- `Devices/Tamu_v2.0A/AppBLE.h`: a "Comm LED is a per-burst pulse" note for LED code the file does
+  not have; `s_ble_parser` -> `BleParser`.
+- `Devices/Valu_v2.0/Bootloader.cpp`: the app window is [0x3000, 0xE000) = 44 kB, not
+  [0x2000, 0xE000) = 48 kB; `s_frame` -> `FrameBuf`, `g_diag` -> `Diag`; the flash section no longer
+  narrates the SPL `FLASH_ErasePage` path the code replaced.
+
+Still open, in the order pass 4 should take them:
+
+- [ ] **The probe-entry re-evaluation.** `firmware/.pio/probe/*` held 658 entries under 7 days old
+      when pass 2 inventoried them, and they could not be judged then because the cards that own
+      them were paused. Measured again in pass 3
+      (`python3 firmware/.pio/probe/probe_inventory.py`): `corpus files: 572 / entries=766 kept=745
+      unreferenced=21`, `unreferenced bytes: 1117105 (1.1 MB)` - so the 658 no longer reproduces, and
+      all 21 unreferenced entries today are the cleanup passes' own scratch (`build_all_clean.*`,
+      `build_commit_verify.*`, `digest_src.txt`, `file_digest.py`, the `jscpd-p2*`/`jscpd-p3*`
+      reports and three `native_after_*.log`). Nothing was deleted in pass 3 (the item is gated on
+      the paused cards closing); when it runs, those 21 go and the question becomes whether any
+      still-paused card's probe is worth keeping as a named recipe.
+- **The Valu↔DAS device parallels** (`Measuring.h`, `MeasuringRun.h`, `Storage.h`, `AppUSB.h`):
+  jscpd still shows 30-59 duplicated lines per pair. The owner's ruling makes them out of scope
+  until the Valu matters; if it ever does, decide them with the same per-pair evidence as the
+  RSBus/Bus/bootloader pairs (which are argued and left parallel in the t_6566051b handoff).
+- **The in-file near-duplicates inside the script VM** (`ScriptExec.h` ×3, `ScriptVm.h`×`ScriptExec.h`,
+  `RegisterEnumerate.h`'s two fragment loops, `ScriptRuntime.h`'s two mask walks): each is a 5-10 line
+  preamble whose extraction needs a new type/member in `Core/Services/Script.h`, and none has a
+  behavioural argument beyond "shorter". Not worth a hot-path change without one.
+- **The `BusRepeat` guard block duplicated in `RegisterDispatch.h` and `Storage.h`, and the E65
+  advertising stop/restart pair in `AppBLE.h`:** both are pinned at each site by `run.sh` source
+  guards that assert the ORDER of the calls inside the named function. Merging them would make the
+  guard grep a helper instead of the function it protects - a worse trade than the duplicate.
+- `test/native/align_test.cpp` and `numeric_test.cpp` keep their own counters - evaluated in pass 3
+  and deliberately left. `align_test` never counts and prints only "align: all checks passed", so
+  adopting `check.h` would either add a count it never printed or change that line; `numeric_test`
+  needs a tolerance comparison and float formatting `check.h` does not carry, and prints its own
+  "== %d checks, %d failures ==" summary.
 
 ## Decisions (locked)
 
@@ -574,14 +713,31 @@ Open:
 - **Addresses** are 6-bit net + 10-bit device (`MakeId`). Net 0 means the local net and is resolved
   to the local NetID at match/forward time (`NetQualifyLocal`); the core is `NetID.1`.
 - **Subscriptions**: shared 16-byte table (`sourceReg`, trigger, `minTime` uint24, period,
-  deadzone); requester 28 B / provider 32 B; 120 s lease renewed by keepalive/updates; CIDs
+  deadzone); requester 32 B / provider 32 B; the **provider** holds a 120 s lease renewed by
+  keepalive/updates, while a **requester row never expires** - it goes only on an explicit cancel,
+  an orphan announcement or a new setup (`t_eb35360c`), with the retry cadence as the bus guard
+  (fast while unanswered, capped at 5, then the 60 s keepalive); running out of fast renewals is
+  **logged once per episode** (`t_62e8f3d3`: one `SUB` line with TRID, provider, target register and
+  uptime, saying the row is kept and on the keepalive - the flag is RAM-only and clears on an
+  answer); CIDs
   `0x0400/0x0401` inter-device, `0x0410-0x0413` requester, `0x0420/0x0421` provider; cancel is
-  `trigger None`; `.SUBREQ` holds 24 B entries (TRID persisted, timeout regenerated).
+  `trigger None`; `.SUBREQ` holds 24 B entries (TRID persisted, timeout regenerated). The requester
+  entry also carries the documented `Hash/Hashlike` after its timeout - wire only, so it is in
+  *Get subscriptions* but not in `.SUBREQ`, and the edge baseline therefore starts empty at every
+  boot and recall (`t_5da34b15`; the app's 28 B parser needs the new stride).
 - **Subscription capabilities** are split: `SubscriptionRequest = 1<<7`, `SubscriptionProvide =
   1<<9` (`Node = 1<<8`).
 - **Scripts**: `SCR_XXX` (4096 file ids) but only 64 loaded slots (6-bit); the caller picks the
   slot. Boot-load prefers the identity slot.
-- **BLE advertising** uses the persisted System Name.
+- **BLE admission is decided at the LINK, and the link gate IS the session gate** (`E73`,
+  2026-10-29). `BleConnectRefused` in `onConnect` is `!BleSessionAllowed`, asked before the security
+  procedure, so a peer that could never be admitted never raises a pairing dialog; the
+  `onAuthenticationComplete` gate stays as the backstop. The address TYPE is not part of the rule -
+  the peer's IDENTITY address is what the bond store (and the LTK lookup) are matched against, so a
+  phone under LE privacy is judged the same way as a peer on a public address. Exception, unchanged
+  (`E64`): an EMPTY store may still pair without a window - that is the first bond.
+- **BLE advertising** uses the `BLE Settings` `Display name`; empty means the persisted System
+  `Name`, and a write re-advertises in the same pass (the field and the air cannot disagree).
 - **Bootloader**: raw frame `0xCA | control(5 pad, 1 even parity, 2 cmd) | offset u32 LE |
   [32 B payload] | 0xBC`; parity is even over the command + offset + payload; cmds `01` write /
   `10` read-request / `11` read-response. The core's Device `0020/0021` passthrough relays the raw
@@ -617,7 +773,7 @@ Open:
   the compiled-in defaults and re-persist them, so the mirror exists for the app's read-modify-write
   partial saves; a present-but-erased mirror (torn write) is also re-persisted via the `0xFF` System
   Name guard. HIL: `HIL: DAS recalls over an erased .SV`.
-- **The DAS's flash image does not cover the storage region** (code ends ~0x2B5C, storage at
+- **The DAS's flash image does not cover the storage region** (code ends ~0x3DB4, storage at
   **0x3E00**), so reflashing preserves the `.SV`; the erased-mirror handling makes a reflash recover.
 - **`.SUBREQ` is removed when the requester table empties** (`SaveRequesterTable` deletes it at
   count 0).

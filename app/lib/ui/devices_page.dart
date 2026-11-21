@@ -2,11 +2,17 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../core/bootloader_client.dart';
 import '../core/connection.dart';
+import '../core/diagnostics.dart';
 import '../core/device_db.dart';
+import '../core/enter_bootloader.dart';
+import '../core/notice.dart';
 import '../core/types.dart';
 import 'device_view_page.dart';
+import 'dialogs.dart';
 import 'theme.dart';
+import 'update_page.dart';
 import 'widgets.dart';
 
 /// Declared size of the core star in a device row: a marker rather than text, so
@@ -17,7 +23,16 @@ const double _coreStarSize = 18;
 /// Devices page (Docs/App/Devices.md): main interaction layer with list and
 /// graph views.
 class DevicesPage extends StatefulWidget {
-  const DevicesPage({super.key});
+  const DevicesPage({super.key, this.database, this.isConnected});
+
+  /// The roster to show. Defaults to the app's [DeviceDatabase.instance]; a widget test hands in a
+  /// `DeviceDatabase.forTest()` so the page's three states (reading / loaded / failed) can be
+  /// driven without a rig or the app's singleton.
+  final DeviceDatabase? database;
+
+  /// Whether the link is up, as the page's own guard - the same seam [StoragePage] and
+  /// [RegisterPage] have.
+  final bool Function()? isConnected;
 
   @override
   State<DevicesPage> createState() => _DevicesPageState();
@@ -27,7 +42,10 @@ enum _ViewMode { list, graph }
 
 class _DevicesPageState extends State<DevicesPage>
     with AutoRefreshMixin<DevicesPage> {
-  final _db = DeviceDatabase.instance;
+  late final DeviceDatabase _db = widget.database ?? DeviceDatabase.instance;
+
+  bool get _connected =>
+      (widget.isConnected ?? (() => ConnectionManager.instance.isConnected))();
   _ViewMode _mode = _ViewMode.list;
   bool _refreshing = false;
 
@@ -46,6 +64,57 @@ class _DevicesPageState extends State<DevicesPage>
   @override
   void onAutoRefreshStarted() {
     if (!_db.isRefreshing) _refresh();
+  }
+
+  /// Puts the device into bootloader mode and navigates to the Update page.
+  Future<void> _enterBootloader(BuildContext context, DeviceEntry device) async {
+    if (!_connected) {
+      showNotice('Not connected');
+      return;
+    }
+
+    final confirmed = await showTamuDialog<bool>(
+      context,
+      title: 'Enter Bootloader',
+      body: const Text(
+        'This will restart the device into bootloader mode. Continue?',
+      ),
+      actions: tamuDialogActions(
+        onCancel: () => Navigator.pop(context, false),
+        onConfirm: () => Navigator.pop(context, true),
+        confirmLabel: 'Enter Bootloader',
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    _addLog('Sending enter bootloader command to ${device.displayName}...');
+
+    try {
+      // Use the existing enterNodeBootloader function which handles the full flow
+      final result = await enterNodeBootloader(device.id);
+      if (result.entered) {
+        _addLog('${device.displayName} entered bootloader mode');
+        showNotice('Device entered bootloader mode', tone: NoticeTone.success);
+        if (context.mounted) {
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => UpdatePage(deviceId: device.id),
+            ),
+          );
+        }
+      } else {
+        _addLog('Failed to enter bootloader: ${result.message}');
+        showNotice('Failed to enter bootloader: ${result.outcome.word}');
+      }
+    } catch (error) {
+      _addLog('Enter bootloader failed: $error');
+      showNotice('Enter bootloader failed: $error');
+    }
+  }
+
+  void _addLog(String line) {
+    AppDiagnostics.log('devices', line);
   }
 
   // Filters (Docs/App/Devices.md bottom of screen).
@@ -75,7 +144,7 @@ class _DevicesPageState extends State<DevicesPage>
   }
 
   Future<void> _refresh() async {
-    if (_refreshing || !ConnectionManager.instance.isConnected) return;
+    if (_refreshing || !_connected) return;
     setState(() => _refreshing = true);
     try {
       await _db.refreshNetwork();
@@ -132,23 +201,95 @@ class _DevicesPageState extends State<DevicesPage>
   }
 
   Widget _buildBody() {
-    if (!ConnectionManager.instance.isConnected) {
+    if (!_connected) {
       return const Center(child: Text('Not connected'));
     }
     final devices = _filtered;
+    final busy = _db.isRefreshing || _refreshing;
     if (devices.isEmpty) {
-      return Center(child: Text(_db.lastError ?? 'No devices discovered yet'));
+      final error = _db.lastError;
+      // A sweep in flight has no total to count (the roster is the device's own list), so the bar
+      // is indeterminate and the label names the operation - the page never claims "no devices
+      // discovered" while it is still asking.
+      if (busy) {
+        return Center(
+          child: TaskProgress(
+            label: 'Reading the device roster',
+            note: 'Asking the core for the nodes it knows',
+          ),
+        );
+      }
+      if (error != null) {
+        return readFailed(
+          'The device roster could not be read',
+          error,
+          onRetry: _refresh,
+        );
+      }
+      return const StateMessage.empty(
+        message: 'No devices discovered yet',
+        details: 'Refresh once the core is up, or check its network.',
+      );
     }
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 150),
-      child: _mode == _ViewMode.list
-          ? ListView.builder(
-              key: const ValueKey('list'),
-              itemCount: devices.length,
-              itemBuilder: (context, index) =>
-                  _deviceTile(context, devices[index]),
-            )
-          : GraphView(key: const ValueKey('graph'), devices: devices),
+    // A sweep over an existing roster keeps the list and puts the wait above it; a roster read
+    // that failed says so in the same place, with the retry, instead of leaving the previous list
+    // to pass as current.
+    return Column(
+      children: [
+        if (busy)
+          const Card(
+            color: kSurfaceAlt,
+            margin: EdgeInsets.fromLTRB(8, 8, 8, 0),
+            child: Padding(
+              padding: Insets.row,
+              child: TaskProgress(
+                label: 'Refreshing the device roster',
+                note: 'Every known node is pinged once',
+              ),
+            ),
+          ),
+        if (!busy && _db.lastError != null)
+          Card(
+            color: kSurfaceAlt,
+            margin: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+            child: Padding(
+              padding: Insets.row,
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.error_outline,
+                    color: kError,
+                    size: IconSize.md,
+                  ),
+                  const SizedBox(width: Spacing.sm),
+                  Expanded(
+                    child: Text(
+                      'The device roster could not be read: ${_db.lastError}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _refresh,
+                    child: const Text('Try again'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        Expanded(
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 150),
+            child: _mode == _ViewMode.list
+                ? ListView.builder(
+                    key: const ValueKey('list'),
+                    itemCount: devices.length,
+                    itemBuilder: (context, index) =>
+                        _deviceTile(context, devices[index]),
+                  )
+                : GraphView(key: const ValueKey('graph'), devices: devices),
+          ),
+        ),
+      ],
     );
   }
 
@@ -161,6 +302,27 @@ class _DevicesPageState extends State<DevicesPage>
       badge: device.isCore
           ? const Icon(Icons.star, color: kOrange, size: _coreStarSize)
           : null,
+      trailing: PopupMenuButton<String>(
+        icon: const Icon(Icons.more_vert),
+        tooltip: 'Device actions',
+        onSelected: (value) {
+          if (value == 'enter_bootloader') {
+            _enterBootloader(context, device);
+          }
+        },
+        itemBuilder: (_) => const [
+          PopupMenuItem(
+            value: 'enter_bootloader',
+            child: Row(
+              children: [
+                Icon(Icons.usb_off, size: 18),
+                SizedBox(width: 8),
+                Text('Enter Bootloader'),
+              ],
+            ),
+          ),
+        ],
+      ),
       onTap: () => Navigator.of(context).push(
         MaterialPageRoute(builder: (_) => DeviceViewPage(deviceId: device.id)),
       ),

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../core/types.dart';
 import 'theme.dart';
+import 'wait.dart';
 
 /// The autorefresh state a page app-bar action reads. [AutoRefreshMixin]
 /// implements it, so a page on the mixin can hand itself straight to
@@ -240,9 +241,9 @@ class SectionLabel extends StatelessWidget {
   }
 }
 
-/// A small orange section label used by the Settings and info pages. The one
-/// section heading once phase 1c lands; its size and spacing come from the
-/// theme, not from a literal.
+/// A small orange section label used by the Settings and info pages - the one
+/// section heading. Its size and spacing come from the theme, not from a
+/// literal.
 class SectionHeader extends StatelessWidget {
   final String text;
 
@@ -300,8 +301,7 @@ class InfoCard extends StatelessWidget {
   }
 }
 
-/// A label/value row used inside an [InfoCard]. The one label:value row once
-/// phase 1c lands.
+/// A label/value row used inside an [InfoCard] - the one label:value row.
 class InfoRow extends StatelessWidget {
   final String label;
   final String value;
@@ -327,6 +327,56 @@ class InfoRow extends StatelessWidget {
           ),
           Expanded(child: Text(value)),
         ],
+      ),
+    );
+  }
+}
+
+/// A tinted card stating the state a block reports: an icon and a tone, a headline and a
+/// detail line. The two block panels (Bluetooth, WiFi) draw exactly this card; what differs
+/// between them is only which condition each enum maps to, so the card itself is here once.
+class ConditionBanner extends StatelessWidget {
+  /// The headline's and icon's ink.
+  final Color color;
+  final IconData icon;
+  final String headline;
+  final String detail;
+
+  const ConditionBanner({
+    super.key,
+    required this.color,
+    required this.icon,
+    required this.headline,
+    required this.detail,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      color: kSurfaceAlt,
+      child: Padding(
+        padding: const EdgeInsets.all(Spacing.lg),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, color: color, size: IconSize.lg),
+            const SizedBox(width: Spacing.md),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    headline,
+                    style: theme.textTheme.titleSmall?.copyWith(color: color),
+                  ),
+                  const SizedBox(height: Spacing.xs),
+                  Text(detail, style: theme.textTheme.bodySmall),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -432,11 +482,6 @@ class BlockScrollBody extends StatelessWidget {
       ),
     );
   }
-}
-
-/// Shows a transient status message (shared by the memory/service pages).
-void showSnack(BuildContext context, String message) {
-  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
 }
 
 /// Cancel/Confirm alert shared by the destructive actions across pages.
@@ -598,8 +643,8 @@ class RefreshButton extends StatelessWidget {
 enum StateKind { loading, empty, error }
 
 /// The single rendering of a page's loading / empty / error state; the one
-/// place those states are drawn once phase 1c lands. Everything reads the
-/// theme and the tokens, so a page carries no colour or size of its own.
+/// place those states are drawn. Everything reads the theme and the tokens, so
+/// a page carries no colour or size of its own.
 class StateMessage extends StatelessWidget {
   const StateMessage({
     super.key,
@@ -608,26 +653,30 @@ class StateMessage extends StatelessWidget {
     this.details,
     this.icon,
     this.action,
+    this.progress,
   });
 
-  /// A loading state (a small spinner in place of the icon).
+  /// A loading state (a labelled progress bar when [progress] is given, otherwise a spinner).
   const StateMessage.loading({
     super.key,
     this.message,
     this.details,
     this.action,
+    this.progress,
   }) : kind = StateKind.loading,
        icon = null;
 
   /// An empty state.
   const StateMessage.empty({super.key, this.message, this.details, this.action})
     : kind = StateKind.empty,
-      icon = null;
+      icon = null,
+      progress = null;
 
   /// A failure state.
   const StateMessage.error({super.key, this.message, this.details, this.action})
     : kind = StateKind.error,
-      icon = null;
+      icon = null,
+      progress = null;
 
   final StateKind kind;
 
@@ -642,6 +691,11 @@ class StateMessage extends StatelessWidget {
 
   /// An optional action under the message, e.g. a Retry button.
   final Widget? action;
+
+  /// What a loading state is waiting for: the operation's name and, when it can count its units,
+  /// a determinate bar. A loading state without one falls back to the bare spinner - which is the
+  /// shape a page should stop using, so a new wait passes this.
+  final WaitProgress? progress;
 
   IconData get _defaultIcon => switch (kind) {
     StateKind.loading => Icons.hourglass_empty,
@@ -669,7 +723,21 @@ class StateMessage extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (kind == StateKind.loading)
+            // A loading state that knows what it is waiting for draws the shared labelled bar
+            // instead of a bare spinner: the bar names the operation and, when the operation can
+            // count its units, shows how far it has got.
+            if (kind == StateKind.loading && progress != null)
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: TaskProgress(
+                  label: progress!.label,
+                  value: progress!.value,
+                  completed: progress!.determinate ? progress!.completed : null,
+                  total: progress!.determinate ? progress!.total : null,
+                  note: progress!.note,
+                ),
+              )
+            else if (kind == StateKind.loading)
               const SizedBox(
                 width: IconSize.lg,
                 height: IconSize.lg,
@@ -677,12 +745,21 @@ class StateMessage extends StatelessWidget {
               )
             else
               Icon(icon ?? _defaultIcon, size: IconSize.xl, color: color),
-            const SizedBox(height: Spacing.lg),
-            Text(
-              message ?? _defaultMessage,
-              textAlign: TextAlign.center,
-              style: theme.textTheme.titleSmall,
-            ),
+            if (kind != StateKind.loading || progress == null) ...[
+              const SizedBox(height: Spacing.lg),
+              Text(
+                message ?? _defaultMessage,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleSmall,
+              ),
+            ] else if (message != null && message != progress!.label) ...[
+              const SizedBox(height: Spacing.sm),
+              Text(
+                message!,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleSmall,
+              ),
+            ],
             if (details != null) ...[
               const SizedBox(height: Spacing.xs),
               Text(
@@ -702,9 +779,27 @@ class StateMessage extends StatelessWidget {
   }
 }
 
+/// A read that ended in a failure, as a page draws it: the headline, the reason the reader gave,
+/// and the one retry that re-asks the device.
+///
+/// The retry control is the part that makes the state an END state rather than a bare message
+/// ("a page must end in data or an action"), and every page that reported a failed read drew the
+/// same button by hand - seven of them, in four files. It lives here so the label and the shape
+/// cannot drift from page to page; a page whose retry control shows a spinner while it re-reads
+/// (the file viewer) still builds its own, because the progress lives in its state.
+StateMessage readFailed(
+  String message,
+  String details, {
+  required VoidCallback onRetry,
+}) => StateMessage.error(
+  message: message,
+  details: details,
+  action: FilledButton(onPressed: onRetry, child: const Text('Try again')),
+);
+
 /// The standard page scaffold: a [PageAppBar] plus a body, with the loading /
-/// empty / error situation drawn through [StateMessage]. The one page shell
-/// once phase 1c lands; a page keeps to it so no scaffold is hand-rolled.
+/// empty / error situation drawn through [StateMessage]. The one page shell; a
+/// page keeps to it so no scaffold is hand-rolled.
 class TamuPage extends StatelessWidget {
   const TamuPage({
     super.key,
@@ -722,6 +817,7 @@ class TamuPage extends StatelessWidget {
     this.stateMessage,
     this.stateDetails,
     this.stateAction,
+    this.stateProgress,
     this.bottomNavigationBar,
     this.floatingActionButton,
   });
@@ -764,6 +860,10 @@ class TamuPage extends StatelessWidget {
   /// Action for [state].
   final Widget? stateAction;
 
+  /// What a [StateKind.loading] state is waiting for: the operation's name and, when it counts its
+  /// units, its position. Passed straight to [StateMessage.progress].
+  final WaitProgress? stateProgress;
+
   final Widget? bottomNavigationBar;
 
   /// A page-level action button (the Scripts page's "New script").
@@ -790,6 +890,7 @@ class TamuPage extends StatelessWidget {
               message: stateMessage,
               details: stateDetails,
               action: stateAction,
+              progress: stateProgress,
             )
           : child,
       bottomNavigationBar: bottomNavigationBar,
@@ -970,8 +1071,8 @@ abstract final class PageActions {
 }
 
 /// One device row: type icon, name, `id - type` subtext, a stale marker, an
-/// optional badge and trailing widget. The one device row once phase 1c lands;
-/// it replaces the per-page rows in Connection / Devices / SNDB / Backup.
+/// optional badge and trailing widget. The one device row - it is what the
+/// Connection / Devices / SNDB / Backup pages list their devices with.
 class DeviceTile extends StatelessWidget {
   const DeviceTile({
     super.key,
@@ -1089,8 +1190,8 @@ class DeviceTile extends StatelessWidget {
 /// How a long task ended, for the status line of a [TaskProgress].
 enum TaskStatus { running, success, failure }
 
-/// One phase/progress display for update / backup / restore / upload. The one
-/// progress display once phase 1c lands.
+/// One phase/progress display for update / backup / restore / upload - the one
+/// progress display.
 class TaskProgress extends StatelessWidget {
   const TaskProgress({
     super.key,

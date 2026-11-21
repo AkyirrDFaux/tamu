@@ -18,15 +18,18 @@ void SubscriptionsRequestReRegister(uint16_t Addr);
 #include "Core/Functions/TimeSync.h"
 #endif
 
-// Device service (Docs/Services/Device Commands.md): Discover, Ping, Identify, Type, SN,
-// Version, Capability, Name, Uptime, Time sync/offset, SNDB and bootloader passthrough.
+// Device service (Docs/Services/System Block and Device Commands.md, Docs/Command ID Table.md):
+// Discover 0x0000, Ping 0x0001, Identify 0x0002, TimeSync 0x0003, Core discover 0x0010, SNDB
+// 0x0011-0x0013 and the bootloader passthrough 0x0020-0x0023 (which the CID table files under
+// Bootloader). Type/SN/Version/Capability/Name/Uptime are System BLOCK fields read through the
+// Register service - they are not Device service commands.
 class DeviceService
 {
 public:
     bool Handle(const PacketFrame &Frame); // CID dispatch; true if consumed
 
 #ifdef TYPE_CORE
-    // Main-loop tick for the asynchronous bootloader passthrough (CIDs 0x20/0x21/0x22):
+    // Main-loop tick for the asynchronous bootloader passthrough (CIDs 0x20/0x21/0x22/0x23/0x24/0x25):
     // returns immediately unless a request is outstanding, settles the awaited reply into a
     // Device response, or fails it on the 1 s deadline. Call next to the other service ticks.
     void PollBootloaderPassthrough();
@@ -38,10 +41,19 @@ private:
     void HandleSNDB(const PacketFrame &Frame);
 
     // Bootloader passthrough (Docs/Services/Bootloader.md "Core bootloader passthrough
-    // commands", CIDs 0x20 identify / 0x21 write / 0x22 read). Asynchronous: Handle* encodes
-    // the raw frame, RS485SendRaw's it, records the pending request and returns; the main
-    // loop's PollBootloaderPassthrough collects the reply.
+    // commands", CIDs 0x20 identify / 0x21 read / 0x22 erase / 0x23 write / 0x24 CRC / 0x25 jump -
+    // the CID rank follows the bootloader command bits 1-3). Asynchronous:
+    // Handle* encodes the raw frame, RS485SendRaw's it, records the pending request and returns;
+    // the main loop's PollBootloaderPassthrough collects the reply.
     void HandleBootloaderPassthrough(const PacketFrame &Frame, uint8_t Cid);
+    // Answers a passthrough request whose payload is too short to encode with FLAG_FAIL + reason
+    // 0x02 instead of returning silently: an unanswered request is indistinguishable from a dead
+    // node to the app, which then waits out its own timeout (card t_334a1347).
+    void RefuseShortRequest(const PacketFrame &Frame, uint8_t Need);
+    // One FLAG_FAIL reply carrying its one-byte reason (Docs/Services/Bootloader.md, the reason
+    // table). Every passthrough failure goes through here, so the failure a client sees and the
+    // reason byte it reads are built in the same place.
+    void SendPassthroughFail(uint16_t Src, uint16_t Cmd, uint16_t Trid, uint8_t Reason);
     bool BootloaderRxFeed(uint8_t Byte);               // sink for raw bootloader reply bytes
     static inline DeviceService *RxInstance = nullptr; // the single instance, for that hook
 
@@ -51,8 +63,22 @@ private:
     // the idle main loop pays one bool load and no bus access. The routing fields let the
     // poll rebuild the Device response for the original requester after Handle* has returned.
     static constexpr uint32_t KPtTimeoutMs = 1000; // reply deadline (ms)
+    static constexpr uint32_t KPtDumpAfterMs = 10000; // idle before the totals line is printed
+    // The one-byte reason every passthrough FAILURE carries (Docs/Services/Bootloader.md "Core
+    // Bootloader Passthrough Commands (002x)"). Each failure path routes to its own constant, so the
+    // byte on the wire, the counter and the log line cannot drift apart: a refusal the core decides
+    // (0x01/0x02, decided without touching the bus) is not a node that stayed silent (0x03) and not
+    // the node's own failure frame (0x04). Failures only - a SUCCESS reply is byte-identical to what
+    // it was before this byte existed, so a client that ignores the byte still works.
+    static constexpr uint8_t KPtReasonBusy      = 0x01; // a passthrough request is already outstanding
+    static constexpr uint8_t KPtReasonMalformed = 0x02; // payload too short, or CID outside 0x20-0x25
+    static constexpr uint8_t KPtReasonTimeout   = 0x03; // the node did not answer by the deadline
+    static constexpr uint8_t KPtReasonNodeFail  = 0x04; // the node answered with a failure frame
     bool PtPending    = false;                    // a request is issued and not yet settled
-    uint8_t PtCid     = 0;                        // passthrough CID (0x20/0x21/0x22)
+    // The passthrough CID (0x20..0x25). 0x25 is the jump: the node ACKS it (0b1011) and then
+    // leaves the bootloader, so it waits for that ack like every other command - a silent one is
+    // the ordinary 0x03 deadline, and the node is not mistaken for lost when it did answer.
+    uint8_t PtCid     = 0;
     uint16_t PtSrc    = 0;                        // reply routing: original request IdSrc
     uint16_t PtCmd    = 0;                        // reply routing: original request Cmd
     uint16_t PtTrid   = 0;                        // reply routing: original request Trid
@@ -61,6 +87,43 @@ private:
     uint8_t PtRx[Bootloader::MAX_FRAME_SIZE];     // bootloader reply frame
     uint16_t PtRxLen = 0;                         // bytes accumulated in PtRx
     bool PtRxReady = false;                       // PtRx holds a complete, decoded reply frame
+
+    // Passthrough diagnostics (card t_334a1347). A request that gets no reply at all is
+    // indistinguishable from a dead node unless the core says where it stopped: refused short,
+    // never sent, sent but the node silent, or settled and the reply lost on the way back. These
+    // are 16-bit counters and one line; the passthrough is the ONLY way a node is flashed, so a
+    // silent failure has to be diagnosable from the rig without a rebuild.
+    uint16_t PtReqCount    = 0; // requests that reached the handler
+    uint16_t PtBusyRefused = 0; // a request arrived while one was still outstanding
+    uint16_t PtShortRefused = 0; // request payload too short to encode
+    uint16_t PtSendFail    = 0; // RS485SendRaw never got the raw frame out
+    uint16_t PtSinkBytes   = 0; // raw bytes the sink consumed
+    uint16_t PtSinkFrames  = 0; // complete, valid 0xCA reply frames decoded
+    uint16_t PtSinkBad     = 0; // 0xCA frames that failed the size/parity check
+    uint16_t PtOkCount     = 0; // settled with a reply
+    uint16_t PtTimeouts    = 0; // settled on the deadline (no reply) - reason 0x03
+    uint16_t PtNodeFail    = 0; // the node answered with a failure frame - reason 0x04
+    // Frames the sink met while a passthrough was outstanding that were NOT its answer (card
+    // t_c9a37bb8): a valid frame of another command, or a read response echoing another offset.
+    // The core's own header-only request echo is the common one - it is a valid 7-byte frame, and
+    // accepting it forwarded its END marker (0xBC) as payload byte 0. `PtForeignCmd` is the last
+    // one's command bits, so a rig run names what was on the bus instead of guessing (a read
+    // request 0b0010 = our own echo; a response command = a late answer to an earlier request).
+    uint16_t PtForeign     = 0;
+    uint8_t PtForeignCmd   = 0;
+    // The same deadline settles counted PER PASSTHROUGH COMMAND (index = CID - 0x20, so
+    // 0 identify / 1 read / 2 erase / 3 write / 4 CRC / 5 jump). The card that added them
+    // (t_5eb19a27) measures a 200-cycle run per command, and "the node answered 199 of 200
+    // identifies and 196 of 200 reads" is a different finding from a total. A silent request has to
+    // be attributable per command, and this is the device's own answer to that - the probe's table
+    // is the app's side of it. The jump (0x25) is included so a rig run can distinguish a jump
+    // timeout from the other commands; a jumped node that never acked is exactly the lost-node
+    // case 0x03 reports, but having it in the table makes that explicit without a rebuild.
+    uint16_t PtTimeoutById[6] = {0, 0, 0, 0, 0, 0};
+    uint32_t PtLastMs      = 0; // UptimeMs of the last request handled
+    uint32_t PtDumpedAt    = 0; // UptimeMs of the last totals line
+    uint16_t PtDumpedReq   = 0; // PtReqCount at that dump: nothing new, nothing printed
+    uint8_t PtShortLogged  = 0; // the short-payload refusal has been logged once since boot
 #endif
 
     // Sends a single-packet Device service reply back to the requester (src mirrored).
@@ -205,46 +268,95 @@ void DeviceService::HandleSNDB(const PacketFrame &Frame)
 
 // The app sends these to the connected core; the core relays the raw frame onto its RSBus.
 // The frame carries no address, so this is a broadcast: every node currently in bootloader
-// mode on that bus receives it. CIDs (Docs/Services/Bootloader.md): 0x20 identify, 0x21 write,
-// 0x22 read. The handler only ISSUES the raw request and returns; PollBootloaderPassthrough
-// (main loop) collects the reply and builds the Device response. One request is outstanding at
-// a time - a second one while pending is refused, never queued.
+// mode on that bus receives it. CIDs (Docs/Services/Bootloader.md, 3694c46): 0x20 identify,
+// 0x21 read, 0x22 erase, 0x23 write, 0x24 CRC, 0x25 jump to the app - the CID and the frame
+// carry the same rank. The handler only ISSUES the raw request and returns;
+// PollBootloaderPassthrough (main loop) collects the reply and builds the Device response. One
+// request is outstanding at a time - a second one while pending is refused, never queued.
+// The jump is no exception: the node acks it before it leaves, so the core awaits that ack and
+// reports the ordinary 0x03 deadline when it does not come.
 inline void DeviceService::HandleBootloaderPassthrough(const PacketFrame &Frame, uint8_t Cid)
 {
+    PtReqCount = (uint16_t)(PtReqCount + 1);
+    PtLastMs = DeviceStatus.UptimeMs;
+
     // Busy: refuse a second request rather than queue it, so the app must wait for the
-    // outstanding one to settle (its reply or the 1 s timeout).
+    // outstanding one to settle (its reply or the 1 s timeout). Reason 0x01 - the app retries.
     if (PtPending)
     {
-        PacketConstruct(&TxFrame, Frame.IdSrc, Frame.Cmd, Frame.Trid,
-                        FLAG_TYPE | FLAG_START | FLAG_STOP | FLAG_FAIL, nullptr, 0);
-        DispatchPacket(TxFrame);
+        PtBusyRefused = (uint16_t)(PtBusyRefused + 1);
+        SendPassthroughFail(Frame.IdSrc, Frame.Cmd, Frame.Trid, KPtReasonBusy);
         return;
     }
 
-    // Encode the raw bootloader request for this CID.
+    // Encode the raw bootloader request for this CID. The CIDs follow the bootloader command
+    // order (bit 0 = direction, bits 1-3 = operation), so a CID and its frame carry the same rank:
+    // 0x20 identify, 0x21 read, 0x22 erase, 0x23 write, 0x24 CRC, 0x25 jump.
     uint8_t Raw[Bootloader::DATA_SIZE];
     size_t Len;
     uint32_t Offset = 0;
     if (Cid == 0x20)
-    { // Identification: header-only request (no request payload).
+    { // Identification (0b000x): header-only request (no request payload).
         Bootloader::EncodeIdentifyRequest(Raw);
         Len = Bootloader::READ_REQ_SIZE;
     }
     else if (Cid == 0x21)
-    { // Send write packet: Offset (4) + Payload (32).
-        if (PayloadBytes(Frame) < 4 + Bootloader::PAYLOAD_SIZE)
+    { // Read (0b001x): Offset (4).
+        if (PayloadBytes(Frame) < 4)
+        {
+            RefuseShortRequest(Frame, 4);
             return;
+        }
+        Offset = LoadUnaligned<uint32_t>(Frame.Payload);
+        Bootloader::EncodeReadRequest(Offset, Raw);
+        Len = Bootloader::READ_REQ_SIZE;
+    }
+    else if (Cid == 0x22)
+    { // Erase (0b010x): Offset (4). The node blanks the page its offset names (its identify
+      // response reports the page size), so the core forwards the offset and owns no geometry.
+        if (PayloadBytes(Frame) < 4)
+        {
+            RefuseShortRequest(Frame, 4);
+            return;
+        }
+        Offset = LoadUnaligned<uint32_t>(Frame.Payload);
+        Bootloader::EncodeEraseRequest(Offset, Raw);
+        Len = Bootloader::ERASE_REQ_SIZE;
+    }
+    else if (Cid == 0x23)
+    { // Write (0b011x): Offset (4) + Payload (32).
+        if (PayloadBytes(Frame) < 4 + Bootloader::PAYLOAD_SIZE)
+        {
+            RefuseShortRequest(Frame, 4 + Bootloader::PAYLOAD_SIZE);
+            return;
+        }
         Offset = LoadUnaligned<uint32_t>(Frame.Payload);
         Bootloader::EncodeWrite(Offset, Frame.Payload + 4, Raw);
         Len = Bootloader::DATA_SIZE;
     }
-    else
-    { // Request read -> Offset (4).
-        if (PayloadBytes(Frame) < 4)
-            return;
-        Offset = LoadUnaligned<uint32_t>(Frame.Payload);
-        Bootloader::EncodeReadRequest(Offset, Raw);
+    else if (Cid == 0x24)
+    { // CRC (0b100x): the request takes NO arguments - the CRC always covers the whole app
+      // space - so it is relayed as the bootloader's 3-byte CRC request.
+        Bootloader::EncodeDigestRequest(Raw);
+        Len = Bootloader::DIGEST_REQ_SIZE;
+    }
+    else if (Cid == 0x25)
+    { // Jump to app (0b101x): the request takes NO arguments - the offset slot is ignored - so it
+      // is relayed as the bootloader's 7-byte jump request. The node ACKS it (0b1011) and only then
+      // leaves for its application, so the core WAITS for that ack like it does for every other
+      // command and settles on the ordinary 0x03 deadline when none comes: a node that never
+      // answered is reported as the lost node it is. Relaying the ack (instead of acknowledging the
+      // SEND and going quiet) is what makes the jump's outcome visible to the app.
+        Bootloader::EncodeJumpRequest(Raw);
         Len = Bootloader::READ_REQ_SIZE;
+    }
+    else
+    { // Not a passthrough CID: refuse rather than send something nobody asked for. Dispatch only
+      // routes 0x20-0x25 here, so this is defensive - but it answers like the malformed request it
+      // is (0x02, counted with the short-payload refusals), never with silence.
+        PtShortRefused = (uint16_t)(PtShortRefused + 1);
+        SendPassthroughFail(Frame.IdSrc, Frame.Cmd, Frame.Trid, KPtReasonMalformed);
+        return;
     }
 
     // Issue and return. A send failure leaves nothing to await, so fail immediately; otherwise
@@ -267,13 +379,44 @@ inline void DeviceService::HandleBootloaderPassthrough(const PacketFrame &Frame,
 
     if (!RS485SendRaw(Raw, Len))
     {
+        PtSendFail = (uint16_t)(PtSendFail + 1);
         PtPending = false;
         BootloaderRxSink = nullptr;
-        PacketConstruct(&TxFrame, Frame.IdSrc, Frame.Cmd, Frame.Trid,
-                        FLAG_TYPE | FLAG_START | FLAG_STOP | FLAG_FAIL, nullptr, 0);
-        DispatchPacket(TxFrame);
+        // The frame never left the core, so no node answered and none can. The reason table has no
+        // code for the core's own send refusal, so it is reported in the class the app reacts to
+        // when there is no node answer (0x03) and stays countable on its own through `sendfail=` in
+        // the BLPT totals line - the app must never read a bus hold-off as a malformed request.
+        SendPassthroughFail(Frame.IdSrc, Frame.Cmd, Frame.Trid, KPtReasonTimeout);
         return;
     }
+}
+
+// One FLAG_FAIL reply carrying its one-byte reason (Docs/Services/Bootloader.md, the reason table).
+// Every passthrough failure is built here, so the wire byte and the reason constant cannot drift
+// apart. The payload is the reason byte ALONE - the app classifies a FAIL by its one-byte payload -
+// and the frame is otherwise the one SendDeviceReply builds, plus FLAG_FAIL.
+inline void DeviceService::SendPassthroughFail(uint16_t Src, uint16_t Cmd, uint16_t Trid,
+                                               uint8_t Reason)
+{
+    PacketConstruct(&TxFrame, Src, Cmd, Trid,
+                    FLAG_TYPE | FLAG_START | FLAG_STOP | FLAG_FAIL, &Reason, 1);
+    DispatchPacket(TxFrame);
+}
+
+// A passthrough request that cannot be encoded is REFUSED, not ignored: the app cannot tell "the
+// core rejected this" from "the node is dead" when nothing comes back, and it then waits out its
+// own timeout (card t_334a1347). One FAIL reply carrying reason 0x02 (malformed), and the check is
+// logged once since boot.
+inline void DeviceService::RefuseShortRequest(const PacketFrame &Frame, uint8_t Need)
+{
+    PtShortRefused = (uint16_t)(PtShortRefused + 1);
+    if (!PtShortLogged)
+    {
+        PtShortLogged = 1;
+        DeviceLog("BLPT", "refused a short passthrough request: cid=0x%02X payload=%u need=%u",
+                  (unsigned)GetServiceCID(Frame.Cmd), (unsigned)PayloadBytes(Frame), (unsigned)Need);
+    }
+    SendPassthroughFail(Frame.IdSrc, Frame.Cmd, Frame.Trid, KPtReasonMalformed);
 }
 
 // Byte sink for the bootloader reply, installed on the shared bus reader (RSBus.h
@@ -285,6 +428,7 @@ inline bool DeviceService::BootloaderRxFeed(uint8_t Byte)
 {
     if (!PtPending || PtRxReady)
         return false;
+    PtSinkBytes = (uint16_t)(PtSinkBytes + 1);
     if (PtRxLen == 0)
     {
         if (Byte != Bootloader::START)
@@ -297,16 +441,34 @@ inline bool DeviceService::BootloaderRxFeed(uint8_t Byte)
         PtRx[PtRxLen++] = Byte;
     if (PtRxLen >= 2)
     {
-        uint16_t Need = Bootloader::FrameSize((uint8_t)(PtRx[1] & 0x07));
+        uint16_t Need = Bootloader::FrameSize((uint8_t)(PtRx[1] & 0x0Fu));
         if (Need == 0 || Need > sizeof(PtRx))
         {
             PtRxLen = 0; // bad control: resync on the next 0xCA
             return true;
         }
+        // Card t_c9a37bb8: a valid frame is not the same thing as OUR answer. The line is half
+        // duplex, so the core hears its own raw request echo - for the header-only requests that
+        // echo IS a valid 7-byte frame (0xCA, control, offset, 0xBC), and forwarding one as a read
+        // reply handed the app its END marker as payload byte 0 (30 of 4480 chunk reads measured on
+        // the rig). Reject it here, on the control byte, so nothing of the foreign frame is
+        // assembled into PtRx and the real answer's 0xCA still starts a clean frame.
+        if ((PtRx[1] & 0x0Fu) != Bootloader::PassthroughResponse(PtCid))
+        {
+            PtForeign = (uint16_t)(PtForeign + 1);
+            PtForeignCmd = (uint8_t)(PtRx[1] & 0x0Fu);
+            PtRxLen = 0; // not our answer: resync on the next 0xCA
+            return true;
+        }
         if (PtRxLen >= Need)
         {
             if (Bootloader::Decode(PtRx, Need) != Bootloader::INVALID)
+            {
                 PtRxReady = true;
+                PtSinkFrames = (uint16_t)(PtSinkFrames + 1);
+            }
+            else
+                PtSinkBad = (uint16_t)(PtSinkBad + 1);
             PtRxLen = 0; // corrupt frame: resync on the next 0xCA
         }
     }
@@ -318,42 +480,177 @@ inline bool DeviceService::BootloaderRxFeed(uint8_t Byte)
 // only builds the Device response (or FAILs on the deadline). TIMEOUT = 1 s.
 inline void DeviceService::PollBootloaderPassthrough()
 {
+    // Idle: still settle the diagnostics. A request that got no reply has to be countable AFTER
+    // the fact - the app only sees its own timeout, and "no reply" out of the core and "no reply"
+    // out of the node are the same silence to it. Printed once per run of passthrough traffic,
+    // 10 s after the last request, through DeviceLog (which itself keeps off a talking link).
     if (!PtPending)
+    {
+        if (PtReqCount != PtDumpedReq &&
+            (uint32_t)(DeviceStatus.UptimeMs - PtLastMs) >= KPtDumpAfterMs)
+        {
+            PtDumpedReq = PtReqCount;
+            PtDumpedAt = DeviceStatus.UptimeMs;
+            // The one line a rig session needs after a passthrough run: how many requests arrived,
+            // how many were refused/sent/failed, how many raw bytes the node actually put on the
+            // wire (sinkbytes/frames - a silent request has sinkbytes for the requests that were
+            // answered only), and whether the settle was a reply or the deadline. `timeout` above
+            // zero with `sinkbytes` flat is a node that never answered; both flat is a request
+            // that never left. Printed 10 s after the last request, and DeviceLog keeps it off a
+            // link the app is still using.
+            //
+            // The four failure reasons the app is told are the four refusals this line counts:
+            // `busy` (0x01) and `short` (0x02) are decided without the bus, `timeout` (0x03) is the
+            // deadline, `nodefail` (0x04) is a failure frame from the node. `sendfail` is the core's
+            // own send refusal, reported to the app in the 0x03 class (see the send path) and kept
+            // apart here so a rig session can still tell it from a silent node.
+            //
+            // short/coll/reply are the raw send's own echo verdicts (RSBus.h): `reply` counts the
+            // sends the node answered INSIDE the echo window - the case that used to be reported
+            // as a collision and threw the answer away - and `coll` a byte that was neither our
+            // echo nor the node's start marker (a genuine collision). A run with sendfail=0 and
+            // reply>0 is the fixed path doing its job.
+            DeviceLog("BLPT",
+                      "total req=%u busy=%u short=%u sendfail=%u sinkbytes=%u frames=%u bad=%u "
+                      "ok=%u timeout=%u nodefail=%u rawshort=%lu rawcoll=%lu rawreply=%lu",
+                      (unsigned)PtReqCount, (unsigned)PtBusyRefused, (unsigned)PtShortRefused,
+                      (unsigned)PtSendFail, (unsigned)PtSinkBytes, (unsigned)PtSinkFrames,
+                      (unsigned)PtSinkBad, (unsigned)PtOkCount, (unsigned)PtTimeouts,
+                      (unsigned)PtNodeFail,
+                      (unsigned long)RS485RawShortEcho, (unsigned long)RS485RawCollisions,
+                      (unsigned long)RS485RawEarlyReplies);
+            // The second line is the card t_5eb19a27 attribution set, kept separate because the
+            // line above is already at the console's 128-byte format buffer:
+            //   kept/drop     bytes the keep ring accepted / refused (Bus.h BusRxKept,
+            //                 BusRxDestroyed) - "the answer arrived while a send blocked" vs "the
+            //                 ring could not hold it", which used to be one silence;
+            //   rawstint      attempts the raw send's one deadline refused to start;
+            //   rawstall      a raw send whose last byte never left the UART in
+            //                 RS485_TX_DONE_TIMEOUT_MS - a SEND timeout, not a node's silence;
+            //   nocid i/r/e/w/c/j deadline settles per passthrough command in CID order.
+            DeviceLog("BLPT",
+                      "counters kept=%lu drop=%lu rawstint=%lu rawstall=%lu "
+                      "nocid i/r/e/w/c/j=%u/%u/%u/%u/%u/%u",
+                      (unsigned long)BusRxKept, (unsigned long)BusRxDestroyed,
+                      (unsigned long)RS485RawStintCuts, (unsigned long)RS485RawTxStalls,
+                      (unsigned)PtTimeoutById[0], (unsigned)PtTimeoutById[1],
+                      (unsigned)PtTimeoutById[2], (unsigned)PtTimeoutById[3],
+                      (unsigned)PtTimeoutById[4], (unsigned)PtTimeoutById[5]);
+            // Third line, card t_c9a37bb8: the frames met while a passthrough was outstanding that
+            // were NOT its answer, and the command bits of the most recent one. This is what names
+            // the defect from the rig without a rebuild: `last=0x2` is a READ REQUEST - the core
+            // hearing its own raw request echo - while a response command (0x3/0x5/0x7) is a late
+            // answer to an earlier request. Printed only when there were any.
+            if (PtForeign != 0)
+                DeviceLog("BLPT", "foreign=%u last=0x%02X", (unsigned)PtForeign,
+                          (unsigned)PtForeignCmd);
+        }
         return; // not expecting a reply: one bool test, no bus access
+    }
 
     // The reply frame is assembled by BootloaderRxFeed on the shared bus reader (RSBus.h);
     // there is no bus access here. Build the Device response from it, or FAIL on the deadline.
     if (PtRxReady)
     {
-        uint8_t Out[4 + Bootloader::NAME_SIZE];
+        uint8_t Out[Bootloader::IDENTIFY_RESP_SIZE - 3]; // the frame body: size | name | page
         uint8_t Flags = FLAG_TYPE | FLAG_START | FLAG_STOP;
         uint8_t OutLen = 0;
+        uint8_t Fail = 0; // non-zero: the one-byte reason this reply fails with (0x04)
+
+        // The half of the answer check only the poll can make (card t_c9a37bb8; the sink rejects a
+        // frame of the wrong COMMAND, BootloaderRxFeed): a read response must echo the offset we
+        // asked for. One that does not is a late answer to an earlier request - a valid frame of the
+        // right command, and forwarding it would hand this chunk another chunk's bytes. Dropped, so
+        // the request keeps waiting for its own answer (and settles on the deadline if none comes).
+        if (PtCid == 0x21 && !Bootloader::ReadAnswersOffset(PtRx, PtOffset))
+        {
+            PtForeign = (uint16_t)(PtForeign + 1);
+            PtForeignCmd = (uint8_t)(PtRx[1] & 0x0Fu);
+            PtRxReady = false;
+            PtRxLen = 0;
+            return;
+        }
 
         if (PtCid == 0x20)
-        { // Identification: app-space size (offset slot) + 32-byte null-padded name.
-            memcpy(Out, PtRx + 2, 4);
-            memcpy(Out + 4, Bootloader::Payload(PtRx), Bootloader::NAME_SIZE);
+        { // Identify (0b000x): the node's identify-response body forwarded verbatim - app-space
+          // size (u32), the page size (u32), the 28-byte null-padded name. The page size is the
+          // node's ERASE unit, so the app asks the node how big a page is instead of assuming one
+          // device's geometry. Forwarding the body is what keeps the app's layout and the
+          // bootloader's one layout (Bootloader.h).
+            memcpy(Out, PtRx + 2, sizeof(Out));
             OutLen = sizeof(Out);
             Flags |= FLAG_SUCCESS;
         }
         else if (PtCid == 0x21)
-        { // Write: SUCCESS only when the node reports the exact offset we asked it to write;
-          // otherwise FAIL. Either way carry the node's last-written offset so the app can
-          // resynchronise after a rejected chunk.
-            uint32_t Last = Bootloader::Offset(PtRx);
-            memcpy(Out, &Last, 4);
-            OutLen = 4;
-            Flags |= (Last == PtOffset) ? FLAG_SUCCESS : FLAG_FAIL;
-        }
-        else
-        { // Read: echo the requested offset + the 32-byte payload.
+        { // Read (0b001x): echo the requested offset + the 32-byte payload.
             memcpy(Out, &PtOffset, 4);
             memcpy(Out + 4, Bootloader::Payload(PtRx), Bootloader::PAYLOAD_SIZE);
             OutLen = sizeof(Out);
             Flags |= FLAG_SUCCESS;
         }
+        else if (PtCid == 0x22)
+        { // Erase (0b010x): the node answers the page it blanked, with bit 0 set when the page is
+          // NOT blank. Bit 0 is the protocol's failure flag (every real page offset is aligned), so
+          // the core forwards the offset and reads the flag - no page-size arithmetic here.
+            uint32_t Ack = Bootloader::Offset(PtRx);
+            memcpy(Out, &Ack, 4);
+            OutLen = 4;
+            if (Ack & 1u) Fail = KPtReasonNodeFail;
+            else          Flags |= FLAG_SUCCESS;
+        }
+        else if (PtCid == 0x23)
+        { // Write (0b011x): SUCCESS only when the node reports the exact offset we asked it to
+          // write; otherwise FAIL. Either way carry the node's last-written offset so the app can
+          // resynchronise after a rejected chunk.
+            uint32_t Last = Bootloader::Offset(PtRx);
+            memcpy(Out, &Last, 4);
+            OutLen = 4;
+            if (Last == PtOffset) Flags |= FLAG_SUCCESS;
+            else                  Fail = KPtReasonNodeFail;
+        }
+        else if (PtCid == 0x24)
+        { // CRC (0b100x): the node answers with the CRC32 of the whole app space (7-byte frame,
+          // no offset). The core forwards the four CRC bytes and owns no comparison; the app
+          // compares them against its own CRC of the image padded to the app size. A frame of any
+          // other command cannot reach here any more - the sink rejects one against this CID's
+          // response command (BootloaderRxFeed, card t_c9a37bb8) - so the value is this request's.
+            uint32_t Crc = Bootloader::DigestCrc(PtRx);
+            memcpy(Out, &Crc, 4);
+            OutLen = 4;
+            Flags |= FLAG_SUCCESS;
+        }
+        else if (PtCid == 0x25)
+        { // Jump to app (0b101x): the node answered, and it did so immediately before leaving the
+          // bootloader. The reply's offset slot is the doc's "Offset" (ignored), forwarded verbatim;
+          // FLAG_SUCCESS is the whole answer - the node took the jump.
+            uint32_t Ack = Bootloader::Offset(PtRx);
+            memcpy(Out, &Ack, 4);
+            OutLen = 4;
+            Flags |= FLAG_SUCCESS;
+        }
+        else
+        { // Not a passthrough CID: FAIL rather than answer with another command's payload.
+          // Defensive (PtCid is always 0x20-0x25 while pending) and reported as the malformed
+          // request it would be.
+            OutLen = 0;
+            Fail = KPtReasonMalformed;
+        }
+
+        // A node that answered with a failure frame: the reply carries the one-byte reason, not the
+        // node's 4-byte ack (Docs/Services/Bootloader.md - every failure answer carries a one-byte
+        // reason). 0x04 still tells the app the node's own semantics are what refused it - an erase
+        // at a misaligned offset, a write into a page that was not erased - and its recovery path
+        // for those is unchanged.
+        if (Fail != 0)
+        {
+            PtNodeFail = (uint16_t)(PtNodeFail + 1);
+            Out[0] = Fail;
+            OutLen = 1;
+            Flags = (uint8_t)((Flags & ~FLAG_SUCCESS) | FLAG_FAIL);
+        }
 
         PtPending = false;
+        PtOkCount = (uint16_t)(PtOkCount + 1);
         BootloaderRxSink = nullptr;
         PacketConstruct(&TxFrame, PtSrc, PtCmd, PtTrid, Flags, Out, OutLen);
         DispatchPacket(TxFrame);
@@ -364,16 +661,23 @@ inline void DeviceService::PollBootloaderPassthrough()
     if ((int32_t)(DeviceStatus.UptimeMs - PtDeadline) >= 0)
     {
         PtPending = false;
+        PtTimeouts = (uint16_t)(PtTimeouts + 1);
+        // Per-command attribution covers all six passthrough commands (identify, read, erase,
+        // write, CRC, jump). The jump (0x25) is included so a rig run can distinguish a jump
+        // timeout from the other commands; a jumped node that never acked is exactly the lost-node
+        // case 0x03 reports, but having it in the table makes that explicit without a rebuild.
+        if (PtCid >= 0x20 && PtCid <= 0x25)
+            PtTimeoutById[PtCid - 0x20] = (uint16_t)(PtTimeoutById[PtCid - 0x20] + 1);
         BootloaderRxSink = nullptr;
-        PacketConstruct(&TxFrame, PtSrc, PtCmd, PtTrid,
-                        FLAG_TYPE | FLAG_START | FLAG_STOP | FLAG_FAIL, nullptr, 0);
-        DispatchPacket(TxFrame);
+        // The deadline is its own reason: the request went out and the node never answered, which
+        // the app retries differently from a refusal of its own.
+        SendPassthroughFail(PtSrc, PtCmd, PtTrid, KPtReasonTimeout);
     }
 }
 #endif // TYPE_CORE
 
-// Handles Device service requests (Discover, Ping, Identify, Type, SN, Version, Capability,
-// Name, Uptime, Time sync/offset, SNDB).
+// Handles Device service requests (Discover, Ping, Identify, TimeSync, Core discover, SNDB, and
+// the 0x20-0x25 bootloader passthrough that the CID table files under Bootloader).
 bool DeviceService::Handle(const PacketFrame &Frame)
 {
     uint8_t Cid = GetServiceCID(Frame.Cmd);
@@ -574,6 +878,38 @@ bool DeviceService::Handle(const PacketFrame &Frame)
             break;
         }
 
+        // Enter bootloader (Device service CID 0x0004, "Bootloader"): the inverse of the
+        // bootloader's own jump-to-app (0b1010). 0x0004 is free after Discover/Ping/Identify/
+        // TimeSync.
+        //
+        // SIZE-GATED (2026-11-15): this is compiled only for a device that defines
+        // DEVICE_HAS_BOOTLOADER_ENTRY. The DAS app is the only device with a bootloader to return
+        // to, and its code space is nearly full - [0x800, 0x3E00) is 13824 B. The handler below
+        // costs 16 B of .text in the DAS build (measured on a clean build; the ack's own LTO clone
+        // of SendDeviceReply plus the call), which is paid for by the storage diet in
+        // Core/Functions/StorageBlockFS.h: the app image ends at 0x3DF8, 8 B below the .fixed_data
+        // reservation at 0x3E00. The earlier latch-and-main-loop shape cost 24-28 B (the
+        // per-iteration call to the entry makes the main loop's register allocation pay), so the
+        // jump stays on this path, right after the ack.
+#ifdef DEVICE_HAS_BOOTLOADER_ENTRY
+        case 4:
+        {
+            // ADDRESSED like every other Device request, so exactly one node leaves the app and
+            // the rest of the bus keeps running.
+            //
+            // The reply goes out FIRST and it is a COMPLETE send, not a queued hand-off:
+            // SendDeviceReply -> DispatchPacket -> the device's bus send (SendAndVerifyPacket on
+            // the DAS) blocks until the frame's TC flag, drops the RS485 direction pin back to RX
+            // and consumes its own echo. When the call below is reached the ack is on the wire and
+            // the bus is idle, which is what makes this the safe point to leave the app from -
+            // there is no half-written frame to lose and nothing in the app's own RAM is needed
+            // afterwards (the bootloader re-initialises its statics and its UART).
+            SendDeviceReply(Frame, TxFrame, nullptr, 0);
+            DeviceEnterBootloaderJump(); // does not return
+            break;
+        }
+#endif
+
         case 0x10: // Core discover per docs 00.10
         {
 #ifdef TYPE_CORE
@@ -597,9 +933,12 @@ bool DeviceService::Handle(const PacketFrame &Frame)
             break;
         }
 
-        case 0x20: // Bootloader passthrough: request identification
-        case 0x21: // Bootloader passthrough: send write packet
-        case 0x22: // Bootloader passthrough: request read
+        case 0x20: // Bootloader passthrough: identify
+        case 0x21: // Bootloader passthrough: read
+        case 0x22: // Bootloader passthrough: erase one page
+        case 0x23: // Bootloader passthrough: write
+        case 0x24: // Bootloader passthrough: CRC of the whole app space
+        case 0x25: // Bootloader passthrough: jump to the app (the node acks, then leaves)
         {
             HandleBootloaderPassthrough(Frame, Cid);
             break;

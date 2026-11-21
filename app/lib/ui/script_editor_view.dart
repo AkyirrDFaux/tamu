@@ -22,71 +22,66 @@ Widget _editorCard(List<Widget> children) => Card(
 extension on _ScriptEditorPageState {
   Widget _controlsCard() {
     final theme = Theme.of(context);
-    return Card(
-      margin: Insets.cardGap,
-      child: Padding(
-        padding: Insets.cardBody,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                ScriptStateDot(_state),
-                const SizedBox(width: Spacing.md),
-                Text(
-                  ScriptState.label(_state),
-                  style: theme.textTheme.titleSmall,
-                ),
-                const Spacer(),
-                Text(
-                  _callDepth > 0
-                      ? 'IC $_instructionCounter · depth $_callDepth'
-                      : 'IC $_instructionCounter',
-                  style: theme.textTheme.bodySmall,
-                ),
-              ],
-            ),
-            if (_errorCode != 0 || _errorInstruction != 0)
-              Padding(
-                padding: const EdgeInsets.only(top: Spacing.sm),
-                child: Text(
-                  'Error $_errorCode ${_errorLocation()}',
-                  style: theme.textTheme.bodyMedium?.copyWith(color: kError),
-                ),
-              ),
-            const SizedBox(height: Spacing.lg),
-            ScriptControlBar(
-              state: _state,
-              onStart: () => _control(ScriptAction.start),
-              onPauseToggle: () => _control(
-                _state == ScriptState.paused
-                    ? ScriptAction.resume
-                    : ScriptAction.pause,
-              ),
-              onStop: () => _control(ScriptAction.stop, reset: true),
-              onRestart: () => _control(ScriptAction.start, reset: true),
-              extra: [
-                OutlinedButton.icon(
-                  onPressed: _moveToLine,
-                  icon: const Icon(Icons.alt_route, size: IconSize.md),
-                  label: const Text('Move to line'),
-                ),
-              ],
-            ),
-          ],
-        ),
+    return _editorCard([
+      Row(
+        children: [
+          ScriptStateDot(_state),
+          const SizedBox(width: Spacing.md),
+          Text(ScriptState.label(_state), style: theme.textTheme.titleSmall),
+          const Spacer(),
+          Text(
+            _callDepth > 0
+                ? 'IC $_instructionCounter · depth $_callDepth'
+                : 'IC $_instructionCounter',
+            style: theme.textTheme.bodySmall,
+          ),
+        ],
       ),
-    );
+      if (_fault() case final fault?)
+        Padding(
+          padding: const EdgeInsets.only(top: Spacing.sm),
+          child: ScriptFaultRow(fault),
+        ),
+      const SizedBox(height: Spacing.lg),
+      ScriptControlBar(
+        state: _state,
+        onStart: () => _control(ScriptAction.start),
+        onPauseToggle: () => _control(
+          _state == ScriptState.paused
+              ? ScriptAction.resume
+              : ScriptAction.pause,
+        ),
+        onStop: () => _control(ScriptAction.stop, reset: true),
+        onRestart: () => _control(ScriptAction.start, reset: true),
+        extra: [
+          OutlinedButton.icon(
+            onPressed: _moveToLine,
+            icon: const Icon(Icons.alt_route, size: IconSize.md),
+            label: const Text('Move to line'),
+          ),
+        ],
+      ),
+    ]);
   }
 
-  /// Where the fault happened, decoded from the report record's instruction encoding
-  /// (`1 + ((category << 8) | opcode)`). The error code itself is instruction-specific, so its
-  /// name is only meaningful against this instruction; the code catalogue is undecided, so the
-  /// raw code is shown as-is (no invented names).
-  String _errorLocation() {
-    final decoded = ScriptReport.decodeInstruction(_errorInstruction);
-    if (decoded == null) return '(engine)';
-    return 'at cat ${decoded.$1} op ${decoded.$2}';
+  /// The current fault, decoded: the report record's `instruction | error` pair turned into a
+  /// sentence (line, instruction, register, error name). Null when the script is not in error.
+  ///
+  /// The register comes from the draft's own program - the record carries no operand, so the
+  /// constant BlockInfo has to be read back from the line the fault names (see [draftFault]).
+  ScriptFault? _fault() {
+    if (_errorCode == 0 && _errorInstruction == 0) return null;
+    final report = ScriptReport(
+      state: _state,
+      depth: _callDepth,
+      line: _instructionCounter,
+      instruction: _errorInstruction,
+      error: _errorCode,
+    );
+    final draft = _draft;
+    return draft == null
+        ? ScriptFault.fromReport(report)
+        : draftFault(report, draft);
   }
 
   Future<void> _moveToLine() async {
@@ -98,7 +93,7 @@ extension on _ScriptEditorPageState {
         controller: controller,
         autofocus: true,
         keyboardType: TextInputType.number,
-        decoration: const InputDecoration(labelText: 'Line index'),
+        decoration: const InputDecoration(labelText: 'Line index (0-based)'),
       ),
       actions: tamuDialogActions(
         onCancel: () => Navigator.pop(context),
@@ -109,7 +104,7 @@ extension on _ScriptEditorPageState {
     if (line == null || !mounted) return;
     final ok = await _client.moveToInstruction(_slot, line);
     if (!mounted) return;
-    showSnack(context, ok ? 'Moved to line $line' : 'Move failed');
+    showNotice(ok ? 'Moved to line $line' : 'Move failed');
     await _refresh();
   }
 

@@ -351,6 +351,45 @@ inline uint8_t ScriptService::StoreResultCode(LoadedScript *Script, const uint8_
     return Assign(Script, DestSym, Buf, 4, (uint16_t)DataType::Uint32);
 }
 
+// An external-facing instruction's result code, carried into the line's result destination and
+// then on to the next line (Docs/Services/Script.md "Error Model": register read/write, the
+// foreign variants included, never fault). A line that carries no destination - the app's
+// register-write shape has none - still advances: the code has nowhere to land, and faulting
+// the line is exactly what the spec forbids.
+inline uint8_t ScriptService::CarryResultCode(LoadedScript *Script, const ScriptLineInfo &Ln, uint8_t Code) {
+    if (Ln.DestCount >= 1) {
+        uint8_t Err = StoreResultCode(Script, Script->Instr + (size_t)Ln.Start * 4, Code);
+        if (Err) return Err;
+    }
+    Script->Ic++;
+    return SCRIPT_ERR_NONE;
+}
+
+// The same result code, for a foreign register request that fails while it is in flight: the
+// confirmation never arrives (the 500 ms deadline) or the reply is malformed. The destination was
+// captured when the request went out (`PendingDest`), so the code lands where a local failure's
+// would - and the script resumes instead of faulting, which is what the external-facing family
+// owes the spec (Docs/Services/Script.md "Error Model"). The request already advanced Ic, so
+// resuming is the whole advance. A request that captured no destination leaves PendingDest zeroed
+// (symbol type 0 is not a variable or an output), which stores nothing and still resumes.
+inline void ScriptService::CarryPendingResultCode(LoadedScript *Script, uint8_t Code) {
+    uint16_t Dtype = 0;
+    uint8_t *Dest = nullptr;
+    uint8_t Dsize = 0;
+    if (ResolveDest(Script, Script->PendingDest, Dtype, Dest, Dsize)) {
+        uint32_t CodeVal = Code;
+        uint8_t Buf[4];
+        memcpy(Buf, &CodeVal, 4);
+        // A code is a value like any other: a numeric destination converts it, another takes the
+        // raw bytes. There is no failure to report - the instruction is not allowed to fault.
+        (void)AssignResolved(Dtype, Dest, Dsize, Buf, 4, (uint16_t)DataType::Uint32);
+    }
+    // A pause or stop that raced the deadline already left Waiting; only a script still waiting on
+    // this confirmation resumes.
+    if (Script->State == (uint8_t)ScriptState::Waiting)
+        Script->State = (uint8_t)ScriptState::Running;
+}
+
 inline uint8_t ScriptService::ExecService(LoadedScript *Script, const ScriptLineInfo &Ln, const uint8_t *Opbase,
                                  uint8_t Op, uint32_t NowMs, bool &Yield) {
     switch (Op) {
@@ -359,14 +398,14 @@ inline uint8_t ScriptService::ExecService(LoadedScript *Script, const ScriptLine
             return SCRIPT_ERR_NONE;
         case SCRIPT_OP_SERVICE_LOG: {
             // Custom log (docs "Custom logs"): the first operand's value becomes the
-            // log code; the source is the Script service tagged with the instance.
-            uint16_t Code = (uint16_t)(Script->Slot & 0xFF);
-            if (Ln.OpCount >= 1) {
-                int32_t Value = 0;
-                if (ResolveOperandInt(Script, Opbase, Value)) Code = (uint16_t)(Value & 0xFFFF);
-            }
+            // log code; the source is the Script service tagged with the instance. The code is
+            // the Log Handler's 32-bit one, so the operand is carried whole (ScriptLogCode).
+            bool HasCode = false;
+            int32_t Value = 0;
+            if (Ln.OpCount >= 1 && ResolveOperandInt(Script, Opbase, Value)) HasCode = true;
             // A custom log is an informational message, not an error report.
-            ReportLog(MakeLog(false, (uint16_t)ServiceType::Script, Code, 0), PRIORITY_LOG);
+            ReportLog(MakeLog(false, (uint16_t)ServiceType::Script,
+                              ScriptLogCode(Script->Slot, HasCode, Value), 0), PRIORITY_LOG);
             Script->Ic++;
             return SCRIPT_ERR_NONE;
         }
@@ -402,13 +441,16 @@ inline uint8_t ScriptService::ExecService(LoadedScript *Script, const ScriptLine
             Script->Ic++;
             return SCRIPT_ERR_NONE;
         case SCRIPT_OP_SERVICE_REG_READ: { // dest = register[BlockInfo]
+            // External-facing: a register that cannot be read is a result code in the
+            // destination, not a fault (only a malformed line is a fault).
             if (Ln.DestCount < 1 || Ln.OpCount < 1) return SCRIPT_ERR_OPERAND;
             uint32_t Bi = 0;
             if (!OperandBlockInfo(Script, Opbase, Bi)) return SCRIPT_ERR_OPERAND;
             ValueInfo Rm;
             uint8_t Rbuf[256]; // a register value can be up to the u8 size limit
             uint8_t Rsz = 0;
-            if (!RegisterGetByBlockInfo(Bi, Rm, Rbuf, Rsz)) return SCRIPT_ERR_REGISTER;
+            if (!RegisterGetByBlockInfo(Bi, Rm, Rbuf, Rsz))
+                return CarryResultCode(Script, Ln, SCRIPT_ERR_REGISTER);
             uint8_t Err = Assign(Script, Script->Instr + (size_t)Ln.Start * 4, Rbuf, Rsz,
                                        ValueInfoType(Rm.Type));
             if (Err) return Err;
@@ -416,13 +458,16 @@ inline uint8_t ScriptService::ExecService(LoadedScript *Script, const ScriptLine
             return SCRIPT_ERR_NONE;
         }
         case SCRIPT_OP_SERVICE_REG_WRITE: { // register[BlockInfo] = operand2
+            // External-facing too: an absent or unwritable register is a result code (into the
+            // line's destination when it carries one), never a fault.
             if (Ln.OpCount < 2) return SCRIPT_ERR_OPERAND;
             uint32_t Bi = 0;
             if (!OperandBlockInfo(Script, Opbase, Bi)) return SCRIPT_ERR_OPERAND;
             // Only the descriptor is needed here, so resolve without copying the current value
             // into a stack buffer (the read path still needs the copy).
             FieldResult Rf;
-            if (!RegisterResolveByBlockInfo(Bi, Rf)) return SCRIPT_ERR_REGISTER;
+            if (!RegisterResolveByBlockInfo(Bi, Rf))
+                return CarryResultCode(Script, Ln, SCRIPT_ERR_REGISTER);
             const ValueInfo Rm = Rf.Descriptor;
             uint8_t Scratch[4];
             const uint8_t *Val = nullptr;
@@ -434,7 +479,8 @@ inline uint8_t ScriptService::ExecService(LoadedScript *Script, const ScriptLine
             uint8_t Err = AssignResolved(ValueInfoType(Rm.Type), Wbuf, Rm.Size, Val, Vsize, Vtype);
             if (Err) return Err;
             ValueInfo Wm = Rm;
-            if (!RegisterSetByBlockInfo(Bi, Wm, Wbuf, Rm.Size)) return SCRIPT_ERR_REGISTER;
+            if (!RegisterSetByBlockInfo(Bi, Wm, Wbuf, Rm.Size))
+                return CarryResultCode(Script, Ln, SCRIPT_ERR_REGISTER);
             Script->Ic++;
             return SCRIPT_ERR_NONE;
         }
@@ -476,6 +522,13 @@ inline uint8_t ScriptService::ExecService(LoadedScript *Script, const ScriptLine
             ValueInfo Wm = { (uint16_t)Vtype, Vsize, 0 };
             memcpy(Payload + 4, &Wm, 4);
             if (Vsize) memcpy(Payload + 8, Val, Vsize);
+            // Capture the destination the same way the read does, so a request that fails in
+            // flight can carry its code there. A write line with no destination clears it: the
+            // code then has nowhere to land and the line advances without one.
+            if (Ln.DestCount >= 1)
+                memcpy(Script->PendingDest, Script->Instr + (size_t)Ln.Start * 4, 4);
+            else
+                memset(Script->PendingDest, 0, sizeof(Script->PendingDest));
             Script->PendingRead = false;
             Script->PendingForeign = true;
             Script->PendingTrid = Script->Trid;

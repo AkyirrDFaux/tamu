@@ -1,103 +1,233 @@
-Allows the app to replace the main binary. The bootloader section and the app section must be aligned to 32 bytes. Implemented per device.
+Allows the app to replace the main binary. The bootloader section, the app section and storage are aligned to the erase page size, and each size is a whole multiple of it.
 
-The bootloader is entered by holding a button during boot, and lights the white LED permanently. Otherwise the main app is launched.
+Entered by holding a button during boot; it lights the white LED permanently, otherwise the app is launched. It is as rudimentary and flash-saving as possible, and ignores the standard packets. USB devices take the packets directly, cores add a passthrough to RSBus, and the other devices take them over [[RSBus and Packets|RSBus]].
 
-It is as rudimentary and flash-saving as possible, and ignores the standard packets. USB devices accept the packets directly over USB, and cores additionally have a passthrough command to RSBus. The remaining devices accept the packets over [[RSBus and Packets|RSBus]], where other devices are expected not to interfere.
+Writes are acknowledged: a write is answered with the offset of the last successfully written chunk, so the app can pipeline and resynchronise after a rejection. A chunk that could not be written is answered with **its page address, bit 0 set**.
 
-Writes are acknowledged: every write request is answered by a write response carrying the offset of the last successfully written chunk, so the app can pipeline writes and resynchronise after a rejected chunk. Final verification of the image remains the app's responsibility, via read requests.
+Erasing is separate from writing: an erase request blanks a page, then writes program it. A write never erases and does not require a prior erase - an unblanked page simply receives wrong data, which verification catches.
+
+Verification is the app's job, in two measures: a CRC request over the whole app space, and a read-back of the same space.
 ### Bootloader Packets
-These packets are used on both RSBus and USB.
+Used on both RSBus and USB. A bootloader that does not report a page size in its identify response does not conform to this document and is refused by the app rather than guessed at.
 
-The command is a 3-bit field in the control byte:
+The command is a 4-bit field in the control byte: bit 0 is `0` for a request and `1` for its response, bits 1-3 select the operation. The rest of the control byte is the even parity bit (bit 4) and three padding bits (bits 5-7), always `0`.
 
-| Command           | Value   |
-| ----------------- | ------- |
-| Identify request  | `0b000` |
-| Identify response | `0b001` |
-| Write request     | `0b010` |
-| Write response    | `0b011` |
-| Read request      | `0b100` |
-| Read response     | `0b101` |
+| Command           | Value    |
+| ----------------- | -------- |
+| Identify request  | `0b0000` |
+| Identify response | `0b0001` |
+| Read request      | `0b0010` |
+| Read response     | `0b0011` |
+| Erase request     | `0b0100` |
+| Erase response    | `0b0101` |
+| Write request     | `0b0110` |
+| Write response    | `0b0111` |
+| CRC request       | `0b1000` |
+| CRC response      | `0b1001` |
+| Jump request      | `0b1010` |
+| Jump response     | `0b1011` |
 
-Identify request packet:
+`0b1100`-`0b1111` are unassigned.
+
+Identify request:
 
 | Field        | Size   | Note |
 | ------------ | ------ | ---- |
 | Start Marker | uint8  | 0xCA |
-| Padding      | 4bit   | 0    |
+| Padding      | 3bit   | 0    |
 | Parity       | 1bit   | Even, covers command and offset |
-| Command      | 3bit   | 0b000 |
+| Command      | 4bit   | 0b0000 |
 | Offset       | uint32 | 0 |
 | End Marker   | uint8  | 0xBC |
 
-Identify response packet:
+Identify response:
 
 | Field        | Size     | Note |
 | ------------ | -------- | ---- |
 | Start Marker | uint8    | 0xCA |
-| Padding      | 4bit     | 0    |
-| Parity       | 1bit     | Even, covers command, size and name |
-| Command      | 3bit     | 0b001 |
-| App size     | uint32   | Size of the uploadable app region in bytes. It is the app space alone on a device that partitions its flash, and also covers storage on a device without a partition table. |
-| Name         | char[32] | Device name, null-padded |
+| Padding      | 3bit     | 0    |
+| Parity       | 1bit     | Even, covers command, app size, page size and name |
+| Command      | 4bit     | 0b0001 |
+| App size     | uint32   | Uploadable app region in bytes: the app space alone on a partitioned device, and including storage where there is no partition table. |
+| Page size    | uint32   | Erase page size in bytes. Erase offsets are multiples of it, and the app size is a multiple of it. |
+| Name         | char[28] | Device name, null-padded |
 | End Marker   | uint8    | 0xBC |
 
-Write request packet:
-
-| Field        | Size      | Note |
-| ------------ | --------- | ---- |
-| Start Marker | uint8     | 0xCA |
-| Padding      | 4bit      | 0    |
-| Parity       | 1bit      | Even, covers command, offset and payload |
-| Command      | 3bit      | 0b010 |
-| Offset       | uint32    | Relative to the start of the main binary space |
-| Payload      | uint8[32] | Data to be written |
-| End Marker   | uint8     | 0xBC |
-
-Write response packet:
+Read request:
 
 | Field        | Size   | Note |
 | ------------ | ------ | ---- |
 | Start Marker | uint8  | 0xCA |
-| Padding      | 4bit   | 0    |
+| Padding      | 3bit   | 0    |
 | Parity       | 1bit   | Even, covers command and offset |
-| Command      | 3bit   | 0b011 |
-| Offset       | uint32 | Offset of the last successfully written chunk |
-| End Marker   | uint8  | 0xBC |
-
-Read request packet:
-
-| Field        | Size   | Note |
-| ------------ | ------ | ---- |
-| Start Marker | uint8  | 0xCA |
-| Padding      | 4bit   | 0    |
-| Parity       | 1bit   | Even, covers command and offset |
-| Command      | 3bit   | 0b100 |
+| Command      | 4bit   | 0b0010 |
 | Offset       | uint32 | Relative to the start of the main binary space |
 | End Marker   | uint8  | 0xBC |
 
-Read response packet:
+Read response:
 
 | Field        | Size      | Note |
 | ------------ | --------- | ---- |
 | Start Marker | uint8     | 0xCA |
-| Padding      | 4bit      | 0    |
+| Padding      | 3bit      | 0    |
 | Parity       | 1bit      | Even, covers command, offset and payload |
-| Command      | 3bit      | 0b101 |
+| Command      | 4bit      | 0b0011 |
 | Offset       | uint32    | Relative to the start of the main binary space |
 | Payload      | uint8[32] | Data read |
 | End Marker   | uint8     | 0xBC |
 
-The packets are sent whenever the USB or RSBus is clear, and all actions are blocking.
+Erase request:
+
+| Field        | Size   | Note |
+| ------------ | ------ | ---- |
+| Start Marker | uint8  | 0xCA |
+| Padding      | 3bit   | 0    |
+| Parity       | 1bit   | Even, covers command and offset |
+| Command      | 4bit   | 0b0100 |
+| Offset       | uint32 | Address of the page to blank; must be a multiple of the page size. Any other offset is refused, never rounded. |
+| End Marker   | uint8  | 0xBC |
+
+Erase response:
+
+| Field        | Size   | Note |
+| ------------ | ------ | ---- |
+| Start Marker | uint8  | 0xCA |
+| Padding      | 3bit   | 0    |
+| Parity       | 1bit   | Even, covers command and offset |
+| Command      | 4bit   | 0b0101 |
+| Offset       | uint32 | The blanked page, or that page with bit 0 set when the erase failed |
+| End Marker   | uint8  | 0xBC |
+
+Write request:
+
+| Field        | Size      | Note |
+| ------------ | --------- | ---- |
+| Start Marker | uint8     | 0xCA |
+| Padding      | 3bit      | 0    |
+| Parity       | 1bit      | Even, covers command, offset and payload |
+| Command      | 4bit      | 0b0110 |
+| Offset       | uint32    | Relative to the start of the main binary space |
+| Payload      | uint8[32] | Data to be written |
+| End Marker   | uint8     | 0xBC |
+
+Write response:
+
+| Field        | Size   | Note |
+| ------------ | ------ | ---- |
+| Start Marker | uint8  | 0xCA |
+| Padding      | 3bit   | 0    |
+| Parity       | 1bit   | Even, covers command and offset |
+| Command      | 4bit   | 0b0111 |
+| Offset       | uint32 | Offset of the last successfully written chunk, or the page address with bit 0 set when a chunk in that page failed |
+| End Marker   | uint8  | 0xBC |
+
+CRC request. The CRC always covers the whole app space, so the frame carries no offset and no length:
+
+| Field        | Size   | Note |
+| ------------ | ------ | ---- |
+| Start Marker | uint8  | 0xCA |
+| Padding      | 3bit   | 0    |
+| Parity       | 1bit   | Even, covers the command |
+| Command      | 4bit   | 0b1000 |
+| End Marker   | uint8  | 0xBC |
+
+CRC response:
+
+| Field        | Size   | Note |
+| ------------ | ------ | ---- |
+| Start Marker | uint8  | 0xCA |
+| Padding      | 3bit   | 0    |
+| Parity       | 1bit   | Even, covers command and CRC |
+| Command      | 4bit   | 0b1001 |
+| CRC          | uint32 | CRC-32 (poly 0xEDB88320, init 0xFFFFFFFF, final XOR), little-endian, over the whole app space |
+| End Marker   | uint8  | 0xBC |
+
+Jump request:
+
+| Field        | Size   | Note |
+| ------------ | ------ | ---- |
+| Start Marker | uint8  | 0xCA |
+| Padding      | 3bit   | 0    |
+| Parity       | 1bit   | Even, covers command and offset |
+| Command      | 4bit   | 0b1010 |
+| Offset       | uint32 | Ignored |
+| End Marker   | uint8  | 0xBC |
+
+Jump response:
+
+| Field        | Size   | Note |
+| ------------ | ------ | ---- |
+| Start Marker | uint8  | 0xCA |
+| Padding      | 3bit   | 0    |
+| Parity       | 1bit   | Even, covers command and offset |
+| Command      | 4bit   | 0b1011 |
+| Offset       | uint32 | Ignored |
+| End Marker   | uint8  | 0xBC |
+
+A jump request is answered, and the node then jumps immediately: the response is sent before the node leaves the bootloader, so a request that gets no answer is a lost node rather than an expected silence.
+
+Packets are sent whenever USB or RSBus is clear; all actions are blocking.
+### Upload procedure
+1. Identify, for the app size and page size.
+2. Per page: read it, compare with the image, and erase and write only the pages that differ.
+3. Blank the pages from the end of the image to the end of the app space - the CRC covers that tail, so it must not hold an earlier image's bytes. The expected CRC is then the host's CRC of the image padded to the app size with `0xFF`.
+4. CRC verify against it.
+5. Read the whole space back and compare byte for byte.
+6. If the read-back found mismatches, correct exactly the pages they fall in (erase and write only those) and repeat 4 and 5. Up to **five** correction rounds; a sixth failure ends the upload naming the offsets that disagree.
+
+Steps 4 and 5 are independent: the CRC is one exchange whose value depends on the device's own CRC code being right, the read-back does not. A disagreement between them is a finding, not something to resolve by trusting either one.
 ### Core Bootloader Passthrough Commands (002x)
-Allows the app to send bootloader packets to the RSBus, for the identification, write and read commands. Routers route the bootloader packets as well, acting as a broadcast; they are treated as high priority traffic on the same physical layer.
+Lets the app send bootloader packets to the RSBus for all six operations. Routers treat them as a broadcast and as high-priority traffic on the same physical layer.
 
-The passthrough is asynchronous: the core issues the frame and keeps serving while it awaits the reply. A reply that does not arrive within 1 s returns the failure flag, and a request arriving while one is pending is refused.
+The passthrough is asynchronous: the core issues the frame and keeps serving while it awaits the reply.
 
-The two packet families share one UART, so while a passthrough is outstanding the core tells them apart: the bytes of a bootloader frame accumulate in the passthrough's own buffer and everything else continues through the standard packet assembler. Neither is dropped, and a bootloader reply is never mistaken for - or discarded as - standard traffic.
+A failure is never reported without saying which failure it was, because the app retries some and not others. Every failure answer carries a one-byte reason:
+
+| Reason | Meaning |
+| ------ | ------- |
+| `0x01` | Refused: another passthrough request is outstanding |
+| `0x02` | Refused: the request is malformed - payload too short or an unknown command ID |
+| `0x03` | The node did not answer before the 1 s deadline |
+| `0x04` | The node answered with a failure frame of its own |
+
+`0x01` and `0x02` are decided by the core without touching the bus; `0x03` means the request went out and nothing came back; `0x04` carries the node's own answer semantics.
+
+#### Reason 0x04 sub-codes (node bootloader failure details)
+When the node's bootloader refuses an erase or write request, it answers with the page/sector address (bit 0 set as the failure flag). The condition that caused the refusal maps to a sub-code the app can use for recovery:
+
+| Sub-code | Condition | Operation | Recovery path |
+| -------- | --------- | --------- | ------------- |
+| `0x01` | Misaligned offset — the offset is not a multiple of the page/sector size | Erase | Recompute the page-aligned offset and retry the erase. |
+| `0x02` | Offset at or past the code space limit (storage tail protection) | Write | The write targets the app's private storage region; do not retry. Treat as a fatal layout error. |
+| `0x03` | Page-start write into a page that was not erased (E85) — the page's first word reads non-`0xFFFFFFFF` | Write | Issue an erase for that page, then retry the page's first chunk. |
+| `0x04` | Flash erase or program operation failed (hardware error, write protection, or no space) | Erase / Write | Treat as a fatal hardware error; surface to the user, do not retry. |
+
+> **Note** The core's passthrough currently reports all node bootloader failures as reason `0x04` with no sub-code. A future protocol revision may surface the sub-code in the passthrough failure payload; documenting them here ensures the app's recovery logic is ready.
+
+Both packet families share one UART, so while a passthrough is outstanding the core separates them: a bootloader frame accumulates in the passthrough's own buffer and everything else continues through the standard packet assembler. Neither is dropped, and a reply is never mistaken for standard traffic.
+
+The command IDs follow the bootloader command order - identify, read, erase, write, CRC, jump to app - so a table row and its packet always carry the same rank.
 
 | Name                   | ID | Request         | Response        | Note |
 | ---------------------- | -- | --------------- | --------------- | ---- |
-| Request identification | 0  | -               | App size, Name  |      |
-| Send write packet      | 1  | Offset, Payload | Offset          | Success only if the offset matches the request |
-| Request read           | 2  | Offset          | Offset, Payload |      |
+| Request identification | 0  | -               | App size, Page size, Name | |
+| Request read           | 1  | Offset          | Offset, Payload | |
+| Erase page             | 2  | Offset          | Page            | Offset must be page-aligned |
+| Send write packet      | 3  | Offset, Payload | Offset          | Success only if the offset matches the request |
+| Request CRC            | 4  | -               | CRC             | CRC-32 over the whole app space |
+| Jump to app            | 5  | -               | Offset          | The node answers, then leaves the bootloader |
+### Returning to the bootloader from the app
+A device running an application hands itself back without a reset by calling the bootloader's published entry: the last word of the bootloader's 2 KB region holds a jump into the bootloader's frame loop, which skips the button test and the settle delay. It is triggered by the device service's own command (CID 4), addressed to that one device, and it is acknowledged before the jump so the requester is not left waiting. **CID 4 is mandatory on all devices that have a bootloader** (core and DAS nodes); the bootloader will refuse the request only on a device that genuinely lacks the bootloader entry stub.
+
+### Bootloader entry stub contract (0x7FC)
+The app-to-bootloader jump uses a fixed published address that is a build-time contract between the bootloader and the app. The contract is enforced by the linker and a post-link check so it cannot drift.
+
+| Element              | Value / Mechanism                                            |
+| -------------------- | ------------------------------------------------------------ |
+| Published entry addr | `Bootloader::BL_ENTRY_ADDR = 0x7FC` ([[Core/Functions/Bootloader.h]]) — the last word of the DAS's 2 KB bootloader region. |
+| Section placement    | `.bootentry` pinned at `0x7FC` by `-Wl,--section-start=.bootentry=0x7FC` in `platformio.ini` (`DAS_bootloader` env). |
+| Stub symbol          | `BootloaderEntryStub` — a 4-byte RVC `jal` to `BootloaderEntry`, kept alive by `-Wl,--undefined=BootloaderEntryStub` (prevents `--gc-sections` from dropping it) and `__attribute__((section(".bootentry"), used, noinline))`. |
+| Post-link check      | `scripts/bootloader_entry_check.py` runs as a post-build action; it fails the build if the stub is missing, not at `0x7FC`, if `.bootentry` is misplaced or runs past `0x800`, or if any other section overlaps the contract word. |
+| App call site        | `DeviceEnterBootloaderJump()` in `Devices/DAS_v0.1/Main.h` (compiled with `DEVICE_HAS_BOOTLOADER_ENTRY`) casts `Bootloader::BL_ENTRY_ADDR` to a function pointer and calls it — no symbols from the bootloader image are referenced. |
+
+The stub lives in the last word so the entry does not consume space from the bootloader's free tail. When the app jumps there, `BootloaderEntry` re-initialises the bootloader's UART, flash controller, and the `LastWritten` sentinel before entering the frame loop — the app's RAM state is not cleaned up because the bootloader's entry resets what it uses.

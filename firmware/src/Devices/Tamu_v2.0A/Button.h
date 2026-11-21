@@ -29,16 +29,27 @@ bool OnLEDStateChange(const StaticBlockDescriptor& Block, uint16_t Index, const 
     return true;
 }
 
+// The GPIO8 BLE reset's sequencer (Blocks/BleResetHold.h) owns this pin while it runs: it drives the
+// LED from the 2 s mark of a hold and through the five blinks after a clear. Declared here because
+// this header comes first in Main.h's include order; defined in BleResetPin.h.
+bool BleResetOwnsPin();
+
 // Samples the notification pin and reports the button state while the LED is off.
 // Polarity per the hardware: pulling the pin LOW lights the LED and reads as the
 // button pressed (the line idles HIGH via the pull-up, so ButtonState = false at rest).
 // The button only reports its state (field 0) - it does not drive the LED. While the
 // LED is on the shared line is driven, so the button cannot be read (ButtonState = false).
+//
+// The GPIO2 line is also driven by the GPIO8 reset sequencer while it owns it (a recognised hold, or
+// the blinks after a clear), and a line driven low reads as a pressed button - so the report is
+// SUPPRESSED for exactly that long. The pin read itself is untouched: a press of the real button sets
+// field 0 whenever the sequencer is idle, and a contact on the GPIO8 reset pad is not a button press
+// (that is a different pad, and this read is GPIO2).
 void ButtonUpdate()
 {
-    if (StaticVol.LedButton.LEDState != false)
+    if (StaticVol.LedButton.LEDState != false || BleResetOwnsPin())
     {
-        StaticVol.LedButton.ButtonState = false; // line is driven by the LED: not readable
+        StaticVol.LedButton.ButtonState = false; // line is driven (LED) or the reset sequence owns it
         return;
     }
 

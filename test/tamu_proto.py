@@ -199,15 +199,46 @@ class Packet:
         return bytes(pkt)
 
 
+# Packets the probe refused because the CRC8 did not cover them.
+#
+# Owner ruling (2026-11-05): "the CRC of the individual packets already covers their entirety, no
+# packet should be accepted without a valid CRC" - so a failing packet is dropped whole and counted
+# here, never resynchronised into. Probes quote RejectCount() as their drop witness: a stream that
+# carries junk shows rejects, not a clean 256.
+REJECTS = 0
+
+
+def RejectCount():
+    return REJECTS
+
+
+def ResetRejects():
+    global REJECTS
+    REJECTS = 0
+
+
 def parse_packet(buf):
     """Returns (Packet, consumed) or (None, 0) when the buffer does not hold a full packet."""
     if len(buf) < 12:
         return None, 0
     size = 12 + buf[3]  # Payload Length is in bytes
-    if buf[0] != crc8(bytes(buf[1:size])):
-        return None, 1  # resync: drop a byte
+    # Wait for the whole packet BEFORE judging its CRC. A streamed reply arrives in chunks, so
+    # the buffer normally holds a packet's head only: computing the CRC over the bytes present so
+    # far never matches and each call would resync one byte at a time, destroying the very
+    # fragments the caller is trying to collect (measured: a complete 256-fragment .TABLE reply
+    # read as ~206 with ~2,700 resyncs, while the same bytes parsed in one go gave 256/256).
     if len(buf) < size:
         return None, 0
+    if buf[0] != crc8(bytes(buf[1:size])):
+        # Owner ruling (2026-11-05): "the CRC of the individual packets already covers their
+        # entirety, no packet should be accepted without a valid CRC". So a packet whose CRC8 does
+        # not cover it is NOT a packet: drop the whole declared span and count it, never resync a
+        # byte at a time into the middle of it (that invented frames out of payload bytes and hid
+        # drops). Same rule the app applies (app/lib/core/protocol.dart tryParse throws on a
+        # mismatch).
+        global REJECTS
+        REJECTS += 1
+        return None, size
     src, tgt, cmd, srv_src = struct.unpack("<HHHH", bytes(buf[4:12]))
     p = Packet(buf[1], src, cmd >> 8, cmd & 0xFF, srv_src, bytes(buf[12:size]))
     p.tgt = tgt
@@ -276,6 +307,11 @@ class BleLink:
         self.address = address
         self.rx = bytearray()        # unwrapped packet-stream bytes
         self._buf = bytearray()      # partial length-prefixed transfer
+        # `rx` is appended by the asyncio thread (`_on_notify`) and drained by the caller's
+        # thread (`read`). Copy-then-clear is not atomic, so a notification that lands between
+        # the two used to be lost - measured as a few missing fragments with a resync burst when
+        # a burst of queued notifications arrives at once (a stalled consumer's resume).
+        self._rx_lock = threading.Lock()
         self._error = None
         self._ready = threading.Event()
         self._loop = asyncio.new_event_loop()
@@ -336,8 +372,10 @@ class BleLink:
             n = self._buf[0] | (self._buf[1] << 8)
             if len(self._buf) < 2 + n:
                 break
-            self.rx += bytes(self._buf[2:2 + n])
+            chunk = bytes(self._buf[2:2 + n])
             del self._buf[:2 + n]
+            with self._rx_lock:
+                self.rx += chunk
 
     # --- the synchronous side ---
     def write_stream(self, stream):
@@ -363,8 +401,9 @@ class BleLink:
         deadline = time.time() + timeout
         while time.time() < deadline and not self.rx:
             time.sleep(0.002)
-        out = bytes(self.rx)
-        self.rx.clear()
+        with self._rx_lock:
+            out = bytes(self.rx)
+            self.rx.clear()
         return out
 
     def close(self):

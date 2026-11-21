@@ -1,6 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/ble_security.dart';
 import 'package:tamuapp/core/block_registry.dart';
 import 'package:tamuapp/core/types.dart';
+import 'package:tamuapp/core/wifi_settings.dart';
 
 /// Guards the app's block/field metadata against the documented schemas
 /// (Docs/Modules and blocks/*.md and Docs/Modules and blocks/Generic system blocks.md). The firmware
@@ -43,11 +45,104 @@ void main() {
     expect(display.fields[3].name, 'Layout File Name');
     expect(display.fields[4].name, 'Refresh Rate');
 
-    // Resistive measurement: Sampling, Sensor type, Filter, Measured value, Current range.
+    // Resistive measurement: Sampling, Sensor type, Filter, Measured value, Current range,
+    // then the two rail flags (firmware Core/Devices/Measuring.h fields 5/6).
     final meas = blockInfoFor(BlockType.resistiveMeasure)!;
-    expect(meas.fields.length, 5);
+    expect(meas.fields.map((f) => f.name), [
+      'Sampling Rate',
+      'Sensor Type',
+      'Filter Coefficient',
+      'Measured Value',
+      'Current Range',
+      'Open Circuit',
+      'Short Circuit',
+    ]);
     expect(meas.fields[2].name, 'Filter Coefficient');
-    expect(meas.fields[3].name, 'Measured Value');
-    expect(meas.fields[4].name, 'Current Range');
+  });
+
+  // The rail flags are named at the indexes the firmware's ResistiveMeasEntries table uses,
+  // so the register page, the backup view and the subscription picker stop rendering
+  // "Field 5"/"Field 6". A shift here would silently mislabel both rails.
+  test('resistive-measure rail flags resolve at field indices 5 and 6', () {
+    final meas = blockInfoFor(BlockType.resistiveMeasure)!;
+    expect(meas.field(5)?.name, 'Open Circuit');
+    expect(meas.field(6)?.name, 'Short Circuit');
+    // The two flags are plain Bools on the wire: no unit, no edit range, no enum labels.
+    for (final index in const [5, 6]) {
+      final info = meas.field(index)!;
+      expect(info.unit, isNull);
+      expect(info.min, isNull);
+      expect(info.max, isNull);
+      expect(info.enumValues, isNull);
+      expect(info.transform, isFalse);
+    }
+  });
+
+  // The WiFi Settings block (firmware BlockType 0x0C, core/wifi_settings.dart). It is a
+  // compile-in option, off by default, so the names still have to line up with the block's
+  // fixed field order for the builds that do carry it.
+  test('the WiFi Settings block names its five fields in table order', () {
+    final wifi = blockInfoFor(BlockType.wifiSettings)!;
+    expect(wifi.typeName, 'WiFi Settings');
+    expect(wifi.fields.map((f) => f.name), [
+      'Enabled',
+      'SSID',
+      'Password',
+      'State',
+      'IP address',
+    ]);
+    // Password is the app's one secret field: masked on every read-out, never pre-filled.
+    expect(wifi.field(wifiFieldPassword)!.secret, isTrue);
+    for (final index in const [
+      wifiFieldEnabled,
+      wifiFieldSsid,
+      wifiFieldState,
+      wifiFieldIp,
+    ]) {
+      expect(wifi.field(index)!.secret, isFalse);
+    }
+    // State carries the block's own enum labels, so the register row prints "Connected" and
+    // not "Enum 2".
+    expect(wifi.field(wifiFieldState)!.enumValues, wifiStateLabels);
+  });
+
+  // The BLE Settings block (firmware BlockType 0x0B, core/ble_security.dart). The panel reads the
+  // fields by number and the register page names them from here, so the order matters: six fields,
+  // in the firmware table's order, with nothing left of the retired twelve.
+  test('the BLE Settings block names its six fields in table order', () {
+    final ble = blockInfoFor(BlockType.bleSettings)!;
+    expect(ble.typeName, 'BLE Settings');
+    expect(ble.fields.map((f) => f.name), [
+      'Enabled',
+      'Passkey',
+      'Mode',
+      'Display name',
+      'Bonds',
+      'Window',
+    ]);
+    // The retired rows are gone, not merely unlabelled.
+    expect(ble.field(bleFieldCount), isNull);
+    // The passkey is a secret in the app's sense: masked on every read-out, never pre-filled.
+    expect(ble.field(bleFieldPasskey)!.secret, isTrue);
+    expect(ble.field(bleFieldPasskey)!.maxChars, blePasskeyLength);
+    // The mode prints the block's own words, and the window carries its unit.
+    expect(ble.field(bleFieldMode)!.enumValues, bleModeLabels);
+    expect(ble.field(bleFieldWindow)!.unit, 'ms');
+    // The bond list is one packed `Undefined` value the PANEL decodes: the registry only names
+    // it, so it carries no enum labels and no unit.
+    expect(ble.field(bleFieldBonds)!.enumValues, isNull);
+    expect(ble.field(bleFieldBonds)!.unit, isNull);
+    expect(ble.field(bleFieldDisplayName)!.maxChars, bleDisplayNameWidth);
+  });
+
+  // Every call site bounds-checks before naming a field (register_page_tiles.dart,
+  // register_backup_view.dart, subscriptions_dialog.dart all fall back to "Field N"), so an
+  // unknown index must resolve to null rather than throw - a device with a newer firmware
+  // must not crash the page.
+  test('an unknown field index resolves to null instead of throwing', () {
+    final meas = blockInfoFor(BlockType.resistiveMeasure)!;
+    expect(meas.field(7), isNull);
+    expect(meas.field(99), isNull);
+    expect(meas.field(-1), isNull);
   });
 }

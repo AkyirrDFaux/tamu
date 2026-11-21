@@ -34,6 +34,32 @@ List<int> _u32(int value) => intToBytes(value, 4);
 /// A layout file name padded to the field's fixed 8 characters.
 String _pad8(String name) => name.padRight(8, ' ').substring(0, 8);
 
+/// Runs [body] over one writable field of the module at instance 0, keeping the
+/// actuator-restore contract in one place: the value found is read first (and
+/// handed to [body] with its meta), [body] writes the original back itself, and
+/// when it fails before that this writes [meta]/[original] back, so a failed
+/// expectation never leaves the module in its probed state.
+Future<void> _probeAndRestore(
+  RegisterClient reg,
+  int block,
+  int field,
+  ValueInfo meta,
+  Future<void> Function(({ValueInfo meta, List<int> value}) before) body,
+) async {
+  final read = await reg.readBlockField(block, 0, field, 0);
+  expect(read, isNotNull, reason: 'block field $field is readable');
+  final before = read!;
+  var restored = false;
+  try {
+    await body(before);
+    restored = true;
+  } finally {
+    if (!restored) {
+      await reg.writeBlockField(block, 0, field, 0, meta, before.value);
+    }
+  }
+}
+
 final List<HilTest> moduleTests = <HilTest>[
   // ===========================================================================
   // LED Display (vysiDisplay)
@@ -305,77 +331,61 @@ final List<HilTest> moduleTests = <HilTest>[
     body: (ctx) async {
       for (final d in ctx.devices(_display)) {
         final reg = RegisterClient(deviceId: d.id);
-        List<int>? originalValue;
-        var done = false;
-        try {
-          final before = await reg.readBlockField(
-            BlockType.vysiDisplay.value,
-            0,
-            3,
-            0,
-          );
-          expect(before, isNotNull);
-          final original = before!.value;
-          originalValue = original;
+        await _probeAndRestore(
+          reg,
+          BlockType.vysiDisplay.value,
+          3,
+          ValueInfo(type: DataType.filename.value, size: 8),
+          (before) async {
+            final original = before.value;
 
-          // A name that names no file must be refused, and must not become the
-          // stored value (the trigger validates before committing).
-          final rejected = await reg.writeBlockField(
-            BlockType.vysiDisplay.value,
-            0,
-            3,
-            0,
-            ValueInfo(type: DataType.filename.value, size: 8),
-            _pad8('HILNONE').codeUnits,
-          );
-          ctx.note(
-            '${d.label}: unloadable layout name -> '
-            '${rejected == null ? 'rejected' : 'accepted'}',
-          );
-          expect(
-            rejected,
-            isNull,
-            reason: '${d.label} rejects a layout file it cannot load',
-          );
-          final after = await reg.readBlockField(
-            BlockType.vysiDisplay.value,
-            0,
-            3,
-            0,
-          );
-          expect(
-            after!.value,
-            equals(original),
-            reason: 'the stored name still matches the layout in use',
-          );
-
-          // Put the original name back (it loads, so it is accepted).
-          final restored = await reg.writeBlockField(
-            BlockType.vysiDisplay.value,
-            0,
-            3,
-            0,
-            ValueInfo(type: DataType.filename.value, size: 8),
-            original,
-          );
-          expect(
-            restored,
-            isNotNull,
-            reason: '${d.label} restores the original layout',
-          );
-          done = true;
-        } finally {
-          if (!done && originalValue != null) {
-            await reg.writeBlockField(
+            // A name that names no file must be refused, and must not become the
+            // stored value (the trigger validates before committing).
+            final rejected = await reg.writeBlockField(
               BlockType.vysiDisplay.value,
               0,
               3,
               0,
               ValueInfo(type: DataType.filename.value, size: 8),
-              originalValue,
+              _pad8('HILNONE').codeUnits,
             );
-          }
-        }
+            ctx.note(
+              '${d.label}: unloadable layout name -> '
+              '${rejected == null ? 'rejected' : 'accepted'}',
+            );
+            expect(
+              rejected,
+              isNull,
+              reason: '${d.label} rejects a layout file it cannot load',
+            );
+            final after = await reg.readBlockField(
+              BlockType.vysiDisplay.value,
+              0,
+              3,
+              0,
+            );
+            expect(
+              after!.value,
+              equals(original),
+              reason: 'the stored name still matches the layout in use',
+            );
+
+            // Put the original name back (it loads, so it is accepted).
+            final restored = await reg.writeBlockField(
+              BlockType.vysiDisplay.value,
+              0,
+              3,
+              0,
+              ValueInfo(type: DataType.filename.value, size: 8),
+              original,
+            );
+            expect(
+              restored,
+              isNotNull,
+              reason: '${d.label} restores the original layout',
+            );
+          },
+        );
       }
     },
   ),
@@ -591,68 +601,54 @@ final List<HilTest> moduleTests = <HilTest>[
     body: (ctx) async {
       for (final d in ctx.devices(_led)) {
         final reg = RegisterClient(deviceId: d.id);
-        List<int>? originalValue;
-        var done = false;
-        try {
-          final fields = await reg.enumerateFieldIndexes(
-            BlockType.led.value,
-            0,
-          );
-          expect(fields, equals([0]), reason: '${d.label} LED has one field');
-          final before = await reg.readBlockField(BlockType.led.value, 0, 0, 0);
-          expect(before, isNotNull);
-          expect(before!.meta.dataType, DataType.bool_);
-          expect(before.meta.flags & ValueFlags.trigger, isNot(0));
-          expect(before.meta.readOnly, isFalse);
-          final original = before.value;
-          originalValue = original;
-          final probe = (original.isNotEmpty && original.first != 0) ? 0 : 1;
+        final fields = await reg.enumerateFieldIndexes(BlockType.led.value, 0);
+        expect(fields, equals([0]), reason: '${d.label} LED has one field');
+        await _probeAndRestore(
+          reg,
+          BlockType.led.value,
+          0,
+          ValueInfo(type: DataType.bool_.value, size: 1),
+          (before) async {
+            expect(before.meta.dataType, DataType.bool_);
+            expect(before.meta.flags & ValueFlags.trigger, isNot(0));
+            expect(before.meta.readOnly, isFalse);
+            final original = before.value;
+            final probe = (original.isNotEmpty && original.first != 0) ? 0 : 1;
 
-          expect(
-            await reg.writeBlockField(
-              BlockType.led.value,
-              0,
-              0,
-              0,
-              ValueInfo(type: DataType.bool_.value, size: 1),
-              [probe],
-            ),
-            isNotNull,
-            reason: '${d.label} accepts an LED state write',
-          );
-          final lit = await reg.readBlockField(BlockType.led.value, 0, 0, 0);
-          expect(lit!.value.first, probe);
-
-          // Restore what was found.
-          await reg.writeBlockField(
-            BlockType.led.value,
-            0,
-            0,
-            0,
-            ValueInfo(type: DataType.bool_.value, size: 1),
-            original,
-          );
-          final restored = await reg.readBlockField(
-            BlockType.led.value,
-            0,
-            0,
-            0,
-          );
-          expect(restored!.value, equals(original));
-          ctx.note('${d.label}: LED toggled to $probe and restored');
-          done = true;
-        } finally {
-          if (!done && originalValue != null) {
-            await reg.writeBlockField(
-              BlockType.led.value,
-              0,
-              0,
-              0,
-              ValueInfo(type: DataType.bool_.value, size: 1),
-              originalValue,
+            expect(
+              await reg.writeBlockField(
+                BlockType.led.value,
+                0,
+                0,
+                0,
+                ValueInfo(type: DataType.bool_.value, size: 1),
+                [probe],
+              ),
+              isNotNull,
+              reason: '${d.label} accepts an LED state write',
             );
-          }
-        }
+            final lit = await reg.readBlockField(BlockType.led.value, 0, 0, 0);
+            expect(lit!.value.first, probe);
+
+            // Restore what was found.
+            await reg.writeBlockField(
+              BlockType.led.value,
+              0,
+              0,
+              0,
+              ValueInfo(type: DataType.bool_.value, size: 1),
+              original,
+            );
+            final restored = await reg.readBlockField(
+              BlockType.led.value,
+              0,
+              0,
+              0,
+            );
+            expect(restored!.value, equals(original));
+            ctx.note('${d.label}: LED toggled to $probe and restored');
+          },
+        );
       }
     },
   ),
@@ -664,95 +660,80 @@ final List<HilTest> moduleTests = <HilTest>[
     body: (ctx) async {
       for (final d in ctx.devices(_ledButton)) {
         final reg = RegisterClient(deviceId: d.id);
-        List<int>? originalValue;
-        var done = false;
-        try {
-          final fields = await reg.enumerateFieldIndexes(
-            BlockType.ledButton.value,
-            0,
-          );
-          expect(
-            fields,
-            equals([0, 3]),
-            reason: '${d.label} LED/Button exposes Button (0) and LEDState (3)',
-          );
+        final fields = await reg.enumerateFieldIndexes(
+          BlockType.ledButton.value,
+          0,
+        );
+        expect(
+          fields,
+          equals([0, 3]),
+          reason: '${d.label} LED/Button exposes Button (0) and LEDState (3)',
+        );
 
-          final button = await reg.readBlockField(
-            BlockType.ledButton.value,
-            0,
-            0,
-            0,
-          );
-          expect(button!.meta.dataType, DataType.bool_);
-          expect(
-            button.meta.readOnly,
-            isTrue,
-            reason: '${d.label} button raw state is read-only',
-          );
+        final button = await reg.readBlockField(
+          BlockType.ledButton.value,
+          0,
+          0,
+          0,
+        );
+        expect(button!.meta.dataType, DataType.bool_);
+        expect(
+          button.meta.readOnly,
+          isTrue,
+          reason: '${d.label} button raw state is read-only',
+        );
 
-          final ledState = await reg.readBlockField(
-            BlockType.ledButton.value,
-            0,
-            3,
-            0,
-          );
-          expect(ledState!.meta.dataType, DataType.bool_);
-          expect(
-            ledState.meta.flags & ValueFlags.trigger,
-            isNot(0),
-            reason: '${d.label} LEDState is a trigger field',
-          );
-          expect(ledState.meta.readOnly, isFalse);
-
-          final original = ledState.value;
-          originalValue = original;
-          final probe = (original.isNotEmpty && original.first != 0) ? 0 : 1;
-          expect(
-            await reg.writeBlockField(
-              BlockType.ledButton.value,
-              0,
-              3,
-              0,
-              ValueInfo(type: DataType.bool_.value, size: 1),
-              [probe],
-            ),
-            isNotNull,
-            reason: '${d.label} accepts an LEDState write',
-          );
-          expect(
-            (await reg.readBlockField(
-              BlockType.ledButton.value,
-              0,
-              3,
-              0,
-            ))!.value.first,
-            probe,
-          );
-          // Restore what was found.
-          await reg.writeBlockField(
-            BlockType.ledButton.value,
-            0,
-            3,
-            0,
-            ValueInfo(type: DataType.bool_.value, size: 1),
-            original,
-          );
-          ctx.note(
-            '${d.label}: LED/Button LEDState toggled to $probe and restored',
-          );
-          done = true;
-        } finally {
-          if (!done && originalValue != null) {
-            await reg.writeBlockField(
-              BlockType.ledButton.value,
-              0,
-              3,
-              0,
-              ValueInfo(type: DataType.bool_.value, size: 1),
-              originalValue,
+        await _probeAndRestore(
+          reg,
+          BlockType.ledButton.value,
+          3,
+          ValueInfo(type: DataType.bool_.value, size: 1),
+          (before) async {
+            expect(before.meta.dataType, DataType.bool_);
+            expect(
+              before.meta.flags & ValueFlags.trigger,
+              isNot(0),
+              reason: '${d.label} LEDState is a trigger field',
             );
-          }
-        }
+            expect(before.meta.readOnly, isFalse);
+
+            final original = before.value;
+            final probe = (original.isNotEmpty && original.first != 0) ? 0 : 1;
+            expect(
+              await reg.writeBlockField(
+                BlockType.ledButton.value,
+                0,
+                3,
+                0,
+                ValueInfo(type: DataType.bool_.value, size: 1),
+                [probe],
+              ),
+              isNotNull,
+              reason: '${d.label} accepts an LEDState write',
+            );
+            expect(
+              (await reg.readBlockField(
+                BlockType.ledButton.value,
+                0,
+                3,
+                0,
+              ))!.value.first,
+              probe,
+            );
+            // Restore what was found.
+            await reg.writeBlockField(
+              BlockType.ledButton.value,
+              0,
+              3,
+              0,
+              ValueInfo(type: DataType.bool_.value, size: 1),
+              original,
+            );
+            ctx.note(
+              '${d.label}: LED/Button LEDState toggled to $probe and restored',
+            );
+          },
+        );
       }
     },
   ),
@@ -781,10 +762,16 @@ final List<HilTest> moduleTests = <HilTest>[
             BlockType.resistiveMeasure.value,
             inst,
           );
+          // The rig enumerates the schema the running firmware carries. Fields 0-4
+          // are the original set; 5/6 are the two rail flags (Open Circuit / Short
+          // Circuit) added to ResistiveMeasEntries, so the current schema is seven
+          // indexes.
           expect(
             fields,
-            equals([0, 1, 2, 3, 4]),
-            reason: '${d.label} channel $inst has the documented fields',
+            equals([0, 1, 2, 3, 4, 5, 6]),
+            reason:
+                '${d.label} channel $inst enumerates fields 0-6 '
+                '(rate, sensor, filter, value, range, open, short)',
           );
 
           final rate = await reg.readBlockField(
@@ -848,10 +835,75 @@ final List<HilTest> moduleTests = <HilTest>[
             reason: '${d.label} Current Range is read-only',
           );
 
+          // The two rail flags sit after the Numbers: one byte each, Bool, and
+          // read-only like Measured Value and Current Range, because the device's
+          // sample loop owns them. Same treatment as fields 3/4, per field.
+          final rails = <bool>[];
+          for (final f in [5, 6]) {
+            final rail = await reg.readBlockField(
+              BlockType.resistiveMeasure.value,
+              inst,
+              f,
+              0,
+            );
+            expect(
+              rail,
+              isNotNull,
+              reason: '${d.label} channel $inst field $f is readable',
+            );
+            expect(
+              rail!.meta.dataType,
+              DataType.bool_,
+              reason: '${d.label} channel $inst field $f is a Bool rail flag',
+            );
+            expect(
+              rail.value.length,
+              1,
+              reason: '${d.label} channel $inst field $f is one byte',
+            );
+            expect(
+              rail.meta.readOnly,
+              isTrue,
+              reason: '${d.label} channel $inst field $f is read-only',
+            );
+            rails.add(rail.value.first != 0);
+          }
+
+          // A read-only field must also REFUSE the write, not merely advertise the
+          // flag (the firmware rejects it before touching storage, so no payload
+          // comes back). Field 5 carries the probe for the pair: both flags take the
+          // same read-only path as fields 3/4.
+          expect(
+            await reg.writeBlockField(
+              BlockType.resistiveMeasure.value,
+              inst,
+              5,
+              0,
+              ValueInfo(type: DataType.bool_.value, size: 1),
+              const [1],
+            ),
+            isNull,
+            reason: '${d.label} channel $inst field 5 refuses a write',
+          );
+          // The device is still answering right after the refusal, so the null above
+          // is a rejection and not a dead link. (The flag itself is not compared: the
+          // rails are live and may flip between the two reads.)
+          expect(
+            await reg.readBlockField(
+              BlockType.resistiveMeasure.value,
+              inst,
+              5,
+              0,
+            ),
+            isNotNull,
+            reason: '${d.label} channel $inst answers a read after the refusal',
+          );
+
           ctx.note(
             '${d.label} channel $inst: sensor ${sensor.value.first}, '
             '${numberFromBytes(value.value).toStringAsFixed(2)} '
-            '(range ${numberFromBytes(range.value).toStringAsFixed(2)} kOhm)',
+            '(range ${numberFromBytes(range.value).toStringAsFixed(2)} kOhm, '
+            'open ${rails[0]}, short ${rails[1]})',
           );
         }
       }
@@ -865,72 +917,56 @@ final List<HilTest> moduleTests = <HilTest>[
     body: (ctx) async {
       for (final d in ctx.devices(_resistive)) {
         final reg = RegisterClient(deviceId: d.id);
-        List<int>? originalValue;
-        var done = false;
-        try {
-          final before = await reg.readBlockField(
-            BlockType.resistiveMeasure.value,
-            0,
-            2,
-            0,
-          );
-          expect(before, isNotNull);
-          final original = before!.value;
-          originalValue = original;
+        await _probeAndRestore(
+          reg,
+          BlockType.resistiveMeasure.value,
+          2,
+          ValueInfo(type: DataType.number.value, size: 4),
+          (before) async {
+            final original = before.value;
 
-          expect(
-            await reg.writeBlockField(
-              BlockType.resistiveMeasure.value,
-              0,
-              2,
-              0,
-              ValueInfo(type: DataType.number.value, size: 4),
-              numberToBytes(0.5),
-            ),
-            isNotNull,
-            reason: '${d.label} accepts a filter coefficient write',
-          );
-          final read = await reg.readBlockField(
-            BlockType.resistiveMeasure.value,
-            0,
-            2,
-            0,
-          );
-          expect(numberFromBytes(read!.value), closeTo(0.5, 0.01));
-
-          // Restore the value found.
-          await reg.writeBlockField(
-            BlockType.resistiveMeasure.value,
-            0,
-            2,
-            0,
-            ValueInfo(type: DataType.number.value, size: 4),
-            original,
-          );
-          final restored = await reg.readBlockField(
-            BlockType.resistiveMeasure.value,
-            0,
-            2,
-            0,
-          );
-          expect(
-            numberFromBytes(restored!.value),
-            closeTo(numberFromBytes(original), 0.01),
-          );
-          ctx.note('${d.label}: filter coefficient probed 0.5 and restored');
-          done = true;
-        } finally {
-          if (!done && originalValue != null) {
-            await reg.writeBlockField(
-              BlockType.resistiveMeasure.value,
-              0,
-              2,
-              0,
-              ValueInfo(type: DataType.number.value, size: 4),
-              originalValue,
+            expect(
+              await reg.writeBlockField(
+                BlockType.resistiveMeasure.value,
+                0,
+                2,
+                0,
+                ValueInfo(type: DataType.number.value, size: 4),
+                numberToBytes(0.5),
+              ),
+              isNotNull,
+              reason: '${d.label} accepts a filter coefficient write',
             );
-          }
-        }
+            final read = await reg.readBlockField(
+              BlockType.resistiveMeasure.value,
+              0,
+              2,
+              0,
+            );
+            expect(numberFromBytes(read!.value), closeTo(0.5, 0.01));
+
+            // Restore the value found.
+            await reg.writeBlockField(
+              BlockType.resistiveMeasure.value,
+              0,
+              2,
+              0,
+              ValueInfo(type: DataType.number.value, size: 4),
+              original,
+            );
+            final restored = await reg.readBlockField(
+              BlockType.resistiveMeasure.value,
+              0,
+              2,
+              0,
+            );
+            expect(
+              numberFromBytes(restored!.value),
+              closeTo(numberFromBytes(original), 0.01),
+            );
+            ctx.note('${d.label}: filter coefficient probed 0.5 and restored');
+          },
+        );
       }
     },
   ),
@@ -1018,76 +1054,60 @@ final List<HilTest> moduleTests = <HilTest>[
     body: (ctx) async {
       for (final d in ctx.devices(_accGyr)) {
         final reg = RegisterClient(deviceId: d.id);
-        int? originalValue;
-        var done = false;
-        try {
-          final before = await reg.readBlockField(
-            BlockType.accGyr.value,
-            0,
-            0,
-            0,
-          );
-          expect(before, isNotNull);
-          final original = before!.value.first;
-          originalValue = original;
-          final probe = (original + 1) % 8; // a valid ODR index
+        await _probeAndRestore(
+          reg,
+          BlockType.accGyr.value,
+          0,
+          ValueInfo(type: DataType.enum_.value, size: 1),
+          (before) async {
+            final original = before.value.first;
+            final probe = (original + 1) % 8; // a valid ODR index
 
-          expect(
-            await reg.writeBlockField(
-              BlockType.accGyr.value,
-              0,
-              0,
-              0,
-              ValueInfo(type: DataType.enum_.value, size: 1),
-              [probe],
-            ),
-            isNotNull,
-            reason: '${d.label} accepts an ODR write',
-          );
-          final read = await reg.readBlockField(
-            BlockType.accGyr.value,
-            0,
-            0,
-            0,
-          );
-          expect(
-            read!.value.first,
-            probe,
-            reason: 'the stored ODR matches the applied one',
-          );
-
-          // Restore the index found.
-          await reg.writeBlockField(
-            BlockType.accGyr.value,
-            0,
-            0,
-            0,
-            ValueInfo(type: DataType.enum_.value, size: 1),
-            [original],
-          );
-          final restored = await reg.readBlockField(
-            BlockType.accGyr.value,
-            0,
-            0,
-            0,
-          );
-          expect(restored!.value.first, original);
-          ctx.note(
-            '${d.label}: ODR probed index $probe and restored $original',
-          );
-          done = true;
-        } finally {
-          if (!done && originalValue != null) {
-            await reg.writeBlockField(
-              BlockType.accGyr.value,
-              0,
-              0,
-              0,
-              ValueInfo(type: DataType.enum_.value, size: 1),
-              [originalValue],
+            expect(
+              await reg.writeBlockField(
+                BlockType.accGyr.value,
+                0,
+                0,
+                0,
+                ValueInfo(type: DataType.enum_.value, size: 1),
+                [probe],
+              ),
+              isNotNull,
+              reason: '${d.label} accepts an ODR write',
             );
-          }
-        }
+            final read = await reg.readBlockField(
+              BlockType.accGyr.value,
+              0,
+              0,
+              0,
+            );
+            expect(
+              read!.value.first,
+              probe,
+              reason: 'the stored ODR matches the applied one',
+            );
+
+            // Restore the index found.
+            await reg.writeBlockField(
+              BlockType.accGyr.value,
+              0,
+              0,
+              0,
+              ValueInfo(type: DataType.enum_.value, size: 1),
+              [original],
+            );
+            final restored = await reg.readBlockField(
+              BlockType.accGyr.value,
+              0,
+              0,
+              0,
+            );
+            expect(restored!.value.first, original);
+            ctx.note(
+              '${d.label}: ODR probed index $probe and restored $original',
+            );
+          },
+        );
       }
     },
   ),

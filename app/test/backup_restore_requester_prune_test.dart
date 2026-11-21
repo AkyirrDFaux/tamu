@@ -5,18 +5,20 @@ import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/request_channel.dart';
 import 'package:tamuapp/core/types.dart';
 
+import 'support/device_fixtures.dart';
+import 'support/fake_bus.dart';
+import 'support/register_write_bus.dart';
+
 /// A device's requester table that answers the Subscriptions CIDs a restore uses - Get (0x10),
 /// Set (0x11, a None trigger cancels) and Save-all (0x13) - so the prune can be driven without a
 /// rig. `entries` is the live table: the commands mutate it, so a test reads the state the restore
 /// left behind.
-class _FakeTable implements RequestChannel {
-  _FakeTable(List<RequesterSubscription> entries) : entries = [...entries];
+class _FakeTable extends RegisterWriteBus {
+  _FakeTable(List<RequesterSubscription> entries)
+    : entries = [...entries],
+      super(firstTxId: 0x40);
 
   final List<RequesterSubscription> entries;
-
-  /// Every request, in the order it was sent.
-  final sent =
-      <({ServiceType service, int cid, List<int> payload, int? trid})>[];
 
   /// Refuse every cancel, as a device that answers FAIL would.
   bool refuseCancel = false;
@@ -44,15 +46,6 @@ class _FakeTable implements RequestChannel {
   /// How many Save-all requests the run sent.
   int saves = 0;
 
-  int _txId = 0x40;
-
-  static const _ok = PacketResponse(payload: [], success: true, fail: false);
-  static const _failed = PacketResponse(
-    payload: [],
-    success: false,
-    fail: true,
-  );
-
   /// The TRIDs the table holds, in order.
   List<int> get trids => [for (final e in entries) e.trid];
 
@@ -65,78 +58,37 @@ class _FakeTable implements RequestChannel {
         c.trid!,
   ];
 
+  /// The requests this fake adds to the shared write-accepting bus: the subscription table.
   @override
-  bool get isConnected => true;
-
-  @override
-  int takeTxId() => _txId++;
-
-  @override
-  void setSubscriptionListener(Function(List<int>)? listener) {}
-
-  @override
-  Future<List<int>> request(
+  Future<PacketResponse> flaggedOther(
     int targetId,
     ServiceType service,
-    int functionCid, {
-    List<int> payload = const [],
-    Duration timeout = const Duration(seconds: 2),
-    bool requestFrag = false,
-    int? transactionId,
-  }) async {
-    sent.add((
-      service: service,
-      cid: functionCid,
-      payload: payload,
-      trid: transactionId,
-    ));
-    // A register write echoes BlockInfo + ValueInfo + the value, so the reply IS the request's own
-    // payload. The device answers it; a fake that answered nothing would make every entry write
-    // fail and drown the requester table this test is about.
-    if (service == ServiceType.register && functionCid == RegisterCid.write) {
-      return payload;
-    }
-    return const [];
-  }
-
-  @override
-  Future<PacketResponse> requestWithFlags(
-    int targetId,
-    ServiceType service,
-    int functionCid, {
-    List<int> payload = const [],
-    Duration timeout = const Duration(seconds: 2),
-    bool requestFrag = false,
-    int? transactionId,
-  }) async {
-    sent.add((
-      service: service,
-      cid: functionCid,
-      payload: payload,
-      trid: transactionId,
-    ));
-    if (service != ServiceType.subscriptions) return _ok;
+    int functionCid,
+    List<int> payload,
+  ) async {
+    if (service != ServiceType.subscriptions) return busAccepted;
     switch (functionCid) {
-      case 0x10: // Get subscriptions: the table, 28-byte entries, no count prefix in the payload.
+      case 0x10: // Get subscriptions: the table, 32-byte entries (hash at offset 28), no count
+        // prefix in the payload.
         reads++;
         if (getTimesOut) throw StateError('no reply');
         if (_unreadable || (failGetFrom > 0 && reads >= failGetFrom)) {
-          return _failed;
+          return busRefused;
         }
         return PacketResponse(
-          payload: [for (final e in entries) ...e.toCreatePayload()],
+          payload: [for (final e in entries) ...e.toWireBytes()],
           success: true,
           fail: false,
         );
-      case 0x11: // Set subscription: a None trigger is a cancel.
+      case 0x11: // Set subscription: a None trigger is a cancel. The payload is the 28 B prefix.
         final entry = RequesterSubscription.fromBytes(0, payload);
         if (entry.trigger == TriggerType.none) {
-          if (refuseCancel) return _failed;
+          if (refuseCancel) return busRefused;
           entries.removeWhere((e) => e.trid == entry.trid);
           if (failGetAfterCancel) {
             _unreadable = true;
           }
-          return _ok;
+          return busAccepted;
         }
         final at = entries.indexWhere((e) => e.trid == entry.trid);
         if (at >= 0) {
@@ -144,12 +96,12 @@ class _FakeTable implements RequestChannel {
         } else {
           entries.add(entry);
         }
-        return _ok;
+        return busAccepted;
       case 0x13: // Save all subscriptions.
         saves++;
-        return failSave ? _failed : _ok;
+        return failSave ? busRefused : busAccepted;
     }
-    return _ok;
+    return busAccepted;
   }
 }
 
@@ -247,27 +199,7 @@ LiveDevice _liveRequester() => LiveDevice(
   ],
 );
 
-LiveDevice _liveProvider() => LiveDevice(
-  id: _providerId,
-  name: 'DAS',
-  blocks: [
-    LiveBlock(
-      type: 8,
-      instance: 0,
-      name: 'Resistive measurement',
-      isDynamic: false,
-      entries: [
-        LiveEntry(
-          field: 3,
-          key: 0,
-          fieldName: 'Measured Value',
-          keyName: 'Key 0',
-          meta: ValueInfo(type: DataType.number.value, size: 4),
-        ),
-      ],
-    ),
-  ],
-);
+LiveDevice _liveProvider() => providerDevice(id: _providerId);
 
 /// One requester entry as the rig holds it: [field] of the target block, fed from the provider.
 RequesterSubscription _held(int trid, int field) => RequesterSubscription(
@@ -386,6 +318,36 @@ void main() {
       reason: 'a restore never writes a provider row',
     );
   });
+
+  test(
+    'an archive provider address is written with its own net, in decimal',
+    () async {
+      // The archive names an EXACT address on another net (`39.2`, the form a capture of a rig on
+      // net 39 writes). A restore passes an exact address through unchanged, so the bytes the device
+      // receives must carry net 39 - decimal thirty-nine, never 0x39 = 57 (card t_82b4537e: the
+      // pre-fix tool stored 57 on the rig where the archive said 39).
+      device = _FakeTable(const []);
+      installRequestChannel(device);
+
+      final result = await applyRestorePlan(
+        _plan(_archive(count: 1, provider: '39.2'), [
+          _liveRequester(),
+          _liveProvider(),
+        ]),
+      );
+
+      final written = device.entries.single;
+      print(
+        'PROVIDER ADDR: archive "39.2" -> the device holds '
+        '0x${written.providerAddr.toRadixString(16)} '
+        '(${idToString(written.providerAddr)})',
+      );
+      expect(written.providerAddr, (39 << 10) | 2);
+      expect(written.providerAddr, isNot((0x39 << 10) | 2));
+      expect(idToString(written.providerAddr), '39.2');
+      expect(result.failed, 0, reason: '${result.failures}');
+    },
+  );
 
   test('the Save-all is issued after the cancels', () async {
     device = _FakeTable(_sixEntries());
@@ -539,10 +501,7 @@ void main() {
       expect(device.entries, hasLength(6));
       expect(device.cancelTrids, isEmpty);
       expect(device.saves, 0);
-      expect(
-        result.failures.join('\n'),
-        contains('requester table not pruned'),
-      );
+      expect(result.failures.join('\n'), contains('does not resolve'));
     },
   );
 
@@ -593,10 +552,7 @@ void main() {
             'a prune that could not look is a reported failure: '
             '${result.failures}',
       );
-      expect(
-        result.failures.join('\n'),
-        contains('requester table not pruned'),
-      );
+      expect(result.failures.join('\n'), contains('requester table read'));
     },
   );
 
@@ -624,10 +580,7 @@ void main() {
       expect(device.saves, 0);
       expect(device.entries, hasLength(6));
       expect(result.failed, 1, reason: result.failures.toString());
-      expect(
-        result.failures.join('\n'),
-        contains('requester table not pruned'),
-      );
+      expect(result.failures.join('\n'), contains('requester table read'));
     },
   );
 
@@ -664,10 +617,7 @@ void main() {
             'the table holds four, and the report may not claim it holds none',
       );
       expect(prune.remaining, isEmpty);
-      expect(
-        result.failures.join('\n'),
-        contains('could not confirm the requester save'),
-      );
+      expect(result.failures.join('\n'), contains('could not be read back'));
       expect(result.failed, 1, reason: result.failures.toString());
       expect(
         result.failures.where((f) => f.contains('is still in the table')),
@@ -677,4 +627,48 @@ void main() {
       );
     },
   );
+
+  test('a DELETE row the plan leaves unticked is not cancelled', () async {
+    // The page lists the two stale entries as DELETEs; the user turns ONE of them off. The prune
+    // must cancel only the other, and report the kept one - a delete the user turned down is not
+    // a delete that happened quietly.
+    device = _FakeTable(_sixEntries());
+    installRequestChannel(device);
+    final archive = _archive();
+    final live = [_liveRequester(), _liveProvider()];
+    final plan = _plan(archive, live);
+    final target = plan.deviceTargets[archive.id]!;
+    // Field 5 is the second stale entry (the archive names fields 0..3).
+    final keptKey = requesterKey(_providerId, _sourceReg(), _targetReg(5));
+    plan.removals.add(
+      RestoreRemoval(
+        kind: RestoreKind.subscription,
+        device: archive,
+        target: target,
+        trid: 0x1005,
+        key: keptKey,
+        selected: false,
+      ),
+    );
+
+    final result = await applyRestorePlan(plan);
+
+    final prune = result.requesterPrune.single;
+    print(
+      'unticked DELETE: before=${_hex(prune.before)} '
+      'cancelled=${_hex(prune.cancelled)} kept=${_hex(prune.kept)} '
+      'remaining=${_hex(prune.remaining)}',
+    );
+    expect(_hex(prune.cancelled), ['0x1004'], reason: 'only the ticked delete');
+    expect(_hex(prune.kept), ['0x1005'], reason: 'the unticked one is named');
+    expect(_hex(prune.remaining), [
+      '0x1000',
+      '0x1001',
+      '0x1002',
+      '0x1003',
+      '0x1005',
+    ], reason: 'the kept entry is still in the table');
+    expect(device.cancelTrids, [0x1004]);
+    expect(result.failed, 0, reason: result.failures.toString());
+  });
 }

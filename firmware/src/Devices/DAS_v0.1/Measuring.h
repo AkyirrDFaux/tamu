@@ -44,7 +44,17 @@ static uint16_t MeasAdcRead(uint8_t Channel)
     return ADC_GetConversionValue(MEAS_ADC);
 }
 
+// Current reference range per channel. Written only by MeasSelectRange() below - including the
+// initial call from MeasuringInit() - so it needs no initialiser image and starts zeroed (.bss).
+static uint8_t MeasRange[2];
+// The range the filter history belongs to (MeasuringRun.h). Also uninitialised by design: it is
+// only read after ConvSeeded[] is true, and the sample that sets ConvSeeded stamps FiltRange
+// first (a !ConvSeeded sample re-seeds the history), so the power-on value is never observed.
+static uint8_t FiltRange[2];
+
 // Selects the reference resistor for measurement channel `index` (0 = 330R, 1 = 10k, 2 = 330k).
+// It also records the selection in MeasRange[] - the one place that state is written, so the
+// measuring loop needs no separate store and the array can live in .bss with no initialiser.
 static void MeasSelectRange(uint8_t Index, uint8_t Range)
 {
     if (Index > 1) return;
@@ -52,6 +62,7 @@ static void MeasSelectRange(uint8_t Index, uint8_t Range)
         PinHigh(RangePins[Index][RangeIndex].Port, RangePins[Index][RangeIndex].Pin);
     if (Range < 3)
         PinLow(RangePins[Index][Range].Port, RangePins[Index][Range].Pin);
+    MeasRange[Index] = Range;
 }
 
 // Configures the ADC and the range-selector GPIOs for both measurement channels.
@@ -72,6 +83,16 @@ void MeasuringInit()
     GPIO_Init(GPIOD, &GPIO_InitStructure);
     GPIO_InitStructure.GPIO_Pin = GPIO_Pin_4;
     GPIO_Init(GPIOC, &GPIO_InitStructure);
+
+    // ADC clock: nothing else programs the prescaler, so ADCPRE stays at its reset value 00 =
+    // PCLK2/2 = 24 MHz - above the 14 MHz the ADC allows (datasheet/CH32VRM.pdf, ADC clock
+    // prescaler note: "ADC clock shall not exceed 14MHz at most"). /4 = 12 MHz is inside the limit.
+    // The 73-cycle sample window then lasts 6.08 us instead of 3.04 us, and a whole conversion
+    // (TCONV = sampling + 11 ADCCLK = 84 cycles, the same manual) 7.0 us instead of 3.5 us: the
+    // longer window is what the 330 kOhm range needs, because that reference gives the divider the
+    // highest source impedance of the three and the sample-and-hold capacitor therefore needs more
+    // time to settle. The cost is 3.5 us per channel per sample, against a 10 Hz loop.
+    RCC_ADCCLKConfig(RCC_PCLK2_Div4);
 
     ADC_InitTypeDef ADC_InitStructure = {0};
     ADC_InitStructure.ADC_Mode = ADC_Mode_Independent;

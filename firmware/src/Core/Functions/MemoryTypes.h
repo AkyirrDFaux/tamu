@@ -42,6 +42,72 @@ inline uint16_t ValueInfoType(uint16_t Type) { return (uint16_t)(Type & 0x3FF); 
 inline bool ValueIsReadOnly(const ValueInfo &Info)   { return (Info.Flags & ValueReadOnly) != 0; }
 inline bool ValueIsPersistent(const ValueInfo &Info) { return (Info.Flags & ValuePersistent) != 0; }
 
+// Whether a value of `Len` bytes may be applied to a target at all.
+//
+// A zero-length value is not a value. Storing one sets the entry's Size to 0, and a size-0 entry
+// resolves to no data (GetKey/DynamicBlockDescriptor hands back DataPtr = nullptr), so every later
+// update to that field is dropped as unresolvable and the target stays dead until a write that
+// carries a size again comes along. Measured on the rig (bambi Dynamic.0 field 6): one register
+// write carrying Size 0 took its meta from 04000100 to 04000000, and a real 1-byte value pushed
+// afterwards on the subscription row renewed the row's lease while the field never changed. Every
+// value write is therefore gated on this: refuse a 0-length value and leave the target as it was.
+static inline bool ValueUpdateApplicable(uint8_t Len) { return Len != 0; }
+
+// Dictionary marker rows. A render part (a Geometry or Texture dictionary) lives at a field whose
+// key-0 row carries the dictionary's TYPE and NO value of its own (Blocks/Render.h
+// GeometryKey::Dictionary / TextureKey::Dictionary); Docs/Data Formats.md adds the generic 0x0100
+// UnknownKeyed. The renderer reads that row alone to classify the field (Blocks/Vysi1Render.h:
+// ValueInfoType(GetKey(Field, 0).Meta.Type)), so a field appended to a live block by a host write is
+// invisible until such a row can be CREATED - and the zero-length gate above refuses every empty
+// write, which is why a setup restore could not append a renderable part.
+static inline bool ValueIsDictionaryType(uint16_t Type) {
+    switch (ValueInfoType(Type)) {
+    case (uint16_t)DataType::UnknownKeyed:
+    case (uint16_t)DataType::Geometry:
+    case (uint16_t)DataType::Texture:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Whether an EMPTY write (no value bytes) may stand as a marker create: only for a dictionary type,
+// and only where it does not take bytes away. A row that already holds value bytes is a value row
+// whatever its declared type, and zeroing it is exactly the poisoning case ValueUpdateApplicable
+// guards; a marker row (Size 0) may be re-sent, so a restore is idempotent.
+static inline bool ValueMarkerCreatable(uint16_t Type, bool Exists, uint8_t StoredSize) {
+    return ValueIsDictionaryType(Type) && !(Exists && StoredSize != 0);
+}
+
+// Whether a row's value can be read out at all - the read side of the line above.
+//
+// A row with no bytes is a register row that has nothing behind it: a dynamic entry can exist with
+// no value (GetKey hands it back with DataPtr = nullptr and Meta.Size = 0), and a stored/recalled
+// table can still carry that shape. Copying such a row out as a 0-length value of its own type is
+// what makes a read of it fail somewhere else - the script's assignment then finds a Number too
+// short to decode and reports a *type* problem, when the row is simply empty. Every copy-out that
+// feeds a reader asks this first, so an empty row is a failed access (the register's own result
+// code), never an empty value.
+//
+// Only a size of exactly 0 is refused: a short but non-empty row stays readable, so a genuine
+// decode/type complaint about its contents is still reported as one.
+static inline bool ValueReadable(const ValueInfo &Info) { return Info.Size != 0; }
+
+// Staging width for a Text/Name/Filename value that arrives SHORTER than its field: it is null-padded
+// to the field's width through this stack buffer before a trigger sees it, because a trigger is
+// handed the field-shaped value (the BLE Settings passkey and Display name both depend on that).
+//
+// Sized per target: 64 on the cores (the longest Text field any block declares is the WiFi Settings
+// password, 64 bytes), 32 on SCALAR_ONLY targets - the DAS runs on a 2 KB part whose stack is
+// hand-fitted to the static-RAM gap, and its largest Text field is 16 bytes. A field wider than this
+// is still written correctly when the value arrives at full width; only a SHORTENED write to such a
+// field is refused rather than padded.
+#ifdef SCALAR_ONLY
+#define VALUE_PAD_MAX 32
+#else
+#define VALUE_PAD_MAX 64
+#endif
+
 struct FieldResult
 {
     ValueInfo Descriptor = { (uint16_t)DataType::None, 0, 0 };
@@ -140,7 +206,7 @@ struct StaticBlockDescriptor
         if (ValueInfoType(Result.Descriptor) != ValueInfoType(Desc))
             return false;
 
-        uint8_t PadBuf[32];
+        uint8_t PadBuf[VALUE_PAD_MAX];
         const void *Data = Input;
         uint16_t DataLen = Length;
         uint16_t FieldType = ValueInfoType(Result.Descriptor);

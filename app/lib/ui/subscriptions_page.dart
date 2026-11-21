@@ -11,10 +11,10 @@ import 'package:tamuapp/core/types.dart'
         ProviderSubscription,
         RequesterSubscription,
         blockInfoLabel;
+import '../core/notice.dart';
 import 'subscriptions_dialog.dart' show SubscriptionDialog;
 import 'theme.dart';
 import 'viewer_kit.dart';
-import 'widgets.dart' show showSnack;
 
 class SubscriptionsPage extends StatefulWidget {
   final int deviceId;
@@ -126,8 +126,8 @@ class _SubscriptionsPageState extends State<SubscriptionsPage>
     final db = DeviceDatabase.instance;
     final device = db.byId(widget.deviceId);
     final hasProviderCapability =
-        device?.capabilities != null &&
-        (device!.capabilities & Capability.subscriptionProvide) != 0;
+        device != null &&
+        (device.capabilities & Capability.subscriptionProvide) != 0;
 
     if (!hasProviderCapability) {
       return _unavailable(
@@ -150,7 +150,7 @@ class _SubscriptionsPageState extends State<SubscriptionsPage>
       child: ExpansionTile(
         title: Text('Sub #${sub.index}'),
         subtitle: Text(
-          'Requester: ${sub.requesterAddr} → Source: ${_formatBlockInfo(sub.sourceReg)}',
+          'Requester: ${sub.requesterAddr} → Source: ${blockInfoLabel(sub.sourceReg)}',
         ),
         children: [
           Padding(
@@ -226,7 +226,7 @@ class _SubscriptionsPageState extends State<SubscriptionsPage>
           'Sub #${sub.index} (TRID: 0x${sub.trid.toRadixString(16).padLeft(4, '0')})',
         ),
         subtitle: Text(
-          'Target: ${_formatBlockInfo(sub.targetReg)} ← Source: ${_formatBlockInfo(sub.sourceReg)}',
+          'Target: ${blockInfoLabel(sub.targetReg)} ← Source: ${blockInfoLabel(sub.sourceReg)}',
         ),
         trailing: IconButton(
           icon: const Icon(Icons.delete, size: IconSize.lg, color: kError),
@@ -294,8 +294,6 @@ class _SubscriptionsPageState extends State<SubscriptionsPage>
     rows: fields,
   );
 
-  String _formatBlockInfo(int bi) => blockInfoLabel(bi);
-
   /// Opens the create/edit dialog: `existing` selects edit mode, null creates.
   void _showSubscriptionDialog([RequesterSubscription? existing]) {
     showDialog(
@@ -311,18 +309,16 @@ class _SubscriptionsPageState extends State<SubscriptionsPage>
   }
 
   Future<void> _deleteRequesterSubscription(int index) async {
-    // NOTE: setRequesterSubscription() treats a non-null reply as success, but a FAIL reply
-    // also carries a payload (Issues.md "App (subscriptions)"); surfacing failure needs the
-    // core request() to expose the response flags. Until then a provider-only DAS can
-    // report a delete as successful.
+    // The client reads the packet flags (`reply?.ok`), so a FAIL reply is a false here rather
+    // than a delete that silently did not land.
     final ok = await _client.setRequesterSubscription(index, entry: null);
     if (ok) {
       await _loadSubscriptions();
       if (mounted) {
-        showSnack(context, 'Subscription deleted');
+        showNotice('Subscription deleted');
       }
     } else {
-      if (mounted) showSnack(context, 'Failed to delete subscription');
+      if (mounted) showNotice('Failed to delete subscription');
     }
   }
 }

@@ -13,8 +13,8 @@ import 'package:tamuapp/ui/value_editor.dart';
 /// The value editing family's contracts, pinned through the one entry point
 /// (`showValueEditor`) after the 1c.3 merge. The shared blocks batch 3 added -
 /// `_SizeStepper` (the vector/matrix size control), `_NumberGrid` (the matrix and
-/// transform cell grid), `_hexBytes` (the hex fields) - are exercised by the
-/// editors that used to carry their own copy, so a regression in any of them
+/// transform cell grid), `parseHexBytes(strict: true)` (the hex fields, `core/hex_bytes.dart`) -
+/// are exercised by the editors that used to carry their own copy, so a regression in any of them
 /// shows up here as a semantics change, not as a compile error.
 class _Recorder {
   List<int>? bytes;
@@ -313,11 +313,21 @@ void main() {
       'AB' * 14,
     );
 
-    // A non-hex entry is refused: the dialog stays open, nothing is returned.
+    // A non-hex entry is refused WITH a reason: the dialog stays open, nothing is returned.
     await tester.enterText(find.byType(TextField), 'G' * 28);
     await _confirm(tester);
     expect(out.bytes, isNull);
     expect(find.text('Serial number (28 hex chars)'), findsOneWidget);
+    expect(find.text('No hex digits'), findsOneWidget);
+
+    // A short entry says what it is short of, through the same one parser.
+    await tester.enterText(find.byType(TextField), 'AB' * 13);
+    await _confirm(tester);
+    expect(out.bytes, isNull);
+    expect(
+      find.text('A serial number is 14 bytes (28 hex digits); this is 13'),
+      findsOneWidget,
+    );
 
     await tester.enterText(
       find.byType(TextField),
@@ -338,6 +348,126 @@ void main() {
     await _confirm(tester);
 
     expect(out.bytes, [0xAB, 0xCD, 0xEF]);
+  });
+
+  testWidgets('hex editor refuses an odd digit count instead of truncating it', (
+    tester,
+  ) async {
+    // The strict half of the app's one hex parser (Akyirr's ruling, 2026-11-12). `abc` used to be
+    // read as `0xAB` by the archive copy and refused silently by the editor copy; now the editor
+    // says WHY and keeps the dialog open, so a typo can never write a different byte pattern.
+    final out = _Recorder();
+    await _openValueEditor(tester, out, DataType.undefined, [0x01, 0x02]);
+
+    expect(find.text('Undefined (hex)'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), 'abc');
+    await tester.pumpAndSettle();
+    await _confirm(tester);
+
+    expect(out.bytes, isNull);
+    expect(find.text('Undefined (hex)'), findsOneWidget);
+    expect(
+      find.text('An odd number of hex digits: every byte needs two'),
+      findsOneWidget,
+    );
+
+    // An empty field is the same refusal, not an empty value.
+    await tester.enterText(find.byType(TextField), '');
+    await tester.pumpAndSettle();
+    await _confirm(tester);
+
+    expect(out.bytes, isNull);
+    expect(find.text('No hex digits'), findsOneWidget);
+
+    // Whole pairs go through, separators and all.
+    await tester.enterText(find.byType(TextField), 'ab cd');
+    await tester.pumpAndSettle();
+    await _confirm(tester);
+
+    expect(out.bytes, [0xAB, 0xCD]);
+  });
+
+  testWidgets('colour editor refuses a hex field that is not four bytes', (
+    tester,
+  ) async {
+    // OK used to hand back the slider state whatever the field said, so a six-digit entry closed
+    // the dialog with a colour nobody typed. The strict parse is what the OK path asks now.
+    final out = _Recorder();
+    await _openValueEditor(tester, out, DataType.colour, [255, 0, 0, 128]);
+
+    await tester.enterText(find.byType(TextField), '00ff00');
+    await tester.pumpAndSettle();
+    await _confirm(tester);
+
+    expect(out.bytes, isNull);
+    expect(
+      find.text('Type all four bytes: eight hex digits (RRGGBBAA)'),
+      findsOneWidget,
+    );
+
+    await tester.enterText(find.byType(TextField), '00ff00ff');
+    await tester.pumpAndSettle();
+    await _confirm(tester);
+
+    expect(out.bytes, [0, 255, 0, 255]);
+  });
+
+  testWidgets('colour editor carries an alpha-only slider edit through OK', (
+    tester,
+  ) async {
+    // OK reads the FIELD, so every control that changes the colour has to write the field. The
+    // alpha slider was the one that did not: with [255,0,0,128] opened and A dragged to 0, OK
+    // returned ...80 again - the alpha it was opened with, not the one on screen.
+    final out = _Recorder();
+    await _openValueEditor(tester, out, DataType.colour, [255, 0, 0, 128]);
+
+    // Sliders in the editor's own order: H, S, V, A.
+    final alpha = find.byType(Slider).at(3);
+    expect(tester.widget<Slider>(alpha).value, 128);
+
+    await tester.drag(alpha, const Offset(-400, 0));
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<Slider>(alpha).value, 0);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      'ff000000',
+      reason: 'the field follows the slider, because OK parses the field',
+    );
+
+    await _confirm(tester);
+    expect(out.bytes, [255, 0, 0, 0]);
+  });
+
+  testWidgets('a slider clears the refusal under the colour field', (
+    tester,
+  ) async {
+    // A refusal is about the text that earned it. Once a slider rewrites the field to a whole
+    // four bytes, leaving "eight hex digits" under a valid field would be a lie until OK.
+    final out = _Recorder();
+    await _openValueEditor(tester, out, DataType.colour, [255, 0, 0, 128]);
+
+    await tester.enterText(find.byType(TextField), '00ff00');
+    await tester.pumpAndSettle();
+    await _confirm(tester);
+
+    expect(out.bytes, isNull);
+    expect(
+      find.text('Type all four bytes: eight hex digits (RRGGBBAA)'),
+      findsOneWidget,
+    );
+
+    await tester.drag(find.byType(Slider).at(3), const Offset(-400, 0));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('Type all four bytes: eight hex digits (RRGGBBAA)'),
+      findsNothing,
+    );
+
+    await _confirm(tester);
+    expect(out.bytes, [255, 0, 0, 0]);
   });
 
   testWidgets('a BlockInfo type outside the picker still renders', (
@@ -426,5 +556,58 @@ void main() {
     expect(out.draft!.spec.uiType, ScriptUiType.slider);
     expect(out.draft!.spec.max, 10);
     expect(out.draft!.spec.step, 0.5);
+  });
+
+  // A secret field (the WiFi password) is typed blind: the editor starts EMPTY however much the
+  // device holds, is obscured, and only the newly typed value is returned. That is what keeps a
+  // written password from ever coming back on screen.
+  testWidgets('a plain text field starts from the value it holds', (
+    tester,
+  ) async {
+    final out = _Recorder();
+    await _openValueEditor(
+      tester,
+      out,
+      DataType.text,
+      'TamuNet'.codeUnits,
+      info: const FieldInfo('SSID'),
+    );
+
+    final field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.controller!.text, 'TamuNet');
+    expect(field.obscureText, isFalse);
+    expect(find.byTooltip('Reveal'), findsNothing);
+
+    await tester.enterText(find.byType(TextField), 'TamuNet2');
+    await _confirm(tester);
+    expect(String.fromCharCodes(out.bytes!), 'TamuNet2');
+  });
+
+  testWidgets('a secret field starts empty, obscured, with a reveal', (
+    tester,
+  ) async {
+    final out = _Recorder();
+    await _openValueEditor(
+      tester,
+      out,
+      DataType.text,
+      'hunter2'.codeUnits,
+      info: const FieldInfo('Password', maxChars: 63, secret: true),
+    );
+
+    var field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.controller!.text, isEmpty, reason: 'nothing is echoed');
+    expect(field.obscureText, isTrue);
+
+    // The reveal is for what the typist is entering, not for what the device held.
+    await tester.tap(find.byTooltip('Reveal'));
+    await tester.pumpAndSettle();
+    field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.obscureText, isFalse);
+    expect(field.controller!.text, isEmpty);
+
+    await tester.enterText(find.byType(TextField), 'secret123');
+    await _confirm(tester);
+    expect(String.fromCharCodes(out.bytes!), 'secret123');
   });
 }

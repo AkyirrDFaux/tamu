@@ -15,17 +15,22 @@ import '../core/render_dict.dart'
         renderKeyFieldInfo,
         textureKeysForType;
 import '../core/script_file.dart' show ScriptField;
+import '../core/system_schema.dart';
 import '../core/storage_client.dart'
-    show FileRecord, StorageClient, normalizeFileName;
+    show FileRead, FileReadFault, StorageClient, normalizeFileName;
 import '../core/types.dart';
 import '../core/script_client.dart';
+import '../core/notice.dart';
+import '../core/unsaved_settings.dart';
 import 'dialogs.dart';
 import 'formatters.dart';
+import 'loading.dart';
 import 'register_backup_view.dart';
 import 'theme.dart';
+import 'unsaved_settings_panel.dart';
 import 'value_editor.dart' show showValueEditor;
-import 'system_block_view.dart';
 import 'viewer_kit.dart';
+import 'wait.dart';
 import 'widgets.dart';
 
 part 'register_page_tiles.dart';
@@ -51,12 +56,17 @@ class RegisterPage extends StatefulWidget {
   /// Test seam: how the page builds its register client. Defaults to a real [RegisterClient].
   final RegisterClient Function(int deviceId)? clientFactory;
 
+  /// Test seam: the store the page records an unsaved `Persistent` write in. Defaults to the
+  /// app's ([UnsavedSettings.instance]), whose state belongs to the device and not to this page.
+  final UnsavedSettings? unsaved;
+
   const RegisterPage({
     super.key,
     required this.deviceId,
     this.hasDynamicMemory = true,
     this.isConnected,
     this.clientFactory,
+    this.unsaved,
   });
 
   @override
@@ -64,7 +74,10 @@ class RegisterPage extends StatefulWidget {
 }
 
 class _RegisterPageState extends State<RegisterPage>
-    with AutoRefreshMixin<RegisterPage> {
+    with
+        AutoRefreshMixin<RegisterPage>,
+        WidgetsBindingObserver,
+        UnsavedSettingsPanel<RegisterPage> {
   late final RegisterClient _client =
       (widget.clientFactory ?? (int id) => RegisterClient(deviceId: id))(
         widget.deviceId,
@@ -83,10 +96,46 @@ class _RegisterPageState extends State<RegisterPage>
   final Set<int> _expanded = {};
   bool _refreshing = false;
 
+  /// When the tree on screen was last read from the device.
+  ///
+  /// A refresh that fails keeps the tree (dropping it would claim the device carries no blocks)
+  /// but must not let it pass as current, so the stale banner names this moment. Null before the
+  /// first successful topology read - there is then no tree to age.
+  DateTime? _topologyReadAt;
+
   bool get _connected =>
       (widget.isConnected ?? (() => ConnectionManager.instance.isConnected))();
   bool _busy = false;
   bool _editMode = false;
+
+  // The unsaved-writes half ([UnsavedSettingsPanel]). A `Persistent` write this page makes lands
+  // in the device's RAM like a settings panel's does, so it is recorded in the device's store and
+  // spoken for the same ways: the strip above the list, the leave prompt, the save action.
+
+  @override
+  UnsavedSettings get unsavedStore =>
+      widget.unsaved ?? UnsavedSettings.instance;
+
+  @override
+  int get unsavedDeviceId => widget.deviceId;
+
+  @override
+  RegisterClient get unsavedClient => _client;
+
+  @override
+  bool get unsavedConnected => _connected;
+
+  /// The app's connection, or null when the page was given its own link state: a test that
+  /// supplies [RegisterPage.isConnected] also keeps its fake request channel, because touching the
+  /// singleton would install the real connection over it.
+  ConnectionManager? get _appLink =>
+      widget.isConnected == null ? ConnectionManager.instance : null;
+
+  @override
+  Listenable? get unsavedLink => _appLink;
+
+  @override
+  void unsavedLinkRestored() => unawaited(_refreshAll());
 
   /// Docs/App/Service views/Register.md: a Current/Backup view toggle in the appbar.
   /// Current shows the live RAM values; Backup shows what a Save persisted (decoded from
@@ -99,6 +148,17 @@ class _RegisterPageState extends State<RegisterPage>
   /// The static blocks' persistent fields, read from the device (the `.SV` layout source).
   /// Re-read with the topology so the app never mirrors the firmware's compile-time table.
   StaticFieldLayout _staticFields = const {};
+
+  /// What the page is reading: the register tree (a panel before the first tree, a band over it
+  /// afterwards) and the stored backup (its files, one at a time, with their fragments).
+  final WaitController _wait = WaitController();
+
+  @override
+  void dispose() {
+    unsavedDispose();
+    _wait.dispose();
+    super.dispose();
+  }
 
   /// Reads the static field layout once per topology generation.
   Future<StaticFieldLayout> _ensureStaticFields() async {
@@ -124,6 +184,7 @@ class _RegisterPageState extends State<RegisterPage>
   @override
   void initState() {
     super.initState();
+    unsavedInit();
     _refreshAll();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // Docs/App/Service views/Register.md: the memory view auto-refreshes at 0.5 s.
@@ -169,7 +230,7 @@ class _RegisterPageState extends State<RegisterPage>
 
   void _snack(String message) {
     if (!mounted) return;
-    showSnack(context, message);
+    showNotice(message);
   }
 
   /// State update used by the part-file extensions: `setState` is @protected and an
@@ -180,6 +241,14 @@ class _RegisterPageState extends State<RegisterPage>
   Future<void> _refreshAll() async {
     if (_refreshing) return;
     _refreshing = true;
+    // The band is for a wait with nothing to show yet. The 5.5 s topology tick re-reads on its own
+    // schedule, and a bar flashing on every tick would be noise, so only a first read (or a
+    // Backup view with no decoded backup) opens a wait here.
+    if (_backupMode ? _backup == null : _blockMetas == null) {
+      _wait.begin(
+        _backupMode ? 'Reading the stored backup' : 'Reading the register tree',
+      );
+    }
     try {
       if (!_connected) return;
       if (_backupMode) {
@@ -189,17 +258,36 @@ class _RegisterPageState extends State<RegisterPage>
       }
       // Script blocks are not in the type list (the Script service owns their slots), so
       // pass its loaded list to keep them in the view.
-      final blocks = (await _client.readBlocks(
+      final read = await _client.readBlocks(
         scriptSlots: await ScriptClient(
           deviceId: widget.deviceId,
         ).loadedScripts(),
-      ))?.blocks;
+      );
       if (!mounted) return;
-      if (blocks == null) {
-        setState(() => _error = 'Device did not respond');
+      // A block type lands in `unreadTypes` when an instance's metadata read came back with no
+      // answer. That is not "the device carries fewer blocks": it is a topology read that did
+      // not finish, so the tree would silently lose blocks and read as current.
+      final blocks = read?.blocks;
+      final unread = read?.unreadTypes ?? const <int>{};
+      if (blocks == null || unread.isNotEmpty) {
+        // The tree that is already on screen is KEPT: replacing it with an error page would
+        // claim the device carries no blocks, and dropping it silently would leave an old tree
+        // looking current. It is marked stale with the moment it was read, and the reason is
+        // shown with the retry that re-reads the topology.
+        setState(() {
+          _error = blocks == null
+              ? 'The device did not respond to the topology read'
+              : 'The device did not answer for '
+                    '${unread.map(blockTypeLabel).join(', ')}, so this tree is '
+                    'incomplete';
+          // Re-read the topology on the normal cadence rather than on every 0.5 s value tick:
+          // the device is not answering, and a failed refresh must not become a poll storm.
+          _ticksSinceTopology = 0;
+        });
         return;
       }
       _error = null;
+      _topologyReadAt = DateTime.now();
       _ticksSinceTopology = 0;
       // Preserve cache for blocks that still exist
       final newMetas = <({int type, int inst, ValueInfo meta, String name})?>[];
@@ -221,6 +309,7 @@ class _RegisterPageState extends State<RegisterPage>
       await _loadVisibleFields();
     } finally {
       _refreshing = false;
+      _wait.end();
     }
   }
 
@@ -230,10 +319,23 @@ class _RegisterPageState extends State<RegisterPage>
     }
     final blocks = _blockMetas;
     if (blocks == null) return;
+    final open = [
+      for (var i = 0; i < blocks.length; i++)
+        if (_expanded.contains(i) && blocks[i] != null) i,
+    ];
+    var done = 0;
     for (var i = 0; i < blocks.length; i++) {
       if (!_expanded.contains(i)) continue;
       final block = blocks[i];
       if (block != null) {
+        done++;
+        // Items of N over the expanded blocks, which is what a refresh of the visible fields
+        // actually costs: each one walks its fields and their keys.
+        _wait.step(
+          label: 'Reading ${block.name}',
+          completed: done,
+          total: open.length,
+        );
         await _loadBlockFields(
           block.type,
           block.inst,
@@ -265,33 +367,103 @@ class _RegisterPageState extends State<RegisterPage>
 
   /// Reads and decodes the device's backup files: `.SV` for the static/System fields
   /// and `.DT_`/`.DV_` for each dynamic slot (docs Register.md "Save").
+  ///
+  /// Every read goes through the ONE shared whole-file reader ([StorageClient.readFileWhole] /
+  /// [StorageClient.readFileTableResult]), and the three cases are kept apart: an absent file is a
+  /// backup step that was simply never saved (the rows print "not backed up"), while a read that
+  /// FAILED or came back PARTIAL is an error with the reason and a retry - never an empty backup
+  /// table, which would read as "this device has nothing saved".
   Future<void> _loadBackup() async {
     if (_backupBusy) return;
     setState(() {
       _backupBusy = true;
       _backupError = null;
     });
+    // This wait is opened HERE, so it is closed HERE on every exit - the success, the error and the
+    // exception alike. The error state's own Retry ([_backupBody]) calls this method directly
+    // rather than going through [_refreshAll], so leaving the end to that caller's `finally` kept a
+    // frozen "Reading the stored backup" band over a table that had already loaded.
+    _wait.begin('Reading the stored backup');
     try {
       final store = StorageClient(deviceId: widget.deviceId);
-      final table = await store.readFileTable();
+      final table = await store.readFileTableResult(
+        onProgress: (received, total) =>
+            _wait.step(note: 'file table: fragment $received of $total'),
+      );
+      if (!table.ok && !table.absent) {
+        if (!mounted) return;
+        setState(
+          () => _backupError =
+              table.detail ?? 'The file table could not be read.',
+        );
+        return;
+      }
       List<int>? sv;
       final tables = <int, List<int>>{};
       final values = <int, List<int>>{};
-      for (final f in table ?? const <FileRecord>[]) {
+      final failures = <String>[];
+      final wanted = table.recordsOrEmpty.where((f) {
         final name = normalizeFileName(f.name).toUpperCase();
-        if (name == '.SV') {
-          sv = await store.readFile(f.name, size: f.size);
-        } else if (name.startsWith('.DT_') || name.startsWith('.DV_')) {
-          final slot = int.tryParse(name.substring(4).trim(), radix: 16);
-          if (slot == null) continue;
-          final bytes = await store.readFile(f.name, size: f.size);
-          if (bytes == null) continue;
-          (name.startsWith('.DT_') ? tables : values)[slot] = bytes;
+        return name == '.SV' ||
+            name.startsWith('.DT_') ||
+            name.startsWith('.DV_');
+      }).toList();
+      var fileIndex = 0;
+      for (final f in table.recordsOrEmpty) {
+        final name = normalizeFileName(f.name).toUpperCase();
+        final isSv = name == '.SV';
+        final isDynamic = name.startsWith('.DT_') || name.startsWith('.DV_');
+        if (!isSv && !isDynamic) continue;
+        var slot = 0;
+        if (isDynamic) {
+          final parsed = int.tryParse(name.substring(4).trim(), radix: 16);
+          if (parsed == null) continue;
+          slot = parsed;
         }
+        fileIndex++;
+        // Items of N over the backup files, with the file's own fragment count underneath.
+        _wait.step(
+          label: 'Reading $name (${formatFileSize(f.size)})',
+          completed: fileIndex,
+          total: wanted.length,
+        );
+        final read = await store.readFileWhole(
+          f.name,
+          size: f.size,
+          onProgress: (received, total) =>
+              _wait.step(note: '$name: fragment $received of $total'),
+        );
+        if (read.absent) {
+          // The record vanished between the table read and the read itself: that step is not
+          // stored, which is a device state, not a failure.
+          continue;
+        }
+        if (!read.ok) {
+          failures.add(read.detail ?? 'Could not read ${f.name}.');
+          continue;
+        }
+        if (isSv) {
+          sv = read.bytes;
+        } else if (name.startsWith('.DT_')) {
+          tables[slot] = read.bytes!;
+        } else {
+          values[slot] = read.bytes!;
+        }
+      }
+      if (failures.isNotEmpty) {
+        // A partial backup decoded as if it were the whole thing is the defect: say which files
+        // failed and let the retry re-ask, instead of showing "not backed up" for them.
+        if (!mounted) return;
+        setState(
+          () => _backupError =
+              'Some backup files could not be read, so the stored values are '
+              'unknown: ${failures.join(' ')}',
+        );
+        return;
       }
       // `.SV` is a raw mirror of the static persistent space, so the registry must be the same
       // ordered list the layout is computed from: every non-System block, in page order.
-      final registry = staticRegistryOf(_blockMetas);
+      final registry = _staticRegistry;
       final dynamic = <int, ({List<int> table, List<int> values})>{
         for (final slot in tables.keys)
           slot: (table: tables[slot]!, values: values[slot] ?? const []),
@@ -309,6 +481,7 @@ class _RegisterPageState extends State<RegisterPage>
       if (!mounted) return;
       setState(() => _backupError = '$e');
     } finally {
+      _wait.end();
       if (mounted) setState(() => _backupBusy = false);
     }
   }
@@ -324,6 +497,7 @@ class _RegisterPageState extends State<RegisterPage>
     final ok = await _withBusy(
       () => _writeStoredFieldToRam(blockType, inst, field, key),
     );
+    if (ok) _forgetUnsavedField(blockType, inst, field);
     _snack(ok ? 'Recalled' : 'Recall failed');
     if (ok && mounted) {
       // The live cache no longer matches RAM; drop the recalled entry (dynamic entries are
@@ -342,16 +516,36 @@ class _RegisterPageState extends State<RegisterPage>
   /// it changes the System segment size in the `.SV` space.
   bool get _hasNetId => hasNetIdFor(_blockMetas);
 
-  /// Reads one storage file's bytes, or null when it is missing.
-  Future<List<int>?> _readFile(String name) async {
+  /// Reads one storage file through the ONE shared tolerant reader, keeping its three cases.
+  ///
+  /// The file table tells the size to check the reply against and whether the file is there at
+  /// all: a name the table does not carry is [FileReadFault.absent] (a legitimate empty - a
+  /// backup step never saved), while a failed or partial read keeps the reader's sentence.
+  Future<FileRead> _readFile(String name) async {
     final store = StorageClient(deviceId: widget.deviceId);
-    final table = await store.readFileTable();
-    for (final f in table ?? const <FileRecord>[]) {
-      if (normalizeFileName(f.name).toUpperCase() == name) {
-        return store.readFile(f.name, size: f.size);
+    final table = await store.readFileTableResult();
+    if (!table.ok) {
+      return FileRead(
+        name: name,
+        fault: table.fault ?? FileReadFault.failed,
+        detail: table.fault == FileReadFault.absent
+            ? 'The device holds no file "$name".'
+            : (table.detail ?? 'The file table could not be read.'),
+        attempts: table.attempts,
+      );
+    }
+    final key = normalizeFileName(name).toUpperCase();
+    for (final f in table.recordsOrEmpty) {
+      if (normalizeFileName(f.name).toUpperCase() == key) {
+        return store.readFileWhole(f.name, size: f.size);
       }
     }
-    return null;
+    return FileRead(
+      name: name,
+      fault: FileReadFault.absent,
+      detail: 'The device holds no file "$name".',
+      attempts: table.attempts,
+    );
   }
 
   /// Writes one field's live value into its backup file - the app-side half of a partial save
@@ -371,14 +565,17 @@ class _RegisterPageState extends State<RegisterPage>
 
     if (isDynamic) {
       final suffix = inst.toRadixString(16).toUpperCase().padLeft(2, '0');
-      final tableBytes = await _readFile('.DT_$suffix');
-      final values = await _readFile('.DV_$suffix');
-      if (tableBytes == null) return false;
-      final table = decodeDynamicTable(tableBytes);
+      final tableRead = await _readFile('.DT_$suffix');
+      final valuesRead = await _readFile('.DV_$suffix');
+      // Both files are needed to rewrite the table: a FAILED read is not an empty one, or the
+      // save would write a blank over the entries the device does hold.
+      if (!tableRead.ok) return false;
+      if (valuesRead.failed || valuesRead.partial) return false;
+      final table = decodeDynamicTable(tableRead.bytes!);
       if (table == null) return false;
       final next = dvSaveField(
         table,
-        values ?? const [],
+        valuesRead.bytes ?? const [],
         field,
         key,
         live.value,
@@ -401,7 +598,11 @@ class _RegisterPageState extends State<RegisterPage>
       // numeric buffers stay 0.
       value = [...value, ...List<int>.filled(size - value.length, 0)];
     }
-    final sv = await _readFile('.SV') ?? const <int>[];
+    final svRead = await _readFile('.SV');
+    // An ABSENT `.SV` is a first save (there is nothing to preserve); a failed or partial one is
+    // NOT an empty space - writing a blank over it would erase the device's stored values.
+    if (svRead.failed || svRead.partial) return false;
+    final sv = svRead.bytes ?? const <int>[];
     final next = svSaveField(sv, layout, blockType, inst, field, value);
     if (next == null) return false;
     return store.writeFile('.SV', next);
@@ -455,12 +656,103 @@ class _RegisterPageState extends State<RegisterPage>
         null;
   }
 
-  /// Persists the whole device to its backup (CID 4 "Save All", docs Register.md): the System
+  /// Persists the whole device to its backup (CID 5 "Save All", docs Register.md): the System
   /// block's persistent fields, every static block, and every dynamic block's .DT_/.DV_ files.
   Future<bool> _saveAll() => _client.saveAll();
 
-  /// Recalls the whole device from its backup (CID 3 "Recall All").
+  /// The entries the settings panels hold for this device, named, or null when there are none.
+  String? get _unsavedFields => unsavedDirty ? unsavedDescription : null;
+
+  /// Save All, then the panels' half of it: `Enabled`, `Display name` and `SSID` written from a
+  /// settings panel are held in `core/unsaved_settings.dart` until a Save All confirms them, and
+  /// this button sends the same CID 5. So the entries are read back here rather than assumed
+  /// saved - the same confirmation a panel's own Save all ends on.
+  Future<bool> _saveAllWithConfirm() async {
+    if (!await _saveAll()) return false;
+    final outcome = await confirmPendingSettings(
+      _client,
+      deviceId: widget.deviceId,
+      store: unsavedStore,
+    );
+    if (!outcome.clean) {
+      showNotice(outcome.message, tone: NoticeTone.warning);
+    }
+    return true;
+  }
+
+  /// Recalls the whole device from its backup (CID 4 "Recall All").
   Future<bool> _recallAll() => _client.recallAll();
+
+  /// Recall All loads `.SV` over the RAM copy, so it discards exactly the writes the settings
+  /// panels still hold: their records go with the values, and the user is told which ones.
+  ///
+  /// This is why nothing else in the app sends CID 4 (`core/unsaved_settings.dart`): a reload must
+  /// not be fired between a write and its save behind the user's back.
+  Future<bool> _recallAllWithDiscard() async {
+    final discarded = _unsavedFields;
+    if (!await _recallAll()) return false;
+    unsavedStore.clearDevice(widget.deviceId);
+    if (discarded != null) {
+      showNotice(
+        'Recalled the saved values: the unsaved change to $discarded is gone, because the device '
+        'loaded its backup over it.',
+        tone: NoticeTone.warning,
+      );
+    }
+    return true;
+  }
+
+  /// The record of an unsaved write ends where the app itself writes the field into `.SV` or reads
+  /// `.SV` back over it: both change what the device holds for that field.
+  void _forgetUnsavedField(int blockType, int inst, int field) =>
+      unsavedStore.resolveField(
+        widget.deviceId,
+        blockType: blockType,
+        inst: inst,
+        field: field,
+      );
+
+  /// Whether a register-editor write to this field is one Save All could make durable.
+  ///
+  /// Only a `Persistent` field is mirrored into the device's backup, so only that write is a
+  /// change a reset would revert and a Save All would keep - the state this page records.
+  ///
+  /// Two write paths are deliberately outside it. A dynamic row is one of many keys of one field
+  /// and the store clears an entry by field (`resolveField`, which this page's own per-row Save
+  /// uses), so saving one key would clear another's; a dynamic row's durable form is its `.DV_`
+  /// file, written by that row's Save. A script entry is the running script's own register, saved
+  /// with the script and never by CID 5 - an entry there could not be cleared by any save action.
+  bool _persistsWithSaveAll(int blockType, ValueInfo meta) =>
+      meta.persistent && !isDynamicType(blockType) && !isScriptType(blockType);
+
+  /// Records a register-editor write of a `Persistent` static field: the value is in the device's
+  /// RAM and only Save All writes `.SV` (E71), exactly like a settings panel's write.
+  ///
+  /// [fieldName] is the name this page prints on the row, so the strip and the leave dialog say
+  /// what the user is looking at ("Display name", not "field 1").
+  void _markUnsavedField({
+    required int blockType,
+    required int inst,
+    required int field,
+    required int key,
+    required ValueInfo meta,
+    required List<int> bytes,
+    required String blockName,
+    required String fieldName,
+  }) {
+    unsavedMark(
+      PendingSetting(
+        deviceId: widget.deviceId,
+        blockName: blockName,
+        blockType: blockType,
+        inst: inst,
+        field: field,
+        fieldName: fieldName,
+        meta: meta,
+        bytes: List<int>.unmodifiable(bytes),
+      ),
+    );
+  }
 
   /// Saves one persistent field to its backup (the docs' per-value Save). The wire only
   /// carries `Save All`, so this is the app-side half: see [_writeFieldToBackup].
@@ -473,6 +765,9 @@ class _RegisterPageState extends State<RegisterPage>
     final ok = await _withBusy(
       () => _writeFieldToBackup(blockType, inst, fieldIndex, 0),
     );
+    // The app wrote the live value into `.SV` itself, so a settings-panel record of that field is
+    // durable now.
+    if (ok) _forgetUnsavedField(blockType, inst, fieldIndex);
     _snack(ok ? 'Saved' : 'Save failed');
   }
 
@@ -486,6 +781,9 @@ class _RegisterPageState extends State<RegisterPage>
     final ok = await _withBusy(
       () => _writeStoredFieldToRam(blockType, inst, fieldIndex, 0),
     );
+    // A recall loads the stored value over the RAM copy: whatever was unsaved for this field is
+    // gone, so the record of it goes too.
+    if (ok) _forgetUnsavedField(blockType, inst, fieldIndex);
     _snack(ok ? 'Recalled' : 'Recall failed');
     if (ok) {
       await _loadBlockFields(blockType, inst, block, forceRefresh: true);
@@ -509,32 +807,87 @@ class _RegisterPageState extends State<RegisterPage>
       fields.clear();
     }
 
+    /// Reads the pending (field, key) rows of this block, [blockReadBatch] at a time, and puts
+    /// them in [cache]. One read per row in sequence is what made a dynamic block with 53
+    /// rows take six seconds to open over Bluetooth (measured on the rig): the rows are
+    /// independent, so their round trips overlap instead of queueing.
+    Future<void> readRows(
+      List<(int field, int key)> pending,
+      Future<({ValueInfo meta, List<int> value})?> Function(int field, int key)
+      read,
+      void Function(
+        (int field, int key) row,
+        ({ValueInfo meta, List<int> value})? e,
+      )
+      store,
+    ) async {
+      for (
+        var start = 0;
+        start < pending.length;
+        start += RegisterClient.blockReadBatch
+      ) {
+        final end = (start + RegisterClient.blockReadBatch).clamp(
+          0,
+          pending.length,
+        );
+        final group = pending.sublist(start, end);
+        final results = await Future.wait([
+          for (final row in group) read(row.$1, row.$2),
+        ]);
+        for (var i = 0; i < group.length; i++) {
+          store(group[i], results[i]);
+        }
+      }
+    }
+
+    /// The (field -> keys) map of one enumeration reply: the device answers one word per row,
+    /// the field in the high byte and the key in the low one. Both keyed branches below read the
+    /// same reply shape.
+    Map<int, List<int>> groupKeysByField(List<int> words) {
+      final byField = <int, List<int>>{};
+      for (final w in words) {
+        final f = w >> 8;
+        (byField[f] ??= <int>[]).add(w & 0xFF);
+      }
+      return byField;
+    }
+
+    /// Reads the pending (field, key) rows of this block into [cache]: a keyed row that no longer
+    /// answers is removed, so the row does not keep a stale value.
+    Future<void> readKeyedRows(List<(int, int)> pending) => readRows(
+      pending,
+      (f, key) => _client.readBlockField(blockType, instance, f, key),
+      (row, entry) {
+        if (entry != null) {
+          cache[row.$1 * 256 + row.$2] = entry;
+        } else {
+          cache.remove(row.$1 * 256 + row.$2);
+        }
+      },
+    );
+
     // Dynamic blocks use the flat Field&Key model: enumerate the distinct fields and
     // read every (field, key) entry (cached as cache[field*256 + key]).
     if (isDynamicType(blockType)) {
-      final fieldList = await _client.getDynamicFields(instance) ?? <int>[];
+      // One enumeration gives EVERY (field, key) row, so the key map is built from it instead
+      // of asking the device once per field.
+      final byField = groupKeysByField(
+        await _client.enumerateFieldKeys(blockType, instance & 0x3F) ??
+            const <int>[],
+      );
+      final fieldList = byField.keys.toList()..sort();
       fields
         ..clear()
         ..addAll(fieldList);
       final keyMap = _dynamicKeys.putIfAbsent(instance, () => {});
       for (final f in fieldList) {
-        final keys = await _client.getDynamicKeys(instance, f) ?? <int>[0];
-        keyMap[f] = keys;
-        for (final key in keys) {
-          if (!forceRefresh && cache.containsKey(f * 256 + key)) continue;
-          final entry = await _client.readBlockField(
-            blockType,
-            instance,
-            f,
-            key,
-          );
-          if (entry != null) {
-            cache[f * 256 + key] = entry;
-          } else {
-            cache.remove(f * 256 + key);
-          }
-        }
+        keyMap[f] = byField[f]!;
       }
+      await readKeyedRows([
+        for (final f in fieldList)
+          for (final key in byField[f]!)
+            if (forceRefresh || !cache.containsKey(f * 256 + key)) (f, key),
+      ]);
       return;
     }
 
@@ -543,70 +896,80 @@ class _RegisterPageState extends State<RegisterPage>
     // categories are exposed here.
     if (isScriptType(blockType)) {
       final keyMap = _scriptKeys.putIfAbsent(cacheKey, () => {});
+      final byField = groupKeysByField(
+        await _client.enumerateFieldKeys(blockType, instance) ?? const <int>[],
+      );
       for (var f = ScriptField.input; f < block.meta.size; f++) {
-        final keys =
-            await _client.getBlockKeys(blockType, instance, f) ?? <int>[];
-        keyMap[f] = keys;
-        for (final key in keys) {
-          if (!forceRefresh && cache.containsKey(f * 256 + key)) continue;
-          final entry = await _client.readBlockField(
-            blockType,
-            instance,
-            f,
-            key,
-          );
-          if (entry != null) {
-            cache[f * 256 + key] = entry;
-          } else {
-            cache.remove(f * 256 + key);
-          }
-        }
+        keyMap[f] = byField[f] ?? <int>[];
       }
+      await readKeyedRows([
+        for (var f = ScriptField.input; f < block.meta.size; f++)
+          for (final key in byField[f] ?? const <int>[])
+            if (forceRefresh || !cache.containsKey(f * 256 + key)) (f, key),
+      ]);
       return;
     }
 
     final fieldCount = block.meta.size;
-    for (var f = 0; f < fieldCount; f++) {
-      if (!forceRefresh && cache.containsKey(f)) continue;
-      if (blockType == 0) {
+    if (blockType == 0) {
+      final pending = <(int, int)>[
+        for (var f = 0; f < fieldCount; f++)
+          if (forceRefresh || !cache.containsKey(f))
+            for (final key in systemKeysForField(f)) (f, key),
+      ];
+      final rows = <(int, int), ({ValueInfo meta, List<int> value})>{};
+      await readRows(pending, (f, key) => _client.readField(f, key), (
+        row,
+        entry,
+      ) {
+        if (entry != null) rows[row] = entry;
+      });
+      for (var f = 0; f < fieldCount; f++) {
         final keys = systemKeysForField(f);
-        final fieldMap = <int, ({ValueInfo meta, List<int> value})>{};
-        for (final key in keys) {
-          final field = await _client.readField(f, key);
-          if (field != null) {
-            fieldMap[key] = field;
-          }
-        }
+        final fieldMap = <int, ({ValueInfo meta, List<int> value})>{
+          for (final key in keys)
+            if (rows.containsKey((f, key))) key: rows[(f, key)]!,
+        };
         if (fieldMap.isNotEmpty) {
           final primaryKey = keys.first;
-          cache[f] = fieldMap[primaryKey]!;
+          cache[f] = fieldMap[primaryKey] ?? fieldMap.values.first;
           for (final entry in fieldMap.entries) {
             if (entry.key != primaryKey) {
               // Use offset 256 to avoid collision with primary field indices (0-255)
               cache[256 + f * 256 + entry.key] = entry.value;
             }
           }
-        } else {
-          cache.remove(f);
-        }
-      } else {
-        final field = await _client.readBlockField(
-          blockType,
-          instance,
-          f,
-          0xFF,
-        );
-        if (field != null) {
-          cache[f] = field;
-        } else {
+        } else if (!cache.containsKey(f) || forceRefresh) {
           cache.remove(f);
         }
       }
+      return;
     }
+    // Static blocks: one value row per field.
+    final pending = <int>[
+      for (var f = 0; f < fieldCount; f++)
+        if (forceRefresh || !cache.containsKey(f)) f,
+    ];
+    await readRows(
+      [for (final f in pending) (f, 0xFF)],
+      (f, _) => _client.readBlockField(blockType, instance, f, 0xFF),
+      (row, field) {
+        if (field != null) {
+          cache[row.$1] = field;
+        } else {
+          cache.remove(row.$1);
+        }
+      },
+    );
   }
 
+  /// The page, with the pop guarded: leaving while the device holds a `Persistent` write this app
+  /// made and has not saved asks the same question a settings panel asks, with the same dialog
+  /// ([showUnsavedLeaveDialog]), because the answer is about the device's RAM, not this page.
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => _leaveGuard(_buildPage());
+
+  Widget _buildPage() {
     return TamuPage(
       title: 'Register - ${idToString(widget.deviceId)}',
       actions: [
@@ -634,7 +997,7 @@ class _RegisterPageState extends State<RegisterPage>
             tooltip: 'Save all to backup',
             icon: const Icon(Icons.save),
             onPressed: () async {
-              final ok = await _withBusy(_saveAll);
+              final ok = await _withBusy(_saveAllWithConfirm);
               _snack(ok ? 'Saved' : 'Save failed');
             },
           )
@@ -643,7 +1006,7 @@ class _RegisterPageState extends State<RegisterPage>
             tooltip: 'Recall all from backup',
             icon: const Icon(Icons.restore),
             onPressed: () async {
-              final ok = await _withBusy(_recallAll);
+              final ok = await _withBusy(_recallAllWithDiscard);
               _snack(ok ? 'Recalled' : 'Recall failed');
               if (ok) await _loadBackup();
             },
@@ -676,35 +1039,148 @@ class _RegisterPageState extends State<RegisterPage>
     );
   }
 
+  /// Blocks the pop while the device holds a write this app made and has not saved, and asks about
+  /// it: save, or leave knowing a reset brings the old value back (the entry stays in the store, so
+  /// the next visit names it again).
+  Widget _leaveGuard(Widget page) => PopScope(
+    canPop: !unsavedDirty,
+    onPopInvokedWithResult: (didPop, _) async {
+      if (didPop) return;
+      final leave = await unsavedConfirmLeave();
+      if (leave && mounted) Navigator.of(context).pop();
+    },
+    child: page,
+  );
+
+  /// The tree on screen was read before the last topology refresh failed: say when it was read
+  /// and why the refresh failed, with the retry that re-reads it. Without this the previous tree
+  /// is indistinguishable from a current one.
+  Widget _staleBanner(BuildContext context) {
+    final theme = Theme.of(context);
+    final at = _topologyReadAt;
+    final when = at == null
+        ? 'its age is unknown'
+        : 'last read at ${_clock(at)}';
+    return Card(
+      color: kSurfaceAlt,
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: Insets.row,
+        child: Row(
+          children: [
+            const Icon(Icons.error_outline, color: kError, size: IconSize.md),
+            const SizedBox(width: Spacing.sm),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'This register tree is stale - $when.',
+                    style: theme.textTheme.bodySmall?.copyWith(color: kError),
+                  ),
+                  Text(
+                    '${_error ?? 'The device did not respond'}. '
+                    'What is shown is what the device reported then.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: kTextMuted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: Spacing.sm),
+            TextButton(onPressed: _refreshAll, child: const Text('Try again')),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// `HH:MM:SS`, so a stale tree carries the time it was read.
+  static String _clock(DateTime t) =>
+      '${t.hour.toString().padLeft(2, '0')}:'
+      '${t.minute.toString().padLeft(2, '0')}:'
+      '${t.second.toString().padLeft(2, '0')}';
+
   Widget _buildBody() {
     final blocks = _blockMetas;
     if (blocks == null) {
-      return _error == null
-          ? const StateMessage.loading()
-          : StateMessage.error(message: _error);
+      final error = _error;
+      if (error == null) {
+        // The first topology read: the wait names the tree read instead of a bare spinner.
+        return WaitView(controller: _wait, shape: WaitShape.panel);
+      }
+      // A block list that could not be read is an error with the reason and the retry, never an
+      // empty tree ("No blocks found" would read as a device with nothing in it).
+      return readFailed(
+        'The register could not be read',
+        error,
+        onRetry: _refreshAll,
+      );
     }
     if (blocks.isEmpty) {
+      // An empty tree plus a failed refresh is not "this device carries no blocks" either: the
+      // banner says when the empty list was read.
+      if (_error != null) {
+        return BlockScrollBody(children: [_staleBanner(context)]);
+      }
       return const StateMessage.empty(message: 'No blocks found');
     }
-    if (_backupMode) return _backupBody(blocks);
-    return _liveBody(blocks);
+    if (_backupMode) {
+      // A backup still being read gets the same kind of panel as the tree, naming the file it is
+      // on and the fragments of that file.
+      final body = _backupBody(blocks);
+      return _withStrip(_wrapWithWait(body, banner: _backup != null));
+    }
+    return _withStrip(_wrapWithWait(_liveBody(blocks), banner: true));
+  }
+
+  /// The unsaved strip above the body, never inside the scroll view: a warning that scrolls away
+  /// with the rows it talks about is the same as no warning.
+  Widget _withStrip(Widget body) {
+    final strip = unsavedStrip();
+    if (strip == null) return body;
+    return Column(
+      children: [
+        strip,
+        Expanded(child: body),
+      ],
+    );
+  }
+
+  /// Puts the wait above content that is already on screen (a band) - or leaves the panel inside
+  /// the view alone when there is nothing to keep.
+  Widget _wrapWithWait(Widget body, {required bool banner}) {
+    if (!banner) return body;
+    return Column(
+      children: [
+        WaitView(controller: _wait, shape: WaitShape.banner),
+        Expanded(child: body),
+      ],
+    );
   }
 
   /// The Backup view: the stored values, read-only, with a per-field recall.
   Widget _backupBody(
     List<({int type, int inst, ValueInfo meta, String name})?> blocks,
   ) {
-    if (_backup == null && _backupBusy) {
-      return const StateMessage.loading();
-    }
-    if (_backupError != null) {
-      return StateMessage.error(
-        message: 'Could not read the backup',
-        details: _backupError,
+    final error = _backupError;
+    if (error != null) {
+      // A backup that could not be read is an error with the reason and a retry - never an empty
+      // table, which would read as "this device has nothing saved".
+      return readFailed(
+        'The stored backup could not be read',
+        error,
+        onRetry: _loadBackup,
       );
     }
+    final backup = _backup;
+    if (backup == null) {
+      // The stored backup is still being read: name the file and count its fragments.
+      return WaitView(controller: _wait, shape: WaitShape.panel);
+    }
     return RegisterBackupView(
-      backup: _backup ?? DeviceBackup.empty,
+      backup: backup,
       blocks: blocks,
       busy: _busy,
       hasNetId: _hasNetId,
@@ -730,6 +1206,7 @@ class _RegisterPageState extends State<RegisterPage>
     }
 
     final children = <Widget>[
+      if (_error != null) _staleBanner(context),
       for (final i in fixed) _blockCard(context, i, blocks[i]),
     ];
 
@@ -847,15 +1324,7 @@ class _RegisterPageState extends State<RegisterPage>
       entry.value,
     );
     if (next == null || !mounted) return;
-    // Declare the actual value length: sending the field's declared Size with a shorter
-    // value (a trimmed String) makes the device copy stale payload bytes. A shorter String
-    // is null-padded by the firmware.
-    final meta = ValueInfo(
-      type: entry.meta.type,
-      flags: entry.meta.flags,
-      size: next.length,
-      key: entry.meta.key,
-    );
+    final meta = entry.meta.withSize(next.length);
     final ok = await _client.writeBlockField(
       blockType,
       inst,

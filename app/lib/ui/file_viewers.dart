@@ -25,7 +25,7 @@ import '../core/types.dart';
 import 'formatters.dart';
 import 'theme.dart';
 import 'viewer_kit.dart';
-import 'widgets.dart' show BlockScrollBody;
+import 'widgets.dart' show BlockScrollBody, StateMessage;
 
 // ---------------------------------------------------------------------------
 // Known file types (Docs/Services/Storage.md: "the viewer/editor of files
@@ -119,6 +119,15 @@ class FileViewPage extends StatefulWidget {
   final int size;
   final List<int>? data;
 
+  /// Why [data] is null, when a read failed. A viewer that got no bytes says what the device
+  /// answered instead of a bare "Read failed" - the storage client names the hole or the
+  /// timeout that ended the read ([StorageClient.lastReadError]).
+  final String? error;
+
+  /// Re-reads the file when the viewer opened without bytes. The button below the error is
+  /// offered only when this is set, so a failure always ends in either data or an action.
+  final Future<List<int>?> Function()? onRetry;
+
   /// The device's static blocks in registry order (the `.SV` decoder computes its
   /// field layout from these). null when unknown.
   final List<({int type, int inst, ValueInfo meta, String name})?>? blocks;
@@ -133,6 +142,8 @@ class FileViewPage extends StatefulWidget {
     required this.name,
     required this.size,
     required this.data,
+    this.error,
+    this.onRetry,
     this.blocks,
     this.staticFields = const {},
   });
@@ -148,6 +159,23 @@ class _FileViewPageState extends State<FileViewPage> {
   List<int>?
   _dvTable; // sibling `.DT_<hex2>` bytes, for the `.DV_` value viewer
 
+  /// Why the sibling `.DT_<hex2>` read produced no table, in the reader's words - null when it
+  /// read, or when the device legitimately holds no such table. An ABSENT table is the benign
+  /// hex fallback; a failed or partial read is not, and says so with a re-read.
+  String? _dvTableError;
+
+  /// True while the `.DT_` table is being (re-)read.
+  bool _dvTableLoading = false;
+
+  /// The bytes on show. Starts as the caller's read; a retry from the error view replaces it.
+  List<int>? _data;
+
+  /// Why there are no bytes, as the client worded it.
+  String? _error;
+
+  /// True while a retry is in flight (the error view shows a spinner instead of the button).
+  bool _retrying = false;
+
   // The LED grid's cell box: a fixed size so a 128-wide layout scrolls sideways by
   // pixels instead of reflowing. These are the grid's dimensions, not spacing steps.
   static const double _ledCellWidth = 44;
@@ -156,6 +184,8 @@ class _FileViewPageState extends State<FileViewPage> {
   @override
   void initState() {
     super.initState();
+    _data = widget.data;
+    _error = widget.error;
     _staticFields = widget.staticFields;
     // Only the `.SV` decoder needs the static field layout; skip the read for the other
     // file types (it is a device round-trip per opened file).
@@ -182,19 +212,32 @@ class _FileViewPageState extends State<FileViewPage> {
     return int.tryParse(n.substring(4), radix: 16);
   }
 
+  /// Reads the sibling `.DT_` table through the one whole-file reader, keeping the three cases
+  /// apart: the table read (decode), the device holding no such table (an absent file - the
+  /// legitimate hex fallback), and a read that FAILED or came back partial. The last one used to
+  /// land in the same hex fallback as "no table", which presented a failure as the viewer's
+  /// normal shape.
   Future<void> _loadDynamicTable() async {
     final inst = _dvIndex();
-    if (inst == null) return;
+    if (inst == null || _dvTableLoading) return;
     final name = '.DT_${inst.toRadixString(16).padLeft(2, '0').toUpperCase()}';
-    final bytes = await StorageClient(deviceId: widget.deviceId).readFile(name);
-    if (mounted) setState(() => _dvTable = bytes);
+    setState(() => _dvTableLoading = true);
+    final read = await StorageClient(
+      deviceId: widget.deviceId,
+    ).readFileWhole(name);
+    if (!mounted) return;
+    setState(() {
+      _dvTableLoading = false;
+      _dvTable = read.ok ? read.bytes : null;
+      _dvTableError = read.ok || read.absent ? null : read.detail;
+    });
   }
 
   bool get _hasFormatted =>
       storageFileType(widget.name) != StorageFileType.binary;
 
   bool get _looksTextual {
-    final data = widget.data;
+    final data = _data;
     if (data == null || data.isEmpty) return false;
     var printable = 0;
     for (final b in data) {
@@ -227,7 +270,7 @@ class _FileViewPageState extends State<FileViewPage> {
   /// the offset, grouped hex and ASCII, each row scrolling sideways so 32/64-byte
   /// widths scroll instead of overflowing.
   Widget _hexView() => HexView(
-    data: widget.data!,
+    data: _data!,
     bytesPerLine: _bytesPerLine,
     emptyMessage: '(empty file)',
   );
@@ -237,7 +280,7 @@ class _FileViewPageState extends State<FileViewPage> {
   /// net.device: local-net devices carry net 0, other cores their NetID with device 1.
   /// Markers: 0x55AA valid, 0x0000 removed, 0xFFFF unwritten.
   Widget _snregView() {
-    final data = widget.data!;
+    final data = _data!;
     final rows = <_SnregRow>[];
     for (var off = 0; off + 32 <= data.length; off += 32) {
       final valid = data[off] | (data[off + 1] << 8);
@@ -288,7 +331,7 @@ class _FileViewPageState extends State<FileViewPage> {
   /// Stays local: the cell's *position* is the datum, so this is a spatial map
   /// rather than a table of rows, which is the one shape [TamuTable] cannot print.
   Widget _layoutView(BuildContext context) {
-    final data = widget.data!;
+    final data = _data!;
     if (data.length < 3) return _textPreview(context, '(empty)');
     final limit = data[0];
     final w = data[1];
@@ -343,14 +386,34 @@ class _FileViewPageState extends State<FileViewPage> {
   /// `.DV_<hex2>`: the block's packed persistent values, decoded against the sibling
   /// `.DT_<hex2>` table (offsets and sizes) so each field/key shows its typed value.
   Widget _dvView(BuildContext context) {
+    final tableError = _dvTableError;
+    if (tableError != null) {
+      // The sibling `.DT_` read failed or arrived incomplete: that is NOT "this block has no
+      // table", which is what the hex fallback would make it look like.
+      return StateMessage.error(
+        message: 'The block table (.DT_) could not be read',
+        details: tableError,
+        action: FilledButton(
+          onPressed: _dvTableLoading ? null : _loadDynamicTable,
+          child: _dvTableLoading
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Try again'),
+        ),
+      );
+    }
     final tableBytes = _dvTable;
     final table = tableBytes == null ? null : decodeDynamicTable(tableBytes);
     final inst = _dvIndex();
     if (table == null || inst == null) {
-      // Still loading the sibling table, or it is missing: fall back to raw hex.
+      // Still loading the sibling table, or the device holds no table for this block: the
+      // legitimate raw-hex fallback.
       return _hexView();
     }
-    final entries = decodeDynamicValues(inst, table, widget.data!);
+    final entries = decodeDynamicValues(inst, table, _data!);
     if (entries.isEmpty) return _hexView();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -385,7 +448,7 @@ class _FileViewPageState extends State<FileViewPage> {
   }
 
   Widget _formattedBody(BuildContext context) {
-    final data = widget.data!;
+    final data = _data!;
     switch (storageFileType(widget.name)) {
       case StorageFileType.snreg:
         return _snregView();
@@ -416,13 +479,44 @@ class _FileViewPageState extends State<FileViewPage> {
     }
   }
 
+  /// Asks the caller for the file again, after the viewer opened without bytes.
+  Future<void> _retry() async {
+    final retry = widget.onRetry;
+    if (retry == null || _retrying) return;
+    setState(() => _retrying = true);
+    final data = await retry();
+    if (!mounted) return;
+    setState(() {
+      _retrying = false;
+      _data = data;
+      _error = data == null ? (_error ?? 'The device did not answer.') : null;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
-    final data = widget.data;
+    final data = _data;
     if (data == null) {
       return Scaffold(
         appBar: AppBar(title: Text(widget.name)),
-        body: const Center(child: Text('Read failed')),
+        // The read failed: say what the device answered and offer the re-read, so the screen
+        // ends in either data or an action the user can take.
+        body: StateMessage.error(
+          message: 'Could not read this file',
+          details: _error,
+          action: widget.onRetry == null
+              ? null
+              : FilledButton(
+                  onPressed: _retrying ? null : _retry,
+                  child: _retrying
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Text('Try again'),
+                ),
+        ),
       );
     }
     final raw = _showRaw || !_hasFormatted;

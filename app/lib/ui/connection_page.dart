@@ -2,11 +2,17 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../core/ble_security.dart'
+    show BleLinkSymptom, bleLinkGuidance, classifyBleLinkFailure;
 import '../core/connection.dart';
 import '../core/device_db.dart';
 import '../core/platform_caps.dart';
 import '../core/settings.dart';
+import '../core/notice.dart';
+import 'ble_security_page.dart' show showBleLinkGuidance;
+import 'loading.dart';
 import 'theme.dart';
+import 'wait.dart';
 import 'widgets.dart';
 
 /// Size of the BLE signal icon inside a device row. A declared size, not a
@@ -16,7 +22,11 @@ const double _signalIconSize = 18;
 
 /// Connection page (Docs/App/Connection.md).
 class ConnectionPage extends StatefulWidget {
-  const ConnectionPage({super.key});
+  const ConnectionPage({super.key, this.manager});
+
+  /// The connection to drive. Defaults to the app's [ConnectionManager.instance]; a test passes
+  /// its own so the pending path can be exercised against a fake transport.
+  final ConnectionManager? manager;
 
   @override
   State<ConnectionPage> createState() => _ConnectionPageState();
@@ -24,7 +34,8 @@ class ConnectionPage extends StatefulWidget {
 
 class _ConnectionPageState extends State<ConnectionPage>
     with WidgetsBindingObserver {
-  final _manager = ConnectionManager.instance;
+  late final ConnectionManager _manager =
+      widget.manager ?? ConnectionManager.instance;
   bool _refreshing = false;
   Duration? _autoInterval = const Duration(seconds: 1); // docs default: on
 
@@ -32,11 +43,15 @@ class _ConnectionPageState extends State<ConnectionPage>
   /// make the StreamBuilder resubscribe on every rebuild.
   late final Stream<String?> _bluetoothWarning = _manager.bluetoothWarning;
 
+  /// The link loss this page has already explained, so one drop is not explained twice.
+  LinkTrouble? _explainedTrouble;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     ShellTabs.instance.addListener(_onTabChanged);
+    _manager.addListener(_onManagerEvent);
     _refreshOnce();
     // Autorefresh is "automatically on" (docs, 1 s period): start the periodic
     // timer now, not only on the first tab switch.
@@ -47,9 +62,75 @@ class _ConnectionPageState extends State<ConnectionPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     ShellTabs.instance.removeListener(_onTabChanged);
+    _manager.removeListener(_onManagerEvent);
     // Leaving the page (app exit) always stops autorefresh.
     if (ShellTabs.instance.index == 0) _manager.setAutoRefresh(false);
     super.dispose();
+  }
+
+  /// A link that ended by itself is explained once: a Bluetooth session that came up and died is
+  /// almost always the device refusing a pairing, which the user fixes on the phone (see
+  /// `bleLinkGuidance`). A link that merely went away gets the plain notice instead.
+  ///
+  /// A pending attempt that ended without a session is explained from the manager's one
+  /// [ConnectNotice], so Cancel, the timeout and a refusal all leave the panel the same way.
+  /// The notice carries its own occurrence number, so a manager notification that repeats the
+  /// same outcome is one line while a second cancel (the same `const` notice object) is a new
+  /// one - see [ConnectNotice.sequence].
+  void _onManagerEvent() {
+    _showConnectNotice();
+    _explainLinkTrouble();
+  }
+
+  void _showConnectNotice() {
+    final notice = _manager.lastConnectNotice;
+    if (notice == null || !mounted) return;
+    showNotice(
+      notice.message,
+      event: 'connect',
+      sequence: notice.sequence,
+      tone: notice.end == ConnectEnd.noAnswer
+          ? NoticeTone.warning
+          : NoticeTone.info,
+    );
+  }
+
+  void _explainLinkTrouble() {
+    final trouble = _manager.lastLinkTrouble;
+    if (trouble == null || identical(trouble, _explainedTrouble)) return;
+    _explainedTrouble = trouble;
+    _manager.clearLinkTrouble();
+    if (!mounted || !trouble.isBle) return;
+    final symptom = classifyBleLinkFailure(
+      errorText: trouble.errorText,
+      droppedWhileSecuring: trouble.droppedDuringSecuring,
+    );
+    if (symptom == BleLinkSymptom.unknown) {
+      // The session outlived both securing budgets, so the device is not refusing a pairing it
+      // never got to finish: the link itself went away (range, a reset, the user's own settings).
+      // A snack is the honest amount of alarm; the two-cause guidance would be a diagnosis the
+      // evidence does not support.
+      showNotice('Bluetooth link lost');
+      return;
+    }
+    unawaited(
+      _explainBleFailure(trouble.errorText, trouble.droppedDuringSecuring),
+    );
+  }
+
+  Future<void> _explainBleFailure(
+    String? errorText,
+    bool droppedWhileSecuring,
+  ) async {
+    if (!mounted) return;
+    await showBleLinkGuidance(
+      context,
+      bleLinkGuidance(
+        errorText: errorText,
+        droppedWhileSecuring: droppedWhileSecuring,
+      ),
+      linkError: errorText,
+    );
   }
 
   /// Coming back from the system settings page (permission fix-up) re-checks.
@@ -83,7 +164,7 @@ class _ConnectionPageState extends State<ConnectionPage>
         settings.autoConnectDeviceId = '';
       });
       if (!mounted) return;
-      showSnack(context, 'Autoconnect disabled');
+      showNotice('Autoconnect disabled');
       return;
     }
     settings.update(() {
@@ -92,7 +173,7 @@ class _ConnectionPageState extends State<ConnectionPage>
           _manager.connectedId ?? _manager.connectedName ?? '';
     });
     if (!mounted) return;
-    showSnack(context, 'Autoconnect target set: ${_manager.connectedName}');
+    showNotice('Autoconnect target set: ${_manager.connectedName}');
   }
 
   bool _isAutoTarget(DiscoveredLink link) =>
@@ -108,8 +189,7 @@ class _ConnectionPageState extends State<ConnectionPage>
       settings.autoConnectDeviceId = isTarget ? '' : link.id;
     });
     if (!mounted) return;
-    showSnack(
-      context,
+    showNotice(
       isTarget
           ? 'Autoconnect disabled'
           : 'Autoconnect target set: ${link.name}',
@@ -235,22 +315,17 @@ class _ConnectionPageState extends State<ConnectionPage>
             children: [
               _statusBanner(),
               if (_manager.isConnecting)
-                ListTile(
-                  leading: const SizedBox(
-                    width: 22,
-                    height: 22,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                  title: Text(
+                // The pending state is a labelled bar, not a lone spinner: it names the device and
+                // the step, and Cancel abandons the attempt (ConnectionManager.cancelConnect) — the
+                // same exit the 10 s timeout takes away when nobody answers.
+                WaitView(
+                  progress: WaitProgress(
                     'Connecting to ${_manager.connectingTarget ?? ''}',
+                    note: 'Establishing session',
+                    cancelLabel: 'Cancel',
                   ),
-                  subtitle: const Text('Establishing session...'),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.close),
-                    tooltip: 'Cancel',
-                    onPressed: () =>
-                        unawaited(_manager.disconnect(manual: true)),
-                  ),
+                  shape: WaitShape.banner,
+                  onCancel: () => unawaited(_manager.cancelConnect()),
                 ),
               if (_manager.isConnected)
                 ListTile(
@@ -345,12 +420,29 @@ class _ConnectionPageState extends State<ConnectionPage>
         }
         final error = await _manager.connectTo(link);
         if (!context.mounted) return;
-        if (error != null) {
-          showSnack(context, 'Connect failed: $error');
+        // How the attempt ended - cancelled, timed out, refused - is the manager's
+        // ConnectNotice, shown once by _showConnectNotice.
+        final notice = _manager.lastConnectNotice;
+        if (notice == null) {
+          // Only a refusal that never became an attempt (already connected/connecting, USB on a
+          // phone) has no notice behind it; the returned line is all there is to show.
+          if (error != null) showNotice(error);
           return;
         }
-        // Populate the Devices page as soon as a session is up.
-        unawaited(DeviceDatabase.instance.refreshNetwork());
+        // A Bluetooth attempt that failed on its own was answered - by the device turning this
+        // phone away, or by a platform error the app cannot place - and that is the stale-bond
+        // case `bleLinkGuidance` exists for. The one-line notice above is the fast read; the
+        // guidance is the fix, because it is the copy that names the phone-side "Forget this
+        // device" step, without which a phone holding a bond the device dropped stays refused.
+        // Cancel and the deadline have no platform detail, so they open nothing.
+        if (notice.isBle && notice.detail != null) {
+          unawaited(_explainBleFailure(notice.detail, false));
+          return;
+        }
+        if (error == null) {
+          // Populate the Devices page as soon as a session is up.
+          unawaited(DeviceDatabase.instance.refreshNetwork());
+        }
       },
     );
   }

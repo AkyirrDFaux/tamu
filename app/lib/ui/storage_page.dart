@@ -9,10 +9,13 @@ import '../core/platform_caps.dart';
 import '../core/register_client.dart';
 import '../core/storage_client.dart';
 import '../core/types.dart';
+import '../core/notice.dart';
 import 'formatters.dart';
+import 'loading.dart';
 import 'theme.dart';
 import 'file_viewers.dart';
 import 'viewer_kit.dart';
+import 'wait.dart';
 import 'widgets.dart';
 
 /// Storage service view (Docs/App/Service views/Storage.md): file table with
@@ -21,7 +24,14 @@ import 'widgets.dart';
 class StoragePage extends StatefulWidget {
   final int deviceId;
 
-  const StoragePage({super.key, required this.deviceId});
+  /// Whether the link is up, as the page's own guard. Overridable so a widget test can drive the
+  /// page without the app's connection singleton (the same seam [RegisterPage] has).
+  final bool Function()? isConnected;
+
+  const StoragePage({super.key, required this.deviceId, this.isConnected});
+
+  bool get _connected =>
+      (isConnected ?? () => ConnectionManager.instance.isConnected)();
 
   @override
   State<StoragePage> createState() => _StoragePageState();
@@ -35,6 +45,11 @@ class _StoragePageState extends State<StoragePage>
   String? _error;
   bool _refreshing = false;
 
+  /// The wait the page is in: the table read for the list (drawn as a panel on the first load and
+  /// as a band above the list on a refresh) and the whole-file read behind its modal dialog.
+  final WaitController _listWait = WaitController();
+  final WaitController _readWait = WaitController();
+
   @override
   void initState() {
     super.initState();
@@ -42,23 +57,46 @@ class _StoragePageState extends State<StoragePage>
   }
 
   @override
+  void dispose() {
+    _listWait.dispose();
+    _readWait.dispose();
+    super.dispose();
+  }
+
+  @override
   Future<void> onAutoRefresh() => _refresh();
 
   void _snack(String message) {
     if (!mounted) return;
-    showSnack(context, message);
+    showNotice(message);
   }
 
   Future<void> _refresh() async {
-    if (!ConnectionManager.instance.isConnected || _refreshing) return;
+    if (!widget._connected || _refreshing) return;
     setState(() => _refreshing = true);
-    final files = await _client.readFileTable();
+    _listWait.begin(
+      _files == null ? 'Reading the file table' : 'Refreshing the file table',
+    );
+    // The one shared whole-table reader: `null` is NOT the only failure shape any more - an absent
+    // table (a device with no filesystem) is an empty directory, and a failed or partial read keeps
+    // its reason so the page can say it instead of rendering an empty list.
+    final table = await _client.readFileTableResult(
+      onProgress: (received, total) => _listWait.step(
+        completed: received,
+        total: total,
+        note: 'fragment $received of $total',
+      ),
+    );
+    _listWait.end();
     if (!mounted) return;
     setState(() {
       _refreshing = false;
-      // readFileTable() reads the ".TABLE  " file directly using CID 5.
-      _error = null;
-      _files = files ?? [];
+      _files = table.ok ? table.records : (table.absent ? const [] : null);
+      _error = table.ok || table.absent
+          ? null
+          : (table.detail ??
+                _client.lastReadError ??
+                'The device did not answer.');
     });
   }
 
@@ -169,10 +207,11 @@ class _StoragePageState extends State<StoragePage>
 
   /// Downloads the whole file to a user-chosen location.
   Future<void> _downloadFile(FileRecord file) async {
-    _snack('Downloading ${file.name}...');
-    final data = await _client.readFile(file.name, size: file.size);
+    final read = await _readBehindWait(file, label: 'Downloading');
+    if (!mounted || read.cancelled) return;
+    final data = read.value.bytes;
     if (data == null) {
-      _snack('Download failed');
+      _snack(read.value.detail ?? 'Download failed');
       return;
     }
     final target = await saveBytesWithPicker(
@@ -219,13 +258,27 @@ class _StoragePageState extends State<StoragePage>
 
   Widget _buildBody(BuildContext context) {
     final files = _files;
-    if (files == null) return Center(child: Text(_error ?? 'Loading...'));
+    if (files == null) {
+      final error = _error;
+      if (error == null) {
+        // Nothing is known yet: the wait names the read and counts its fragments as they land,
+        // instead of a bare "Loading..." over an empty panel.
+        return WaitView(controller: _listWait, shape: WaitShape.panel);
+      }
+      // A file-table read that could not be completed is a visible, actionable error: the page
+      // says what the device answered and offers the retry that the client already bounded.
+      return readFailed(
+        'The file table could not be read',
+        error,
+        onRetry: _refresh,
+      );
+    }
     // The list is the toolkit's table shell: a type icon, the name, the type/size/
     // offset detail and the per-row actions. The file table itself is read-only but
     // still openable: tapping shows the decoded directory
     // (Docs/Services/Storage.md). Read-only-ness is signalled by the lock icon, not
     // by disabling the row.
-    return TamuTable<FileRecord>(
+    final list = TamuTable<FileRecord>(
       columns: [
         TamuColumn<FileRecord>(
           label: 'File',
@@ -283,6 +336,14 @@ class _StoragePageState extends State<StoragePage>
       onTap: (file) => file.isFiletable ? _showTable(file) : _showFile(file),
       emptyMessage: 'No file table',
     );
+    // A refresh keeps the list on screen and puts the wait above it, so the page never goes blank
+    // between two reads.
+    return Column(
+      children: [
+        WaitView(controller: _listWait, shape: WaitShape.banner),
+        Expanded(child: list),
+      ],
+    );
   }
 
   /// The name a row prints: the stored name, marked when it is the directory itself.
@@ -296,26 +357,79 @@ class _StoragePageState extends State<StoragePage>
       '${formatFileSize(file.size)}   '
       'offset ${hex32(file.offset)}';
 
+  /// Reads one file behind the modal wait that names it and counts its fragments.
+  ///
+  /// The dialog is the "no blank piece" answer for a read the viewer cannot draw yet: it says what
+  /// is being read, shows *fragments received of expected* while the stream lands, and its Cancel
+  /// closes it at once - the page then drops the result and stops the retry policy. Every read on
+  /// this page goes through here ([label] is the one word that differs: "Reading" for a viewer,
+  /// "Downloading" for a save), so the retry policy, the progress note and Cancel cannot drift
+  /// between the three call sites.
+  Future<({FileRead value, bool cancelled})> _readBehindWait(
+    FileRecord file, {
+    required String label,
+  }) => runBehindWait<FileRead>(
+    context,
+    _readWait,
+    label: '$label ${normalizeFileName(file.name)}',
+    cancelLabel: 'Cancel',
+    task: () => _client.readFileWhole(
+      file.name,
+      size: file.size,
+      onProgress: (received, total) => _readWait.step(
+        completed: received,
+        total: total,
+        note: 'fragment $received of $total',
+      ),
+      isCancelled: () => _readWait.cancelled,
+    ),
+  );
+
+  /// The same read, for a caller that only wants the result (the viewer's Try again).
+  Future<FileRead> _readBehindDialog(FileRecord file) async =>
+      (await _readBehindWait(file, label: 'Reading')).value;
+
   /// The file table itself, decoded: one row per file record.
   Future<void> _showTable(FileRecord table) async {
-    _snack('Reading file table...');
-    // Read the table file directly using CID 5 (read file) instead of CID 7.
-    final data = await _client.readFile(table.name, size: table.size);
-    if (!mounted) return;
+    // Read the table file directly using CID 5 (read file) instead of CID 7. The table is a
+    // fixed 16 kB reservation whose reply can lose fragments and its STOP frame over BLE: the
+    // client re-requests it whole rather than handing back a prefix, because a decoded prefix
+    // shows 32 of N records as if it were the directory.
+    final read = await runBehindWait<FileRead>(
+      context,
+      _readWait,
+      label: 'Reading the file table (${formatFileSize(table.size)})',
+      cancelLabel: 'Cancel',
+      task: () => _client.readFileWhole(
+        table.name,
+        size: table.size,
+        onProgress: (received, total) => _readWait.step(
+          completed: received,
+          total: total,
+          note: 'fragment $received of $total',
+        ),
+        isCancelled: () => _readWait.cancelled,
+      ),
+    );
+    if (!mounted || read.cancelled) return;
+    final tableRead = read.value;
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => FileTableViewPage(
           deviceId: widget.deviceId,
           size: table.size,
-          data: data,
+          data: tableRead.bytes,
+          error: tableRead.detail,
         ),
       ),
     );
   }
 
   Future<void> _showFile(FileRecord file) async {
-    _snack('Reading ${file.name}...');
-    final data = await _client.readFile(file.name, size: file.size);
+    final read = await _readBehindWait(file, label: 'Reading');
+    if (!mounted || read.cancelled) return;
+    final fileRead = read.value;
+    final data = fileRead.bytes;
     // `.SV` is a raw static persistent-space mirror; fetch the device's blocks so
     // the decoder can compute the field layout and name the blocks and fields.
     List<({int type, int inst, ValueInfo meta, String name})?>? blocks;
@@ -333,6 +447,8 @@ class _StoragePageState extends State<StoragePage>
           name: file.name,
           size: file.size,
           data: data,
+          error: fileRead.detail,
+          onRetry: () async => (await _readBehindDialog(file)).bytes,
           blocks: blocks,
         ),
       ),
@@ -346,17 +462,26 @@ class FileTableViewPage extends StatelessWidget {
   final int size;
   final List<int>? data;
 
+  /// Why [data] is null, as the storage client worded it.
+  final String? error;
+
   const FileTableViewPage({
     super.key,
     required this.deviceId,
     required this.size,
     required this.data,
+    this.error,
   });
 
   @override
   Widget build(BuildContext context) {
+    // A table the client could not read whole is an error, never a decoded prefix: the records
+    // past a hole are unknown, and printing the ones before it reads as the whole directory.
     final body = data == null
-        ? const Center(child: Text('Read failed'))
+        ? StateMessage.error(
+            message: 'Could not read the file table',
+            details: error,
+          )
         : _TableBody(data: data!, size: size);
     return Scaffold(
       appBar: AppBar(title: const Text('File table')),
@@ -368,6 +493,11 @@ class FileTableViewPage extends StatelessWidget {
 /// The decoded table: live records first (what is actually stored), then a
 /// collapsible "invalidated" section for old generations so the view agrees
 /// with the file list instead of drowning in stale records.
+///
+/// The decoding itself is [StorageClient.parseFileTable] with `includeInvalidated`, so what
+/// counts as a record - and that an invalidated record is one - is decided in the storage
+/// client, not here. This widget only renders: a superseded record prints as `(invalidated)`
+/// with no offset and no live size.
 class _TableBody extends StatefulWidget {
   final List<int> data;
   final int size;
@@ -378,17 +508,19 @@ class _TableBody extends StatefulWidget {
   State<_TableBody> createState() => _TableBodyState();
 }
 
-/// One decoded file-table record.
+/// One decoded file-table record, formatted for its row.
 class _FileTableRow {
   const _FileTableRow({
-    required this.index,
+    required this.slot,
     required this.name,
     required this.size,
     required this.offset,
     this.invalidated = false,
   });
 
-  final int index;
+  /// The record's 16-byte slot in the table (`FileRecord.slot`), so the numbering shows the
+  /// gap a superseded record left instead of closing up over it.
+  final int slot;
   final String name;
   final String size;
   final String offset;
@@ -403,7 +535,7 @@ class _TableBodyState extends State<_TableBody> {
   List<TamuColumn<_FileTableRow>> get _columns => [
     TamuColumn<_FileTableRow>(
       label: '#',
-      text: (r) => '${r.index}',
+      text: (r) => '${r.slot}',
       mono: true,
       muted: true,
       flex: 1,
@@ -435,33 +567,28 @@ class _TableBodyState extends State<_TableBody> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final data = widget.data;
-    final live = <_FileTableRow>[];
-    final invalidated = <_FileTableRow>[];
-    for (var off = 0; off + 16 <= data.length; off += 16) {
-      final recOffset = uint32FromBytes(data, off);
-      final fileSize = uint32FromBytes(data, off + 4);
-      final unwritten = recOffset == 0xFFFFFFFF && fileSize == 0xFFFFFFFF;
-      // Offset 0 marks a superseded/invalidated record (the device zeroes the 4-byte
-      // offset, leaving the size).
-      final isInvalidated = !unwritten && recOffset == 0;
-      final row = _FileTableRow(
-        index: off ~/ 16,
-        name: isInvalidated
-            ? '(invalidated)'
-            : normalizeFileName(
-                String.fromCharCodes(data.sublist(off + 8, off + 16)),
-              ),
-        size: isInvalidated ? '' : formatFileSize(fileSize),
-        offset: isInvalidated ? '' : hex32(recOffset),
-        invalidated: isInvalidated,
-      );
-      if (isInvalidated) {
-        invalidated.add(row);
-      } else if (!unwritten) {
-        live.add(row);
-      }
-    }
+    final records = StorageClient.parseFileTable(
+      widget.data,
+      includeInvalidated: true,
+    );
+    final rows = [
+      for (final r in records)
+        _FileTableRow(
+          slot: r.slot,
+          name: r.invalidated ? '(invalidated)' : r.name,
+          size: r.invalidated ? '' : formatFileSize(r.size),
+          offset: r.invalidated ? '' : hex32(r.offset),
+          invalidated: r.invalidated,
+        ),
+    ];
+    final live = [
+      for (final r in rows)
+        if (!r.invalidated) r,
+    ];
+    final invalidated = [
+      for (final r in rows)
+        if (r.invalidated) r,
+    ];
     return ListView(
       padding: Insets.page,
       children: [

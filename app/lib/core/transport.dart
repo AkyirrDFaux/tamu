@@ -66,6 +66,11 @@ abstract class Transport {
   /// BLE: MAC address).
   String get id;
 
+  /// Brings the link up and leaves the packet stream flowing. Throws
+  /// [TransportException] when it cannot - including when the attempt was abandoned by a
+  /// [close] while it was still running, which is how a cancelled connect stops dead.
+  Future<void> connect();
+
   /// Raw link bytes (USB frames / BLE notifications before de-framing is done
   /// internally by the implementation).
   Stream<Uint8List> get linkBytes;
@@ -90,9 +95,9 @@ class TransportException implements Exception {
 // USB serial transport
 // ---------------------------------------------------------------------------
 
-/// The ESP32-C3 USB Serial/JTAG appears as a CDC device; the baud is advisory
-/// (matches the console speed; the RSBus itself runs at 460.8 kbaud).
-const int busBaudRate = 115200;
+// `busBaudRate` (the ESP32-C3 USB Serial/JTAG appears as a CDC device; the baud is advisory,
+// matching the console speed while the RSBus itself runs at 460.8 kbaud) is declared in
+// `usb_frame.dart` with the rest of the USB link framing, which this file re-exports.
 
 class UsbPortEntry {
   final String portName;
@@ -110,6 +115,10 @@ class UsbTransport implements Transport {
   final _streamController = StreamController<Uint8List>.broadcast();
   final UsbFrameParser _parser = UsbFrameParser();
 
+  /// True once [close] ran: an attempt still in flight must abandon instead of publishing a link
+  /// nobody is waiting for any more.
+  bool _closed = false;
+
   UsbTransport(this.portName);
 
   @override
@@ -124,7 +133,9 @@ class UsbTransport implements Transport {
   @override
   Stream<Uint8List> get packetStream => _streamController.stream;
 
+  @override
   Future<void> connect() async {
+    _closed = false;
     final port = SerialPort(portName);
     if (!port.openReadWrite()) {
       final error = SerialPort.lastError;
@@ -176,6 +187,15 @@ class UsbTransport implements Transport {
       port.dispose();
       throw TransportException('Cannot configure $portName: $configError');
     }
+    // A close that arrived while the port was being configured abandons the attempt: the handle
+    // it opened must not outlive the transport.
+    if (_closed) {
+      try {
+        port.close();
+      } catch (_) {}
+      port.dispose();
+      throw TransportException('$portName was closed while connecting');
+    }
     _port = port;
     final reader = SerialPortReader(port);
     _reader = reader;
@@ -223,6 +243,7 @@ class UsbTransport implements Transport {
 
   @override
   Future<void> close() async {
+    _closed = true;
     await _sub?.cancel();
     _reader?.close();
     _port?.close();
@@ -299,13 +320,19 @@ class BleTransport implements Transport {
   Stream<Uint8List> get packetStream => _packetStream;
 
   /// Connects, discovers the App service and subscribes to notifications.
+  @override
   Future<void> connect() async {
+    // A transport closed while the attempt was running must not revive: it is how Cancel stops
+    // the retries rather than letting them reconnect behind the panel's back.
+    _ensureOpen();
     // BLE connections can fail transiently (ATT error 0x0e) when the device is
     // mid-advertising-restart right after a disconnect; retry a couple of times.
     Object? lastError;
     for (var attempt = 0; attempt < 3; attempt++) {
+      _ensureOpen();
       if (attempt > 0) {
         await Future<void>.delayed(Duration(milliseconds: 600 * attempt));
+        _ensureOpen();
       }
       try {
         await _connectOnce();
@@ -320,9 +347,15 @@ class BleTransport implements Transport {
     throw TransportException('BLE connect failed: $lastError');
   }
 
+  void _ensureOpen() {
+    if (_closed) throw const TransportException('BLE connect abandoned');
+  }
+
   Future<void> _connectOnce() async {
     await UniversalBle.connect(deviceId);
+    _ensureOpen();
     final services = await UniversalBle.discoverServices(deviceId);
+    _ensureOpen();
     BleCharacteristic? notifyChar;
     for (final service in services) {
       // Platform-reported UUID casing varies; compare normalized.
@@ -371,12 +404,22 @@ class BleTransport implements Transport {
   @override
   Future<void> send(List<int> streamBytes) async {
     for (final chunk in BleLengthParser.chunkOutgoing(streamBytes, mtu: _mtu)) {
+      // Every write is acknowledged, even a short one that would fit a
+      // write-without-response. A request has no other delivery guarantee: an
+      // unacknowledged write the controller or the device's receive path drops is
+      // invisible here, and the caller only sees its request time out and reports a
+      // healthy node as unreachable. Measured on the rig (2026-11-05): four pings
+      // written without response answered 1-3 of 4 per round, the same pings
+      // written with response answered 4 of 4 every round; the discovery sweep
+      // lost the DAS pings that way while their subscriptions kept working.
+      // The cost is one ATT ack per chunk, far below the round trip the request
+      // itself waits for.
       await UniversalBle.write(
         deviceId,
         appServiceUuid,
         appWriteCharUuid,
         chunk,
-        withoutResponse: chunk.length < _mtu - 8,
+        withoutResponse: false,
       );
     }
   }

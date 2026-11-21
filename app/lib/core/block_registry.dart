@@ -6,7 +6,9 @@
 /// what the firmware code defines for each block type.
 library;
 
+import 'ble_security.dart' show bleModeLabels;
 import 'types.dart';
+import 'wifi_settings.dart' show wifiStateLabels;
 
 class FieldInfo {
   final String name;
@@ -23,6 +25,9 @@ class FieldInfo {
   /// Max character count for string fields (wire format limit).
   final int maxChars;
 
+  /// A secret string (a password): the UI masks it and an editor must not echo it.
+  final bool secret;
+
   const FieldInfo(
     this.name, {
     this.unit,
@@ -32,6 +37,7 @@ class FieldInfo {
     this.enumValues,
     this.transform = false,
     this.maxChars = 23,
+    this.secret = false,
   });
 }
 
@@ -154,6 +160,50 @@ const _resistiveMeasureFields = [
   FieldInfo('Filter Coefficient', min: 0, max: 1, step: 0.05),
   FieldInfo('Measured Value'),
   FieldInfo('Current Range', unit: 'kOhm'),
+  // The two rail flags (firmware Core/Devices/Measuring.h, fields 5/6): read-only Bools
+  // computed with every sample. They carry no unit or edit range - they are never written.
+  FieldInfo('Open Circuit'),
+  FieldInfo('Short Circuit'),
+];
+
+// WiFi Settings (firmware BlockType 0x0C, core/wifi_settings.dart): the WiFi link's
+// settings and its reported state. The block is a compile-in option that is off by default,
+// so a device normally reports none at all - its absence is not an error.
+//
+// Password is the one secret field in the app: the row masks it, the editor does not echo
+// it, and the block is write-only (a read answers empty), so the app must never show what it
+// once wrote. IP address is 16 raw `Undefined` bytes in network order - the panel formats it
+// (core/wifi_settings.dart `wifiAddressText`); this entry only names it.
+const _wifiSettingsFields = [
+  FieldInfo('Enabled'),
+  FieldInfo('SSID', maxChars: 32),
+  FieldInfo('Password', maxChars: 63, secret: true),
+  FieldInfo('State', enumValues: wifiStateLabels),
+  FieldInfo('IP address'),
+];
+
+// BLE Settings (firmware BlockType 0x0B, `core/ble_security.dart`): the radio's settings, the
+// pairing policy and the bond list as register fields. The labels are indexed by field number, so
+// the order below is the firmware table order (Blocks/BleSettings.h) and
+// `firmware_contract_test.dart` pins it.
+//
+// Six fields, and nothing else: `Action`, `Bond count`, the keyed `Bond 0..2` rows and the
+// `Last peer`/`Last air`/`Last link` read-out were retired with the six-field redesign
+// (2026-10-29). The bond list is ONE `Undefined` value (66 bytes) the panel decodes, and `Window`
+// is a command as well as a read-out.
+//
+// Passkey is a secret in the app's sense - masked on the register row, and an editor never
+// pre-fills it - but it READS BACK on purpose: it is the user's own code, and the panel reveals
+// it on request. `000000` is the "no passkey" value, so the panel prints Just Works rather than
+// the six zeros. `Bonds` is a packed array, not a text field: the register row shows it as bytes,
+// and the Bluetooth panel is where it is decoded into addresses and names.
+const _bleSettingsFields = [
+  FieldInfo('Enabled'),
+  FieldInfo('Passkey', maxChars: 6, secret: true),
+  FieldInfo('Mode', enumValues: bleModeLabels),
+  FieldInfo('Display name', maxChars: 16),
+  FieldInfo('Bonds'),
+  FieldInfo('Window', unit: 'ms'),
 ];
 
 const Map<BlockType, BlockInfo> _blockRegistry = {
@@ -167,6 +217,8 @@ const Map<BlockType, BlockInfo> _blockRegistry = {
     'Resistive measurement',
     _resistiveMeasureFields,
   ),
+  BlockType.wifiSettings: BlockInfo('WiFi Settings', _wifiSettingsFields),
+  BlockType.bleSettings: BlockInfo('BLE Settings', _bleSettingsFields),
 };
 
 /// Metadata for a block type, or null for unknown/dynamic types.

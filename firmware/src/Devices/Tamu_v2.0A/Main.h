@@ -7,6 +7,33 @@
 #include "esp_partition.h"
 #include "esp_efuse.h"
 #include "esp_efuse_table.h"
+#include "nvs.h"
+
+#ifdef DEVICE_HAS_BOOTLOADER_ENTRY
+extern "C" __attribute__((noreturn)) void DeviceEnterBootloaderJump(void)
+{
+    // The core's bootloader is the factory partition (a separate partition), not a stub at 0x7FC.
+    // Set the "force update mode" NVS flag, then set the boot partition to factory and restart.
+    nvs_handle_t NvsHandle;
+    esp_err_t NvsOpenErr = nvs_open("updater", NVS_READWRITE, &NvsHandle);
+    ESP_LOGI("BOOTENTRY", "nvs_open=%d", (int)NvsOpenErr);
+    if (NvsOpenErr == ESP_OK) {
+        esp_err_t NvsSetErr = nvs_set_u8(NvsHandle, "force_update", 1);
+        ESP_LOGI("BOOTENTRY", "nvs_set_u8=%d", (int)NvsSetErr);
+        esp_err_t NvsCommitErr = nvs_commit(NvsHandle);
+        ESP_LOGI("BOOTENTRY", "nvs_commit=%d", (int)NvsCommitErr);
+        nvs_close(NvsHandle);
+    }
+    const esp_partition_t *Factory = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+    if (Factory != nullptr) {
+        esp_ota_set_boot_partition(Factory);
+    }
+    esp_restart();
+    // Noreturn: esp_restart doesn't return, but the compiler doesn't know that.
+    while (1) {}
+}
+#endif
 
 #include "Core/Functions/AppInterface.h"
 #include "Storage.h"
@@ -38,6 +65,10 @@ extern const uint32_t KCapabilities = Capabilities::Core |
                                         Capabilities::SubscriptionProvide;
 
 // Reads the factory MAC from eFuse as the 14-byte serial number (cached).
+//
+// The identity is the low 48 bits of that MAC (KSerialIdentityLen): the serial's first six bytes
+// in printed order, e.g. E4:B0:63:C8:20:70 -> E4B063C82070, which is what the app shows and what
+// the naming rule's tail (Blocks/AutoName.h: "Tamu-2070") is taken from.
 const SerialNumber &GetSerialNumber()
 {
     static SerialNumber Sn;
@@ -55,6 +86,10 @@ const SerialNumber &GetSerialNumber()
 #include "Blocks/Button.h"
 #include "Blocks/PWM.h"
 #include "Blocks/AccGyr.h"
+#include "Blocks/BleSettings.h"
+#ifdef USE_WIFI_SETTINGS
+#include "Blocks/WifiSettings.h" // compile-in option, off in every shipped env (platformio.ini)
+#endif
 #include "Blocks/Vysi1Display.h"
 
 // The static memory: two flat spaces (Docs/Services/Register.md "System + Static memory
@@ -66,20 +101,47 @@ struct StaticPersistent {
     PWMPersistent Fan[2];         // BlockType 4
     AccGyrPersistent Accgyr;      // BlockType 5
     Vysi1Persistent Display[2];   // BlockType 6
+    BleSettingsPersistent BleSet; // BlockType 0x0B: BLE enable/display name + the retired passkey bytes
+#ifdef USE_WIFI_SETTINGS
+    // BlockType 0x0C, and LAST on purpose: `.SV` is this whole space mirrored 1:1, so appending keeps
+    // every other field's offset and a mirror written with the option on decodes as a valid prefix
+    // without it (the WiFi fields then fall back to their compiled-in defaults).
+    WifiSettingsPersistent WifiSet; // WiFi: enable + SSID (the password is in NVS, never here)
+#endif
 };
 struct StaticVolatile {
     LEDButtonVolatile LedButton;  // BlockType 3
     PWMVolatile Fan[2];           // BlockType 4
     AccGyrVolatile Accgyr;        // BlockType 5
     Vysi1Volatile Display[2];     // BlockType 6
+    // BlockType 0x0B: the passkey text, the mode, the bond list and the window countdown.
+    BleSettingsVolatile BleSet;
+#ifdef USE_WIFI_SETTINGS
+    WifiSettingsVolatile WifiSet; // BlockType 0x0C: State/IP (read-only) + the always-empty password
+#endif
 };
+// The System Name this build ships with: a fixed 16-char space-padded field with no terminator.
+// It is the initialiser's only source, AND the naming rule's "factory value" (Blocks/AutoName.h):
+// a field still holding it has never been given a name, so the first bond may fill it
+// (Devices/Tamu_v2.0A/BleAutoName.h). The two must stay the same bytes - hence one constant.
+constexpr SystemPersistent KFactorySystem = {
+    {'T','a','m','u',' ','v','2','.','0','A',' ',' ',' ',' ',' ',' '},
+#ifdef TYPE_CORE
+    0, // NetId: unassigned until the boot picks one
+#endif
+};
+
 StaticPersistent StaticPer = {
-    // Name is a fixed 16-char null-padded field.
-    .System = {.Name = {'T','a','m','u',' ','v','2','.','0','A',' ',' ',' ',' ',' ',' '}, .NetId = 0},
+    .System = KFactorySystem,
     .Fan = {},
     .Accgyr = {},
     .Display = {},
+    .BleSet = {},
+#ifdef USE_WIFI_SETTINGS
+    .WifiSet = {},
+#endif
 };
+
 StaticVolatile StaticVol;
 
 Vysi1Display Display1(StaticVol.Display[0], StaticPer.Display[0]);
@@ -94,7 +156,14 @@ const StaticBlockDescriptor StaticBlockRegistry[] = {
     {&StaticVol.Fan[1], &StaticPer.Fan[1], &PWMSchema, "Fan2"},
     {&StaticVol.Accgyr, &StaticPer.Accgyr, &AccGyrSchema, "AccGyr"},
     {&StaticVol.Display[0], &StaticPer.Display[0], &Vysi1Schema, "LEDDisplay"},
-    {&StaticVol.Display[1], &StaticPer.Display[1], &Vysi1Schema, "LEDDisplay2"}};
+    {&StaticVol.Display[1], &StaticPer.Display[1], &Vysi1Schema, "LEDDisplay2"},
+    {&StaticVol.BleSet, &StaticPer.BleSet, &BleSettingsSchema, "BLE Settings"},
+#ifdef USE_WIFI_SETTINGS
+    // Compile-in option (platformio.ini): with the flag off this entry does not exist, so the block
+    // is absent from the enumeration rather than present-but-empty, and StaticBlockNum does not grow.
+    {&StaticVol.WifiSet, &StaticPer.WifiSet, &WifiSettingsSchema, "WiFi Settings"}
+#endif
+    };
 const size_t StaticBlockNum = sizeof(StaticBlockRegistry) / sizeof(StaticBlockDescriptor);
 
 // The Subscriptions instance the main loop calls. Pulled here (not at the top) because
@@ -110,6 +179,12 @@ LEDDriver LED(3, 0); // both LED strips: pins 3 (Display1) and 0 (Display2), sen
 
 #include "AppUSB.h"
 #include "AppBLE.h"
+#include "BleAutoName.h"    // the first bond's auto-name: the System/Name write and its `.SV` mirror
+#include "BleSettingsGlue.h" // the BLE Settings block's write triggers and read-only refresh
+#include "BleResetPin.h"     // the GPIO8 BLE reset: its input, its LED and its action (AppBLEStackReset)
+#ifdef USE_WIFI_SETTINGS
+#include "WifiSettingsGlue.h" // the WiFi Settings block's write triggers, NVS password, per-loop state
+#endif
 #include "RSBus.h"
 
 #ifdef TYPE_CORE
@@ -132,12 +207,41 @@ if (!AppInterface.Connected) { ESP_LOGI("INIT","b1 storage"); }
     Storage.Init();
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b2 backups"); }
     LoadAllBackups(); // restores name + net-id from .SV too
+    // The passkey lives in NVS, not in `.SV` (it is a secret and the Storage service streams
+    // files out by name). Load it before the radio starts, and purge any key an older build left
+    // in the persistent space.
+    BlePasskeyInit();
+#ifdef USE_WIFI_SETTINGS
+    // Same rule, other secret: the WiFi password lives in NVS and the block reads it back empty, so
+    // prime its presence flag after `.SV` has been recalled (Enabled/SSID) and before the loop.
+    WifiSettingsInit();
+#endif
 Script.BootLoad();         // loads SCR_XXX scripts flagged load-on-boot (Docs/Services/Script.md)
-// The Vysi layout is not touched at boot: the layout file and the LayoutFile field belong to the
-// setup. A restore writes both, and the field's write trigger loads the layout as it lands, so a
-// boot-time re-apply only duplicated that work - and a boot is not where the layout changes.
-// Without it the display keeps the compiled-in default, which is byte-identical to the LAY_1 the
-// firmware used to preload here.
+    // Each panel's map comes from the FILE its Layout File Name register names - the same load a
+    // register write runs, done once here because the boot recall restores the field but does not
+    // re-run its write trigger (owner rule, 2026-11-03: "No layout should be pre-loaded in the
+    // firmware"). Nothing compiled in is applied: a panel whose name is blank or whose file cannot
+    // be loaded ends up with NO map (LedCount 0), renders nothing and sends 0 pixels, which is the
+    // honest state of a board nobody has given a layout to. The line below names the file read and
+    // the result, so a dark panel says why.
+    {
+        Vysi1Display *Panels[2] = {&Display1, &Display2};
+        for (uint32_t Panel = 0; Panel < 2; Panel++)
+        {
+            Vysi1Display &Disp = *Panels[Panel];
+            const Vysi1LayoutFile::Result Applied = ApplyLayoutFromStorage(Disp);
+            if (AppInterface.Connected)
+                continue;
+            // The field is a fixed 8-char space-padded name with no terminator.
+            char Name[9];
+            memcpy(Name, Disp.Per.LayoutFile, 8);
+            Name[8] = '\0';
+            for (int i = 7; i >= 0 && (Name[i] == ' ' || Name[i] == '\0'); i--)
+                Name[i] = '\0';
+            ESP_LOGI("INIT", "layout %u '%s': %s, %u px", (unsigned)(Panel + 1), Name,
+                     Vysi1LayoutFile::ResultName(Applied), (unsigned)Disp.LedCount);
+        }
+    }
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b3 appif"); }
     AppInterface.Init();
 
@@ -171,6 +275,10 @@ LED.Setup();
     // start. This is the block's own bring-up, alongside the module setups above rather than a
     // generic re-application of the fields the recall restored.
     OnLEDStateChange(StaticBlockRegistry[0], 3, (const void *)&StaticVol.LedButton.LEDState, sizeof(bool));
+
+    // The USB-less BLE reset: GPIO8 as an input with the pull-up, sampled from the main loop below.
+    // Its first sample is the boot level, so a contact held across a reset is not read as a hold.
+    BleResetInit();
 
     // Restored net-ID (LoadAllBackups), or a random one: 0 and 0x3F are not allowed.
     if (DeviceStatus.NetId == 0 || DeviceStatus.NetId >= 0x3F)
@@ -256,18 +364,25 @@ LED.Setup();
         DeviceSvc.PollBootloaderPassthrough();    // settles a bootloader passthrough (CIDs 0x20-0x22)
 #endif
         AppInterface.Pump();
+        BleSettingsSync(); // the BLE Settings block's read-only fields follow the radio
+#ifdef USE_WIFI_SETTINGS
+        WifiSettingsSync(); // the WiFi Settings block's State/IP follow its configuration (no radio)
+#endif
         ButtonUpdate();
+        // The GPIO8 BLE reset: one sample of its input per pass, the LED it owns while a sequence
+        // runs, and the stack restart / bond clear when a threshold is crossed. After ButtonUpdate so
+        // the button's report and the sequencer's ownership are decided in the same pass.
+        BleResetService();
 
         // Sample the IMU at its configured output data rate instead of every loop
         // (the sensor registers only change at ODR, so faster reads are wasted bus time).
         {
-            // ODR periods (ms) for 12.5/26/52/104/208/416/833/1660 Hz. The loop below
-            // sleeps 2 ms, so the achieved rate is floored at ~500 Hz: entries 6/7
-            // (833/1660 Hz) clamp to 2 instead of the unreachable 1 ms.
-            static const uint16_t OdrPeriodMs[8] = {80, 38, 19, 10, 5, 2, 2, 2};
+            // The ODR period table lives with the block (Blocks/AccGyr.h, AccGyrOdrPeriodMs): the
+            // attitude estimator integrates over the same period, so one table decides both how
+            // often a sample is read and how long the filter thinks it took.
             static uint32_t LastImuMs = 0;
             uint8_t Odr = StaticPer.Accgyr.SamplingRate < 8 ? StaticPer.Accgyr.SamplingRate : 3;
-            if (DeviceStatus.UptimeMs - LastImuMs >= OdrPeriodMs[Odr]) {
+            if (DeviceStatus.UptimeMs - LastImuMs >= AccGyrOdrPeriodMs[Odr]) {
                 LastImuMs = DeviceStatus.UptimeMs;
                 ReadIMUData();
             }
@@ -280,7 +395,17 @@ LED.Setup();
         // period (loop start to loop start), i.e. the display's real update rate.
         Display1.Render();
         Display2.Render();
-        LED.SendParallel(Display1.Buffer, Display2.Buffer, Vysi1Display::LedNum);
+        // The pixel count comes from each panel's own layout file (highest LED index it carries,
+        // + 1), not from a firmware constant: a panel whose layout addresses LED 86 sends 87
+        // pixels on the same image as one that addresses 86. Both strips share one bit timeline,
+        // so the longer count is sent - a shorter chain passes the extra pixels out of its last
+        // LED (a WS2812 latches the first N values it sees) and stays dark past its end.
+        const uint16_t SendLen = Display1.LedCount > Display2.LedCount ? Display1.LedCount : Display2.LedCount;
+        // No map, no frame: a panel whose layout file was not loaded (LedCount 0) is not driven at
+        // all. A strip that was never latched - a fresh board, or one whose layout could not be
+        // loaded - therefore stays dark instead of showing a frame built from nothing.
+        if (SendLen > 0)
+            LED.SendParallel(Display1.Buffer, Display2.Buffer, SendLen);
         {
             // FPS EMA weights (alpha = 0.1) in 16.16 fixed point; the pair sums to exactly
             // 1.0 so the average does not drift.
@@ -329,6 +454,16 @@ extern "C"
             esp_err_t ArmErr = esp_ota_set_boot_partition(Factory);
             if (ArmErr != ESP_OK)
                 ESP_LOGE("BOOT", "factory boot re-arm failed: %d", (int)ArmErr);
+            else {
+                // Factory re-armed successfully: clear the "force update mode" flag so the
+                // bootloader boots the app next time (unless the button is physically held).
+                nvs_handle_t NvsHandle;
+                if (nvs_open("updater", NVS_READWRITE, &NvsHandle) == ESP_OK) {
+                    nvs_erase_key(NvsHandle, "force_update");
+                    nvs_commit(NvsHandle);
+                    nvs_close(NvsHandle);
+                }
+            }
         }
 
         // 16 KB: LoadAllBackups places a MEMORY_BACKUP_CAP-sized buffer on this stack and

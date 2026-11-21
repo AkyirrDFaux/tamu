@@ -8,35 +8,21 @@
 // mistake there fails here too.
 //
 // No device dependency: built with -DUSE_SCRIPTS -DSCRIPT_HOST_TEST (see run.sh), which keeps
-// ScriptDefs.h on the host-clean includes (MemoryTypes/StrideOffsets/Enums/Number).
+// ScriptDefs.h on the host-clean includes (MemoryTypes/StrideOffsets/Enums/Number). It also pins
+// Power's domain rule through ScriptPow.h, the function the VM's `^` operator calls, so the
+// fractional power of a negative base is checked end to end without the device layer, and the
+// custom log's code width through ScriptLogCode (Core/Services/ScriptDefs.h) into the Log Handler's
+// 32-bit field (Core/Types/Log.h).
 
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 
 #include "Core/Services/ScriptDefs.h"
+#include "Core/Services/ScriptPow.h"
+#include "Core/Types/Log.h"
 
-static int checks = 0, failures = 0;
-
-#define CHECK(cond)                                                                  \
-    do {                                                                             \
-        checks++;                                                                    \
-        if (!(cond)) {                                                               \
-            failures++;                                                              \
-            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);              \
-        }                                                                            \
-    } while (0)
-
-#define CHECK_EQ(got, want)                                                          \
-    do {                                                                             \
-        checks++;                                                                    \
-        const long long g = (long long)(got), w = (long long)(want);                 \
-        if (g != w) {                                                                \
-            failures++;                                                              \
-            std::printf("FAIL %s:%d: %s = %lld, want %lld\n", __FILE__, __LINE__,    \
-                        #got, g, w);                                                 \
-        }                                                                            \
-    } while (0)
+#include "check.h"
 
 static void Put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)(v >> 8); }
 static void Put32(uint8_t *p, uint32_t v) {
@@ -151,11 +137,112 @@ int main() {
     CHECK_EQ(SCRIPT_OP_SERVICE_ERROR, 13);
     CHECK_EQ(SCRIPT_OP_SERVICE_REPORT_INFO, 14);
 
+    // --- The external-facing instructions' result codes (Docs/Services/Script.md "Error Model":
+    //     register read/write, "including the foreign variants", Never fault) ---
+    // A foreign request that fails in flight - the confirmation never arrives within the 500 ms
+    // deadline, or the reply is malformed - carries its code into the line's result destination
+    // (CarryPendingResultCode, Core/Services/ScriptExec.h). The codes are the ones the
+    // engine-level faults used, so this moves where a failure surfaces; it invents no meaning.
+    {
+        CHECK_EQ(SCRIPT_ERR_NONE, 0);     // the access worked - a destination holding 0 means success
+        CHECK_EQ(SCRIPT_ERR_REGISTER, 6); // the reply is malformed (the register access failed)
+        CHECK_EQ(SCRIPT_ERR_TIMEOUT, 7);  // no confirmation within the deadline
+        // A request that captured no destination leaves its 4-byte symbol zeroed, and symbol type
+        // 0 is not a destination (ResolveDest admits variables and outputs only): the code is
+        // dropped and the line still advances rather than faulting.
+        CHECK_EQ(SCRIPT_SYM_INSTRUCTION, 0);
+        CHECK(SCRIPT_SYM_VARIABLE != 0);
+        CHECK(SCRIPT_SYM_OUTPUT != 0);
+    }
+
+    // --- The custom log's code is 32 bits wide (Service op 0) ---
+    // Docs/Services/Script.md "Service": "its code a source-specific 32 bits";
+    // Docs/Services/Log Handler.md "Log code": uint32. The engine used to carry the code in a
+    // uint16_t and mask it, so a script logging 0x12345678 produced 0x5678 on the wire.
+    {
+        const LogMessage Above = MakeLog(false, 0x05 /* Script */, ScriptLogCode(3, true, 0x12345678), 0);
+        CHECK_EQ(LogCode(Above), (long long)0x12345678);
+        CHECK_EQ(LogSourceInstance(Above), 0x05); // still the Script service's log
+        CHECK(!LogIsBlock(Above));
+        CHECK_EQ(sizeof(Above.Code), 4);
+
+        // The whole 32-bit range survives, the top bit included (the operand is the VM's int32).
+        CHECK_EQ(ScriptLogCode(0, true, 0x7FFFFFFF), (long long)0x7FFFFFFF);
+        CHECK_EQ(ScriptLogCode(0, true, -1), (long long)0xFFFFFFFF);
+        CHECK_EQ(ScriptLogCode(0, true, 0x00010000), (long long)0x00010000); // just past the old cut
+        CHECK_EQ(ScriptLogCode(0, true, 0), (long long)0); // an explicit 0 code is a code, not the default
+
+        // With no operand the slot's low byte is the code - the one place a mask belongs
+        // (Slot is a uint16, the documented default is its low byte).
+        CHECK_EQ(ScriptLogCode(0, false, 0), 0);
+        CHECK_EQ(ScriptLogCode(3, false, 0), 3);
+        CHECK_EQ(ScriptLogCode(3, false, 0x12345678), 3); // a stale operand does not leak in
+        CHECK_EQ(ScriptLogCode(0x1234, false, 0), 0x34);
+    }
+
     // --- Compose pair and the reserved math-op holes (sanity) ---
     CHECK_EQ(SCRIPT_OP_COMPOSE, 0);
     CHECK_EQ(SCRIPT_OP_EXTRACT, 1);
     // Shift math ops (10/11) are dropped; the next operator keeps its number.
     CHECK_EQ(SCRIPT_MATHOP_EQ, 12);
+
+    // --- Power: no fractional power of a negative base (Docs/Services/Script.md "Math op",
+    //     Issues.md E42) ---
+    // The domain check runs ahead of the 0.5 fast path on purpose: sqrt() clamps a non-positive
+    // input to 0, so (-4)^0.5 used to return 0 and report success. All three fractional forms
+    // must fail, and 0.5 must not be special-cased past the check.
+    {
+        const Number Q05 = Number::FromRaw(0x8000);   // 0.5
+        const Number Q15 = Number::FromRaw(0x18000);  // 1.5
+        const Number NQ05 = Number::FromRaw(-0x8000); // -0.5
+        CHECK(!ScriptPowDomainOk(Number(-4), Q05));
+        CHECK(!ScriptPowDomainOk(Number(-4), Q15));
+        CHECK(!ScriptPowDomainOk(Number(-4), NQ05));
+        // A negative integer exponent is a real value, so the domain still admits it.
+        CHECK(ScriptPowDomainOk(Number(-4), Number(2)));
+        CHECK(ScriptPowDomainOk(Number(-4), Number(-3)));
+        CHECK(ScriptPowDomainOk(Number(4), Q05));
+
+        Number Out = Number::FromRaw(0x1234); // untouched by a domain failure
+        CHECK(!ScriptPow(Number(-4), Q05, Out));
+        CHECK_EQ(Out.Value, 0x1234);
+        CHECK(!ScriptPow(Number(-4), Q15, Out));
+        CHECK_EQ(Out.Value, 0x1234);
+        CHECK(!ScriptPow(Number(-4), NQ05, Out));
+        CHECK_EQ(Out.Value, 0x1234);
+
+        // The behaviour that was already right stays right.
+        CHECK(ScriptPow(Number(-4), Number(2), Out));
+        CHECK_EQ(Out.Value, 16 << 16);
+        CHECK(ScriptPow(Number(-4), Number(3), Out));
+        CHECK_EQ(Out.Value, -(64 << 16));
+        CHECK(ScriptPow(Number(-4), Number(-1), Out));
+        CHECK_EQ(Out.Value, -0x4000); // -0.25
+        CHECK(ScriptPow(Number(-4), Number(-3), Out));
+        CHECK_EQ(Out.Value, -0x400); // -1/64 = -0.015625
+    }
+
+    // A positive base keeps both fast paths: 0.5 -> sqrt, -0.5 -> its reciprocal.
+    {
+        Number Out;
+        CHECK(ScriptPow(Number(4), Number::FromRaw(0x8000), Out));
+        CHECK_EQ(Out.Value, 2 << 16);
+        CHECK(ScriptPow(Number(4), Number::FromRaw(-0x8000), Out));
+        CHECK_EQ(Out.Value, 0x8000); // 0.5
+        CHECK(ScriptPow(Number(16), Number::FromRaw(0x18000), Out));
+        CHECK_EQ(Out.Value, 64 << 16);
+        CHECK(ScriptPow(Number(0), Number::FromRaw(0x8000), Out));
+        CHECK_EQ(Out.Value, 0);
+    }
+
+    // Pow's other documented failures: an integer part above 64 and a zero reciprocal.
+    {
+        Number Out = Number::FromRaw(0x1234);
+        CHECK(!ScriptPow(Number(4), Number(65), Out));
+        CHECK_EQ(Out.Value, 0x1234);
+        CHECK(!ScriptPow(Number(0), Number(-1), Out)); // zero reciprocal
+        CHECK_EQ(Out.Value, 0x1234);
+    }
 
     // --- CID 3 report record layout (Docs/Services/Script.md "Report Record") ---
     CHECK_EQ(SCRIPT_REPORT_OFF_STATE, 0);

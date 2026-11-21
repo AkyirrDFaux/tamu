@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Measuring.h" // MeasRange[]/FiltRange[] live there, beside MeasSelectRange()
+
 // The measurement sample loop. Split from Measuring.h (which defines the block + schema) so it
 // can address the board's static spaces directly, exactly like the other device implementations
 // included after the block instances (see Main.h).
@@ -8,8 +10,7 @@
 // the five documented fields). The RAW ADC sample is EMA-filtered; the history is re-seeded
 // whenever the auto-range switches the excitation scale.
 static Number MeasFiltered[2];
-static uint8_t MeasRange[2] = {1, 1}; // currently selected range (matches Measuring_Init)
-static uint8_t FiltRange[2] = {1, 1}; // range the filter history belongs to
+// MeasRange[]/FiltRange[] are declared in Measuring.h: MeasSelectRange() writes MeasRange[].
 static bool ConvSeeded[2] = {false, false};
 
 // Samples one measurement channel and updates the block outputs. `index` selects the
@@ -68,8 +69,11 @@ static void MeasuringUpdate(uint8_t Index, uint16_t Raw)
         break;
 
     case MeasRawResistance: // kOhm: R = Rref * V / (1 - V)
+        // Divide first: Rref * In leaves Q16.16 from raw 100 up on the 330 kOhm reference and
+        // FixedMul32 does not saturate, so the product-first form published a wrapped value.
+        // See Core/Devices/MeasuringResistance.h for the transform and the ceiling clamp.
         In = MeasClampAdc(In);
-        In = RrefKohm[Range] * In / (ADCRES - In);
+        In = MeasRawResistanceKohm(In, RrefKohm[Range]);
         break;
 
     case MeasLDR10K: // lux from the GL55 CdS photoresistor (datasheet/dsh.520-084.1.pdf)
@@ -105,6 +109,20 @@ static void MeasuringUpdate(uint8_t Index, uint16_t Raw)
 
     StaticVol.Meas[Index].MeasuredValue = In;
 
+    // Open/Short circuit (fields 5/6): the two electrical rails of THIS sample. Both are judged
+    // from the RAW input sample - not from `In` (the transformed value) and not from `FilteredRaw`
+    // (the EMA output): the doc defines them as the input being at the limit of the ADC window, and
+    // an EMA would hide a rail for as long as its time constant (with FilterCoeff 0.02 the flag
+    // would appear ~300 samples after the input railed, and clear just as late). They are judged
+    // from `Range` - the reference resistor that was ACTIVE when the sample was taken - not from the
+    // range the auto-range picks below, so the flags can never disagree with the Measured Value /
+    // Current Range they are published with across a range transition. At both ends of the chain the
+    // auto-range is capped (no step past 330k up, none below 330R down), so a railed input settles on
+    // one range and the flag is stable there. The threshold (>= 1022 at the top, <= 1 at the bottom)
+    // is the same usable ADC window MeasClampAdc uses; see Core/Devices/MeasuringFlags.h.
+    StaticVol.Meas[Index].OpenCircuit = MeasOpenCircuit(Range, Number(Raw));
+    StaticVol.Meas[Index].ShortCircuit = MeasShortCircuit(Range, Number(Raw));
+
     // Auto-range from the raw sample, applied AFTER the transform used the active range. The
     // divider ratio R_sensor/R_ref = raw/(1023-raw) is independent of the selected reference,
     // so the thresholds are kept in RATIO space (up when the sensor is > ~7.3x the reference,
@@ -119,7 +137,6 @@ static void MeasuringUpdate(uint8_t Index, uint16_t Raw)
     else if (Raw < RANGE_DOWN_RAW && NewRange > 0) NewRange--;
     if (NewRange != Range)
     {
-        MeasRange[Index] = NewRange;
-        MeasSelectRange(Index, NewRange);
+        MeasSelectRange(Index, NewRange); // also records NewRange in MeasRange
     }
 }

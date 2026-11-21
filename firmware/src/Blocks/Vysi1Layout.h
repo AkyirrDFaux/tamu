@@ -8,13 +8,18 @@
 #include "Blocks/Vysi1Gamma.h"
 #include "Blocks/GeometryMath.h" // GeometryParams/PrepareGeometry/ShapeAlpha
 #include "Blocks/Render.h"
+#include "Blocks/Vysi1LayoutFile.h" // layout-file decode (shared with the host tests)
 #include "Core/Functions/Memory.h"
 #include "Core/Types/Matrix.h"
 #include "Core/Types/Vector.h"
 
 #include <cstddef> // offsetof
 
-const uint8_t LayoutVysiv1_0[10 * 11]{
+// The compiled-in layout: 11x10 cells, 1-based LED indexes (0 = a cell with no LED). DATA ONLY -
+// its one reader is PreloadVysiLayout(), which writes it into STORAGE as the file LAY_1 (Valu); it
+// is never installed on a panel (owner rule, 2026-11-03). constexpr so the capacity check below can
+// read it at compile time.
+constexpr uint8_t LayoutVysiv1_0[10 * 11]{
     0, 0, 0, 28, 29, 48, 49, 68, 0, 0, 0,
     0, 0, 11, 27, 30, 47, 50, 67, 69, 0, 0,
     0, 10, 12, 26, 31, 46, 51, 66, 70, 82, 0,
@@ -26,8 +31,10 @@ const uint8_t LayoutVysiv1_0[10 * 11]{
     0, 0, 18, 20, 37, 40, 57, 60, 76, 0, 0,
     0, 0, 0, 19, 38, 39, 58, 59, 0, 0, 0};
 
-// Preloads the Vysi v1.0 LED layout into storage as "LAY_1" on first boot. Only created
-// when absent, so a user's customized layout is never overwritten. File format per
+// Preloads the Vysi v1.0 LED layout into STORAGE as the file "LAY_1" on first boot. This writes a
+// FILE - it never installs a map on a panel: the panel's map is the file its Layout File Name
+// register names, read back through LoadLayoutFromStorage() like any other layout file. Only
+// created when absent, so a user's customized layout is never overwritten. File format per
 // Docs/Modules/LED display.md: u8 brightness limit (0-255 as a percentage), u8 width, u8
 // height, then w*h u16 LE 0-based LED indices (0xFFFF = unused).
 inline void PreloadVysiLayout()
@@ -80,11 +87,11 @@ struct Vysi1Persistent
 {
     Matrix<2, 3> Offset = IdentityAffine23(); // 2x3 transformation, offset 0 (28 B: u16 height + u16 width + 6 Numbers)
     int32_t RenderBlock = -1; // Signed index into DynamicBlockRegistry; -1 = none, offset 28
-    // Layout File Name: plain 8-char storage file name, space padded. Defaults to the
-    // preloaded "LAY_1" file (identical to the compiled-in layout); a blank name means
-    // the built-in default layout. Written via trigger, which loads the layout file
-    // immediately (write is rejected if the file cannot be loaded).
-    char LayoutFile[8] = {'L', 'A', 'Y', '_', '1', ' ', ' ', ' '}; // offset 32
+    // Layout File Name: plain 8-char storage file name, space padded. It starts BLANK: the
+    // firmware names no layout, so a board nobody has given a layout file to has none (no map -
+    // the panel stays dark). The map is only ever the file this field names, loaded at boot and on
+    // a write of this field (a write is rejected if the file cannot be loaded).
+    char LayoutFile[8] = {' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '}; // offset 32
 };
 
 // The dynamic field offsets in Vysi1_Entries must track the struct layout: the 2x3
@@ -108,7 +115,11 @@ class Vysi1Display
 {
 public:
     static const uint32_t MaxLayoutEntries = 256;
-    static const uint32_t LedNum = 86;
+    // Chain capacity: the most LEDs this board can drive, i.e. the buffers below hold indices
+    // 0…86. It is NOT "the panel's LED count" - that comes from the layout file (LedCount), so a
+    // file addressing 86 LEDs and one addressing 87 load on the same image. This constant only
+    // bounds the buffers and the loader's index check.
+    static const uint32_t LedNum = 87;
     // Maximum render "parts" (geometry/texture fields) cached per block; 12 leaves headroom
     // for richer scenes.
     static const uint32_t MaxCachedFields = 12;
@@ -123,14 +134,21 @@ public:
     static Vysi1Display *Instances[MaxInstances];
     static uint32_t InstanceCount;
 
-    uint16_t Layout[MaxLayoutEntries];
-    uint8_t Lw = 11;
-    uint8_t Lh = 10;
+    uint16_t Layout[MaxLayoutEntries] = {}; // cleared to "no LED" by ClearLayout()
+    // 0 x 0 = no map. The grid size is the loaded file's header; nothing in the firmware gives
+    // the panel a size (or a map) of its own.
+    uint8_t Lw = 0;
+    uint8_t Lh = 0;
     // Docs/Modules and blocks/LED display.md: the layout file's leading byte, a 0-255
-    // percentage cap on Vol.Brightness (178 = 70%). Replaced whenever a layout file loads;
-    // the built-in default carries the same value as the preloaded LAY_1.
-    uint8_t BrightnessLimit = 178;
+    // percentage cap on Vol.Brightness (178 = 70%). Replaced whenever a layout file loads; 0 while
+    // no layout is loaded, so an unloaded panel cannot show anything even if something filled its
+    // buffer.
+    uint8_t BrightnessLimit = 0;
     ColourClass Buffer[LedNum];
+    // How many of those pixels this panel's layout actually uses: the highest LED index the loaded
+    // layout carries, + 1. The per-panel send walks `LedCount` pixels, so the count follows the
+    // layout file rather than a firmware figure (Vysi1LayoutFile::Count).
+    uint16_t LedCount = 0;
 
     // LED-centric screen coordinates (rebuilt when a layout loads). Screen y = 0 at
     // the bottom; the layout array is row-first with its first row on top.
@@ -144,7 +162,8 @@ public:
     uint8_t Mask[LedNum];
 
     // Cached per-field geometry alpha (0..255), invalidated on block/offset/layout change.
-    // ~1 KB per display (12 fields x 86 LEDs); two displays cost 2 KB of static RAM.
+    // MaxCachedFields x LedNum bytes per display (~1 KB at the 87-LED capacity); two displays cost
+    // 2 KB of static RAM.
     uint8_t GeoMask[MaxCachedFields][LedNum];
     DynamicBlockDescriptor *CacheBlockPtr = nullptr;
     uint32_t CacheBlockGen = 0xFFFFFFFF;
@@ -158,13 +177,24 @@ public:
     uint8_t CachedFieldKind[MaxCachedFields];
     uint16_t CachedFieldCount = 0;
 
+    // Per-slot stamp of the geometry field's dictionary content at the last rebuild (0 = stale).
+    // The mask of a field is recomputed only when ITS keys changed: a write to one part of the
+    // block (the emote script rewrites the lid matrix every pass) no longer costs the whole
+    // block's shape pass. A field whose stamp is unchanged keeps its GeoMask slot.
+    uint32_t CachedFieldStamp[MaxCachedFields] = {};
+    // The field's mask operation, read at rebuild time (it is part of the stamped content), so
+    // the per-frame apply pass does not re-walk the dictionary once per part per frame.
+    uint8_t CachedFieldOp[MaxCachedFields] = {};
+
     // Set by ApplyGeometryField when any geometry wrote a non-zero alpha this frame.
     // Textures/effects apply only inside the mask, so an empty mask skips them entirely.
     bool MaskAny = false;
 
     Vysi1Display(Vysi1Volatile &Vol, Vysi1Persistent &Per) : Vol(Vol), Per(Per) {
         if (InstanceCount < MaxInstances) Instances[InstanceCount++] = this;
-        LoadDefaultLayout();
+        // Starts with NO map: nothing is pre-loaded. The panel's map arrives when the boot path
+        // loads the file the Layout File Name register names (ApplyLayoutFromStorage).
+        ClearLayout();
     }
 
     // Resolves the owning display from a block's persistent half (the field-write trigger only
@@ -177,7 +207,8 @@ public:
 
     void Render();
     void RenderGeometryField(DynamicBlockDescriptor *Block, uint16_t Field, uint16_t Slot);
-    void ApplyGeometryField(DynamicBlockDescriptor *Block, uint16_t Field, uint16_t Slot);
+    void ApplyGeometryField(uint16_t Slot);
+    uint32_t FieldStamp(DynamicBlockDescriptor *Block, uint8_t Field);
     void RenderTextureField(DynamicBlockDescriptor *Block, uint16_t Field);
     Matrix<3, 3> PromoteAffine(const Matrix<2, 3> &Mat);
     Matrix<3, 3> BaseTransform();
@@ -186,8 +217,8 @@ public:
     ColourClass LerpColour(const ColourClass &C1, const ColourClass &C2, Number Factor);
     void ShiftHue(ColourClass &Colour, Number HueDeg);
 
-    // Rebuilds the per-LED screen-coordinate table from the current layout and bumps
-    // LayoutGen (invalidates the geometry cache).
+    // Rebuilds the per-LED screen-coordinate table from the current layout, recomputes the panel's
+    // LED count and bumps LayoutGen (invalidates the geometry cache).
     void RebuildLedTable()
     {
         for (uint32_t i = 0; i < LedNum; i++)
@@ -196,100 +227,148 @@ public:
             LedX[i] = 0;
             LedY[i] = 0;
         }
-        for (uint32_t Index = 0; Index < (uint32_t)Lw * Lh && Index < MaxLayoutEntries; Index++)
+        uint32_t Used = (uint32_t)Lw * Lh;
+        if (Used > MaxLayoutEntries)
+            Used = MaxLayoutEntries;
+        for (uint32_t Index = 0; Index < Used; Index++)
         {
             uint16_t Idx = Layout[Index];
+            // The loader rejects an index beyond the chain before committing, so this guard only
+            // covers a future writer of Layout[] (there is no firmware-side table any more).
             if (Idx == 0xFFFF || Idx >= LedNum)
                 continue;
             LedX[Idx] = (uint8_t)(Index % Lw);
             LedY[Idx] = (uint8_t)(Lh - 1 - (Index / Lw)); // screen y, 0 at bottom
             LedPresent[Idx] = true;
         }
+        // The panel's LED count is whatever the cells in use address: highest index + 1.
+        LedCount = Vysi1LayoutFile::Count(Layout, Used);
         LayoutGen++;
     }
 
-    // Reverts to the compiled-in default layout (11x10, 0=missing converted to FFFF).
-    void LoadDefaultLayout()
+    // Drops the map: the panel has none. Used at construction and by the boot path when the named
+    // layout file cannot be loaded - never to install a firmware-side table (owner rule,
+    // 2026-11-03: "No layout should be pre-loaded in the firmware"). With no map every cell is
+    // "no LED", LedX/LedY/LedPresent are empty and LedCount is 0, so Render() fills nothing (its
+    // mask stays empty because no LED is present), the buffer stays cleared, and the per-panel send
+    // walks 0 pixels: the panel shows nothing.
+    void ClearLayout()
     {
-        Lw = 11;
-        Lh = 10;
-        BrightnessLimit = 178; // keep the built-in default's cap (70%)
+        Lw = 0;
+        Lh = 0;
+        BrightnessLimit = 0;
         for (uint32_t i = 0; i < MaxLayoutEntries; i++)
-            Layout[i] = 0xFFFF;
-        for (uint32_t i = 0; i < Lw * Lh && i < MaxLayoutEntries; i++)
-            Layout[i] = (LayoutVysiv1_0[i] == 0) ? 0xFFFF : (uint16_t)(LayoutVysiv1_0[i] - 1);
-        RebuildLedTable();
+            Layout[i] = Vysi1LayoutFile::Unused;
+        for (uint32_t i = 0; i < LedNum; i++)
+        {
+            LedPresent[i] = false;
+            LedX[i] = 0;
+            LedY[i] = 0;
+        }
+        LedCount = 0;
+        LayoutGen++; // a map was in use before: invalidate the geometry cache
     }
 
-    // Loads the layout file named by Per.LayoutFile (8-char storage name form).
-    // Rejects files that are malformed or whose LED indexes exceed this display.
-    bool LoadLayoutFromStorage()
+    // Loads the layout file named by Per.LayoutFile (8-char storage name form). This is the ONLY
+    // way a map reaches the panel - there is no firmware-side table to fall back to. The file's
+    // cells decide how many LEDs the panel has (LedCount); the only limit the firmware adds is the
+    // chain capacity, and a cell beyond it rejects the whole file instead of blanking that pixel.
+    // The map is left untouched on any non-Ok result (blank name, missing/unreadable/bad file), so a
+    // failed write leaves the previous map in use.
+    Vysi1LayoutFile::Result LoadLayoutFromStorage()
     {
-        // Blank name (all spaces or NULs; character fields are NUL-padded since B10) ->
-        // built-in default layout.
-        bool Empty = true;
-        for (int i = 0; i < 8; i++)
-            if (Per.LayoutFile[i] != ' ' && Per.LayoutFile[i] != '\0') Empty = false;
-        if (Empty)
-        {
-            LoadDefaultLayout();
-            return true;
-        }
+        // Blank name (all spaces or NULs; character fields are NUL-padded since B10): the register
+        // names no file, so there is no layout to load. This is NOT a default layout request.
+        if (Vysi1LayoutFile::IsBlankName(Per.LayoutFile))
+            return Vysi1LayoutFile::Result::NoName;
 
         uint32_t Off, Size;
         if (!Storage.GetFileInfo(Per.LayoutFile, &Off, &Size))
-            return false;
-        if (Size < 3)
-            return false;
+            return Vysi1LayoutFile::Result::Missing;
 
         // Docs/Modules and blocks/LED display.md: u8 brightness limit, u8 width, u8 height,
         // then the index table. Only this format is accepted - a file written to the older
-        // 2-byte header fails here and the caller falls back to the built-in default.
+        // 2-byte header fails here and the caller refuses it.
+        uint32_t Entries = 0;
         uint8_t Hdr[3];
-        if (StorageFlash.Read(Off, Hdr, 3) != 3)
-            return false;
-        uint32_t Entries = (uint32_t)Hdr[1] * Hdr[2];
-        if (Hdr[1] == 0 || Hdr[2] == 0 || Entries > MaxLayoutEntries ||
-            Size < 3 + Entries * 2)
-            return false;
+        Vysi1LayoutFile::Result Res;
+        if (Size < 3)
+            Res = Vysi1LayoutFile::Result::TooSmall;
+        else if (StorageFlash.Read(Off, Hdr, 3) != 3)
+            Res = Vysi1LayoutFile::Result::ReadFailed;
+        else
+            Res = Vysi1LayoutFile::ParseHeader(Hdr, Size, MaxLayoutEntries, Entries);
+        if (Res != Vysi1LayoutFile::Result::Ok)
+            return Res;
 
         // Read into a scratch buffer and only commit to the display once the whole read
         // succeeded, so a failed read leaves the previous layout/state untouched.
         uint16_t Pending[MaxLayoutEntries];
         if (StorageFlash.Read(Off + 3, (void *)Pending, Entries * 2) != Entries * 2)
-            return false;
+            return Vysi1LayoutFile::Result::ReadFailed;
+        Res = Vysi1LayoutFile::ParseTable(Pending, Entries, (uint16_t)LedNum);
+        if (Res != Vysi1LayoutFile::Result::Ok)
+            return Res;
+
         for (uint32_t i = 0; i < Entries; i++)
-        {
             Layout[i] = Pending[i];
-            if (Layout[i] != 0xFFFF && Layout[i] >= LedNum)
-                Layout[i] = 0xFFFF; // index beyond this display's chain
-        }
         BrightnessLimit = Hdr[0];
         Lw = Hdr[1];
         Lh = Hdr[2];
-        RebuildLedTable();
-        return true;
+        RebuildLedTable(); // recomputes LedCount from the committed cells
+        return Vysi1LayoutFile::Result::Ok;
     }
 };
+
+// The LED count is the layout file's, so these guard the two things a file cannot move: the
+// per-LED buffers are capacity-sized from LedNum (one number in one place), and the built-in table
+// (data only: PreloadVysiLayout writes it into STORAGE as LAY_1 on a Valu, it is never installed on
+// a panel) must fit that capacity. Both fail the build rather than the panel.
+static_assert(sizeof(Vysi1Display::Buffer) == Vysi1Display::LedNum * sizeof(ColourClass),
+              "Buffer must hold one ColourClass per LED of the chain capacity");
+static_assert(sizeof(Vysi1Display::Mask) == Vysi1Display::LedNum, "Mask must be one byte per LED");
+static_assert(sizeof(Vysi1Display::LedX) == Vysi1Display::LedNum, "LedX must be one byte per LED");
+static_assert(sizeof(Vysi1Display::LedY) == Vysi1Display::LedNum, "LedY must be one byte per LED");
+static_assert(sizeof(Vysi1Display::LedPresent) == Vysi1Display::LedNum, "LedPresent must be one flag per LED");
+static_assert(sizeof(Vysi1Display::GeoMask) == Vysi1Display::MaxCachedFields * Vysi1Display::LedNum,
+              "GeoMask must be one byte per LED per cached field");
+
+// Highest 1-based index the compiled-in table uses (0 = a cell with no LED).
+constexpr uint16_t MaxBuiltinLayoutIndex()
+{
+    uint16_t Max = 0;
+    for (uint32_t i = 0; i < sizeof(LayoutVysiv1_0); i++)
+        if (LayoutVysiv1_0[i] > Max)
+            Max = LayoutVysiv1_0[i];
+    return Max;
+}
+static_assert(MaxBuiltinLayoutIndex() >= 1 && MaxBuiltinLayoutIndex() <= Vysi1Display::LedNum,
+              "the compiled-in layout must address LEDs that fit the chain capacity");
 
 inline Vysi1Display *Vysi1Display::Instances[Vysi1Display::MaxInstances] = {};
 inline uint32_t Vysi1Display::InstanceCount = 0;
 
-// Boot helper: loads the named layout file (blank name = compiled-in default). The boot
-// recall restores the LayoutFile RAM field but does not re-run its write trigger, so the
-// layout must be re-applied explicitly.
-inline void Vysi1BootLayout(Vysi1Display &Disp)
+// Boot apply: a panel's map comes from the FILE its Layout File Name register names - the same
+// load a register write runs. The boot recall restores that field (and the display index) but does
+// not re-run its write trigger, so the load is run once here.
+//
+// Nothing is pre-loaded: a blank name, a missing file or any other load refusal leaves the panel
+// with NO map (ClearLayout) - never a firmware-side default table. That is the correct state for a
+// board nobody has given a layout to (fresh flash, failed restore): it shows nothing until a setup
+// gives it a file and names it.
+inline Vysi1LayoutFile::Result ApplyLayoutFromStorage(Vysi1Display &Disp)
 {
-    // A file that cannot be loaded (missing, truncated, or an older 2-byte-header format)
-    // must not leave the display on its zero-initialised Layout[] - every cell there maps to
-    // LED 0 - so fall back to the built-in default.
-    if (!Disp.LoadLayoutFromStorage())
-        Disp.LoadDefaultLayout();
+    const Vysi1LayoutFile::Result Res = Disp.LoadLayoutFromStorage();
+    if (Res != Vysi1LayoutFile::Result::Ok)
+        Disp.ClearLayout();
+    return Res;
 }
 
 // Layout-file write trigger: stores the new Name and loads the layout file immediately
-// so the stored name always matches the layout in use. The owning Vysi1Display is recovered
-// from the block's persistent half, which recovers the per-display runtime layout.
+// so the stored name always matches the layout in use. A name that cannot be loaded - blank, a
+// missing file, a bad file, a cell past the chain - is refused and the previous name (and map)
+// stay, so the register never claims a layout the panel is not showing. The owning Vysi1Display is
+// recovered from the block's persistent half, which recovers the per-display runtime layout.
 inline bool OnVysi1FieldWrite(const StaticBlockDescriptor& Block, uint16_t Index, const void* Data, uint16_t Len)
 {
     if (Index != 3 || Len != 8)
@@ -306,7 +385,7 @@ inline bool OnVysi1FieldWrite(const StaticBlockDescriptor& Block, uint16_t Index
     char Saved[8];
     memcpy(Saved, Disp->Per.LayoutFile, 8);
     memcpy(Disp->Per.LayoutFile, Pending, 8);
-    bool Ok = Disp->LoadLayoutFromStorage();
+    bool Ok = Disp->LoadLayoutFromStorage() == Vysi1LayoutFile::Result::Ok;
     if (!Ok)
         memcpy(Disp->Per.LayoutFile, Saved, 8); // revert the RAM field
     return Ok;
