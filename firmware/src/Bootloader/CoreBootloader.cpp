@@ -12,24 +12,22 @@
 // through the same parser and the same write/read handlers, so the two cannot disagree about
 // what a frame is.
 //
-// Recovery, and why this image needs a boot budget as well as the button:
+// Recovery, and why the button is the only entrance this image has:
 //   - an image that never lands (magic not 0xE9) is never booted;
 //   - an image whose body crashes before it proves itself is caught by the second-stage
 //     bootloader's pending-verify/rollback (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE): this app
 //     selects `ota_0` with state NEW, the bootloader marks it PENDING_VERIFY, and the main app's
 //     otadata erase marks it valid. A crash before that erase leaves it unconfirmed, so the next
 //     reset rolls back to this partition and `ota_0` is marked ABORTED - which this app refuses
-//     to boot (BootDecision.h), i.e. it stays here with the updater on the air;
-//   - an image that does prove itself and then dies later is caught by the attempt budget: every
-//     boot spends one attempt, the app's otadata erase refunds it, and a spent budget keeps the
-//     device here (BootDecision.h).
-// Both paths end in update mode, which is reachable without a cable (BLE, or B1 for a device
-// that is not on the air) - the case the old "boot anything with a 0xE9" check could not cover.
+//     to boot (BootDecision.h), i.e. it stays here with the updater on the air.
+// There is no attempt counter and no other persistent state: the decision reads only the button,
+// the image magic and otadata's rollback state for THIS boot (owner rule: "The bootloader should
+// not read any persistent flags at all."). The cost is named in BootDecision.h: a valid image
+// that crashes early can reboot-loop instead of parking here.
 
 #include <cstdint>
 #include <cstring>
 
-#include "Bootloader/BootBudget.h"
 #include "Bootloader/BootDecision.h"
 #include "Bootloader/UpdaterAdmission.h"
 #include "Core/Devices/BootloaderIdentify.h" // the identify frame, shared with the node bootloaders
@@ -64,10 +62,9 @@
 // granularity does not apply here).
 static constexpr uint32_t SECTOR_SIZE = 4096u;
 
-// `ota_0` as allocated in `partitions.csv` (0x283000 at 0x90000). The sector bitmap below has
-// to cover it, and the identify response reports it as the writable app space. A runtime
-// partition larger than this would make the sector index run past the array, so writes are
-// refused in that case (see app_main) rather than corrupting memory.
+// `ota_0` as allocated in `partitions.csv` (0x283000 at 0x90000). The identify response reports it
+// as the writable app space, and the erase/write bounds keep to it: a runtime partition larger than
+// this is refused in app_main (writes answer a failure rather than running past the space).
 static constexpr uint32_t OTA_APP_SIZE = 0x283000u;
 
 static constexpr uint8_t IMAGE_MAGIC = 0xE9;
@@ -78,31 +75,14 @@ static const char *TAG = "UPDATER";
 // The main-app slot (found at boot).
 static const esp_partition_t *App = nullptr;
 
-// Which `ota_0` sectors have already been erased in the current write pass. The app writes
-// sequentially and may re-write (correct) a chunk, so a sector must be erased once - on its
-// first write - or a correction of the sector's first chunk would wipe the rest of the sector.
-// A new pass starts when the app writes offset 0 again, which resets the bitmap.
-static uint8_t Erased[OTA_APP_SIZE / SECTOR_SIZE / 8u];
-
-static bool SectorErased(uint32_t Sector)
-{
-    return (Erased[Sector >> 3] & (uint8_t)(1u << (Sector & 7u))) != 0;
-}
-
-static void MarkErased(uint32_t Sector)
-{
-    Erased[Sector >> 3] |= (uint8_t)(1u << (Sector & 7u));
-}
-
 // Offset of the last successfully programmed chunk (0xFFFFFFFF = nothing yet). Reported back on
 // every write so the app resynchronises after a rejected chunk instead of guessing.
 static uint32_t LastWritten = 0xFFFFFFFFu;
-static uint8_t FailedBoots = 0;
 
 static uint32_t NowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
 
 // ---------------------------------------------------------------------------
-// Boot budget (NVS, shared with the main app through BootBudget.h)
+// otadata (the ROM bootloader's own record - the only boot state besides the image magic)
 // ---------------------------------------------------------------------------
 
 // Erasing `otadata` with `esp_ota_set_boot_partition` is what the main app does on every boot:
@@ -403,72 +383,58 @@ static void BleStart()
 // Frames (Docs/Services/Bootloader.md) - dispatched from either transport
 // ---------------------------------------------------------------------------
 
+// A write only programs. The erase is the ERASE command's job (Docs/Services/Bootloader.md: "A
+// write never erases and does not require a prior erase - an unblanked page simply receives wrong
+// data, which verification catches"), so a lost write can cost one re-sent chunk but can never
+// blank a page. The tool erases the page it is about to rewrite first (app/lib/core/
+// bootloader_client.dart, _rewritePage).
 static void HandleWrite(uint32_t Offset, const uint8_t *Payload)
 {
-    // Compute success without early returns: every write - accepted or rejected - is
-    // acknowledged with a write response carrying LastWritten, so the app can recover.
-    bool Ok = (App != nullptr);
-    if (Ok && (Offset & 31u) != 0)
-        Ok = false; // 32-byte aligned
-    // `offset + PAYLOAD_SIZE` wraps near 2^32, so subtract instead: the sector index below must
-    // stay inside `Erased`.
-    if (Ok && (Offset > App->size || App->size - Offset < Bootloader::PAYLOAD_SIZE))
-        Ok = false;
+    // Compute the answer without early returns: every write - accepted or rejected - is
+    // acknowledged with a write response, so the app can recover. `offset + PAYLOAD_SIZE` wraps
+    // near 2^32, so subtract instead.
+    bool Ok = App != nullptr && (Offset & (Bootloader::PAYLOAD_SIZE - 1u)) == 0 &&
+              Offset <= App->size && App->size - Offset >= Bootloader::PAYLOAD_SIZE;
+
+    if (Ok && Offset == 0)
+    {
+        // A write pass starts at offset 0 (the app writes the image from the beginning, including
+        // a retry after a failed verification): forget a rollback so the image about to be written
+        // is bootable again.
+        ClearOtadata();
+    }
 
     if (Ok)
     {
-        if (Offset == 0)
-        {
-            // A write pass starts at offset 0 (the app writes the image from the beginning,
-            // including a retry after a failed verification). Forget the previous pass's erased
-            // sectors, give the new image its full boot budget, and forget a rollback so the
-            // image about to be written is bootable again.
-            memset(Erased, 0, sizeof(Erased));
-            FailedBoots = UpdaterBoot::HealthyBoots();
-            UpdaterBoot::StoreFailedBoots(FailedBoots);
-            ClearOtadata();
-        }
-        const uint32_t Sector = Offset / SECTOR_SIZE;
-        if (!SectorErased(Sector))
-        {
-            if (esp_partition_erase_range(App, Sector * SECTOR_SIZE, SECTOR_SIZE) != ESP_OK)
-                Ok = false;
-            else
-                MarkErased(Sector);
-        }
-        if (Ok)
-        {
-            esp_partition_write(App, Offset, Payload, Bootloader::PAYLOAD_SIZE);
+        // The ack names the chunk only when the flash took it; a failure answers with the PAGE
+        // (bit 0 set), as the write response's contract says - a chunk offset is 32-byte aligned,
+        // so bit 0 can never appear in a real offset.
+        if (esp_partition_write(App, Offset, Payload, Bootloader::PAYLOAD_SIZE) == ESP_OK)
             LastWritten = Offset;
-        }
+        else
+            Ok = false;
     }
 
     uint8_t Resp[Bootloader::READ_REQ_SIZE];
-    Bootloader::EncodeWriteResponse(LastWritten, Resp);
+    Bootloader::EncodeWriteResponse(
+        Ok ? LastWritten : ((Offset & ~(SECTOR_SIZE - 1u)) | 1u), Resp);
     SendFrame(Resp, sizeof(Resp));
 }
 
-// Blanks the `ota_0` sector named by the offset - the erase the write path no longer owns. The
-// offset must be SECTOR-ALIGNED: a misaligned one names no sector and is refused with the flag
-// instead of being rounded down, because an erase is the one destructive command. The sector is
-// marked as erased, so the writes that follow program into it instead of erasing it again
-// (HandleWrite's first-touch rule). The answer is the sector's base address, with bit 0 set when
-// it is not blank afterwards; an offset outside the slot is answered the same way.
+// Blanks the `ota_0` sector named by the offset. The offset must be SECTOR-ALIGNED: a misaligned
+// one names no sector and is refused with the flag instead of being rounded down, because an erase
+// is the one destructive command. The erase always happens - an erase ack means "this sector is
+// blank now", which is what the writes that follow rely on (a device that skipped an erase because
+// it erased that sector earlier in the same pass would silently answer a correction round with a
+// dirty sector). The answer is the sector's base address, with bit 0 set when it is not blank
+// afterwards; an offset outside the slot is answered the same way.
 static void HandleErase(uint32_t Offset)
 {
-    uint32_t Ack = Offset;
-    const uint32_t Sector = Offset / SECTOR_SIZE;
-    bool Ok = (Offset & (SECTOR_SIZE - 1u)) == 0 && App != nullptr && Offset < App->size &&
-              Sector < sizeof(Erased) * 8u;
-    if (Ok && !SectorErased(Sector))
-        Ok = esp_partition_erase_range(App, Sector * SECTOR_SIZE, SECTOR_SIZE) == ESP_OK;
-    if (Ok)
-        MarkErased(Sector);
-    else
-        Ack |= 1u;
+    const bool Ok = App != nullptr && (Offset & (SECTOR_SIZE - 1u)) == 0 && Offset < App->size &&
+                    esp_partition_erase_range(App, Offset, SECTOR_SIZE) == ESP_OK;
 
     uint8_t Resp[Bootloader::ERASE_RESP_SIZE];
-    Bootloader::EncodeEraseResponse(Ack, Resp);
+    Bootloader::EncodeEraseResponse(Ok ? Offset : (Offset | 1u), Resp);
     SendFrame(Resp, sizeof(Resp));
 }
 
@@ -496,6 +462,15 @@ constexpr IdentifyFrame Identify = MakeIdentify(OTA_APP_SIZE, SECTOR_SIZE, "Tamu
 // USB frame is, so the handlers cannot disagree about what a frame is.
 static uint8_t FrameBuf[Bootloader::MAX_FRAME_SIZE];
 static uint16_t FrameLen = 0;
+
+// A frame that stops arriving is abandoned after this long. Without a budget a truncated frame
+// keeps its bytes in `FrameBuf` for ever and the head of the NEXT frame is appended to them, so
+// that frame is consumed as a body and only the one after it is seen - a two-frame loss instead of
+// one. The window starts when the frame starts (like the DAS's ReceiveFrame), so it covers the
+// body and not the idle wait before it; 250 ms is far longer than the ~1 ms a 39-byte frame takes
+// at either transport's rate, and it is measured per main-loop pass, not per byte.
+static constexpr uint32_t FRAME_TIMEOUT_MS = 250;
+static uint32_t FrameStartMs = 0;
 
 static void Dispatch()
 {
@@ -551,6 +526,8 @@ static void FeedByte(uint8_t Byte)
 {
     if (FrameLen == 0 && Byte != Bootloader::START)
         return; // resync on anything that is not a frame start
+    if (FrameLen == 0)
+        FrameStartMs = NowMs(); // the frame's whole-frame budget starts here
     FrameBuf[FrameLen++] = Byte;
     if (FrameLen < 2)
         return;
@@ -582,7 +559,8 @@ extern "C" void app_main(void)
     Button.intr_type = GPIO_INTR_DISABLE;
     gpio_config(&Button);
 
-    // NVS carries the boot budget, and the BLE controller uses it for PHY calibration data.
+    // NVS is here for the BLE controller's PHY calibration data. The boot decision reads nothing
+    // from it (owner rule: "The bootloader should not read any persistent flags at all.").
     esp_err_t Nvs = nvs_flash_init();
     if (Nvs == ESP_ERR_NVS_NO_FREE_PAGES || Nvs == ESP_ERR_NVS_NEW_VERSION_FOUND)
     {
@@ -606,15 +584,14 @@ extern "C" void app_main(void)
     ButtonHeld = true;
 #endif
 
-    FailedBoots = UpdaterBoot::LoadFailedBoots();
-    ESP_LOGI(TAG, "decide: button=%d image=%d rolled_back=%d attempts=%u",
-             (int)ButtonHeld, (int)AppImage, (int)AppRolledBack, (unsigned)FailedBoots);
-    const UpdaterBoot::Action Action = UpdaterBoot::Decide(
-        UpdaterBoot::Inputs{ButtonHeld, AppImage, AppRolledBack, FailedBoots});
+    // The decision's whole input: this boot's own observations. No counter is read or written.
+    ESP_LOGI(TAG, "decide: button=%d image=%d rolled_back=%d",
+             (int)ButtonHeld, (int)AppImage, (int)AppRolledBack);
+    const UpdaterBoot::Action Action =
+        UpdaterBoot::Decide(UpdaterBoot::Inputs{ButtonHeld, AppImage, AppRolledBack});
 
     if (Action == UpdaterBoot::Action::BootApp)
     {
-        UpdaterBoot::StoreFailedBoots(UpdaterBoot::NextFailedBoots(Action, FailedBoots));
         // State NEW against a rollback-enabled bootloader: the app has to prove itself (its
         // otadata erase) or the next reset rolls the slot back to this image.
         esp_err_t ArmErr = esp_ota_set_boot_partition(MainApp);
@@ -640,9 +617,9 @@ extern "C" void app_main(void)
     usb_serial_jtag_driver_config_t Usb = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     usb_serial_jtag_driver_install(&Usb);
     App = MainApp;
-    // Guard the sector bitmap against a `partitions.csv` size change: a larger `ota_0` would make
-    // the sector index run past `Erased`. Refuse writes (reads return 0xFF) rather than corrupt
-    // memory.
+    // Guard the app space against a `partitions.csv` size change: the identify response, the read
+    // and the write bounds were all sized from OTA_APP_SIZE. Refuse writes (reads return 0xFF)
+    // rather than acting on a space this image was not built for.
     if (App != nullptr && App->size > OTA_APP_SIZE)
         App = nullptr;
 
@@ -665,6 +642,10 @@ extern "C" void app_main(void)
         uint8_t Byte;
         while (RxPop(&Byte))
             FeedByte(Byte);
+
+        // A frame that stopped arriving is dropped, so its bytes cannot prefix the next one.
+        if (FrameLen != 0 && (uint32_t)(NowMs() - FrameStartMs) >= FRAME_TIMEOUT_MS)
+            FrameLen = 0;
 
         if (!WindowIsOpen() && ble_gap_adv_active())
             ble_gap_adv_stop();

@@ -137,11 +137,13 @@ upgrade is not a passphrase but an encrypted link with a key the phone derives f
 
 Two mechanisms, both needed:
 
-**(a) The boot budget (`Bootloader/BootDecision.h`).** Every boot of the main app spends one
-attempt from an NVS counter; the app clears it once it is demonstrably alive; at 3 attempts the
-factory image stops booting the app and stays in update mode. Staying in update mode spends nothing,
-so the device stays parked there across further resets instead of re-arming the broken image. A new
-write pass (offset 0) clears the counter, so a repaired image gets the full budget again.
+**(a) The boot budget (`Bootloader/BootDecision.h`) - RETIRED 2026-11-21 (owner rule: "The
+bootloader should not read any persistent flags at all.").** It spent one attempt per boot from an
+NVS counter and parked the device after 3; a counter left over from an earlier crashed boot parked a
+healthy device in update mode on every reset, so it is gone from the decision, the write pass and
+the app. The factory image now decides from the button, `ota_0`'s magic and otadata's rollback state
+alone, and the cost is that a valid image which keeps crashing early reboot-loops instead of parking
+in update mode. Read every "boot budget" mention below as history.
 
 **(b) The hole this study found - closed 2026-11-06 (card t_3d74f8d1).** `Main.h` re-arms `otadata`
 to `factory` at the top of `app_main`, and the factory image points `otadata` at `ota_0` before it

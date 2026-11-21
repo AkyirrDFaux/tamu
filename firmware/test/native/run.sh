@@ -469,6 +469,26 @@ fi
 fail=$((fail + chunk_fail))
 echo
 
+# The core factory image (ESP32-C3) cannot be linked on the host - it pulls ESP-IDF, NimBLE and
+# the partition API - so its half of the v2 bootloader work is pinned on the source, in its own
+# script. Each check names a defect that shipped or a rule the owner set:
+#   - "The bootloader should not read any persistent flags at all.": the NVS attempt counter (and
+#     the BootBudget.h that stored it) is gone from the decision, the write pass and the main app;
+#   - a write never erases, an erase always erases (the per-pass sector bitmap that reversed both,
+#     and indexed one byte past its 80-byte array at offsets >= 0x280000, is gone);
+#   - a stalled frame is dropped instead of prefixing the next one;
+#   - a failed program is not acked as written, and the refusal names the page;
+#   - Dispatch() answers all six commands, the jump after its ack;
+#   - the BLE transport keeps its unlimited window and configures no security manager.
+# RED: the same script against `git show HEAD:firmware/src/Bootloader/*` fails 7 checks.
+echo "### source guard: the core factory image - no persistent flags, write-only-programming, six commands"
+if ! bash "$ROOT/test/native/core_bootloader_guard.sh" \
+     "$ROOT/src/Bootloader/CoreBootloader.cpp" "$ROOT/src/Bootloader/BootDecision.h" \
+     "$ROOT/src" "$ROOT/src/Bootloader/UpdaterAdmission.h"; then
+    fail=$((fail + 1))
+fi
+echo
+
 # Gate: the passthrough CID and the frame it builds have the SAME RANK (Docs/Services/Bootloader.md,
 # 3694c46): 0x20 identify, 0x21 read, 0x22 erase, 0x23 write, 0x24 CRC, 0x25 jump to the app -
 # the CID's low bits are the command's bits 1-3. A stale mapping is not a cosmetic bug: a
@@ -521,10 +541,14 @@ fi
 fail=$((fail + cid_fail))
 echo
 
-# t_79a194d5: the pairing-free BLE updater's recovery path. The factory image's boot decision
-# and the update window are pure functions, so "a bad image stays recoverable" is run here as a
-# sequence of resets rather than only being read off the source.
-echo "### native updater tests (boot budget / recovery decision + the update window)"
+# t_79a194d5, owner rule 2026-11-21: the pairing-free BLE updater's recovery path. The factory
+# image's boot decision and the update window are pure functions, so "a bad image stays
+# recoverable" is run here as a sequence of resets rather than only being read off the source.
+# The decision takes THREE inputs - the button, the image magic and otadata's rollback state - and
+# stores nothing: the persisted attempt counter is gone (the owner's rule is "The bootloader should
+# not read any persistent flags at all."), and the test's Device struct has no stored field, so a
+# counter cannot come back without failing here.
+echo "### native updater tests (boot decision without persistent state + the update window)"
 build_run "updaterboot" "updater_boot_test.cpp"
 echo
 

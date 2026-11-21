@@ -447,6 +447,39 @@ int main()
         CHECK_EQ(FrameSize(0xFF), 0);
     }
 
+    // --- the CRC opcode is the one the spec and the client use -----------------
+    // Docs/Services/Bootloader.md: CRC request 0b1000, response 0b1001, and 0b1100-0b1111
+    // unassigned. app/lib/core/bootloader.dart sends cmdCrcRequest = 0x8 and expects 0x9 back, so
+    // an implementation that answered 0b1100/0b1101 was unreachable for every conforming client
+    // (the app's CRC step, and the core's passthrough to a DAS node). Pinned here because the two
+    // names - CMD_CRC_* and the pre-v2 CMD_DIGEST_* - must stay the same opcode pair.
+    {
+        CHECK_EQ(CMD_CRC_REQ, 0x8u);  // 0b1000
+        CHECK_EQ(CMD_CRC_RESP, 0x9u); // 0b1001
+        CHECK_EQ(CMD_DIGEST_REQ, CMD_CRC_REQ);   // the legacy name aliases it
+        CHECK_EQ(CMD_DIGEST_RESP, CMD_CRC_RESP);
+        CHECK_EQ(FrameSize(CMD_CRC_REQ), DIGEST_REQ_SIZE);
+        CHECK_EQ(FrameSize(CMD_CRC_RESP), DIGEST_RESP_SIZE);
+
+        // The frames the two encoders build are byte-identical, so the core (which encodes the
+        // CRC) and the DAS (which encodes the digest) cannot drift apart on the wire.
+        uint8_t A[DIGEST_REQ_SIZE];
+        uint8_t B[DIGEST_REQ_SIZE];
+        EncodeCrcRequest(A);
+        EncodeDigestRequest(B);
+        CHECK(memcmp(A, B, sizeof(A)) == 0);
+        CHECK_EQ(Decode(A, DIGEST_REQ_SIZE), CMD_CRC_REQ);
+
+        uint8_t C[DIGEST_RESP_SIZE];
+        uint8_t D[DIGEST_RESP_SIZE];
+        EncodeCrcResponse(0x12345678u, C);
+        EncodeDigestResponse(0x12345678u, D);
+        CHECK(memcmp(C, D, sizeof(C)) == 0);
+        CHECK_EQ(C[1] & 0x0Fu, 0x9u);
+        CHECK_EQ(Decode(C, DIGEST_RESP_SIZE), CMD_CRC_RESP);
+        CHECK_EQ(DigestCrc(C), 0x12345678u);
+    }
+
     // --- digest request/response layout --------------------------------------
     {
                 // The CRC always covers the whole app space, so the request carries nothing: it is the

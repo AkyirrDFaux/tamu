@@ -2097,6 +2097,17 @@ card did not authorize. The boot-budget half of the recovery path is host-tested
 (`test/native/updater_boot_test.cpp`, `PASS: 49 checks`). Sizes for a BLE updater in `factory`, and
 why 384 KB is not enough, are in `firmware/STUDY-ble-updater-size.md`.
 
+**2026-11-21 - the boot budget is retired (owner rule, card t_21720278), so the budget half of this
+entry no longer exists.** The rule, verbatim: *"The bootloader should not read any persistent flags
+at all."* The NVS attempt counter (`Bootloader/BootBudget.h`, namespace `updater`, key `attempts`)
+is gone from the factory image's decision, from its write pass and from the app's refund;
+`Bootloader/BootDecision.h` now decides from three inputs only - the button at reset, `ota_0`'s
+image magic, and otadata's rollback state - and stores nothing. Consequence, deliberately accepted:
+a VALID image that crashes early is booted again on every reset instead of parking in update mode.
+What remains is the pending-verify/rollback path below plus B1 at reset. Measured after the change:
+`test/native/updater_boot_test.cpp` PASS 136 checks, `test/native/core_bootloader_guard.sh` PASS
+(it fails 7 checks against the pre-change source).
+
 ## The 0x2A00 name fix is measured on the device (2026-11-06, card t_ec37826c)
 
 **Before the fix (image 26.11.6.4), one connection, boot state:** advertisement `name='Akyirr'`,

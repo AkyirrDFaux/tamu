@@ -10,10 +10,11 @@
 // listener. What is left, and what this header encodes, is physical presence:
 //
 //   - the radio only exists in update mode (a device running the app has no updater service
-//     on the air at all), and update mode is entered by B1 at reset or by a failed-start
-//     budget (BootDecision.h) - not by anything a link can ask for;
-//   - inside update mode the advertisement lives for a bounded window and then goes off the
-//     air, so an unattended device parked in update mode does not keep offering itself;
+//     on the air at all), and update mode is entered by B1 at reset - not by anything a link
+//     can ask for, and not by a persisted counter (the factory image reads no persistent flags);
+//   - inside update mode the advertisement is open for the window below. It is unlimited today
+//     (no pairing, no security: the owner's choice), so a device parked in update mode keeps
+//     offering itself until it is reset or re-flashed;
 //   - a write is accepted only on a link whose window is still open, and only from the one
 //     connection the updater holds (a second peer is disconnected).
 //
@@ -26,9 +27,8 @@
 
 namespace UpdaterAdmission
 {
-    // How long the updater advertises after update mode is entered. Long enough to find the
-    // device with a phone and push a 700 KB image, short enough that "left in update mode"
-    // does not mean "open to the room".
+    // How long the updater advertises after update mode is entered. Unlimited on purpose (the
+    // owner's call: no pairing, no security, always on), which is why WindowOpen short-circuits.
     constexpr uint32_t WINDOW_MS = 0xFFFFFFFF;  // unlimited: no pairing, no security, always on
 
     // A window is only ever opened by entering update mode; it is measured from that moment.

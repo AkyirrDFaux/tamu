@@ -65,11 +65,16 @@ namespace Bootloader
     constexpr uint8_t CMD_ERASE_RESP    = 0x5; // 0b0101 - the page it blanked, bit 0 = failure
     constexpr uint8_t CMD_WRITE         = 0x6; // 0b0110 - write one 32-byte chunk
     constexpr uint8_t CMD_WRITE_RESP    = 0x7; // 0b0111 - the last written offset
-    constexpr uint8_t CMD_DIGEST_REQ    = 0x8; // 0b1000 - CRC32 of a range of the app region
-    constexpr uint8_t CMD_DIGEST_RESP   = 0x9; // 0b1001 - the CRC, offset echoed
-    // CRC over whole app space (no range arguments): the new v2 command that replaces digest.
-    constexpr uint8_t CMD_CRC_REQ      = 0xC; // 0b1100 - CRC32 of whole app space
-    constexpr uint8_t CMD_CRC_RESP     = 0xD; // 0b1101 - the CRC32 of whole app space
+    // CRC32 of the WHOLE app space (no range arguments, no offset): 0b1000/0b1001 in
+    // Docs/Services/Bootloader.md, and the opcode the app's client sends (app/lib/core/
+    // bootloader.dart: cmdCrcRequest = 0x8). "digest" is the pre-v2 name for the same command, so
+    // the two names alias one opcode pair - the DAS dispatches on CMD_DIGEST_REQ and the core on
+    // CMD_CRC_REQ, and they must not be able to disagree about the byte again. 0b1100-0b1111 stay
+    // unassigned and have no frame size, so Decode can never accept one (bootloader_test.cpp).
+    constexpr uint8_t CMD_CRC_REQ       = 0x8; // 0b1000 - CRC32 of the whole app space
+    constexpr uint8_t CMD_CRC_RESP      = 0x9; // 0b1001 - the CRC32 of the whole app space
+    constexpr uint8_t CMD_DIGEST_REQ    = CMD_CRC_REQ;  // pre-v2 name, same opcode
+    constexpr uint8_t CMD_DIGEST_RESP   = CMD_CRC_RESP; // pre-v2 name, same opcode
     // 0b1010 - jump to the app: the offset is ignored. The node ANSWERS (0b1011) and then jumps
     // immediately - the response is a complete send (frame out, TC, direction pin back to RX)
     // before the jump, exactly like the DAS app's CID 4 handler, so a missing answer is a lost
@@ -494,12 +499,12 @@ namespace Bootloader
         ERASE_RESP_SIZE,    // CMD_ERASE_RESP    (0b0101) - erase response
         DATA_SIZE,          // CMD_WRITE         (0b0110) - write (32-byte chunk)
         READ_REQ_SIZE,      // CMD_WRITE_RESP    (0b0111) - write response
-        DIGEST_REQ_SIZE,    // CMD_DIGEST_REQ    (0b1000) - digest/CRC request (deprecated)
-        DIGEST_RESP_SIZE,   // CMD_DIGEST_RESP   (0b1001) - digest/CRC response (deprecated)
+        DIGEST_REQ_SIZE,    // CMD_CRC_REQ       (0b1000) - CRC of whole app space request
+        DIGEST_RESP_SIZE,   // CMD_CRC_RESP      (0b1001) - CRC of whole app space response
         READ_REQ_SIZE,      // CMD_JUMP_REQ      (0b1010) - jump to app request
         READ_REQ_SIZE,      // CMD_JUMP_RESP     (0b1011) - jump response (ack before jump)
-        DIGEST_REQ_SIZE,    // CMD_CRC_REQ       (0b1100) - CRC of whole app space request
-        DIGEST_RESP_SIZE,   // CMD_CRC_RESP      (0b1101) - CRC of whole app space response
+        0,                  // 0b1100 - unassigned (Docs: 0b1100-0b1111 are unassigned)
+        0,                  // 0b1101 - unassigned
         0,                  // 0b1110 - unassigned
         0                   // 0b1111 - unassigned
     };

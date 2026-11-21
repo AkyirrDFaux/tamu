@@ -1,22 +1,30 @@
-// Host-side test for the pairing-free updater's two decisions (kanban t_79a194d5):
+// Host-side test for the pairing-free updater's two decisions:
 //
 //   Bootloader/BootDecision.h   - does the factory image boot the app or stay in update mode?
 //   Bootloader/UpdaterAdmission.h - may a frame written over BLE be accepted?
 //
 // Both are pure functions, so the property that matters most for a BLE updater - "a bad image
 // is recoverable without a cable" - is exercised here as a sequence of resets, instead of only
-// being read off the source. The simulation below is the device: four inputs (button, image
-// magic, the bootloader's rollback state, stored attempt count), the decision, and the stored
-// value the decision implies.
+// being read off the source. The simulation below is the device: three inputs (the button, the
+// image magic, the bootloader's rollback state), the decision, and nothing else.
+//
+// There is deliberately NO stored attempt counter: the owner's rule is "The bootloader should not
+// read any persistent flags at all.", and a counter left over from an earlier crashed boot parked
+// a healthy device in update mode on every reset. So `struct Device` holds no stored value at all,
+// and `Reset` only feeds what this boot can see.
 //
 // What a run through this file proves:
 //   * a device with no image never tries to boot one;
-//   * a good app boots, and a healthy app refunds the budget it spent;
-//   * an image that looks valid but never proves healthy gets MAX_APP_BOOTS tries and then the
-//     device parks in update mode - and stays parked across further resets, because staying in
-//     update mode spends no attempt;
-//   * the button is an override that costs nothing (released, the next reset boots again);
-//   * a new write pass restarts the budget, so a repaired image is not immediately written off.
+//   * a good app boots, on every reset, for ever (nothing is spent, so nothing can run out);
+//   * an image the ROM bootloader rolled back is refused, and stays refused across resets;
+//   * the button is an override that works regardless of the image;
+//   * a new write pass clears the rollback, so a repaired image boots again.
+//
+// And the property that is knowingly LOST with the counter gone (stated so it is not "fixed" by
+// re-adding a flag): a valid-magic image that keeps crashing early is booted again on every reset,
+// i.e. it can reboot-loop instead of parking in update mode. What is left is the button (B1, works
+// on every reset because the factory image is re-armed before the app runs) and otadata's rollback
+// state, which is the ROM bootloader's record and not something we persist and read back.
 
 #include <cstdint>
 #include <cstdio>
@@ -28,182 +36,123 @@
 
 namespace
 {
-    // The device: what the factory image can see at reset, plus the NVS byte it owns.
+    // The device: what the factory image can see at reset. No stored counters.
     struct Device
     {
         bool ImagePresent;
-        uint8_t FailedBoots;
-        // The second-stage bootloader rolled the slot back (otadata says ABORTED). Cleared by the
-        // bootloader selecting it again, which only happens after a new write pass.
+        // The second-stage bootloader rolled the slot back (otadata says ABORTED). Cleared by a
+        // new write pass, which is the only thing that makes the slot bootable again.
         bool ImageRolledBack = false;
     };
 
-    // One reset: decide, then store what the decision spends. Returns the action taken.
+    // One reset: decide from this boot's own inputs. There is nothing to store.
     UpdaterBoot::Action Reset(Device &Dev, bool ButtonHeld)
     {
-        const UpdaterBoot::Action Taken = UpdaterBoot::Decide(UpdaterBoot::Inputs{
-            ButtonHeld, Dev.ImagePresent, Dev.ImageRolledBack, Dev.FailedBoots});
-        Dev.FailedBoots = UpdaterBoot::NextFailedBoots(Taken, Dev.FailedBoots);
-        return Taken;
+        return UpdaterBoot::Decide(
+            UpdaterBoot::Inputs{ButtonHeld, Dev.ImagePresent, Dev.ImageRolledBack});
     }
-
-    // The main app proving it is alive (it ran its loop; a healthy start refunds the budget).
-    void AppBecomesHealthy(Device &Dev) { Dev.FailedBoots = UpdaterBoot::HealthyBoots(); }
 
     // A write pass starting at offset 0 - what the updater does before programming a new image.
-    // It forgets the previous image's budget AND its rollback state (CoreBootloader.cpp erases
-    // otadata on the same pass), so the image about to be written is bootable again.
-    void UpdateStarts(Device &Dev)
-    {
-        Dev.FailedBoots = UpdaterBoot::HealthyBoots();
-        Dev.ImageRolledBack = false;
-    }
-
-    constexpr bool kBoot = true;
-    constexpr bool kUpdate = false;
+    // CoreBootloader.cpp erases otadata on the same pass, so the rollback is forgotten and the
+    // image about to be written is bootable.
+    void UpdateStarts(Device &Dev) { Dev.ImageRolledBack = false; }
 }
 
 int main()
 {
-    // ---- the budget is what the design says it is --------------------------------
-    CHECK_EQ(UpdaterBoot::MAX_APP_BOOTS, 3);
-
     // ---- a device with nothing in ota_0 (fresh factory flash) --------------------
     {
-        Device Dev{false, 0};
-        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
-        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
-        // Staying in update mode never spends an attempt: the counter is still untouched.
-        CHECK_EQ(Dev.FailedBoots, 0);
-    }
-
-    // ---- a good app: boots, spends one attempt, and a healthy run refunds it -----
-    {
-        Device Dev{true, 0};
-        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
-        CHECK_EQ(Dev.FailedBoots, 1);
-        AppBecomesHealthy(Dev);
-        CHECK_EQ(Dev.FailedBoots, 0);
-        // ... and the next reset boots again, so a healthy device never drifts toward the limit.
-        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
-        CHECK_EQ(Dev.FailedBoots, 1);
-    }
-
-    // ---- the recovery path: an image whose magic is valid but which never gets healthy ----
-    {
-        Device Dev{true, 0};
-        // Three attempts, then the factory image refuses to boot it again.
-        for (int i = 0; i < UpdaterBoot::MAX_APP_BOOTS; i++)
-        {
-            CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
-            CHECK_EQ(Dev.FailedBoots, i + 1);
-        }
-        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
-        // Parked: every further reset stays in update mode, so the device is still there for a
-        // phone minutes or days later. This is the property the whole budget exists for - a
-        // "stay in update mode for one reset" budget would re-arm the broken image.
+        Device Dev{false};
         for (int i = 0; i < 5; i++)
             CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
-        CHECK_EQ(Dev.FailedBoots, UpdaterBoot::MAX_APP_BOOTS);
     }
 
-    // ---- the repaired image: a new write pass restarts the budget ----------------
+    // ---- a good app: boots on every reset, and never "spends" anything -----------
     {
-        Device Dev{true, UpdaterBoot::MAX_APP_BOOTS};
-        UpdateStarts(Dev);
-        CHECK_EQ(Dev.FailedBoots, 0);
-        // The freshly written image gets the full budget, not the remains of the old one.
-        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
-        CHECK_EQ(Dev.FailedBoots, 1);
+        Device Dev{true};
+        for (int i = 0; i < 100; i++)
+            CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
+        // Nothing is written between resets, so there is no state that a crash could leave behind
+        // and no state a reset count could exhaust: the same input gives the same answer.
     }
 
-    // ---- an image that crashed before it could spend an attempt through us -------
-    // This is the case the budget cannot see: the app died before its first statement, so it never
-    // reached this image to spend an attempt. The second-stage bootloader rolled the slot back and
-    // otadata says ABORTED; booting it again would be the same crash, so update mode it is.
+    // ---- an image the ROM bootloader rolled back ---------------------------------
+    // This is the case a persisted counter used to be needed for: the app died before it could
+    // prove itself. otadata says ABORTED, the ROM's own record, so the image is refused - and it
+    // stays refused on every reset until a write pass clears the state.
     {
-        Device Dev{true, 0, true};
-        for (int i = 0; i < 3; i++)
+        Device Dev{true, true};
+        for (int i = 0; i < 5; i++)
             CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
-        // The budget is untouched - the decision does not spend an attempt for a slot it refuses.
-        CHECK_EQ(Dev.FailedBoots, 0);
         // ... and the button still works (it is checked before anything else).
         CHECK_EQ(Reset(Dev, true), (int)UpdaterBoot::Action::UpdateMode);
     }
 
-    // The rollback does not latch: a new write pass clears the state along with the budget, so the
-    // image that replaced the bad one is booted with a full budget.
+    // The rollback does not latch: a new write pass clears it, so the image that replaced the bad
+    // one is booted.
     {
-        Device Dev{true, 0, true};
+        Device Dev{true, true};
         CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
         UpdateStarts(Dev);
         CHECK(!Dev.ImageRolledBack);
         CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
-        CHECK_EQ(Dev.FailedBoots, 1);
     }
 
-    // A rolled-back slot that also has a spent budget keeps refusing on the *budget* path too:
-    // neither input may resurrect the image.
+    // ---- the button: an override, whatever the slot says -------------------------
     {
-        Device Dev{true, UpdaterBoot::MAX_APP_BOOTS, true};
-        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
-        CHECK_EQ(Dev.FailedBoots, UpdaterBoot::MAX_APP_BOOTS);
-    }
-
-
-    // ---- the button: an override that costs nothing ------------------------------
-    {
-        Device Dev{true, 0};
+        Device Dev{true};
         CHECK_EQ(Reset(Dev, true), (int)UpdaterBoot::Action::UpdateMode);
-        CHECK_EQ(Dev.FailedBoots, 0); // a press must not eat into the image's budget
+        // Released, the next reset boots - a press does not change what happens afterwards.
         CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
     }
-
-    // ---- the button also overrides a spent budget (that is the cable-free escape) --
     {
-        Device Dev{true, UpdaterBoot::MAX_APP_BOOTS};
-        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
+        Device Dev{true, true}; // rolled back AND pressed: update mode either way
         CHECK_EQ(Reset(Dev, true), (int)UpdaterBoot::Action::UpdateMode);
-        CHECK_EQ(Dev.FailedBoots, UpdaterBoot::MAX_APP_BOOTS);
+    }
+    {
+        Device Dev{false}; // no image AND pressed
+        CHECK_EQ(Reset(Dev, true), (int)UpdaterBoot::Action::UpdateMode);
     }
 
     // ---- an image that vanishes under us (0xFF magic) is not booted --------------
     {
-        Device Dev{true, 0};
-        Dev.ImagePresent = false;
+        Device Dev{false};
         CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
-        CHECK_EQ(Dev.FailedBoots, 0);
+        Dev.ImagePresent = true;
+        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
     }
 
-    // ---- the counter cannot wrap into "bootable again" ---------------------------
-    {
-        Device Dev{true, 0xFF};
-        CHECK_EQ(UpdaterBoot::NextFailedBoots(UpdaterBoot::Action::BootApp, 0xFF), 0xFF);
-        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
-    }
+    // ---- the decision has exactly three inputs, and none of them is stored -------
+    // A compile-time guard, not a comment: a fourth field (a counter, a flag) would fail here,
+    // and so would storing and reading it back.
+    static_assert(sizeof(UpdaterBoot::Inputs) == 3,
+                  "the boot decision takes the button, the image magic and otadata's rollback "
+                  "state - nothing persisted and read back");
+    CHECK_EQ((int)UpdaterBoot::Action::UpdateMode, 0);
+    CHECK_EQ((int)UpdaterBoot::Action::BootApp, 1);
 
     // ---- the update window ------------------------------------------------------
+    // 0xFFFFFFFF is an unlimited window: open at the moment it opens, still open a day later, and
+    // open even for a device whose window was never opened (End == 0).
+    CHECK_EQ(UpdaterAdmission::WINDOW_MS, 0xFFFFFFFFu);
     {
         const uint32_t T0 = 5000;
         const uint32_t End = UpdaterAdmission::WindowEnd(T0);
-        CHECK_EQ(End, T0 + 300000);
-        CHECK(UpdaterAdmission::WindowOpen(T0, End));             // the moment it opens
-        CHECK(UpdaterAdmission::WindowOpen(T0 + 299999, End));    // the last millisecond
-        CHECK(!UpdaterAdmission::WindowOpen(T0 + 300000, End));   // exactly at the deadline
-        CHECK(!UpdaterAdmission::WindowOpen(T0 + 300001, End));   // and afterwards
-        CHECK(!UpdaterAdmission::WindowOpen(T0, 0));              // no window at all
+        CHECK(UpdaterAdmission::WindowOpen(T0, End));
+        CHECK(UpdaterAdmission::WindowOpen(T0 + 299999, End));
+        CHECK(UpdaterAdmission::WindowOpen(T0 + 300000, End));
+        CHECK(UpdaterAdmission::WindowOpen(T0 + 86400000u, End)); // a day later
+        CHECK(UpdaterAdmission::WindowOpen(T0, 0));               // no window ever opened
     }
 
-    // The deadline arithmetic is a signed difference, so it survives the uptime counter wrapping
-    // past 2^32 ms (49.7 days): a device that has been up that long must not read its window as
-    // either permanently open or permanently closed.
+    // The deadline arithmetic is still a signed difference, so if the window is ever bounded again
+    // the comparison survives the uptime counter wrapping past 2^32 ms (49.7 days).
     {
         const uint32_t T0 = 0xFFFFFF00u; // 256 ms before the counter wraps
         const uint32_t End = UpdaterAdmission::WindowEnd(T0);
-        CHECK(End < T0); // it wrapped
         CHECK(UpdaterAdmission::WindowOpen(T0, End));
-        CHECK(UpdaterAdmission::WindowOpen(0x00001000u, End));      // after the wrap, 3.5 s in
-        CHECK(!UpdaterAdmission::WindowOpen(0x00050000u, End));     // well past it
+        CHECK(UpdaterAdmission::WindowOpen(0x00001000u, End));
+        CHECK(UpdaterAdmission::WindowOpen(0x00050000u, End));
     }
 
     // ---- write admission: the window AND a live link ------------------------------
@@ -211,6 +160,9 @@ int main()
     CHECK(!UpdaterAdmission::WriteAllowed(true, false));  // no link: nothing to accept from
     CHECK(!UpdaterAdmission::WriteAllowed(false, true));  // window shut: a live link is refused
     CHECK(!UpdaterAdmission::WriteAllowed(false, false));
+
+    // The unlimited window must not make the link test optional: a frame still needs a link.
+    CHECK(!UpdaterAdmission::WriteAllowed(UpdaterAdmission::WindowOpen(0, 0), false));
 
     std::printf("%s: %d checks, %d failures\n", failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;
