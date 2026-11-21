@@ -103,6 +103,53 @@ for SPEED in "-DOPTIMIZE_SPEED" ""; do
     echo
 done
 
+# t_6cc872fe: the Acc & Gyr attitude estimator (Blocks/AccGyrAttitude.h) - the error-state Kalman
+# filter behind block field 7 "Orientation". It is fixed point and header-only, so the host runs
+# the real code, and every number the card asks for is measured against an independent
+# double-precision truth model: a ten-minute rest with a 0.5 deg/s bias (tilt error, converged
+# bias, yaw drift), a 45 degree step about each axis at 100 deg/s (settling, overshoot), a
+# sustained 100 deg/s rotation (tilt error), agreement with the accelerometer's own tilt, and the
+# full-scale case (16 g, 2000 dps) where nothing may saturate or wrap.
+echo "### native attitude-estimator tests (rest+bias, 45 deg steps, sustained rotation, full scale)"
+build_run "attitude" "accgyr_attitude_test.cpp"
+echo
+
+# t_6cc872fe, structural half. The estimator must stay fixed point (the card is explicit: there is
+# no float in firmware/src), field 7 must stay read-only at offset 24 and be a 4-element vector
+# (the app decodes DataType::Vector generically, so a 4-element one needs no app change), and the
+# header must stay inside #ifndef SCALAR_ONLY: Vector is compiled out on the DAS, so an estimator
+# that leaked out of that guard would break the DAS build.
+echo "### source guard: orientation is read-only at offset 24, and the estimator is fixed point"
+ATT_SRC="src/Blocks/AccGyrAttitude.h"
+ATT_BLOCK="src/Blocks/AccGyr.h"
+att_fail=0
+if sed 's|//.*||' "$ATT_SRC" | grep -qE '\b(float|double)\b'; then
+    echo "FAIL $ATT_SRC: the estimator must be fixed point only - it names a floating type"
+    att_fail=1
+fi
+if [ "$(grep -c 'MakeFieldKey(7, 0), 24, {(uint16_t)DataType::Vector, sizeof(Vector<4>), ValueReadOnly}' "$ATT_BLOCK")" != 1 ]; then
+    echo "FAIL $ATT_BLOCK: field 7 must be one read-only Vector<4> row at offset 24"
+    att_fail=1
+fi
+if [ "$(grep -c 'static_assert(offsetof(AccGyrVolatile, Orientation) == 24' "$ATT_BLOCK")" != 1 ]; then
+    echo "FAIL $ATT_BLOCK: the Orientation offset is no longer locked at 24"
+    att_fail=1
+fi
+if [ "$(grep -c '^#ifndef SCALAR_ONLY' "$ATT_SRC")" != 1 ] ||
+   [ "$(grep -c '^#endif // SCALAR_ONLY' "$ATT_SRC")" != 1 ]; then
+    echo "FAIL $ATT_SRC: the estimator must be compiled out on SCALAR_ONLY targets (DAS)"
+    att_fail=1
+fi
+# The two fields it must NOT disturb: 5 and 6 keep their offsets and their EMA behaviour.
+if [ "$(grep -c 'MakeFieldKey(5, 0), 0, {(uint16_t)DataType::Vector, sizeof(Vector<3>), ValueReadOnly}' "$ATT_BLOCK")" != 1 ] ||
+   [ "$(grep -c 'MakeFieldKey(6, 0), 12, {(uint16_t)DataType::Vector, sizeof(Vector<3>), ValueReadOnly}' "$ATT_BLOCK")" != 1 ]; then
+    echo "FAIL $ATT_BLOCK: fields 5/6 moved - the existing consumers read them at 0 and 12"
+    att_fail=1
+fi
+[ $att_fail = 0 ] && echo "PASS: orientation is one read-only Vector<4> at offset 24, fields 5/6 are untouched, and the estimator is fixed point behind SCALAR_ONLY"
+fail=$((fail + att_fail))
+echo
+
 # t_763b4cde / t_d7802076: retransmission is why a duplicated Save All filled a node's file table.
 # The guard (Core/Functions/BusRepeat.h) and the address-phase backoff (Bus.h RS485BackoffMs) are
 # host-clean, so the real code is driven here: which CIDs are guarded, that a repeat inside the

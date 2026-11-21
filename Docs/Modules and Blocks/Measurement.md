@@ -25,3 +25,4 @@ A combined accelerometer and gyroscope.
 | Angular Filter      | 4   | P     | Number     | EMA (0-1) |
 | Acceleration        | 5   | RO    | `Vector<3>` | m/s^2 |
 | Angular Velocity    | 6   | RO    | `Vector<3>` | rad/s |
+| Orientation         | 7   | RO    | `Vector<4>` | Unit quaternion (w, x, y, z), Hamilton product, rotating a body-frame vector into the world frame, world Z up. Yaw is relative: an accelerometer and a gyroscope cannot observe absolute heading. |

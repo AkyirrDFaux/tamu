@@ -12,6 +12,13 @@ enum AccGyrError : uint16_t {
 // option tables (below); the write triggers reconfigure the sensor and snap the stored
 // value to the index actually applied.
 //
+// Field 7 is the attitude estimate (Blocks/AccGyrAttitude.h): ONE unit quaternion (w, x, y, z),
+// Hamilton product, read as a rotation of a body-frame vector into the world frame, with world Z
+// up. There is deliberately no Euler field beside it - Euler angles are derivable from this, and
+// one quantity with one stated convention cannot disagree with a second copy of itself. Yaw is
+// RELATIVE: an accelerometer and a gyroscope cannot observe absolute heading, so this is not a
+// compass heading and never claims to be one.
+//
 // | Name                | F.K:SP | Flags | Size    | Note      |
 // |---------------------|--------|-------|---------|-----------|
 // | Sampling Rate       | 0      | TR,P  | Enum    | Hz        |
@@ -21,11 +28,19 @@ enum AccGyrError : uint16_t {
 // | Angular Filter      | 4      | P     | Number  | EMA (0-1) |
 // | Acceleration        | 5      | RO    | Vector3 | m/s^2     |
 // | Angular Velocity    | 6      | RO    | Vector3 | rad/s     |
+// | Orientation         | 7      | RO    | Vector4 | quaternion (w,x,y,z), body -> world, Z up |
 
 // Supported output data rates (Hz) - LSM6DS3 CTRL1_XL/CTRL2_G ODR codes 0b0001..0b1000.
 enum AccGyrOdr : uint8_t {
     Odr12_5 = 0, Odr26, Odr52, Odr104, Odr208, Odr416, Odr833, Odr1660,
 };
+
+// The period (ms) at which the main loop actually reads a sample for each ODR index: the loop
+// sleeps 2 ms, so the two highest rates can only be reached at 2 ms and the achieved rate tops out
+// at ~500 Hz. The attitude estimator integrates over THIS period (not over the sensor's nominal
+// 1/ODR), because this is how often a new sample reaches it - and the block's Sampling Rate field
+// is what selects the entry, so a runtime rate change is picked up by the next sample.
+static const uint16_t AccGyrOdrPeriodMs[8] = {80, 38, 19, 10, 5, 2, 2, 2};
 
 // Accel full-scale options (g) mapped to the LSM6DS3TR CTRL1_XL FS_XL codes
 // {00, 10, 11, 01} (datasheet Table 51).
@@ -51,6 +66,7 @@ struct AccGyrPersistent {
 struct AccGyrVolatile {
     Vector<3> Acceleration;        // offset 0
     Vector<3> AngularVelocity;     // offset 12
+    Vector<4> Orientation;         // offset 24: w, x, y, z - body -> world, world Z up
 };
 
 // Lock the layout: the schema offsets must match the natural C struct alignment.
@@ -58,6 +74,7 @@ static_assert(offsetof(AccGyrPersistent, SamplingRate) == 0, "AccGyr layout");
 static_assert(offsetof(AccGyrPersistent, AccFilter) == 4, "AccGyr layout");
 static_assert(offsetof(AccGyrVolatile, Acceleration) == 0, "AccGyr layout");
 static_assert(offsetof(AccGyrVolatile, AngularVelocity) == 12, "AccGyr layout");
+static_assert(offsetof(AccGyrVolatile, Orientation) == 24, "AccGyr layout");
 
 bool OnAccGyrFrequencyChange(const StaticBlockDescriptor& Block, uint16_t Index, const void* Data, uint16_t DataLen);
 bool OnAccGyrAccRangeChange(const StaticBlockDescriptor& Block, uint16_t Index, const void* Data, uint16_t DataLen);
@@ -71,6 +88,7 @@ const BlockEntry AccGyr_Entries[] = {
     { MakeFieldKey(4, 0), 8, {(uint16_t)DataType::Number, sizeof(Number), ValuePersistent} },
     { MakeFieldKey(5, 0), 0, {(uint16_t)DataType::Vector, sizeof(Vector<3>), ValueReadOnly} },
     { MakeFieldKey(6, 0), 12, {(uint16_t)DataType::Vector, sizeof(Vector<3>), ValueReadOnly} },
+    { MakeFieldKey(7, 0), 24, {(uint16_t)DataType::Vector, sizeof(Vector<4>), ValueReadOnly} },
 };
 
 const BlockTrigger AccGyr_Triggers[] = {

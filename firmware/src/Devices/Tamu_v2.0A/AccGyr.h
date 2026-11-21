@@ -4,11 +4,17 @@
 #include "driver/gpio.h"
 #include "Core/Functions/Packet.h"
 #include "Core/Services/LogHandler.h"
+#include "Blocks/AccGyrAttitude.h"
 
 // Reports an accelerometer/gyroscope error to the log service.
 static inline void ReportAccGyrError(AccGyrError Code) {
     ReportLog(MakeLog(true, (uint16_t)BlockType::AccGyr, (uint16_t)Code, 0), PRIORITY_ERROR);
 }
+
+// The attitude estimator's state (Blocks/AccGyrAttitude.h). Lives here, beside the sensor driver,
+// because it is per-device state like the I2C handles below - the block's volatile space carries
+// only its output (field 7).
+static AccGyrAttitude Attitude;
 
 static i2c_master_bus_handle_t I2cBusHandle;
 static i2c_master_dev_handle_t Lsm6ds3Handle;
@@ -200,8 +206,14 @@ void InitLSM6DS3() {
     }
 }
 
-// Reads raw gyro/accel registers and updates the block outputs: per-range scaling and
-// EMA (0-1 coefficient) on the raw values.
+// Reads raw gyro/accel registers and updates the block outputs: per-range scaling, the EMA (0-1
+// coefficient) on the values fields 5 and 6 report, and one attitude-filter step (field 7).
+//
+// The estimator is fed the RAW scaled samples, never the EMA output: the filter owns its own
+// dynamics (its Kalman gain is the weighting), so a heavier EMA on Acceleration/Angular Velocity
+// smooths those two fields and leaves the orientation alone. It is told the period the main loop
+// paces the reads with, selected by the block's Sampling Rate field, so a runtime rate change is
+// picked up by the next sample.
 bool ReadIMUData() {
     uint16_t Raw[6];
 
@@ -229,17 +241,34 @@ bool ReadIMUData() {
     if (AngW < N(0)) AngW = N(0);
     if (AngW > N(1)) AngW = N(1);
 
-    Vector<3> NextGyro, NextAcc;
+    Vector<3> RawGyro, RawAcc, NextGyro, NextAcc;
     for (int i = 0; i < 3; i++)
     {
-        NextGyro.Data[i] = (Number(Raw[i]) / GyroDiv[Gi]) * AngW +
-                            (StaticVol.Accgyr.AngularVelocity.Data[i] * (N(1) - AngW));
-        NextAcc.Data[i] = (Number(Raw[3 + i]) / AccelDiv[Ri]) * AccW +
-                           (StaticVol.Accgyr.Acceleration.Data[i] * (N(1) - AccW));
+        RawGyro.Data[i] = Number(Raw[i]) / GyroDiv[Gi];
+        RawAcc.Data[i] = Number(Raw[3 + i]) / AccelDiv[Ri];
+        NextGyro.Data[i] = RawGyro.Data[i] * AngW +
+                           (StaticVol.Accgyr.AngularVelocity.Data[i] * (N(1) - AngW));
+        NextAcc.Data[i] = RawAcc.Data[i] * AccW +
+                          (StaticVol.Accgyr.Acceleration.Data[i] * (N(1) - AccW));
     }
 
     StaticVol.Accgyr.AngularVelocity = NextGyro;
     StaticVol.Accgyr.Acceleration = NextAcc;
+
+    // Attitude (field 7): one filter step per sample, on the raw samples above.
+    int32_t GyroRate[3], AccelVec[3];
+    for (int i = 0; i < 3; i++)
+    {
+        GyroRate[i] = RawGyro.Data[i].Value;
+        AccelVec[i] = RawAcc.Data[i].Value;
+    }
+    const uint8_t Odr = StaticPer.Accgyr.SamplingRate < 8 ? StaticPer.Accgyr.SamplingRate : Odr104;
+    AccGyrAttitudeStep(Attitude, GyroRate, AccelVec, AccGyrOdrPeriodMs[Odr]);
+
+    int32_t Quat[4];
+    AgAttQuaternion(Attitude, Quat);
+    for (int i = 0; i < 4; i++)
+        StaticVol.Accgyr.Orientation.Data[i] = Number::FromRaw(Quat[i]);
 
     return true;
 }

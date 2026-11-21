@@ -377,13 +377,12 @@ LED.Setup();
         // Sample the IMU at its configured output data rate instead of every loop
         // (the sensor registers only change at ODR, so faster reads are wasted bus time).
         {
-            // ODR periods (ms) for 12.5/26/52/104/208/416/833/1660 Hz. The loop below
-            // sleeps 2 ms, so the achieved rate is floored at ~500 Hz: entries 6/7
-            // (833/1660 Hz) clamp to 2 instead of the unreachable 1 ms.
-            static const uint16_t OdrPeriodMs[8] = {80, 38, 19, 10, 5, 2, 2, 2};
+            // The ODR period table lives with the block (Blocks/AccGyr.h, AccGyrOdrPeriodMs): the
+            // attitude estimator integrates over the same period, so one table decides both how
+            // often a sample is read and how long the filter thinks it took.
             static uint32_t LastImuMs = 0;
             uint8_t Odr = StaticPer.Accgyr.SamplingRate < 8 ? StaticPer.Accgyr.SamplingRate : 3;
-            if (DeviceStatus.UptimeMs - LastImuMs >= OdrPeriodMs[Odr]) {
+            if (DeviceStatus.UptimeMs - LastImuMs >= AccGyrOdrPeriodMs[Odr]) {
                 LastImuMs = DeviceStatus.UptimeMs;
                 ReadIMUData();
             }
