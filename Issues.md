@@ -2481,3 +2481,35 @@ so the difference is the entry path, not the protocol. Until someone finds the h
 piece, the FORCE image (then restoring `binaries/DAS_bootloader_2k_pad.bin` and re-verifying it) is
 the only way an agent can reach bootloader mode on the production image without a human on PC0; a
 real identify proof for the production image itself still needs the button.
+
+## E93 The core's enter-bootloader ack never reaches the app, and the enter itself depends on state the current bootloader no longer has (2026-11-24, card t_74a2a513)
+
+Measured on the rig (core `0026-11-24:1`, one session, `firmware/.pio/probe/bl_cycle_core.py all 5`):
+five enter/leave cycles, all five identical. Device CID 4 addressed to the core is executed (the app
+logs `BOOTENTRY: nvs_open=0 / nvs_set_u8=0 / nvs_commit=0` and resets), but **no ack is ever put on
+the wire** - 0 app frames in a 1.0 s window, seven enters in a row. `Core/Services/Device.h case 4:`
+calls `SendDeviceReply` and then `DeviceEnterBootloaderJump` in the same dispatch;
+`AppInterfaceService::Send` only *enqueues* into the TX ring, which the main loop's `Pump()` drains,
+so `esp_restart()` throws the queued ack away. The DAS can promise a complete send because its reply
+blocks on the bus TC flag; the core's path does not. Consequence for the app: `enterNodeBootloader`
+sees silence, its identify probe is the RSBus passthrough (which the core's own USB bootloader does
+not answer), so a core that IS in update mode is reported as "does not implement the command".
+
+Second half, same session: the flashed factory image is stale - it prints
+`UPDATER: decide: button=0 image=1 rolled_back=0 attempts=3` (the counter-era decision removed from
+the tree by `38f2a89`; the current `Bootloader/BootDecision.h` has no counter and cannot print it).
+`attempts=3` is `MAX_APP_BOOTS`, so that image parks in update mode on every boot; that, and not the
+request, is what makes the enter stick today. A clean jump does not reset it (3 in all five cycles)
+and the current app no longer refunds it, so any plain reset of this rig now parks it in update mode.
+With the current factory image the same request would be a no-op instead: `Decide` returns `BootApp`
+for button=0/image=1/rolled_back=0, so the core would bounce straight back into the app - and the
+`updater`/`force_update` flag `Devices/Tamu_v2.0A/Main.h` still writes has had no reader since
+`38f2a89`. The rig needs its factory partition reflashed (`pio run -e Tamu_bootloader -t upload`,
+Akyirr's action) before the enter leg can be judged at all.
+
+Measured leave leg, for the record: the raw v2 jump (0b1010) is acked in 2 ms
+(`ca1b00000000bc`) and the app returns with version/SN/id/name/bonds intact (bonds 2 before and
+after, uptime restarts), but the host must close and re-open `/dev/ttyACM0`: on the handle that
+survived the cycle the device's console log arrives and 37 app pings get no answer, while the first
+re-open answers in 0.20-0.21 s. Device CID 0x25 in app mode is refused correctly (flags 0x4E, one
+payload byte `03` = deadline, 1.21 s).
