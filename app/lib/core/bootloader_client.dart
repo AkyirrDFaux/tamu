@@ -68,9 +68,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'bootloader.dart';
-import 'ble_bootloader_transport.dart';
 import 'connection.dart';
-import 'device_db.dart';
 import 'firmware_package.dart';
 import 'protocol.dart';
 import 'request_channel.dart';
@@ -1232,8 +1230,15 @@ class BootloaderClient {
   ///
   /// On success the image from the manifest is flashed with the same sequence as [flash]:
   /// identify, delta write, tail blank, two measures, up to five correction rounds.
-  /// The [expectedCrc] passed to the flash run is the manifest's `crc32_padded` (the value the
-  /// device's CRC command returns for this image), so the final CRC check matches the manifest.
+  ///
+  /// The run's final CRC check is its own model's: CRC-32 over the device's WHOLE app space,
+  /// which is the image followed by 0xFF to the end of that space. The manifest's
+  /// `crc32_padded` is NOT passed as `expectedCrc`: it covers only the image's own 32-byte
+  /// padded chunks, so the two values coincide only when the padded image fills the app space
+  /// exactly (true for `DAS_v0_1`, not for `Tamu_v2_0A`, whose image is ~714 KB in a ~2.6 MB
+  /// space). The manifest still pins the bytes - [verifyFirmwarePackage] checks `crc32` and
+  /// `crc32_padded` over the extracted image before anything is sent - and the run's two
+  /// measures then compare the device with the same whole-space model the device answers for.
   Future<FlashResult> flashPackage(
     Uint8List packageBytes, {
     required String expectedTarget,
@@ -1249,13 +1254,12 @@ class BootloaderClient {
       name: name,
     );
 
-    // Flash the image from the package. The manifest's crc32_padded is what the device
-    // answers for this image, so pass it as expectedCrc for the final CRC check.
-    // maxImageSize is omitted - the flash run will check against the device's actual
-    // app space size after identify.
+    // Flash the image from the package. No expectedCrc: the manifest's crc32_padded covers the
+    // image's own chunks, while the flash run's CRC is over the whole app space (see above).
+    // maxImageSize is omitted - the flash run checks against the device's app space after
+    // identify.
     final result = await flash(
       package.image,
-      expectedCrc: package.crc32Padded,
       deadline: deadline,
       isCancelled: isCancelled,
       onProgress: onProgress,
@@ -1598,72 +1602,6 @@ class BootloaderClient {
   /// Puts the addressed node into bootloader mode by sending Device service CID 4.
   /// Returns true if the device acknowledged and entered bootloader mode.
   Future<bool> enterBootloader() => _exchange('enter bootloader', transport.enterBootloader);
-
-  /// Automatically detects the bootloader transport for [deviceId].
-  ///
-  /// Tries transports in priority order:
-  /// 1. [DirectUsbTransport] if USB is connected (core's own USB bootloader)
-  /// 2. [PassthroughTransport] if [deviceId] is known on the bus (node via core)
-  /// 3. [BleBootloaderTransport] if BLE is connected to that device
-  ///
-  /// Returns the first transport that answers [BootloaderTransport.identify] with a
-  /// valid bootloader response, or null if none respond.
-  static Future<BootloaderTransport?> detectTransport(int deviceId) async {
-    final link = ConnectionManager.instance;
-    const timeout = Duration(seconds: 2);
-
-    // 1. USB connected -> try DirectUsbTransport (core's own USB bootloader)
-    if (link.isConnected && link.transport is UsbTransport) {
-      final usb = link.transport as UsbTransport;
-      final transport = DirectUsbTransport(usb);
-      final id = await _tryIdentify(transport, timeout);
-      if (id != null) return transport;
-    }
-
-    // 2. Device known on the bus -> try PassthroughTransport (node via core)
-    final db = DeviceDatabase.instance;
-    final entry = db.byId(deviceId);
-    if (entry != null && !entry.stale && link.isConnected) {
-      final transport = PassthroughTransport(coreId: coreId);
-      final id = await _tryIdentify(transport, timeout);
-      if (id != null) return transport;
-    }
-
-    // 3. BLE connected to that device -> try BleBootloaderTransport
-    if (link.isConnected && link.transport is BleTransport) {
-      final ble = link.transport as BleTransport;
-      if (ble.displayName.contains(idToString(deviceId))) {
-        final transport = BleBootloaderTransport(deviceId: ble.id);
-        try {
-          await transport.connect();
-        } catch (_) {
-          // Connection failed, try next transport
-        }
-        final id = await _tryIdentify(transport, timeout);
-        if (id != null) return transport;
-        await transport.close();
-      }
-    }
-
-    return null;
-  }
-
-  /// Tries [BootloaderTransport.identify] on [transport] with [timeout].
-  /// Returns the identity on success, null on any failure.
-  static Future<BootloaderIdentity?> _tryIdentify(
-    BootloaderTransport transport,
-    Duration timeout,
-  ) async {
-    try {
-      final id = await transport.identify(timeout);
-      if (id != null && Bootloader.pageSizePlausible(id.pageSize)) {
-        return id;
-      }
-    } catch (_) {
-      // Any failure means this transport didn't work
-    }
-    return null;
-  }
 
   // --- the two measures ------------------------------------------------------
 

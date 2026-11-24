@@ -614,7 +614,10 @@ void main() {
 
   group('flashPackage()', () {
     test('a valid package flashes and returns manifest metadata', () async {
-      final fake = PackageForTest();
+      // 960 B of image in a 1024 B app space: the padded image does NOT fill the space, so the
+      // manifest's crc32_padded and the run's whole-space CRC differ - the shape that refused
+      // every real Tamu_v2_0A package when flashPackage passed crc32_padded as expectedCrc.
+      final fake = PackageForTest(image: testImage(960));
       final t = _device();
       final phases = <FlashPhase>[];
       final result = await _client(t).flashPackage(

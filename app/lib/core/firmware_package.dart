@@ -15,8 +15,10 @@
 ///  * `size` is the packaged payload length;
 ///  * `crc32` is the digest over the packaged image;
 ///  * `padded_size`/`crc32_padded` describe the image padded to whole 32-byte chunks with 0xFF.
-///    `crc32_padded` is the value the device's digest command answers with (card t_5e16d932),
-///    so it is what a flash compares against;
+///    This is the digest of the image's own chunks, NOT the value the device's digest command
+///    answers with: that one is CRC-32 over the whole app space, so the two agree only when the
+///    padded image fills the space (true for `DAS_v0_1`, not for `Tamu_v2_0A`). The flash run
+///    therefore checks its own whole-space model, and `crc32_padded` pins the bytes here;
 ///  * no entry sits in the archive that the manifest does not list.
 ///
 /// CRC-32/ISO-HDLC: reflected polynomial `0xEDB88320`, init and final XOR `0xFFFFFFFF`, the same
@@ -130,6 +132,29 @@ class PackageRefused implements Exception {
 
   @override
   String toString() => text;
+}
+
+/// The target a package's MANIFEST names, read without verifying anything.
+///
+/// The Update page has to know which target it is looking for BEFORE it can verify the file
+/// against one: transport detection is a function of the target ([route_detection.dart]). This
+/// reads just that field - a bare image, a compressed or truncated archive and a manifest without
+/// a target it knows all answer null, and the page then verifies against the route it has and lets
+/// [verifyFirmwarePackage] name what is wrong with the file.
+String? declaredPackageTarget(Uint8List bytes) {
+  try {
+    final zip = readStoredZip(bytes);
+    final manifestBytes = zip.entries['manifest.json'];
+    if (manifestBytes == null) return null;
+    final decoded = jsonDecode(utf8.decode(manifestBytes));
+    if (decoded is! Map) return null;
+    final target = decoded['target'];
+    return target is String && firmwareTargets.containsKey(target)
+        ? target
+        : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 /// Reads [bytes] as a package and checks every manifest field against the packaged bytes.

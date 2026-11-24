@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/ui/update_page.dart';
 
+import 'support/route_fakes.dart';
+
 void main() {
   testWidgets('update page lays out and gates the Update button', (
     tester,
@@ -12,7 +14,10 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    await tester.pumpWidget(const MaterialApp(home: UpdatePage()));
+    // A host with nothing attached: the layout is the subject, not the route.
+    await tester.pumpWidget(
+      MaterialApp(home: UpdatePage(detector: fakeRouteDetector())),
+    );
     await tester.pumpAndSettle();
 
     // The guide, target, package and log sections all render.

@@ -13,6 +13,7 @@ import 'package:tamuapp/ui/update_page.dart';
 
 import 'support/bootloader_transport.dart';
 import 'support/fw_package.dart';
+import 'support/route_fakes.dart';
 
 /// A small node - four one-chunk pages, the DAS geometry scaled down - so a run is a handful of
 /// requests and every request answers immediately: the fake has no timers.
@@ -38,6 +39,9 @@ Future<void> _runUpdate(
     MaterialApp(
       home: UpdatePage(
         isConnected: () => true,
+        detector: fakeRouteDetector(
+          rsbus: answers(UpdateRoute.rsbus, DeviceType.dualAnalogSensor),
+        ),
         initialPackage: fakePackage.build(),
         initialPackageName: fakePackage.name,
         clientFactory: () => BootloaderClient(transport: transport),

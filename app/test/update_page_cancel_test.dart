@@ -17,6 +17,7 @@ import 'package:tamuapp/core/bootloader_client.dart';
 import 'package:tamuapp/ui/update_page.dart';
 
 import 'support/fw_package.dart';
+import 'support/route_fakes.dart';
 
 /// A bootloader channel whose first write is held open until the test lets it finish: the chunk
 /// in flight when the user cancels.
@@ -100,6 +101,9 @@ void main() {
       MaterialApp(
         home: UpdatePage(
           isConnected: () => true,
+          detector: fakeRouteDetector(
+            rsbus: answers(UpdateRoute.rsbus, DeviceType.dualAnalogSensor),
+          ),
           initialPackage: fakePackage.build(),
           initialPackageName: fakePackage.name,
           clientFactory: () => BootloaderClient(transport: transport),
