@@ -332,6 +332,106 @@ class InfoRow extends StatelessWidget {
   }
 }
 
+/// A titled card whose rows are shown in full, or cut down to the first
+/// [collapsedCount] behind a tappable title - the Device view's info block.
+///
+/// Collapsed is the state it opens in, and it is never persisted: the flag is this
+/// widget's own, so it dies with the page (the page's other local state - the rename
+/// field, the busy flags - is the same way).
+///
+/// The title row is the affordance: it takes the tap, carries a chevron that points
+/// down while collapsed and up while expanded, and reports its state to
+/// accessibility, so a screen reader announces the header as a button that is
+/// expanded or collapsed instead of as a plain heading.
+///
+/// A card with nothing to reveal ([children] no longer than [collapsedCount]) renders
+/// the plain header: no tap, no chevron, no expanded state on a control that has
+/// none. That is what keeps a device with a short field list from growing an
+/// expander that reveals nothing.
+class ExpandableInfoCard extends StatefulWidget {
+  const ExpandableInfoCard({
+    super.key,
+    required this.title,
+    required this.children,
+    this.collapsedCount = 3,
+  });
+
+  /// The card's heading, and the label the expander is announced with.
+  final String title;
+
+  /// The rows, in the order they are shown.
+  final List<Widget> children;
+
+  /// How many rows stay visible while collapsed.
+  final int collapsedCount;
+
+  @override
+  State<ExpandableInfoCard> createState() => _ExpandableInfoCardState();
+}
+
+class _ExpandableInfoCardState extends State<ExpandableInfoCard> {
+  bool _expanded = false;
+
+  /// The heading's padding, matched to [InfoCard]'s own so the two cards line up
+  /// whether or not they can expand.
+  static const EdgeInsets _titlePadding = EdgeInsets.fromLTRB(
+    Spacing.xl,
+    Spacing.md,
+    Spacing.xl,
+    Spacing.xs,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final collapsible = widget.children.length > widget.collapsedCount;
+    // The hidden rows are not built at all while collapsed, so nothing off the
+    // visible part of the card can be read, tapped or announced.
+    final rows = !collapsible || _expanded
+        ? widget.children
+        : widget.children.sublist(0, widget.collapsedCount);
+    return Card(
+      color: kSurfaceAlt,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: Spacing.md),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [_header(context, collapsible: collapsible), ...rows],
+        ),
+      ),
+    );
+  }
+
+  Widget _header(BuildContext context, {required bool collapsible}) {
+    final title = Text(
+      widget.title,
+      style: Theme.of(context).textTheme.titleSmall?.copyWith(color: kOrange),
+    );
+    if (!collapsible) {
+      return Padding(padding: _titlePadding, child: title);
+    }
+    return Semantics(
+      button: true,
+      expanded: _expanded,
+      child: InkWell(
+        onTap: () => setState(() => _expanded = !_expanded),
+        child: Padding(
+          padding: _titlePadding,
+          child: Row(
+            children: [
+              Expanded(child: title),
+              Icon(
+                _expanded ? Icons.expand_less : Icons.expand_more,
+                size: IconSize.md,
+                color: kOrange,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// A tinted card stating the state a block reports: an icon and a tone, a headline and a
 /// detail line. The two block panels (Bluetooth, WiFi) draw exactly this card; what differs
 /// between them is only which condition each enum maps to, so the card itself is here once.

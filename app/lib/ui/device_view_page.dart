@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/ble_security.dart' show hasBleSettingsBlock;
 import '../core/connection.dart';
 import '../core/device_db.dart';
+import '../core/diagnostics.dart';
 import '../core/enter_bootloader.dart';
 import '../core/notice.dart';
 import '../core/register_client.dart';
@@ -32,7 +33,23 @@ const double _editIconSize = 16;
 class DeviceViewPage extends StatefulWidget {
   final int deviceId;
 
-  const DeviceViewPage({super.key, required this.deviceId});
+  /// The roster to read, defaulting to the app's [DeviceDatabase.instance]. A widget
+  /// test hands in a `DeviceDatabase.forTest()` so the page can be driven without a
+  /// rig - the same seam [DevicesPage] carries.
+  final DeviceDatabase? database;
+
+  /// Whether the link is up, as the page's own guard for the commands that need a
+  /// live link (the enter-bootloader action). Null means "ask the app's connection";
+  /// a widget test supplies its own, so mounting the page never installs the app's
+  /// manager as the request channel.
+  final bool Function()? isConnected;
+
+  const DeviceViewPage({
+    super.key,
+    required this.deviceId,
+    this.database,
+    this.isConnected,
+  });
 
   @override
   State<DeviceViewPage> createState() => _DeviceViewPageState();
@@ -40,9 +57,20 @@ class DeviceViewPage extends StatefulWidget {
 
 class _DeviceViewPageState extends State<DeviceViewPage>
     with AutoRefreshMixin<DeviceViewPage> {
-  final _db = DeviceDatabase.instance;
+  late final DeviceDatabase _db = widget.database ?? DeviceDatabase.instance;
+
+  /// The link gate for the app-bar commands, from the widget's seam or the app's
+  /// connection.
+  bool get _connected =>
+      (widget.isConnected ?? (() => ConnectionManager.instance.isConnected))();
+
   bool _renaming = false;
   bool _refreshing = false;
+
+  /// True while this page's enter-bootloader request is out, which is what bars the
+  /// app-bar action: a second press while the first is in flight would send a
+  /// second Device CID 4 to a node that is leaving its app.
+  bool _enteringBootloader = false;
 
   /// The device's own block list, asked once per page: only the Bluetooth and WiFi tiles are
   /// gated on it (WiFi's block is a compile-in option, and a non-core device carries neither).
@@ -93,7 +121,66 @@ class _DeviceViewPageState extends State<DeviceViewPage>
     return names.isEmpty ? '-' : names.join(', ');
   }
 
-  /// Puts the device into bootloader mode and navigates to the Update page.
+  /// Puts the device into its bootloader (Device CID 4) and follows it to the Update
+  /// page.
+  ///
+  /// This is the flow the Devices list used to carry, moved next to the device it acts
+  /// on and nothing else about it changed: the same link gate before anything is sent,
+  /// the same confirmation, one `enterNodeBootloader` attempt, and a result that names
+  /// which outcome the node gave - "refused", "not implemented" and "not sent" are
+  /// different answers and the notice says which one it was.
+  Future<void> _enterBootloader() async {
+    if (!_connected) {
+      showNotice('Not connected');
+      return;
+    }
+    final name =
+        _db.byId(widget.deviceId)?.displayName ??
+        'Device ${idToString(widget.deviceId)}';
+
+    final confirmed = await showTamuDialog<bool>(
+      context,
+      title: 'Enter Bootloader',
+      body: const Text(
+        'This will restart the device into bootloader mode. Continue?',
+      ),
+      actions: tamuDialogActions(
+        onCancel: () => Navigator.pop(context, false),
+        onConfirm: () => Navigator.pop(context, true),
+        confirmLabel: 'Enter Bootloader',
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _enteringBootloader = true);
+    _log('Sending enter bootloader command to $name...');
+    try {
+      final result = await enterNodeBootloader(widget.deviceId);
+      if (!mounted) return;
+      if (result.entered) {
+        _log('$name entered bootloader mode');
+        showNotice('Device entered bootloader mode', tone: NoticeTone.success);
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => UpdatePage(deviceId: widget.deviceId),
+          ),
+        );
+      } else {
+        // The outcome's own word is the failure's name; the whole sentence (with the
+        // identify probe's evidence) goes to the log.
+        _log('Failed to enter bootloader: ${result.message}');
+        showNotice('Failed to enter bootloader: ${result.outcome.word}');
+      }
+    } catch (error) {
+      _log('Enter bootloader failed: $error');
+      showNotice('Enter bootloader failed: $error');
+    } finally {
+      if (mounted) setState(() => _enteringBootloader = false);
+    }
+  }
+
+  void _log(String line) => AppDiagnostics.log('devices', line);
+
   @override
   Widget build(BuildContext context) {
     final entry = _db.byId(widget.deviceId);
@@ -109,6 +196,21 @@ class _DeviceViewPageState extends State<DeviceViewPage>
             onTap: () => setState(() => _renaming = true),
           ),
           actions: [
+            // Enter bootloader: the one command on this page that changes the node's
+            // state, so it sits in the bar rather than in the services list, behind its
+            // own confirmation. It is disabled while its own request is out.
+            IconButton(
+              key: const ValueKey('enter-bootloader'),
+              tooltip: 'Enter bootloader',
+              icon: _enteringBootloader
+                  ? const SizedBox(
+                      width: IconSize.md,
+                      height: IconSize.md,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.usb_off),
+              onPressed: _enteringBootloader ? null : _enterBootloader,
+            ),
             IconButton(
               tooltip: 'Identify device (blink its LED)',
               icon: const Icon(Icons.visibility_outlined),
@@ -163,8 +265,12 @@ class _DeviceViewPageState extends State<DeviceViewPage>
                       ],
                     ),
                   ),
-                  InfoCard(
+                  // The info block opens with its first three fields (ID, Net, Device
+                  // type) and takes a tap on its title to show the rest; the rows and
+                  // their order are the ones this page has always listed.
+                  ExpandableInfoCard(
                     title: 'Device info',
+                    collapsedCount: 3,
                     children: [
                       InfoRow('ID', idToString(entry.id)),
                       InfoRow('Net', '${entry.net}'),
@@ -196,15 +302,6 @@ class _DeviceViewPageState extends State<DeviceViewPage>
                   InfoCard(
                     title: 'Services',
                     children: [
-                      _serviceTile(
-                        context,
-                        Icons.usb_off,
-                        'Enter Bootloader',
-                        () => UpdatePage(
-                          isConnected: () => ConnectionManager.instance.isConnected,
-                          deviceId: widget.deviceId,
-                        ),
-                      ),
                       // Per Docs/App/Device view.md: hide unavailable services
                       // based on the device's capability field. Register (covers the
                       // System block, static blocks and dynamic/keyed memory), Storage
