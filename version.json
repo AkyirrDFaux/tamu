@@ -1,14 +1,14 @@
 {
   "DAS_v0_1": {
-    "day": 16,
-    "hash": "1853a81c9987a534fd668ccac4705e5a2a0474874175ebbcb3664ff1d49db6dd",
-    "iteration": 3,
+    "day": 24,
+    "hash": "c9585c5f86360ca0d4ed43591ff8eab7d3bdda42a17ccab411e568901aa32362",
+    "iteration": 1,
     "month": 11,
     "year": 26
   },
   "Tamu_v2_0A": {
-    "day": 17,
-    "hash": "3d0648d7987f8e86554d62aa7ef182919c5bfae11fcf3681253e3188de3bcf85",
+    "day": 24,
+    "hash": "42832e38324c7604fb8d4ba7d394270cba2033dbfeb5ed77aa6b209af67d1289",
     "iteration": 1,
     "month": 11,
     "year": 26
@@ -21,9 +21,9 @@
     "year": 26
   },
   "app": {
-    "day": 17,
-    "hash": "9ac15e6ec342544bf4ae45bf185989712d257cdb2ae0980ecb0d1fb9ebbb8b6b",
-    "iteration": 2,
+    "day": 24,
+    "hash": "8b628e716510c1f7b84d0e39ec9244486c71ba745b125e6744836b5dd5ff13c8",
+    "iteration": 1,
     "month": 11,
     "year": 26
   }
