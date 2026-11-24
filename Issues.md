@@ -2483,47 +2483,39 @@ the only way an agent can reach bootloader mode on the production image without 
 real identify proof for the production image itself still needs the button.
 
 
-## E92 The Acc&Gyr attitude estimate diverges on a static rig after about 18 min (2026-11-24, card t_ea1e103e)
+## E92 Acc&Gyr attitude estimate diverged on a static rig after about 18 min (2026-11-24, card t_ea1e103e; fixed by t_7148be3b)
 
-Measured on the rig from a core flashed with HEAD `e5eb296` (`Tamu_v2_0A` version `0026-11-21:4`),
-read-only (block `0x05` fields 5/6/7, 1 Hz, 330 samples, device never moved) and reproduced on the
-host with the same header and the rig's own measured inputs.
+Open part only: **the rig has not been re-measured**. Everything else is fixed in
+`firmware/src/Blocks/AccGyrAttitude.h` (commit of card t_7148be3b) and measured on the host.
 
-The rig's 330 s static window (`.pio/probe/att_static_1.log`): `|q|` median 1.00001 (min 0.99999,
-max 1.00002), but **tilt error median 98.500 deg, p95 139.527, max 149.441** against the
-accelerometer with the third-ROW convention, and the reported quaternion steps 17.0 deg (median)
-between consecutive 1 s reads on a device whose gyro reads 0.0497 rad/s. The estimate was already
-past its divergence when the window started: at uptime 36.6 min it read 4.83 deg, at about 41 min
-7.04 deg, and at about 45 min it was varying over 70-145 deg.
+The defect was three things, and the first two were both needed:
 
-The host reproduction (`firmware/.pio/probe/att_long_sim.cpp`, one `AccGyrAttitudeStep` per 10 ms -
-the Odr104 cadence - on the constant accel `(5.4825, -8.3018, -0.0286) m/s^2` and gyro
-`(0.01016, -0.04661, 0.01349) rad/s` read off the rig) diverges on its own:
+* the predict step's covariance rotation multiplied `P_tt` by `Rot^T` on **both** sides
+  (`Rot^T P Rot^T`) instead of once (`Rot^T P Rot`). That is not a congruence, so `P` came out
+  asymmetric and the end-of-step averaging silently halved the rotation. Measured after a single
+  0.35 rad increment (2000 dps at the 10 ms period): `P_tt = [[1.54e7, +1.28e7, 0], [-1.28e7,
+  1.54e7, 0], ...]`;
+* the unobservable subspace (yaw, and the gyro bias along gravity) was only per-entry clamped, so its
+  growing variance (0.02 crad^2 per sample) was carried into the observable rows by that rotation.
+  `P_theta` went 305 -> 1417 crad^2 over 1000 s on a device that never moved, the gain passed 1 and
+  the 2.0-clamped update reflected the estimate across the measurement. The covariance is now
+  confined to the observable subspace after every predict (`P <- Pi P Pi`, `Pi = I - g g^T` on each
+  3x3 block), which is the observability-constrained EKF treatment of a filter with no yaw reference;
+* the gain cap is 1.0 instead of 2.0: a scalar update's gain along the measurement direction is
+  `P_obs/(P_obs+R) <= 1`, so nothing legitimate asks for more than the innovation. (The cap is not
+  the cure by itself - with only the cap changed, the rig's own inputs still passed 1 deg of tilt
+  error at 1347 s.)
 
-* tilt 0.000-0.25 deg for the first 1080 s, then 4.78 deg (1185 s), 7.03 deg (1200 s) and 96-157 deg
-  from about 3400 s - the same values the rig was reading at the same stages;
-* `Gated` stays 0 throughout, so the accelerometer gate is not involved, and the alive-phase tilt is
-  0.000 deg, so there is no axis-sign error;
-* at the transition the gain pins at its clamp (`LastGainMax` = 131072 = `AgAttGainMax`, i.e. K = 2.0)
-  and the bias state rails at `AgAttBiasMax` (+-1310720 = +-20 crad/s, >30000 covariance clamps);
-* it is not this part's bias size: 0.5 deg/s on all three axes diverges at 1082 s (measured bias:
-  1080 s), so the trigger is per-sample covariance growth, not the bias.
+Host, `.pio/probe/att_long_sim 3600 0` (the rig's measured inputs) and case `3` (0.5 deg/s on all
+three axes), one simulated hour each, before -> after: max tilt 157.1 -> **0.375** deg and 159.1 ->
+**0.378** deg (first sample above 1 deg: 1080 s / 1082 s -> never); gain at the clamp in 200221 /
+250916 samples -> **1** (the first update after init, K = -1.063 truncated by the 1.0 cap; the
+maximum afterwards is 35645 = 0.54, falling to 0.02); `|bias|` max 1310720 (railed) -> 98837 / 71396
+of 1310720; covariance clamps 43324 / 26694 -> 1; `| |q| - 1 |` 2.6e-05 -> 2.6e-05. Yaw is still not
+observed: the first-1080 s drift/gyro-rate ratio is 1.001 (case 0) and 1.013 (case 3).
 
-Mechanism as it reads from the state: the attitude covariance's yaw direction is unobservable and its
-variance only ever grows (0.02 crad^2 per sample, clamped per entry at `AgAttPMax`); the rotation the
-predict step applies to `P` each sample mixes that growth into the observable axes (P_theta 305 ->
-1417 crad^2 over 1000 s in the trace). Once P_theta approaches `AgAttPMax` the scalar gain exceeds 1
-and pins at the 2.0 clamp, at which point `P -= K(hP)` over-subtracts and the estimate is pushed away
-from the accelerometer instead of towards it. The bias variance collapses to 0 early (P_bb = 262144 ->
-0), so the bias stops being learned and the whole vertical bias stays in the yaw.
-
-Yaw itself behaves as designed while the filter is healthy: in the 1080 s window before the
-divergence the estimate's world-Z rotation is +153.6 deg/min against the gyro's +152.8 deg/min
-(ratio 1.005), i.e. the drift is exactly the measured bias and nothing corrects it - there is no
-magnetometer, so that is expected, not a defect. The defect is the tilt divergence.
-
-Not tuned here (the card forbids it): the candidates are the gain clamp being permissive above 1, the
-missing confinement of the unobservable yaw subspace (an observability-constrained `P` update instead
-of a per-entry clamp), and the `QBias`/`P_bb` collapse that freezes the bias. Any fix needs the same
-two probes re-run: `.pio/probe/attitude_static.py --seconds 330` on the rig and
-`.pio/probe/att_long_sim 3600 0` on the host.
+WHAT REMAINS: the core on the rig still runs `0026-11-21:4`, i.e. the pre-fix image - flashing it is
+Akyirr's call, not a worker's. After `./upload.sh`, re-run
+`firmware/.pio/probe/attitude_static.py --seconds 330` on `/dev/ttyACM0` with the device at rest; the
+bound is tilt median <= 1 deg, max <= 3 deg, `|q|` within 1e-4 (the pre-fix 330 s window read median
+98.5 deg / max 149.4 deg).

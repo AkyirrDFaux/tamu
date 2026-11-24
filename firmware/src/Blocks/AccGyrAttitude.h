@@ -72,7 +72,7 @@
 //   P (covariance)                  crad^2 / crad*crad/s / (crad/s)^2  +-3050  +-2.0e8
 //   y (innovation)                  crad                 +-78.5 (45 deg)     +-5.15e6
 //   S (innovation variance)         crad^2               >= R = 27           1.77e6
-//   K (gain)                        dimensionless        +-2                 +-1.31e5
+//   K (gain)                        dimensionless        +-1                 +-65536
 //
 //   Why CENTIRADIAN and not radian: the bias state has to be good to well under 0.001 deg/s to hold
 //   a 1 degree tilt over ten minutes, and a radian Q16.16 bias has a resolution of 1.5e-5 rad/s
@@ -101,14 +101,21 @@
 // S^-1 IS NEVER FORMED. S is a scalar per scalar update: S = h P h^T + R, one number, and the gain
 //   is K = P h^T / S - six divisions by that one number, no matrix inverse, no determinant. S is
 //   floored at R (which is > 0), so the division can never be by zero or by a value small enough to
-//   explode the gain; |K| is additionally clamped, and a clamp is counted in Clamped.
+//   explode the gain; |K| is additionally clamped at 1.0 - a scalar update can null the innovation it
+//   was computed from and no more, so a larger entry is a broken covariance, not a bigger correction.
 //
-// THE UNOBSERVABLE DIRECTION IS PROJECTED OUT. Every row of H is orthogonal to g_b, so the
-//   measurement cannot say anything about a rotation about the gravity axis. The filter therefore
-//   removes that component from BOTH corrections it produces - the attitude correction and the bias
-//   correction (an observability-constrained EKF). Without that, the filter walks its own bias and
-//   yaw along g_b on the strength of its unobservable covariance: measured 4.8 degrees of yaw on a
-//   rig whose bias was on x and y only, where nothing should move the yaw at all.
+// THE UNOBSERVABLE DIRECTIONS ARE REMOVED FROM P AND FROM BOTH CORRECTIONS. Without a magnetometer
+//   every row of H = [g_b x] is orthogonal to g_b, so the measurement cannot say anything about a
+//   rotation about the gravity axis, nor about a gyro bias along it (its whole effect is that same
+//   rotation). The filter therefore (a) confines the covariance to the observable subspace after the
+//   predict - P <- Pi P Pi with Pi = I - g_b g_b^T on each block, so the yaw/vertical-bias variance
+//   can never leak into the rows the measurement does observe - and (b) projects that direction out of
+//   both corrections it produces (the attitude correction and the bias correction). Both halves are
+//   needed: leaving (a) out was E92, where the unobservable variance rotated into the observable axes
+//   over 18 min, the gain passed 1 and the clamped update pushed the estimate away from the
+//   accelerometer (98 deg of tilt error on a device that never moved). Leaving (b) out walks the bias
+//   and the yaw along g_b on the strength of that covariance (measured 4.8 degrees of yaw on a rig
+//   whose bias was on x and y only, where nothing should move the yaw at all).
 //
 // WHAT IT DOES NOT KNOW (stated, not fixed):
 //   - absolute yaw (see above);
@@ -138,11 +145,18 @@ static constexpr int32_t AgAttRAccel = 1770000;   // 27 crad^2
 static constexpr int32_t AgAttPTheta0 = 20000000; // 305 crad^2
 static constexpr int32_t AgAttPBias0 = 262144;    // 4 (crad/s)^2
 // Clamps. P: 3050 crad^2, chosen so a 3-term row sum (3x2.0e8 raw) still fits an int32.
-// Bias: 20 crad/s. Innovation: 45 degrees. Gain: 2 (a scalar update's gain is in [0,1]).
+// Bias: 20 crad/s. Innovation: 45 degrees.
+// Gain: 1.0. The gain ALONG the measurement direction is h P h^T / S = P_obs / (P_obs + R), which is
+// in [0,1] by construction, so a scalar update can null the innovation it was computed from and no
+// more. An individual entry can exceed 1 while the prior is still isotropic (|h| < 1 for a tilted
+// gravity direction, measured -1.063 on the first update after init, where P is the 305 crad^2 P0), so
+// the cap truncates that one transient sample; what it must never allow is the old 2.0, which at the
+// E92 transition reflected the estimate across the measurement and pushed it away from the
+// accelerometer. After the first update the measured maximum over an hour is 0.55, falling to 0.02.
 static constexpr int32_t AgAttPMax = 200000000;
 static constexpr int32_t AgAttBiasMax = 1310720;
 static constexpr int32_t AgAttInnovMax = 5150000;
-static constexpr int32_t AgAttGainMax = 131072;
+static constexpr int32_t AgAttGainMax = 65536;
 // The rotation integrated per sample is accumulated in Pending[] and composed into the quaternion
 // only once it is worth at least 1024 raw = 0.9 degrees. Reason, measured on the integrator alone
 // with a throwaway host probe: the composition q <- q*Exp(r) needs cos(|r|/2), and for a 0.5 deg/s
@@ -433,6 +447,73 @@ static inline void AgAttSetTilt(AccGyrAttitude &E, const int32_t Accel[3])
     AgAttQuatNormalize(E.Quat);
 }
 
+// Removes the UNOBSERVABLE SUBSPACE from the covariance (observability-constrained EKF).
+//
+// Two directions of the 6-state error space can never be told from the accelerometer:
+//   - a rotation about the gravity axis (yaw): the error vector [G; 0];
+//   - a gyro bias along the gravity axis, whose effect is that same rotation: [0; G].
+// With no magnetometer there is nothing that could correct either, so their variance must not reach
+// the observable axes at all. A per-entry clamp does not achieve that (which is what this file did
+// first): the attitude process noise adds to all three diagonals every sample and the predict step
+// rotates P_tt around the body, so the unobservable variance is carried into the observable rows.
+// Measured on E92: P_theta grew 305 -> 1417 crad^2 over 1000 s on a device that never moved, the gain
+// of an entry correlated with the yaw direction rose past 1, and the clamped update then pushed the
+// estimate AWAY from the accelerometer until the tilt error was 98 deg.
+//
+// P <- Pi P Pi with Pi = I - G G^T applied to every 3x3 block, i.e. every row and column along G is
+// zeroed after the predict. The observable 2-D subspace then carries the whole covariance and the
+// unobservable one carries none, which is what makes the gain behave: the largest entry left is the
+// observable variance, and K = P h^T / S stays far below 1.
+//
+// The scalar updates that follow are orthogonal to G in both the attitude and bias parts
+// (h = [G x], 0), so they preserve the confinement exactly: G^T K = 0 and G^T (h P) = 0, hence the
+// zeroed rows/columns stay zeroed and no information is invented for the unobservable directions.
+static inline void AgAttConfineObservable(AccGyrAttitude &E, const int32_t G[3])
+{
+    // (I - N N^T) P (I - N N^T) with N = [ [G;0], [0;G] ] is blockdiag(Pi, Pi) P blockdiag(Pi, Pi),
+    // so each 3x3 block is projected on its own: Pi A Pi = A - G (A G)^T - (A^T G) G^T
+    //                                            + (G^T A G) G G^T.
+    for (int RowBlk = 0; RowBlk < 2; RowBlk++)
+    {
+        for (int ColBlk = 0; ColBlk < 2; ColBlk++)
+        {
+            int32_t B[3][3];
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++)
+                    B[i][j] = E.Cov[3 * RowBlk + i][3 * ColBlk + j];
+
+            // A G and A^T G differ on the cross blocks (A is only symmetric inside a block).
+            int32_t AG[3], AtG[3];
+            for (int i = 0; i < 3; i++)
+            {
+                AG[i] = AgAttMul(B[i][0], G[0]) + AgAttMul(B[i][1], G[1]) + AgAttMul(B[i][2], G[2]);
+                AtG[i] = AgAttMul(B[0][i], G[0]) + AgAttMul(B[1][i], G[1]) + AgAttMul(B[2][i], G[2]);
+            }
+            const int32_t Gt = AgAttMul(G[0], AG[0]) + AgAttMul(G[1], AG[1]) + AgAttMul(G[2], AG[2]);
+
+            for (int i = 0; i < 3; i++)
+            {
+                for (int j = 0; j < 3; j++)
+                {
+                    // Pi A Pi = A - G (G^T A) - (A G) G^T + (G^T A G) G G^T. The last term is a
+                    // product of three Q16.16 factors, hence two multiplies.
+                    B[i][j] = B[i][j] - AgAttMul(G[i], AtG[j]) - AgAttMul(AG[i], G[j]) +
+                              AgAttMul(Gt, AgAttMul(G[i], G[j]));
+                }
+            }
+
+            for (int i = 0; i < 3; i++)
+            {
+                for (int j = (RowBlk == ColBlk) ? i : 0; j < 3; j++)
+                {
+                    E.Cov[3 * RowBlk + i][3 * ColBlk + j] = B[i][j];
+                    E.Cov[3 * ColBlk + j][3 * RowBlk + i] = B[i][j]; // mirror: P stays symmetric
+                }
+            }
+        }
+    }
+}
+
 static inline void AccGyrAttitudeReset(AccGyrAttitude &E)
 {
     E = AccGyrAttitude();
@@ -530,8 +611,13 @@ static inline void AccGyrAttitudeStep(AccGyrAttitude &E, const int32_t Gyro[3], 
                            AgAttMul(Rot[2][i], E.Cov[2][j]);
         for (int i = 0; i < 3; i++)
             for (int j = 0; j < 3; j++)
-                E.Cov[i][j] = AgAttClamp(AgAttMul(T1[i][0], Rot[j][0]) + AgAttMul(T1[i][1], Rot[j][1]) +
-                                             AgAttMul(T1[i][2], Rot[j][2]),
+                // T1 is Rot^T P, so the right factor is Rot (not Rot^T): R P R^T is a congruence and
+                // keeps P symmetric. The first version multiplied by Rot[j][k] - i.e. R^T on BOTH
+                // sides - which is not a congruence at all: after one 0.35 rad increment (2000 dps at
+                // the 10 ms period) it left P_tt = [[1.54e7, +1.28e7, 0], [-1.28e7, 1.54e7, 0], ...],
+                // and the housekeeping's averaging then quietly halved the real rotation.
+                E.Cov[i][j] = AgAttClamp(AgAttMul(T1[i][0], Rot[0][j]) + AgAttMul(T1[i][1], Rot[1][j]) +
+                                             AgAttMul(T1[i][2], Rot[2][j]),
                                          AgAttPMax, E.Clamped);
         // P_tb must be read from the OLD block, so it is computed into a temporary first: writing
         // E.Cov[i][3+j] in place would feed the already-rotated row 0 into row 1's sum.
@@ -558,7 +644,23 @@ static inline void AccGyrAttitudeStep(AccGyrAttitude &E, const int32_t Gyro[3], 
             E.Cov[3 + i][3 + i] = AgAttClamp(E.Cov[3 + i][3 + i] + AgAttQBias, AgAttPMax, E.Clamped);
     }
 
-    // ---- 3. update on the accelerometer's gravity direction ----------------------------------
+    // ---- 3. confine the covariance to the observable subspace ---------------------------------
+    // The gravity direction the filter believes, in the body frame: the third row of R(q), with the
+    // pending rotation applied on top (g_b' = g_b + g_b x pending). It is needed whether or not this
+    // sample is a gravity reference, because it is the axis the accelerometer cannot see.
+    int32_t G[3];
+    G[0] = 2 * AgAttMul(E.Quat[1], E.Quat[3]) - 2 * AgAttMul(E.Quat[0], E.Quat[2]);
+    G[1] = 2 * AgAttMul(E.Quat[2], E.Quat[3]) + 2 * AgAttMul(E.Quat[0], E.Quat[1]);
+    G[2] = 65536 - 2 * AgAttMul(E.Quat[1], E.Quat[1]) - 2 * AgAttMul(E.Quat[2], E.Quat[2]);
+    {
+        const int32_t Gx = G[0], Gy = G[1], Gz = G[2];
+        G[0] = Gx + AgAttMul(Gy, E.Pending[2]) - AgAttMul(Gz, E.Pending[1]);
+        G[1] = Gy + AgAttMul(Gz, E.Pending[0]) - AgAttMul(Gx, E.Pending[2]);
+        G[2] = Gz + AgAttMul(Gx, E.Pending[1]) - AgAttMul(Gy, E.Pending[0]);
+    }
+    AgAttConfineObservable(E, G);
+
+    // ---- 4. update on the accelerometer's gravity direction -----------------------------------
     int32_t U[3];
     int32_t Mag = 0;
     const bool HaveGravity = AgAttUnit(Accel, U, Mag) &&
@@ -569,22 +671,6 @@ static inline void AccGyrAttitudeStep(AccGyrAttitude &E, const int32_t Gyro[3], 
     }
     else
     {
-        // Predicted gravity direction in the body frame: the third row of R(q), (2(xz-wy),
-        // 2(yz+wx), 1-2(x^2+y^2)). Row, not column: R^T e_z takes the row of R that the world
-        // Z axis multiplies. The pending rotation is applied on top (g_b' = g_b + g_b x pending):
-        // it is at most 0.9 degrees, so the linear form is exact to well under an LSB, and leaving
-        // it out would make every sample's innovation fight the rotation not yet committed.
-        int32_t G[3];
-        G[0] = 2 * AgAttMul(E.Quat[1], E.Quat[3]) - 2 * AgAttMul(E.Quat[0], E.Quat[2]);
-        G[1] = 2 * AgAttMul(E.Quat[2], E.Quat[3]) + 2 * AgAttMul(E.Quat[0], E.Quat[1]);
-        G[2] = 65536 - 2 * AgAttMul(E.Quat[1], E.Quat[1]) - 2 * AgAttMul(E.Quat[2], E.Quat[2]);
-        {
-            const int32_t Gx = G[0], Gy = G[1], Gz = G[2];
-            G[0] = Gx + AgAttMul(Gy, E.Pending[2]) - AgAttMul(Gz, E.Pending[1]);
-            G[1] = Gy + AgAttMul(Gz, E.Pending[0]) - AgAttMul(Gx, E.Pending[2]);
-            G[2] = Gz + AgAttMul(Gx, E.Pending[1]) - AgAttMul(Gy, E.Pending[0]);
-        }
-
         // H = [g_b x]: row i is -g_b[i] x (.), i.e. a rotation of the cross-product matrix.
         int32_t Hy[3][3] = {{0, -G[2], G[1]}, {G[2], 0, -G[0]}, {-G[1], G[0], 0}};
 
@@ -667,7 +753,7 @@ static inline void AccGyrAttitudeStep(AccGyrAttitude &E, const int32_t Gyro[3], 
             E.Bias[i] = AgAttClamp(E.Bias[i] + DBias[i], AgAttBiasMax, E.Clamped);
     }
 
-    // ---- 4. housekeeping: keep P exactly symmetric and its diagonal non-negative -------------
+    // ---- 5. housekeeping: keep P exactly symmetric and its diagonal non-negative ----------------
     // The update is written symmetrically, but each sample's truncation can leave the two halves a
     // few LSB apart; averaging them keeps the covariance a covariance.
     for (int i = 0; i < 6; i++)
