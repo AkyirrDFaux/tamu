@@ -19,6 +19,12 @@ import 'viewer_kit.dart';
 import 'wait.dart';
 import 'widgets.dart';
 
+/// The app's save path: the file picker's own save dialog, which writes the
+/// bytes itself. Named so [BackupPage]'s call site reads the same whether a
+/// test replaced the dialog or not.
+Future<String?> _saveWithPicker(String fileName, List<int> bytes) =>
+    saveBytesWithPicker(fileName: fileName, bytes: bytes);
+
 /// Backup page (Docs/App/Backup.md): unified whole-network backup and restore
 /// as a zipfile of per-device JSON files, with per-part selection of synced
 /// items and target remapping when compatible.
@@ -121,16 +127,11 @@ class _BackupPageState extends State<BackupPage> {
         return;
       }
       final zip = buildBackupZip(devices);
-      final target =
-          await (widget.saveArchive ??
-              (name, bytes) => saveBytesWithPicker(
-                fileName: name,
-                bytes: bytes,
-                allowedExtensions: ['zip'],
-              ))(
-            'tamu_backup_${DateTime.now().toIso8601String().substring(0, 10)}.zip',
-            zip,
-          );
+      final save = widget.saveArchive ?? _saveWithPicker;
+      final target = await save(
+        'tamu_backup_${DateTime.now().toIso8601String().substring(0, 10)}.zip',
+        zip,
+      );
       if (target == null) return; // cancelled
       final items = devices.fold<int>(
         0,
