@@ -10,6 +10,10 @@
 #include "nvs.h"
 
 #ifdef DEVICE_HAS_BOOTLOADER_ENTRY
+// Defined below, after the link headers it needs (Core/Functions/AppInterface.h + AppUSB.h):
+// drains everything the app link still owes and waits for the port to take it.
+static void CompleteAppLinkBeforeRestart();
+
 extern "C" __attribute__((noreturn)) void DeviceEnterBootloaderJump(void)
 {
     // The core's bootloader is the factory partition (a separate partition), not a stub at 0x7FC.
@@ -29,6 +33,13 @@ extern "C" __attribute__((noreturn)) void DeviceEnterBootloaderJump(void)
     if (Factory != nullptr) {
         esp_ota_set_boot_partition(Factory);
     }
+    // The enter's ACK is only QUEUED by the Device service handler (SendDeviceReply ->
+    // AppInterfaceService::Send -> the app TX ring, drained by the main loop's Pump()), so the
+    // reset below would throw it away - measured on the rig as 0 app frames in a 1.0 s window on
+    // seven consecutive enters (Issues.md E93). Drain it and wait for the port to take the bytes
+    // before leaving. CompleteAppLinkBeforeRestart is device-side on purpose: the shared handler
+    // cannot know what link its reply has to complete (the DAS's bus send already blocks).
+    CompleteAppLinkBeforeRestart();
     esp_restart();
     // Noreturn: esp_restart doesn't return, but the compiler doesn't know that.
     while (1) {}
@@ -186,6 +197,46 @@ LEDDriver LED(3, 0); // both LED strips: pins 3 (Display1) and 0 (Display2), sen
 #include "WifiSettingsGlue.h" // the WiFi Settings block's write triggers, NVS password, per-loop state
 #endif
 #include "RSBus.h"
+
+// Completes the app link before a restart (Issues.md E93).
+//
+// Everything the App Interface sends leaves through a RING (AppInterfaceService::Send only
+// enqueues; the main loop's Pump() drains it), and esp_restart() discards whatever is still in it.
+// Device CID 4 returns to its caller right after its ack is queued and then calls
+// DeviceEnterBootloaderJump, so without this drain the ack never reaches the wire - measured on the
+// rig: 0 app frames in a 1.0 s window on seven consecutive enters.
+//
+// PumpLink, not Pump: the link half of the pump (TxFlush to USB, one BLE notification per pass)
+// and no dispatch - a dispatch here could put another frame on a link that is being torn down, and
+// the ring is drained one chunk at a time anyway. Both transports are covered: TxFlush loops until
+// the USB port stops taking bytes, and the BLE tick sends one notification per call, so repeating
+// until the ring is empty drains either link.
+//
+// Bounded on purpose: a host that stopped reading must not hold the enter open. 250 ms is many
+// frame times on both links, and a port that takes nothing is not going to be helped by waiting -
+// AppUSB.h drops the ring for a stalled port on its own (Blocks/UsbTxStall.h).
+static void CompleteAppLinkBeforeRestart()
+{
+    const uint32_t Deadline = TimeFromBoot() + 250;
+    for (;;)
+    {
+        AppInterface.PumpLink();
+        if (AppTxIdle())
+            break;
+        if ((int32_t)(TimeFromBoot() - Deadline) >= 0)
+            break;
+        // One tick, not pdMS_TO_TICKS(2): at CONFIG_FREERTOS_HZ=100 a 2 ms delay is zero ticks and
+        // this would spin. 25 ticks is the whole budget, and a small ring drains in one or two.
+        vTaskDelay(1);
+    }
+    // The driver has the bytes but has not necessarily put them on the port: wait for its TX
+    // buffer to empty, then give the last USB transfer one more moment. A reset in between
+    // truncates the frame, and the host's framer then resyncs inside the packet stream and loses
+    // the packet that straddled the cut.
+    if (AppUSBActive())
+        usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(200));
+    vTaskDelay(pdMS_TO_TICKS(20));
+}
 
 #ifdef TYPE_CORE
 // The Device service's asynchronous bootloader passthrough poll is called from the main loop

@@ -897,13 +897,19 @@ bool DeviceService::Handle(const PacketFrame &Frame)
             // ADDRESSED like every other Device request, so exactly one node leaves the app and
             // the rest of the bus keeps running.
             //
-            // The reply goes out FIRST and it is a COMPLETE send, not a queued hand-off:
-            // SendDeviceReply -> DispatchPacket -> the device's bus send (SendAndVerifyPacket on
-            // the DAS) blocks until the frame's TC flag, drops the RS485 direction pin back to RX
-            // and consumes its own echo. When the call below is reached the ack is on the wire and
-            // the bus is idle, which is what makes this the safe point to leave the app from -
-            // there is no half-written frame to lose and nothing in the app's own RAM is needed
-            // afterwards (the bootloader re-initialises its statics and its UART).
+            // The reply goes out FIRST, and it has to be a COMPLETE send before the device is left
+            // - but "complete" is the LINK's question, so each device answers it in its own
+            // DeviceEnterBootloaderJump (this handler knows nothing about the link its reply
+            // leaves on):
+            //   - DAS: SendDeviceReply -> DispatchPacket -> SendAndVerifyPacket on the bus blocks
+            //     until the frame's TC flag, drops the RS485 direction pin back to RX and consumes
+            //     its own echo. The ack is on the wire when the call returns and the bus is idle -
+            //     the safe point to jump from.
+            //   - Core: the same call only ENQUEUES into the app TX ring (AppInterfaceService::Send,
+            //     drained by the main loop's Pump()), so the device drains the ring and waits for
+            //     the USB port to take the bytes before esp_restart
+            //     (Devices/Tamu_v2.0A/Main.h CompleteAppLinkBeforeRestart). Measured without that
+            //     drain: 0 app frames in a 1.0 s window on seven consecutive enters (E93).
             SendDeviceReply(Frame, TxFrame, nullptr, 0);
             DeviceEnterBootloaderJump(); // does not return
             break;

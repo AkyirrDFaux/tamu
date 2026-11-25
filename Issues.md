@@ -2513,3 +2513,14 @@ after, uptime restarts), but the host must close and re-open `/dev/ttyACM0`: on 
 survived the cycle the device's console log arrives and 37 app pings get no answer, while the first
 re-open answers in 0.20-0.21 s. Device CID 0x25 in app mode is refused correctly (flags 0x4E, one
 payload byte `03` = deadline, 1.21 s).
+
+**Status (2026-11-25, card t_72842f84).** The ack half is fixed in the tree, not yet measured on
+hardware: `Devices/Tamu_v2.0A/Main.h` `CompleteAppLinkBeforeRestart` drains the app link
+(`AppInterface.PumpLink` until the TX ring is empty, bounded at 250 ms) and waits for the USB driver
+(`usb_serial_jtag_wait_tx_done`) before `esp_restart`; the DAS path is untouched because its send
+already blocks on the bus TC flag. The second half is NOT implemented - it is a design decision for
+Akyirr: with no persistent flags allowed, the "the app asked for update mode" signal needs a
+bootloader-visible input that is not flash state (candidates in the card's comment: a volatile
+`RTC_CNTL_STORE0` handoff, a hand-written otadata rollback mark, or refusing CID 4 on the core and
+keeping it button-entered). Verification of either half still needs the factory-partition reflash
+above and the rig.
