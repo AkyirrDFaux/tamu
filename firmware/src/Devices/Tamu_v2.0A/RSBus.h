@@ -76,6 +76,67 @@ static volatile uint32_t RxOverflows = 0; // bytes dropped because the ring was 
 // send reports a collision the wire never had. BUSGATE totals line prints it as rxarmfail=.
 uint32_t RS485RxArmFails = 0;
 static volatile bool RxNeedArm = false;   // set by the ISR, cleared by the re-arm task
+
+// ---------------------------------------------------------------------------------------------
+// Bench diagnostic: what each DMA transaction actually carried (card t_bcee813b)
+//
+// The receive path can lose an answer in two ways that look identical on every counter above:
+// the bytes never arrived (the reply was never transmitted, or the transceiver/line ate it), or
+// they arrived and the assembler never made a frame of them (a missing sync byte, a truncated
+// burst, a burst that never closed). `rxdestroyed`/`rxarmfail` are both 0 in the failing run, and
+// the gate record's `rx=` is an aggregate over a 600 ms window that also carries the node's
+// subscription pushes - so neither says which. This trace records EVERY burst the DMA delivered:
+// its size, the bytes at its head, and how long after the last transmitted byte's DE release it
+// closed. A ping's exchange is then readable as two bursts, 13 + 13, or as one, 13.
+//
+// Build with -DRS485_RX_TRACE=1 (bench only; 0 in every shipped image, where the compiler drops
+// the whole thing). RS485RxTraceDump() is called by the BUSGATE drain once the link is quiet.
+#ifndef RS485_RX_TRACE
+#define RS485_RX_TRACE 0
+#endif
+#if RS485_RX_TRACE && defined(TYPE_CORE)
+#define RS485_TRACE_BURSTS 32
+struct Rs485TraceBurst
+{
+    uint16_t Size;   // bytes the transaction carried
+    uint16_t Us;     // us from the last send's DE release to this burst closing (saturated)
+    uint8_t HeadLen; // bytes recorded in Head (at most 12)
+    uint8_t Err;     // the UART's raw error bits for this transaction (bit3 = frame error)
+    uint8_t Head[12];
+};
+Rs485TraceBurst RS485RxBurstTrace[RS485_TRACE_BURSTS];
+uint8_t RS485RxBurstNext = 0;
+uint32_t RS485RxBurstTotal = 0;
+int64_t RS485LastDeLowUs = 0;   // set where DE is released, in both send paths
+uint16_t RS485LastTxLen = 0;    // bytes of the frame that last left the wire
+// What the ASSEMBLER was handed, in order (the byte source's output, after the echo check has
+// taken its own bytes). The difference between this and the burst trace above localises the loss:
+// a frame whose sync byte is in the bursts but not here was eaten inside the core, and a frame
+// whose sync byte is missing from BOTH never reached the receiver intact.
+#define RS485_TRACE_ASM 128
+uint8_t RS485AsmTrace[RS485_TRACE_ASM];
+uint8_t RS485AsmTraceNext = 0;
+uint32_t RS485AsmTraceTotal = 0;
+// Every UART raw-interrupt bit seen since boot, OR-ed: `frm_err` (a frame the receiver refused as
+// malformed), `glitch_det` (a glitch inside a start bit - the transceiver's own enable transition),
+// `rxfifo_ovf` (the 128 B FIFO overflowed). This separates "a byte was mangled on the wire and the
+// receiver dropped it" from "the byte never reached the UART at all".
+uint32_t RS485RxIntRaw = 0;
+uint32_t RS485RxFrmErrs = 0;      // count of frame-error events (one dropped byte each)
+uint32_t RS485ArmGapMaxUs = 0;    // longest gap from a DE release to the receiver being armed
+uint32_t RS485ArmGapLastUs = 0;   // the same for the most recent arm
+// The FIRST burst after a DE release (the echo) and the SECOND (the reply): size and dt. That is
+// the pair that says whether the reply was captured by the same transaction as the echo or by a
+// fresh one, and how long after the arm the reply's first byte arrived.
+uint16_t RS485FirstSize = 0, RS485FirstDt = 0, RS485SecondSize = 0, RS485SecondDt = 0;
+uint8_t RS485BurstsSinceDe = 0;
+// The window during which the receive path has NO DMA transaction armed, measured directly:
+// stamped when a transaction closes (the ISR) and when the next arm succeeds. A byte that arrives
+// inside this window is the one thing the 128 B FIFO cannot save if the UHCI pops it.
+int64_t RS485RxCloseUs = 0;
+uint32_t RS485UnarmedMaxUs = 0, RS485UnarmedLastUs = 0;
+uint32_t RS485PrefifoMax = 0, RS485PrefifoSeen = 0; // FIFO bytes found at an arm (bench only)
+#endif
 // True while a DMA transaction is armed. Cleared by the ISR when the transaction ends, set by
 // whoever successfully arms the next one. The window between the two is the only time the
 // UART FIFO (128 B) is the sole buffer, so it is kept as short as the API allows.
@@ -89,6 +150,19 @@ static TaskHandle_t RxArmTask = nullptr;
 // from here (the driver only returns its RX state machine to ENABLE after this returns).
 static bool OnUhciRx(uhci_controller_handle_t, const uhci_rx_event_data_t *Event, void *)
 {
+#if RS485_RX_TRACE && defined(TYPE_CORE)
+    uint32_t RawErr = 0;
+    if (Event->flags.totally_received)
+    {
+        RawErr = UART1.int_raw.val & 0x0003FFFEu; /* everything but rx-full and tx-empty */
+        RS485RxIntRaw |= RawErr;
+        if (RawErr & (1u << 3)) /* frm_err: the receiver refused one byte of this burst */
+            RS485RxFrmErrs = RS485RxFrmErrs + 1;
+        if (RawErr != 0)
+            UART1.int_clr.val = RawErr;
+        RS485RxCloseUs = esp_timer_get_time();
+    }
+#endif
     if (Event->recv_size > 0) {
         uint32_t Head = RxHead;
         uint32_t Space = RSBUS_RX_RING - (Head - RxTail);
@@ -100,6 +174,38 @@ static bool OnUhciRx(uhci_controller_handle_t, const uhci_rx_event_data_t *Event
         for (uint32_t I = 0; I < Copy; I++)
             RxRing[(Head + I) & (RSBUS_RX_RING - 1)] = Event->data[I];
         RxHead = Head + Copy;
+#if RS485_RX_TRACE && defined(TYPE_CORE)
+        {
+            // Only bursts that follow a transmitted frame are interesting: a burst whose `dt`
+            // saturates is a stationary push arriving seconds after the last send (the node
+            // publishes every ~2 s) and it would push the exchange out of the ring.
+            const int64_t Dt = RS485LastDeLowUs == 0 ? -1 : esp_timer_get_time() - RS485LastDeLowUs;
+            if (Dt >= 0 && Dt < 100000)
+            {
+                if (RS485BurstsSinceDe == 0)
+                {
+                    RS485FirstSize = (uint16_t)(Event->recv_size > 65535u ? 65535u : Event->recv_size);
+                    RS485FirstDt = (uint16_t)(Dt > 65535 ? 65535 : Dt);
+                }
+                else if (RS485BurstsSinceDe == 1)
+                {
+                    RS485SecondSize = (uint16_t)(Event->recv_size > 65535u ? 65535u : Event->recv_size);
+                    RS485SecondDt = (uint16_t)(Dt > 65535 ? 65535 : Dt);
+                }
+                RS485BurstsSinceDe++;
+
+                Rs485TraceBurst &B = RS485RxBurstTrace[RS485RxBurstNext];
+                RS485RxBurstNext = (uint8_t)((RS485RxBurstNext + 1) % RS485_TRACE_BURSTS);
+                RS485RxBurstTotal = RS485RxBurstTotal + 1;
+                B.Size = (uint16_t)(Event->recv_size > 65535u ? 65535u : Event->recv_size);
+                B.Us = (uint16_t)(Dt > 65535 ? 65535 : Dt);
+                B.Err = (uint8_t)(RawErr & 0xFFu);
+                B.HeadLen = (uint8_t)(Copy > sizeof(B.Head) ? sizeof(B.Head) : Copy);
+                for (uint8_t K = 0; K < B.HeadLen; K++)
+                    B.Head[K] = Event->data[K];
+            }
+        }
+#endif
     }
     if (Event->flags.totally_received) {
         RxArmed = false; // the peripheral is between transactions until the next arm succeeds
@@ -115,6 +221,38 @@ static bool OnUhciRx(uhci_controller_handle_t, const uhci_rx_event_data_t *Event
 // Arms the next DMA transaction and returns true once one is armed. The UHCI driver refuses a
 // receive while its previous transaction is still closing, so a failure is retried briefly (a
 // few tens of microseconds) instead of being dropped - the FIFO only backs us for 128 B.
+// Takes every byte the UART's own RX FIFO holds right now into the software ring.
+//
+// Why this is needed (card t_bcee813b): a byte that is in the FIFO when the DMA transaction is
+// armed is NOT delivered to the ring by that transaction - measured at 460800, where a node's
+// reply arrived 380 us after the arm and lost its leading sync byte without the UART reporting
+// any framing or parity error. One lost leading byte is enough to make a whole frame
+// unassemblable (0xAA is the only sync), which is what the "reply never came" expiries were.
+// Draining first makes the arm start from an empty FIFO, so no received byte can be skipped.
+static void RS485DrainRxFifo()
+{
+    uint32_t Count = UART1.status.rxfifo_cnt;
+    if (Count == 0)
+        return;
+    if (Count > 128)
+        Count = 128;
+    uint32_t Head = RxHead;
+    for (uint32_t I = 0; I < Count; I++)
+    {
+#if RS485_RX_TRACE && defined(TYPE_CORE)
+        if (I == 0)
+        {
+            RS485PrefifoSeen = RS485PrefifoSeen + 1;
+            if (Count > RS485PrefifoMax)
+                RS485PrefifoMax = Count;
+        }
+#endif
+        const uint8_t Byte = (uint8_t)UART1.ahb_fifo.val;
+        RxRing[(Head + I) & (RSBUS_RX_RING - 1)] = Byte;
+    }
+    RxHead = Head + Count;
+}
+
 static bool RS485RxArm()
 {
     if (RxArmed)
@@ -122,9 +260,31 @@ static bool RS485RxArm()
     uint32_t Start = (uint32_t)esp_timer_get_time();
     for (;;)
     {
+        // A byte already in the FIFO belongs to the ring, not to the transaction being started.
+        RS485DrainRxFifo();
         if (uhci_receive(BusUhci, RxDma, sizeof(RxDma)) == ESP_OK)
         {
             RxArmed = true;
+#if RS485_RX_TRACE && defined(TYPE_CORE)
+            if (RS485LastDeLowUs != 0)
+            {
+                const int64_t Gap = esp_timer_get_time() - RS485LastDeLowUs;
+                if (Gap >= 0 && Gap < 20000)
+                {
+                    RS485ArmGapLastUs = (uint32_t)Gap;
+                    if (RS485ArmGapLastUs > RS485ArmGapMaxUs)
+                        RS485ArmGapMaxUs = RS485ArmGapLastUs;
+                }
+            }
+            // How long the receiver had no transaction at all before this arm.
+            const int64_t Unarmed = RS485RxCloseUs == 0 ? -1 : esp_timer_get_time() - RS485RxCloseUs;
+            if (Unarmed >= 0 && Unarmed < 100000)
+            {
+                RS485UnarmedLastUs = (uint32_t)Unarmed;
+                if (RS485UnarmedLastUs > RS485UnarmedMaxUs)
+                    RS485UnarmedMaxUs = RS485UnarmedLastUs;
+            }
+#endif
             return true;
         }
         if ((uint32_t)esp_timer_get_time() - Start >= 2000u) // 2 ms: the closing ISR must land
@@ -306,10 +466,26 @@ void SetupRS485()
     UhciConfig.max_transmit_size = RSBUS_TX_TRANS;
     UhciConfig.max_receive_internal_mem = RSBUS_RX_DMA_POOL;
     UhciConfig.dma_burst_size = 0;
-    // End the transaction on line silence (10 bit times): one burst per frame, so the ring is
-    // fed once per frame instead of once per 2 KB of traffic.
+    // End the transaction on line silence, with the threshold in UART1.idle_conf set below: one
+    // burst per EXCHANGE, so the ring is fed once per exchange instead of once per 2 KB of traffic
+    // - and, more importantly, so no transaction boundary can fall between this core's frame and
+    // the answer to it (card t_bcee813b).
     UhciConfig.rx_eof_flags.idle_eof = 1;
     ESP_ERROR_CHECK(uhci_new_controller(&UhciConfig, &BusUhci));
+
+    // How much line silence ends a receive transaction. The UART's frame-end threshold, in BIT
+    // TIMES (`idle_conf.rx_idle_thrhd`, 10 bits), is what the UHCI's idle EOF fires on.
+    //
+    // The threshold is chosen from the exchange, not from a frame. A target answers one CSMA
+    // silence window after our last bit, and until then the line is IDLE - so with a threshold
+    // shorter than that window the transaction closes in the gap and the answer is received by a
+    // NEWLY started transaction. Measured on this rig (card t_bcee813b): in that case the answer's
+    // leading 1-2 bytes never reach the ring - no framing error, no overflow, the rest of the
+    // frame intact - and a frame without its 0xAA can never be assembled, which is exactly the
+    // "the node did not answer" the BUSGATE ring reported (rx>0, rej=0, asm=0/0/0).
+    // RS485_RX_IDLE_BITS (Core/Functions/BusRate.h) is the largest value the field holds, so the
+    // transaction spans the gap at every rate this tree supports.
+    UART1.idle_conf.rx_idle_thrhd = RS485_RX_IDLE_BITS;
 
     uhci_event_callbacks_t Callbacks = {};
     Callbacks.on_rx_trans_event = OnUhciRx;
@@ -476,10 +652,23 @@ static bool RS485TransmitVerified(const PacketFrame &Data)
         // Prepare bus for transmission
         gpio_set_level(RS485_EN_PIN, 1);
 
-        // 4. One DMA transaction for the whole burst, then the echo while it is still going out.
+        // 4. One DMA transaction for the whole burst.
         bool Collided = false;
         size_t Verified = 0;
-        bool Submitted = RS485TxSubmit(TxBuffer, TxLen);
+        const bool Submitted = RS485TxSubmit(TxBuffer, TxLen);
+
+        // Release TX-enable as soon as the LAST BIT is out, before the echo is compared.
+        //
+        // The order matters (card t_bcee813b). The echo reaches the ring only when the DMA
+        // transaction that captured it closes, and that transaction is deliberately held open
+        // across the whole exchange (RS485_RX_IDLE_BITS) so that its boundary cannot fall inside
+        // the answer. Waiting for the echo first would therefore hold DE for the answer's whole
+        // latency and drive the line while the target is transmitting - the one thing a half-
+        // duplex bus cannot tolerate. The echo is still compared byte for byte, just after DE is
+        // released; a collision still costs this attempt and is retried within the stint, which is
+        // what DMA already made true for the frame's remainder.
+        const bool Drained = RS485TxWaitWireEmpty(RS485_TX_DONE_TIMEOUT_MS);
+        gpio_set_level(RS485_EN_PIN, 0);
 
         for (size_t Off = 0; Submitted && !Collided && Off < TxLen; Off += CHUNK) {
             const size_t ChunkLen = (TxLen - Off < CHUNK) ? (TxLen - Off) : CHUNK;
@@ -491,10 +680,11 @@ static bool RS485TransmitVerified(const PacketFrame &Data)
             }
             Verified += ChunkLen;
         }
-
-        // Release TX-enable as soon as the last bit is out.
-        const bool Drained = RS485TxWaitWireEmpty(RS485_TX_DONE_TIMEOUT_MS);
-        gpio_set_level(RS485_EN_PIN, 0);
+#if RS485_RX_TRACE && defined(TYPE_CORE)
+        RS485LastDeLowUs = esp_timer_get_time();
+        RS485LastTxLen = (uint16_t)(TxLen > 65535u ? 65535u : TxLen);
+        RS485BurstsSinceDe = 0;
+#endif
 
         // The reply follows the echo: never leave the DMA unarmed for it. A refusal here is a lost
         // ANSWER (not a lost echo) and is counted as one - the node answered on the wire and the
@@ -663,6 +853,12 @@ bool RS485SendRaw(const uint8_t *Data, size_t Len)
         size_t Verified = 0;
         const bool Submitted = RS485TxSubmit(Data, Len);
 
+        // DE is released before the echo is read, for the reason the packet path states: the echo
+        // only reaches the ring when the receive transaction closes, and that transaction now
+        // spans the whole exchange.
+        const bool Drained = RS485TxWaitWireEmpty(RS485_TX_DONE_TIMEOUT_MS);
+        gpio_set_level(RS485_EN_PIN, 0);
+
         // One transaction for the frame; the echo is spent byte by byte so nothing that is not
         // our echo is destroyed by the comparison, and each byte still has ONE window
         // (RS485_ECHO_TIMEOUT_MS) - the send's stint arithmetic (Core/Functions/Bus.h) is unchanged.
@@ -692,10 +888,11 @@ bool RS485SendRaw(const uint8_t *Data, size_t Len)
             break;
         }
 
-        // Release TX-enable as soon as the last bit is out - the bootloader replies fast enough to
-        // collide with the line while we would still be driving it.
-        const bool Drained = RS485TxWaitWireEmpty(RS485_TX_DONE_TIMEOUT_MS);
-        gpio_set_level(RS485_EN_PIN, 0);
+#if RS485_RX_TRACE && defined(TYPE_CORE)
+        RS485LastDeLowUs = esp_timer_get_time();
+        RS485LastTxLen = (uint16_t)(Len > 65535u ? 65535u : Len);
+        RS485BurstsSinceDe = 0;
+#endif
         // The answer that has not started yet must not miss the DMA; a refusal is a reply the core
         // will never see, and it is counted apart from a node that stayed silent.
         if (!RS485RxArm())
@@ -732,9 +929,62 @@ int ReceivePacket(PacketFrame *Data)
             if (!RxKeep.Pop(Byte) && !RS485RxReadByte(Byte))
                 return false;
             AppBusRxBytes++; // BUSGATE per-transaction received-byte delta
+#if RS485_RX_TRACE && defined(TYPE_CORE)
+            RS485AsmTrace[RS485AsmTraceNext] = Byte;
+            RS485AsmTraceNext = (uint8_t)((RS485AsmTraceNext + 1) % RS485_TRACE_ASM);
+            RS485AsmTraceTotal = RS485AsmTraceTotal + 1;
+#endif
             if (BootloaderRxSink && BootloaderRxSink(Byte))
                 continue; // consumed by the bootloader passthrough
             return true;
         }
     });
+}
+
+// Prints the burst trace (see RS485RxBurstTrace above). Called by the BUSGATE drain once the app
+// link is quiet; a bench diagnostic, empty in every shipped build (RS485_RX_TRACE 0).
+void RS485RxTraceDump()
+{
+#if RS485_RX_TRACE && defined(TYPE_CORE)
+    DeviceLog("RXT", "bursts=%lu lastlen=%u", (unsigned long)RS485RxBurstTotal,
+              (unsigned)RS485LastTxLen);
+    for (uint8_t N = 0; N < RS485_TRACE_BURSTS; N++)
+    {
+        const uint8_t I = (uint8_t)((RS485RxBurstNext + N) % RS485_TRACE_BURSTS);
+        const Rs485TraceBurst &B = RS485RxBurstTrace[I];
+        char Hex[2 * sizeof(B.Head) + 1];
+        static const char Digits[] = "0123456789ABCDEF";
+        for (uint8_t K = 0; K < B.HeadLen; K++)
+        {
+            Hex[2 * K] = Digits[B.Head[K] >> 4];
+            Hex[2 * K + 1] = Digits[B.Head[K] & 0x0F];
+        }
+        Hex[2 * B.HeadLen] = 0;
+        DeviceLog("RXT", "%u: n=%u dt=%uus e=%02X %s", (unsigned)N, (unsigned)B.Size,
+                  (unsigned)B.Us, (unsigned)B.Err, Hex);
+    }
+    DeviceLog("RXT", "asm=%lu intraw=0x%08lX frmerr=%lu armgap=%lu/%luus",
+              (unsigned long)RS485AsmTraceTotal, (unsigned long)RS485RxIntRaw,
+              (unsigned long)RS485RxFrmErrs, (unsigned long)RS485ArmGapLastUs,
+              (unsigned long)RS485ArmGapMaxUs);
+    DeviceLog("RXT", "prefifo seen=%lu max=%lu", (unsigned long)RS485PrefifoSeen,
+              (unsigned long)RS485PrefifoMax);
+    DeviceLog("RXT", "unarmed last=%luus max=%luus | ovr=%lu emptyring=%u",
+              (unsigned long)RS485UnarmedLastUs, (unsigned long)RS485UnarmedMaxUs,
+              (unsigned long)RSBusRxOverruns(), (unsigned)RS485RxAvailable());
+    {
+        char Hex[2 * RS485_TRACE_ASM + 1];
+        static const char Digits[] = "0123456789ABCDEF";
+        for (uint16_t K = 0; K < RS485_TRACE_ASM; K++)
+        {
+            const uint8_t V = RS485AsmTrace[(RS485AsmTraceNext + K) % RS485_TRACE_ASM];
+            Hex[2 * K] = Digits[V >> 4];
+            Hex[2 * K + 1] = Digits[V & 0x0F];
+        }
+        Hex[2 * RS485_TRACE_ASM] = 0;
+        // Two halves: a 192-byte DeviceLog buffer is the console's own limit.
+        for (uint16_t Part = 0; Part < 2; Part++)
+            DeviceLog("RXT", "A%d %s", (unsigned)Part, &Hex[Part * RS485_TRACE_ASM]);
+    }
+#endif
 }

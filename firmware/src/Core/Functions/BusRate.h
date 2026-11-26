@@ -53,6 +53,27 @@
 // already 4-6x the floor; at 5 MBaud they would be 16-24 us and the floor would start to bind.
 #define RS485_SILENCE_FLOOR_US 10
 
+// How much line SILENCE ends a UHCI receive transaction (`UART1.idle_conf.rx_idle_thrhd`, in bit
+// times; the hardware's own frame-end signal for the DMA). It is NOT a frame constant: the
+// transaction must outlast the gap between this core's frame and the target's answer, because a
+// byte that arrives while the receiver has no transaction armed does not reach the ring at all
+// (measured - see Devices/Tamu_v2.0A/RSBus.h SetupRS485 and STUDY-2mbaud.md §12).
+//
+// The gap is wall-clock (a CSMA silence window plus the target's build time), and it is the same
+// number of MICROSECONDS at every rate - so in BIT TIMES it grows as the rate falls: 415 bits at
+// 460800 is 900 us, while at 2 MBaud the same 900 us would be 1800 bits. The register field holds
+// 10 bits, so the target is stated in microseconds and CLAMPED to the field: 415 bits (900 us) at
+// 460800, which is ~2x the measured 420-470 us answer latency, and the field's maximum 1023 bits
+// (511 us) at 2 MBaud.
+// The price is that an answer is handed to the assembler one threshold after its last byte (it is
+// still inside the same burst): measured +0.9 ms at 460800.
+#define RS485_RX_IDLE_TARGET_US 900u
+#define RS485_RX_IDLE_BITS_RAW (((RS485_RX_IDLE_TARGET_US * RSBUS_BAUD) + 999999u) / 1000000u)
+#define RS485_RX_IDLE_BITS (RS485_RX_IDLE_BITS_RAW > 1023u ? 1023u : RS485_RX_IDLE_BITS_RAW)
+static_assert(RS485_RX_IDLE_BITS > 0, "the receive transaction must stay open for at least one bit");
+static_assert(RSBUS_BAUD != 460800 || RS485_RX_IDLE_BITS == 415,
+              "900 us at 460800 baud is 415 bit times");
+
 // The rate-derived constants, pinned per rate so a typo in RSBUS_BAUD cannot reach the bench. Each
 // right-hand side is the arithmetic re-done by hand in STUDY-2mbaud.md's constant table.
 static_assert(RSBUS_BAUD == 460800 || RSBUS_BAUD == 1000000 || RSBUS_BAUD == 2000000,

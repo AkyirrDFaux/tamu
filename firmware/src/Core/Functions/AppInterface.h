@@ -379,6 +379,9 @@ extern uint32_t RS485TxStintWorstMs; // defined in Devices/Tamu_v2.0A/RSBus.h (l
 // one lost echo - this is the counter that says the receive path was ever unarmed when it must not
 // have been. Zero in a healthy run (card t_25a57417, owner directive 2026-11-21).
 extern uint32_t RS485RxArmFails;
+// Bench diagnostic (card t_bcee813b): prints what each DMA transaction actually carried. Empty
+// unless the core is built with -DRS485_RX_TRACE=1, so a shipped image costs nothing for it.
+extern void RS485RxTraceDump();
 
 // --- WHY an app-forwarded write went unanswered (card t_e707d153, E79) ------------------------
 //
@@ -767,6 +770,7 @@ inline void AppBusGateDrain()
         DeviceLog("BUSGATE", "keep kept=%lu dropped=%lu received=%lu",
                   (unsigned long)BusRxKept, (unsigned long)BusRxDestroyed,
                   (unsigned long)AppBusRxBytes);
+        RS485RxTraceDump(); // bench only: empty unless -DRS485_RX_TRACE=1
         // Every frame that took the wire while a transaction was owed an answer, newest last.
         for (uint8_t n = 0; n < APP_BUS_GATE_STRAY_SLOTS; n++)
         {

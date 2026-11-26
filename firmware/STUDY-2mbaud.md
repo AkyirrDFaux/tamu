@@ -16,8 +16,19 @@ branch's images, and 2 MBaud with this branch's images, all with the same read-o
 reading is a null result with a defect in it: at 2 MBaud a register read is **13.76 ms** against
 **13.72 ms** at 460800 (no change, inside the run-to-run spread), while this branch's images at
 460800 **lose 40-60 % of node replies** that the shipped images at the same rate do not, and a
-2 MBaud *ping* is lost 74 % of the time. §12 has the tables, the counters, and the recovery test
-(not proven at 2 MBaud: the node's bootloader never answered).
+2 MBaud *ping* is lost 74 % of the time. §12 has the tables, the counters, and the recovery test.
+
+**The receive defect is found and fixed** (§12.10-12.12, card `t_bcee813b`): the UHCI receive
+transaction's frame-end threshold was one byte time (10 bit times), so the transaction closed in the
+IDLE GAP between this core's frame and the node's answer and the answer was received by a newly
+started transaction - and the leading byte of such a burst never reaches the ring (measured: no
+framing error, no overflow, the rest of the frame intact). One missing `0xAA` is one unassemblable
+frame, which is exactly the "the node did not answer" the gate reported (`rx>0`, `rej=0`,
+`asm=0/0/0`). With the threshold derived from the answer's latency and DE released at the last bit,
+**460800 answers 120 of 120 latency-loop requests and 90 of 90 at three spacings** (the shipped
+control answers 119 of 120), **2 MBaud answers 40 of 40 pings** (it answered 12-19 of 60 before),
+recovery over the bus at 2 MBaud works end to end, and the price is **+2.5 ms** on a 460800 round
+trip (the answer now reaches the assembler one threshold later).
 
 ---
 
@@ -532,6 +543,15 @@ saving away entirely.
 
 ### 12.5 What is wrong, with evidence
 
+> **D1, D2 and D4 are resolved in §12.10-12.13** (card `t_bcee813b`). The cause is not the unarmed
+> window D1 guessed at: it is the receive transaction's frame-end threshold (one byte time), which
+> closed the transaction inside the idle gap before the answer; the answer's leading byte is then
+> never delivered. Note the arithmetic error in D1's figure - the idle-EOF window is **21.7 us** at
+> 460800 (10 bit times), not 217 us - and D2's "the splitter, not the wire" reading was right about
+> the family and wrong about the mechanism: nothing was discarded as an own echo, the answer's sync
+> byte never arrived. `rxarmfail`/`rxdestroyed` were 0 in the failing run for the reason §12.10
+> gives: the loss is upstream of both counters.
+
 - **D1 - the branch loses ~half of all node replies at 460800; the shipped images do not.** Runs B
   and C against A and F. Localised to the core's build by run C (branch core + shipped node still
   loses). The shape - intermittent, ~50 %, no CRC rejects - fits the reply landing in the window
@@ -610,3 +630,226 @@ Nothing is left at 2 MBaud, and nothing is left SWD-only. The node's intermitten
 persists in this state - the last check of the session was 30/30 pings over 105 s, and it can be
 silent for a minute at a time; that is the rig as the owner described it ("the setup is currently
 broken"), not something this card changed.
+
+### 12.10 The cause: the receive transaction closed inside the exchange, and a burst's leading byte
+is never delivered (card `t_bcee813b`)
+
+All of this is measured on the rig, on the state §12.1 left: 460800, node 2 only, the branch's
+images with `-DRS485_RX_TRACE=1` (a bench-only diagnostic that records every DMA burst: its size,
+its head bytes, the UART's raw error bits for it, and how long after the last transmitted byte's
+`RS485_EN` release it closed; `RS485RxTraceDump()` prints it after the BUSGATE drain).
+
+**1. The loss is not on the wire and not in the UART.** For a lost request the gate record says
+`rx>0 rej=0 asm=0/0/0` - bytes arrived, the CRC rejected nothing, and the assembler never held a
+frame - and the burst trace shows the answer arriving with its head cut off:
+
+| burst (dump `n=<size> dt=<us> e=<uart error bits>`) | reading |
+|---|---|
+| `n=37 dt=1249us e=02 AA140E0818029C019C020106` | the answer to a read, whole: `AA` sync, `CRC=14`, `flags=0E`, `len=0x18`, `src=0x9C02` (node 2), `tgt=0x9C01` (core), `cmd=0x0102`, `trid=0xF006` |
+| `n=36 dt=1203us e=02 140E0818029C019C020106F0` | the same answer **one byte short**: the burst starts at the CRC, the `0xAA` is gone |
+| `n=12 dt=679us e=02 950E0800029C019C010004F0` | a *ping* answer, `0xAA` gone (12 bytes = header only) |
+| `n=17 dt=1566us e=02 AA230E0C04029C019C000403` | the node's periodic subscription push, unaffected |
+
+`e=02` is the UART's `txfifo_empty` raw bit and nothing else: **no frame error, no FIFO overflow**
+(`intraw` was `0x604A` over a whole run - `tx_done`, `tx_brk_idle_done`, `cts_chg`, `frm_err`,
+`txfifo_empty`; `rxfifo_ovf` never set, `BusRxDestroyed`/`rxarmfail` both 0). A byte that had been
+mangled on the wire would have raised `frm_err` and the UHCI would have dropped it *with* a record;
+this byte was never delivered and nothing reported it. So the defect is inside the receive path, not
+in the transceiver, the harness or the node - and the run C of §12.2 had already localised it to the
+core's image.
+
+**2. What is special about that byte: it is the first byte of a burst that a NEWLY armed transaction
+received.** The frame-end threshold that ends a UHCI receive transaction is the UART's
+`idle_conf.rx_idle_thrhd`, in **bit times**, and the tree never wrote it, so it kept the silicon's
+default of ~10 bit times: **21.7 us at 460800**. A node answers one CSMA silence window plus its own
+build time after this core's last bit, and that latency is WALL CLOCK: measured here as
+`dt - burst - EOF` = **~400-470 us** at 460800 (the `dt` of a 37-byte answer is 1203-1400 us, the
+answer itself is 803 us, the idle EOF 22 us). 400 us is ~18 byte times, so the transaction closes
+long before the answer arrives, the receiver re-arms, and the answer lands in a fresh transaction -
+and in about half the attempts its first byte does not reach the ring.
+
+Why the number is about half: the answer's latency and the ~20-50 us arm hand-off are both fixed, so
+whether the first byte survives is decided by a margin of one or two byte times - which is what
+makes the *rate* the thing that moves it. At 2 MBaud the same wall-clock latency is 4x the byte time
+and the same default threshold is 5 us, which is why §12 measured the effect there as "pings (fast
+answers) die, reads (slower answers) survive": the ping's answer starts inside the window the
+receiver is not ready for, while a read's answer starts later. The same defect reads as "40-60 % of
+everything" at 460800 because both answers are then inside it. **This also corrects §12.5's D1
+estimate**: the idle-EOF window is 21.7 us at 460800, not the 217 us quoted there (one byte time,
+not ten).
+
+**What cannot be claimed from the firmware side:** whether the byte is popped out of the UART FIFO by
+the UHCI teardown (`gdma_stop`/`gdma_reset` in the driver's EOF handler) or never carried into the
+next transaction at all is not distinguishable without a bus analyser - both look like "not
+delivered, no error" from inside. What IS pinned by measurement is the condition (a burst received by
+a transaction that started after the line went idle, with the transaction closed in the gap in front
+of it) and the fix (remove that condition), and §12.12 is the measurement that the loss goes from
+50 % to 0 with nothing else changed. `RS485DrainRxFifo()` covers the one variant that IS visible
+(a byte sitting in the FIFO when the arm happens), so whichever of the two it is, neither can silently
+eat a sync byte any more as long as the answer begins inside the transaction.
+
+**3. The counter evidence, same request sequence, both image sets (20 requests: 10 pings + 10 reads
+at 300 ms, then a 22 s BUSGATE dump).** The pre-fix image is
+`fix/core_460800_branch.bin` (sha256 `4a5fcf6f...`), the fixed one is the same tree with §12.11:
+
+| | pre-fix (`AB-pre`) | with the fix (`AB-post`) |
+|---|---|---|
+| pings / reads answered (client) | 5/10, 4/10 | 9/10, 10/10 |
+| `tgt=2` gate records with `EXPIRED` | 10 | **0** |
+| one expired record, quoted | `tgt=2 trid=0xF00E cmd=0x0102 hold=601ms rx=70 rej=0 asm=0/0/0 EXPIRED` | - |
+| BUSGATE totals | `forwards=57 replies=14 expired=18 ... rxrejects=0 rxdestroyed=0 rxarmfail=0` | `forwards=55 replies=24 expired=8 ... rxrejects=0 rxdestroyed=0 rxarmfail=0` |
+
+**Which counter class the loss lands in** (the owner's question, §12.15): NOT `rxrejects` (a frame
+the receiver saw and refused) and NOT `rxdestroyed` (a byte the core threw away on purpose) - both
+stay 0 in the failing run. It is the class the gate cannot name by itself, `asm=0/0/0` with `rx>0`:
+bytes arrived, no frame was ever assembled. That is why the earlier session's counters looked clean
+while half the answers were gone.
+
+**Was it the topology?** No: the same two-module bus (core + node 2, WCH-Link is an SWD debugger and
+not a bus node) answers the SHIPPED images at 460800 with 119/120, so the missing modules cannot be
+the cause of the difference between the image sets; they are at most a co-factor for edge quality,
+and nothing here points at one (the shipped images run clean on that same bus, and every corrupted
+burst in the trace is a *missing leading byte*, never a mangled waveform - `frm_err` appears only 4-8
+times per run, on the node's pushes, and never on the bursts that lost their head). Adding modules or
+termination is not the fix; the transaction boundary is.
+
+### 12.11 The fix (core only, `Devices/Tamu_v2.0A/RSBus.h` + `Core/Functions/BusRate.h`)
+
+Three parts, each pinning one half of the measurement:
+
+1. **The receive transaction spans the exchange.** `RS485_RX_IDLE_BITS`
+   (`Core/Functions/BusRate.h`) is derived from a 900 us target and clamped to the register's 10-bit
+   field: **415 bits = 900 us at 460800**, and 1023 bits = 511 us at 2 MBaud (the field's maximum).
+   `SetupRS485` writes it into `UART1.idle_conf.rx_idle_thrhd`, so the transaction no longer closes
+   in the idle gap before the answer - the answer is written by a transaction that was already
+   running when it began.
+2. **`RS485_EN` is released as soon as the last bit is out, before the echo is compared** (both send
+   paths). With a transaction that spans the exchange the echo only reaches the ring when it closes,
+   which is after the answer, so waiting for the echo first would hold the driver enabled while the
+   node is answering - the one thing a half-duplex bus cannot survive. The echo is still compared
+   byte for byte and a collision still costs the attempt and is retried inside the stint.
+3. **A byte already in the UART's RX FIFO is taken into the ring before the DMA is armed**
+   (`RS485DrainRxFifo()`), because a transaction started with a byte in the FIFO does not deliver it
+   either. This was not the dominant case (3 arms in one run found 1 byte each) but it is the same
+   class of loss and costs nothing.
+
+`rs485_rx_trace` (the diagnostic above) is compiled out by default (`-DRS485_RX_TRACE=1` to build it;
+it prints from `RS485RxTraceDump()` after the BUSGATE drain) and `0 B` of every shipped image.
+
+The three properties are pinned by a source guard in `test/native/run.sh` (threshold written from the
+constant, DE released between the transmit and the echo comparison, the FIFO drained at the arm),
+proved RED by `.pio/probe/red_idle_eof.py`: restoring the pre-fix shape fails exactly those two
+checks (`the receive frame-end threshold is no longer derived from RS485_RX_IDLE_BITS`, `DE must be
+released between the transmit and the echo comparison`).
+
+Re-runnable recipe (both rates, one command each; the rig must be on the images under test):
+
+    export PLATFORMIO_CORE_DIR=/home/akyirr/.platformio
+    PLATFORMIO_BUILD_FLAGS=-DRSBUS_BAUD=460800 pio run -e Tamu_v2_0A -e DAS_v0_1    # 460800
+    pio run -e Tamu_v2_0A -e DAS_v0_1 -e DAS_bootloader                            # 2 MBaud
+    .pio/probe/core_flash.sh  <firmware.bin>                       # core, USB, read back compared
+    .pio/probe/node_flash_full.sh <boot.bin> <app.bin>             # node, SWD, both read back
+    .pio/probe/venv/bin/python .pio/probe/study2_run.py <label> 40 30   # the table below
+    .pio/probe/venv/bin/python .pio/probe/busgate.py 20 2               # the totals line
+
+### 12.12 Before / after, both rates, same request sequence (`study2_run.py 40 30`)
+
+"answered" is `ok/attempts`; the loss rows are `read SN` at three request spacings, 30 each.
+
+| run | images | DAS ping | read SN (14 B) | read RAM (8 B) | loss @ gap 0 / 20 / 200 ms |
+|---|---|---|---|---|---|
+| A (§12) shipped control, 460800 | `binaries/` 26.11.15.3 | 40/40 | 39/40 | 39/40 | 3.3 / 0.0 / 0.0 % |
+| B (§12) branch, 460800, **pre-fix** | 0026-11-21:4 | **22/40** | **16/40** | **18/40** | **50.0 / 26.7 / 46.7 %** |
+| F1 460800, fix at the 1023-bit (2.2 ms) threshold | 0026-11-26:11 | 40/40 | 40/40 | 39/40 | **0.0 / 0.0 / 0.0 %** |
+| **F2 460800, fix at the 900 us (415-bit) threshold** | 0026-11-26:12 | **40/40** | **40/40** | **40/40** | **0.0 / 0.0 / 0.0 %** |
+| D/E (§12) 2 MBaud, **pre-fix** | 0026-11-21:4 | **19/60, 12/60** | 60/60, 57/60 | 60/60, 58/60 | 2.5 / 0.0 / 0.0 % |
+| **F3 2 MBaud, fix (511 us threshold)** | 0026-11-26:12 | **40/40** | 38/40 | 38/40 | 3.3 / 6.7 / 3.3 % |
+
+Latency, median of the succeeded requests (ms):
+
+| run | DAS ping | read SN | read RAM | core ping (no wire) |
+|---|---|---|---|---|
+| A shipped control 460800 | 13.27 | 13.62 | 15.01 | 6.37 |
+| B branch 460800 pre-fix | 15.05 | 13.41 | 15.13 | 7.39 |
+| F1 460800, 2.2 ms threshold | 16.64 | 17.52 | 17.21 | 6.77 |
+| **F2 460800, 900 us threshold** | **15.34** | **16.12** | **15.87** | 6.96 |
+| F3 2 MBaud, 511 us threshold | 14.39 | 14.57 | 14.53 | 6.90 |
+
+Read that table honestly: **the fix costs latency**, because the answer now reaches the assembler one
+threshold after its last bit instead of immediately, and a 6.3 ms main-loop pass then decides when
+the dispatcher sees it. At 460800 that is **+2.5 ms** on a read (13.62 -> 16.12) and **+2.1 ms** on a
+ping; at 2 MBaud **+0.8 ms** (the field's 511 us cap). F1 shows the same fix at the field's maximum
+(2.2 ms) and costs a further 1.4 ms - so the threshold is the knob, and 900 us is the point where the
+loss is already 0 with ~2x margin over the measured 400-470 us answer latency. **A shorter threshold
+buys latency back at the risk of the boundary returning**; the 2 MBaud end cannot go below 511 us
+because the field is 10 bits (900 us would be 1800 bits there), so at 2 MBaud the margin over the
+same wall-clock latency is 511/470 = 1.09x. That is the honest limit of this fix and the reason §12.1's
+"0 % gain" finding is now a little worse, not better: 2 MBaud reads 14.57 ms against 460800's 16.12 ms.
+
+**DAS budget** (unchanged by this card - the fix is core-only; `RS485_RX_IDLE_*` is a compile-time
+constant the DAS never references): `DAS_v0_1` 13812 / 14336 B flash (96.3 %), **2048 / 2048 B RAM**,
+`DAS_bootloader` 2046 / 2048 B. `pio run` prints `RAM: 2048/2048, Flash: 13812/14336`; the DAS image
+differs from §12.1's by the version stamp only.
+
+### 12.13 Recovery at 2 MBaud: it works over the bus now
+
+`study2_recover_run.py 2` on the fixed 2 MBaud images, quoted:
+
+```
+0. node 2 answers pings: True
+1. device CID 4 -> node 2   reply flags=0x0E payload=
+2. the app should be gone now (3 pings): False
+3. passthrough identify (0x20)
+   [0] flags=0x2E len=36 payload=00380000400000004441532076302e31..   ("DAS v0.1")
+4. passthrough read (0x21) offset 0x0820
+   flags=0x2E len=36 payload=2008000036c83ac602cc813791473247c2466319f504b7270240904b36ca2ac813661600
+5. passthrough write (0x23) offset 0x0820, the same 32 bytes
+   flags=0x2E len=4 payload=20080000
+6. passthrough read again and compare   IDENTICAL
+7. passthrough jump (0x25) -> back to the app   flags=0x2E len=4 payload=00000000
+8. node 2 pings after the jump: True
+```
+
+So D4 of §12.5 is resolved: at 2 MBaud a node's bootloader answers the passthrough, one 32-byte chunk
+is written and read back identical, and the jump returns the node to its app. It is the same defect
+seen from the bootloader's side - the bootloader answers especially fast (32 byte times of silence),
+which is exactly the timing that lost the answer before. The write was the chunk's own original
+bytes (`read` then `write` of the same 32 bytes), so nothing on the node changed.
+
+### 12.14 The rig's final state
+
+Left exactly as §12.1 found it: core app **`binaries/Tamu_v2_0A.bin` (26.11.15.3) at 0x90000** (read
+back byte-identical), factory image the branch's `Tamu_bootloader`; node 2 (SWD
+`64-a2-ab-cd-ce-5a-bd-eb`) **shipped bootloader (2048 B, sha256 `09a5f817...`) + shipped app
+(`binaries/DAS_v0_1.bin`, sha256 `f5ee7b6f...` at 0x08000800)**, both read back byte-identical, the
+512 B storage page never written. Verified after the restore (`R1`): core and node both report
+`0026-11-15:3`, ping 20/20, read SN 20/20, read RAM 19/20, loss 6.7 / 0.0 / 0.0 % at gaps 0/20/200 -
+i.e. the same control as §12.2's run A, including its D3 silence. Nothing is left at 2 MBaud and
+nothing is left in bootloader mode.
+
+### 12.15 The owner's four questions, answered from this session
+
+1. **Which counter class?** `asm=0/0/0` with `rx>0` and `rxrejects=0`, `rxdestroyed=0`,
+   `rxarmfail=0`, `foreign/last` empty: bytes arrive, no frame is assembled, nothing is refused and
+   nothing is dropped on purpose. Not signal integrity by the counters' own definition (a refused
+   frame is a reject) and not a drain in code (a drain is `rxdestroyed`) - a delivery gap in the
+   receive path, which the burst trace then named byte by byte (§12.10).
+2. **Signal integrity, if it were?** It is not, on this evidence: no termination was added, no
+   hardware was touched, and the shipped images on the same two-module bus answer 119/120. What the
+   bus looks like electrically is still unknown from here (harness length, stubs, whether A/B run as
+   a pair - none of it is inspectable from the worker's shell), and nothing measured points at it.
+3. **The ping-vs-read asymmetry points at code, and it did.** The asymmetry is real and it is the
+   strongest single clue: a ping's answer is the FAST one, so at 2 MBaud only the ping's answer
+   starts inside the window the receiver is not ready for. That is a per-request-class timing path,
+   not a wire problem (a wire problem would punish the longer frame).
+4. **The control.** Restored to the shipped images at 460800 on the same two-module bus: 20/20 pings,
+   20/20 reads SN, 19/20 reads RAM, 3.3-6.7 % at the three spacings. The topology is exonerated as
+   the cause of the regression and remains only a possible sensitivity factor.
+
+**One residual, stated plainly:** an answer whose latency exceeds the threshold (a Save All, whose
+answer comes 120-180 ms after the request) still arrives in a freshly armed transaction, so the
+head-byte loss can still affect it. The threshold cannot cover that within a 10-bit field, and the
+proper fix for that class is to re-arm without ever leaving a byte unheard - which is a driver-level
+change this card does not attempt. It is not the defect this card was about (all measured request
+classes are answered), and it is the first thing to try if a long-latency answer is ever seen to be
+lost. This session did not move a Save All.

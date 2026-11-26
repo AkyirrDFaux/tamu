@@ -2049,6 +2049,45 @@ fi
 fail=$((fail + rxbus_fail))
 echo
 
+# t_bcee813b: the answer must be received by an ALREADY RUNNING DMA transaction, and DE must be
+# released as soon as the frame's last bit is out. Both are properties of the ORDER in the core's
+# RSBus.h and neither can be seen from a counter when it regresses (the symptom is a reply whose
+# leading 0xAA never arrived - silently dropped, no CRC reject, no destroyed byte), so they are
+# pinned on the source:
+#   (1) the receive transaction's frame-end threshold is written from RS485_RX_IDLE_BITS, and that
+#       constant spans the answer's latency (BusRate.h derives it from a microsecond target);
+#   (2) the packet send releases DE BEFORE it compares the echo - otherwise a transaction that
+#       spans the exchange would keep the driver enabled while the target answers;
+#   (3) a byte already in the UART's own RX FIFO is taken into the ring before the DMA is armed,
+#       because a transaction that is started with a byte in the FIFO does not deliver it.
+# RED: .pio/probe/red_idle_eof.py restores the 10-bit threshold and the echo-before-DE order and
+# expects this guard to fail.
+echo "### source guard: the answer is received inside a running transaction, DE drops at the last bit"
+idle_fail=0
+if ! grep -q 'UART1.idle_conf.rx_idle_thrhd = RS485_RX_IDLE_BITS;' "$TAMU_RSBUS"; then
+    echo "FAIL $TAMU_RSBUS: the receive frame-end threshold is no longer derived from RS485_RX_IDLE_BITS"
+    idle_fail=1
+fi
+if ! grep -q 'RS485_RX_IDLE_BITS' src/Core/Functions/BusRate.h; then
+    echo "FAIL src/Core/Functions/BusRate.h: RS485_RX_IDLE_BITS is missing"
+    idle_fail=1
+fi
+if ! grep -q 'RS485DrainRxFifo();' "$TAMU_RSBUS"; then
+    echo "FAIL $TAMU_RSBUS: a byte already in the UART FIFO is no longer taken into the ring at the arm"
+    idle_fail=1
+fi
+# The DE release must come BEFORE the echo comparison. Anchored on the packet send itself (the
+# first DE release in the file is SetupRS485's, which would make a plain line-number compare
+# vacuous): between the transmit submit and the echo chunk read there must be a DE release.
+SEND_BLOCK=$(awk '/RS485TxSubmit\(TxBuffer, TxLen\)/ { f=1 } f { print } /const int Got = RS485RxRead\(RxChunk/ { if (f) exit }' "$TAMU_RSBUS")
+if ! printf '%s\n' "$SEND_BLOCK" | grep -q 'gpio_set_level(RS485_EN_PIN, 0);'; then
+    echo "FAIL $TAMU_RSBUS: DE must be released between the transmit and the echo comparison"
+    idle_fail=1
+fi
+[ $idle_fail = 0 ] && echo "PASS: the receive transaction spans the answer, DE drops at the last bit, and the FIFO is drained before an arm"
+fail=$((fail + idle_fail))
+echo
+
 # t_049cbe93: the SEMANTICS of the destroyed-byte counter (the block above only checks that it
 # exists). BusRxDestroyed is the number that lets "the node never answered" be told apart from
 # "this core ate its answer" in a BUSGATE read-back, so it has to count destruction and nothing
