@@ -445,6 +445,15 @@ the flashes named in §12.1. Probe transcripts are in `.pio/probe/study2/` (`run
   `.two.bin fa06a0f5…`, `DAS_bootloader.base.bin 2dd7b402…`, `.two.bin 76014d69…`.
   The **control** is `Tamu/binaries/` (2026-11-15, version 26.11.15.3, `MANIFEST.txt` hashes
   `9d08662a…` / `f83e9428…`), unchanged and used read-only.
+- **Rebuilt today from the committed tree** (after the study commit): `pio run -e Tamu_v2_0A -e
+  DAS_v0_1` -> `DAS_v0_1 RAM 2048/2048, Flash 13808/14336` and `Tamu_v2_0A RAM 102716/327680, Flash
+  732846/2633728`, `2 succeeded`. The **DAS 2 MBaud image is byte-identical** to the one flashed
+  (`fa06a0f5…`, `sha256sum` on both); the core image is the same size (733520 B) and differs in **78
+  of 733520 bytes** - the version stamp (build date + iteration, compiled into instruction
+  immediates) and the ESP app descriptor's date/ELF-sha fields. So the node image measured is exactly
+  the tree's image; the core image measured is the same code with an older stamp.
+- Native suite after the study commit: `bash test/native/run.sh` -> **127 PASS, 0 FAIL, exit 0**
+  (`.pio/probe/study2/native_tests.txt`, packaging checks included).
 - **A trap for anyone repeating this: the 460800 and 2 MBaud images carry the SAME version stamp**
   (`0026-11-21:4` - `scripts/version.py` hashes the *sources*, and `-DRSBUS_BAUD` is a build flag),
   so a device's `System 0` cannot tell you which rate it is running. The sha256 of the flashed `.bin`
