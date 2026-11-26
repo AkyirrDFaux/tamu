@@ -545,10 +545,14 @@ saving away entirely.
   begins inside the echo's own transaction, and the echo/reply split (`ClassifyEchoByte`) is what
   decides it. Reads are slow enough to start after the idle-EOF. So the same defect as D1, seen
   from the other side: the splitter, not the wire.
-- **D3 - intermittent silence at 2 MBaud.** Minutes after a clean 60/60 run, node 2 stopped
-  answering for ~30 s at a time (20 probes 3 s apart: 0/10 answered, then 2, then 1) while its
-  uptime kept climbing (no reboot). Not explained. It is why run D's numbers are quoted from the
-  window right after flashing, and why the same 60/60 was reproduced in run E rather than assumed.
+- **D3 - intermittent silence of the node, at both rates.** Minutes after a clean 60/60 run at
+  2 MBaud, node 2 stopped answering for ~30 s at a time (20 probes 3 s apart: 0/10 answered, then
+  2, then 1) while its uptime kept climbing (no reboot). **It also happens at 460800 with the
+  shipped images**: at the end of the session the restored rig read silent on three addresses in a
+  row and then answered **30/30 over 105 s** with nothing changed. So this is a property of the rig
+  (node or harness), not of the rate, and it is the honest reason run A's gap-200 bucket shows
+  13.3 % while its gap-20 bucket shows 0 %. It is why each rate was measured twice and why the
+  numbers above are quoted with their attempt counts.
 - **D4 - recovery over the bus is NOT proven at 2 MBaud.** `study2_recover_run.py 2`: device CID 4
   took the node out of its app (pings stopped) but the bootloader never answered - passthrough
   identify `0x20` gave `flags=0x4E payload=03` (deadline) eight times over 12 s, and the jump `0x25`
@@ -602,4 +606,7 @@ here points at them, because the shipped images run ~0 % loss at 460800 on this 
 branch's current `Tamu_bootloader` (433296 B at 0x10000). Node 2 (SWD `64-a2-ab-cd-ce-5a-bd-eb`):
 **`binaries/DAS_bootloader.bin` + `binaries/DAS_v0_1.bin`**, both at 460800, storage untouched.
 Verified after the restore (run F): 39/40 pings, read SN 13.60 ms, 0-6.7 % loss at gaps 0/20/200.
-Nothing is left at 2 MBaud, and nothing is left SWD-only.
+Nothing is left at 2 MBaud, and nothing is left SWD-only. The node's intermittent silence (D3)
+persists in this state - the last check of the session was 30/30 pings over 105 s, and it can be
+silent for a minute at a time; that is the rig as the owner described it ("the setup is currently
+broken"), not something this card changed.
