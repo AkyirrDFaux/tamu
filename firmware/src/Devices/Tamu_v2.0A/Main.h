@@ -289,11 +289,13 @@ Script.BootLoad();         // loads SCR_XXX scripts flagged load-on-boot (Docs/S
             Name[8] = '\0';
             for (int i = 7; i >= 0 && (Name[i] == ' ' || Name[i] == '\0'); i--)
                 Name[i] = '\0';
-            // The panel's pixel count and the heap block that count bought: the two figures that say
-            // what the fitted panel costs (Vysi1Display::BytesPerLed = 20 B per pixel + 2 B per cell).
-            ESP_LOGI("INIT", "layout %u '%s': %s, %u px, %u B", (unsigned)(Panel + 1), Name,
+            // The panel's pixel count, its fitted part count and the heap block those bought: the
+            // three figures that say what the fitted panel costs (Vysi1Display::BytesPerLed = 8 B per
+            // pixel + 1 B per fitted part, then 7 B of state per part, then 2 B per layout cell).
+            ESP_LOGI("INIT", "layout %u '%s': %s, %u px, %u part(s), %u B", (unsigned)(Panel + 1), Name,
                      Vysi1LayoutFile::ResultName(Applied), (unsigned)Disp.LedCount,
-                     (unsigned)Vysi1Display::PanelBytes(Disp.LedCount, Disp.LayoutCells));
+                     (unsigned)Disp.SlotCapacity,
+                     (unsigned)Vysi1Display::PanelBytes(Disp.LedCount, Disp.LayoutCells, Disp.SlotCapacity));
         }
     }
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b3 appif"); }

@@ -59,7 +59,11 @@ static Vysi1LayoutFile::Result LoadImage(const uint8_t *File, uint32_t Size, uin
 
     OutCount = Vysi1LayoutFile::Count(Table, Cells);
     if (OutBlockBytes)
-        *OutBlockBytes = (uint32_t)OutCount * 20u + Cells * 2u; // Vysi1Display::PanelBytes
+        // The layout-decided part of Vysi1Display::PanelBytes: 8 B per pixel (colour + x/y/present/
+        // mask) and 2 B per cell. The per-PART bytes (1 B per pixel + 7 B per part, sized from the
+        // render block) are fitted by the display, not implied by the file, so they are not modelled
+        // here - vysi_panel_test.cpp and vysi_parts_test.cpp size them for real.
+        *OutBlockBytes = (uint32_t)OutCount * 8u + Cells * 2u;
     return Result;
 }
 
@@ -77,7 +81,7 @@ int main()
     Size = BuildFile(File, 11, 10, Cells, 110);
     CHECK(LoadImage(File, Size, Count, &BlockBytes) == Vysi1LayoutFile::Result::Ok);
     CHECK_EQ(Count, 86);
-    CHECK_EQ(BlockBytes, 86u * 20u + 110u * 2u); // 1940 B: the block an 86-pixel 11x10 panel takes
+    CHECK_EQ(BlockBytes, 86u * 8u + 110u * 2u); // 908 B: the pixel/cell part for an 86-pixel 11x10 panel
 
     // ---- an 87-LED layout: one more cell carries LED 86 (the owner's extra LED) ----
     for (uint32_t i = 0; i < 110; i++)
@@ -85,7 +89,7 @@ int main()
     Size = BuildFile(File, 11, 10, Cells, 110);
     CHECK(LoadImage(File, Size, Count, &BlockBytes) == Vysi1LayoutFile::Result::Ok);
     CHECK_EQ(Count, 87);
-    CHECK_EQ(BlockBytes, 87u * 20u + 110u * 2u); // 1960 B
+    CHECK_EQ(BlockBytes, 87u * 8u + 110u * 2u); // 916 B
 
     // The count is the highest index the file carries + 1, not the cell count: a layout whose only
     // cell for LED 86 sits in the middle of a 5x2 table still sends 87 pixels.
@@ -116,7 +120,7 @@ int main()
     CHECK_EQ(Size, 515u); // 3 + 256 * 2 - the file the setup lane authors
     CHECK(LoadImage(File, Size, Count, &BlockBytes) == Vysi1LayoutFile::Result::Ok);
     CHECK_EQ(Count, 256);
-    CHECK_EQ(BlockBytes, 256u * 20u + 256u * 2u); // 5632 B on the heap, for this panel only
+    CHECK_EQ(BlockBytes, 256u * 8u + 256u * 2u); // 2560 B on the heap, for this panel only
     CHECK_EQ(File[0], 102); // the layout's own brightness cap (40 % of 255) survives the decode
 
     // ---- the ceiling itself: a dense 64x64 panel (4096 pixels, 4096 cells) loads ----
@@ -128,7 +132,7 @@ int main()
     CHECK_EQ(Size, 8195u);
     CHECK(LoadImage(File, Size, Count, &BlockBytes) == Vysi1LayoutFile::Result::Ok);
     CHECK_EQ(Count, 4096);
-    CHECK_EQ(BlockBytes, 4096u * 20u + 4096u * 2u); // 90 112 B: the ceiling's price on one panel
+    CHECK_EQ(BlockBytes, 4096u * 8u + 4096u * 2u); // 40 960 B: the ceiling panel's pixel/cell part
 
     // ---- one index OVER the ceiling: refused BY NAME, the previous layout untouched ----
     for (uint32_t i = 0; i < 110; i++)

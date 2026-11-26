@@ -119,32 +119,62 @@ const BlockEntry Vysi1_Entries[] = {
 // replaced, so a board carries the arrays for the panel actually fitted instead of the largest one
 // it could ever drive. Load time is the only place anything allocates: Render() and the send path
 // walk the arrays that are already there.
+//
+// PARTS: the same discipline sizes the per-part arrays. There is no compiled-in parts-per-picture
+// constant any more: the render block reports how many fields (geometry + texture parts) it
+// declares, and the panel's one heap block is carved for exactly that many mask rows and slots
+// (EnsureFields). The only firmware figure left is MaxFields, a ceiling a block may not exceed, and
+// a block over it is a NAMED refusal that leaves the last frame lit - never a frame silently drawn
+// from the first N parts, which is what the old MaxCachedFields = 12 did.
 class Vysi1Display
 {
 public:
-    // Maximum render "parts" (geometry/texture fields) cached per block; 12 leaves headroom
-    // for richer scenes.
-    static const uint32_t MaxCachedFields = 12;
+    // Maximum render parts (geometry/texture fields) one panel may cache. The COUNT belongs to the
+    // block, which reports it (ListFields with a zero cap) and is fitted to it; this is only what a
+    // block may not exceed, and one part over it is Vysi1LayoutFile::Result::TooManyFields - named,
+    // with the previous picture still live, never truncated.
+    //
+    // It is a RAM budget, not a design limit. One part costs 1 B per pixel (its geometry-mask row)
+    // plus 7 B of per-part state, all in the panel's one heap block, so at 256 px:
+    //     parts:    12        20        64 (this ceiling)
+    //     block:  5716 B    7820 B   19 392 B        (256 * (8 + parts) + 7 * parts + 256 * 2)
+    // i.e. 263 B per added part at 256 px. 64 parts on a 16x16 panel is ~18.9 KB, ~19 % of the
+    // core's 98 KB RAM footprint; on the 4096-pixel ceiling panel the same 64 parts would be
+    // 4096 * 72 + 448 + 8192 = 303 552 B, more than the free heap - so there the fit's other named
+    // result (OutOfMemory) refuses the change and the previous picture stays. The ceiling bounds what
+    // a picture may ask for; the heap bounds what a panel can carry.
+    static const uint32_t MaxFields = 64;
 
-    // THE ceiling: no layout cell may carry an index at or above this, so no panel may have more
+    // THE pixel ceiling: no layout cell may carry an index at or above this, so no panel may have more
     // pixels than this, and no layout grid may hold more cells than this (a 64x64 panel uses exactly
     // 4096 cells and 4096 pixels). One index over it is a NAMED load failure
     // (Vysi1LayoutFile::Result::IndexBeyondCapacity) and the panel keeps the layout and count it
     // already had - never a clamp, never a truncated pixel, on either panel.
     //
-    // What the ceiling costs when a layout really is that big: one pixel costs BytesPerLed (20 B) and
-    // one layout cell 2 B, so a dense 64x64 panel needs 4096 * 20 + 4096 * 2 = 90 112 B of heap on
-    // THAT panel - about 28 % of the core's 327 680 B of RAM, and 180 224 B for both panels (55 %,
-    // which may well fail with Result::OutOfMemory on a loaded board; the failure is named and the
-    // previous layout stays). The real limit on a panel this size is time, not RAM: the strips are
-    // sent bit-banged, blocking, at ~30 us per pixel, so 4096 px blocks the main loop for ~123 ms
-    // (see the frame-time note in Devices/Tamu_v2.0A/LED.h). The ceiling bounds memory; time is what
-    // bounds a panel in practice.
+    // What the ceiling costs when a layout really is that big: one pixel costs BytesPerLed(parts) and
+    // one layout cell 2 B, so a dense 64x64 panel with 12 parts needs 4096 * 20 + 4096 * 2 = 90 112 B
+    // of heap on THAT panel - about 28 % of the core's 327 680 B of RAM, and 180 224 B for both
+    // panels (55 %, which may well fail with Result::OutOfMemory on a loaded board; the failure is
+    // named and the previous layout stays). The real limit on a panel this size is time, not RAM: the
+    // strips are sent bit-banged, blocking, at ~30 us per pixel, so 4096 px blocks the main loop for
+    // ~123 ms (see the frame-time note in Devices/Tamu_v2.0A/LED.h). The ceiling bounds memory; time
+    // is what bounds a panel in practice.
     static const uint32_t MaxLeds = 4096;
-    // Bytes one pixel's arrays cost: the colour buffer (ColourClass = 4 B), its screen x, its screen
-    // y, its presence flag and its mask byte (4 B) and its geometry alpha in each cached field
-    // (MaxCachedFields = 12 B). Its layout cell is another 2 B.
-    static const uint32_t BytesPerLed = sizeof(ColourClass) + 4 + MaxCachedFields;
+
+    // Bytes one pixel's arrays cost when the panel caches `Fields` parts: the colour buffer
+    // (ColourClass = 4 B), its screen x, its screen y, its presence flag and its mask byte (4 B) and
+    // its geometry alpha in each fitted part (one byte per part). Its layout cell is another 2 B.
+    static constexpr uint32_t BytesPerLed(uint32_t Fields)
+    {
+        return sizeof(ColourClass) + 4 + Fields;
+    }
+
+    // The per-part arrays, once per panel rather than per pixel: each part's field index, kind and
+    // mask operation (3 x u8) and the stamp of the dictionary content its mask was built from (u32).
+    static constexpr uint32_t FieldStateBytes(uint32_t Fields)
+    {
+        return Fields * (sizeof(uint32_t) + 3);
+    }
 
     // The block's two halves live in the board's static spaces; the display holds references.
     Vysi1Volatile &Vol;
@@ -157,9 +187,11 @@ public:
     static uint32_t InstanceCount;
 
     // ---- the panel's arrays: one heap block per layout load -------------------------------------
-    // Block layout: ColourClass Buffer[LedCount] | uint16_t Layout[LayoutCells] | LedX |
-    // LedY | LedPresent | Mask | GeoMask (MaxCachedFields rows of LedCount). All null while the panel
-    // has no map: an unloaded panel owns no memory at all.
+    // Block layout: ColourClass Buffer[LedCount] | uint32_t CachedFieldStamp[slot] |
+    // uint16_t Layout[LayoutCells] | LedX | LedY | LedPresent | Mask | GeoMask (slot rows of
+    // LedCount) | CachedFields | CachedFieldKind | CachedFieldOp. All null while the panel has no
+    // map: an unloaded panel owns no memory at all. `slot` is the fitted part count (SlotCapacity),
+    // not a firmware constant - the render block decides it.
     ColourClass *Buffer = nullptr;
     // The panel's map: Lw x Lh cells, each the LED index that cell drives or Vysi1LayoutFile::Unused.
     uint16_t *Layout = nullptr;
@@ -173,8 +205,8 @@ public:
     // Mask: per-LED alpha (0..255) of the current mask section. Textures consume and
     // reset it; geometries accumulate into it.
     uint8_t *Mask = nullptr;
-    // Cached per-field geometry alpha (0..255), invalidated on block/offset/layout change:
-    // MaxCachedFields rows of LedCount bytes (12 B per pixel; see BytesPerLed).
+    // Cached per-part geometry alpha (0..255), invalidated on block/offset/layout change: one row of
+    // LedCount bytes per fitted part (1 B per pixel per part; see BytesPerLed).
     uint8_t *GeoMask = nullptr;
 
     // 0 x 0 = no map. The grid size is the loaded file's header; nothing in the firmware gives
@@ -200,28 +232,46 @@ public:
 
     // Per-frame field classification, cached alongside the geometry mask and recomputed
     // only when the block/offset/layout changes. Kind: 1 = geometry, 2 = texture, 0 = other.
-    uint8_t CachedFields[MaxCachedFields];
-    uint8_t CachedFieldKind[MaxCachedFields];
+    // The arrays hold SlotCapacity entries - the count the render block reported when the panel's
+    // block was carved - so they are exactly as long as the picture is.
+    uint8_t *CachedFields = nullptr;    // slot -> the block's field index
+    uint8_t *CachedFieldKind = nullptr;
     uint16_t CachedFieldCount = 0;
+    uint16_t SlotCapacity = 0; // parts the live block's per-part arrays carry
 
     // Per-slot stamp of the geometry field's dictionary content at the last rebuild (0 = stale).
     // The mask of a field is recomputed only when ITS keys changed: a write to one part of the
     // block (the emote script rewrites the lid matrix every pass) no longer costs the whole
     // block's shape pass. A field whose stamp is unchanged keeps its GeoMask slot.
-    uint32_t CachedFieldStamp[MaxCachedFields] = {};
+    uint32_t *CachedFieldStamp = nullptr;
     // The field's mask operation, read at rebuild time (it is part of the stamped content), so
     // the per-frame apply pass does not re-walk the dictionary once per part per frame.
-    uint8_t CachedFieldOp[MaxCachedFields] = {};
+    uint8_t *CachedFieldOp = nullptr;
+
+    // What the fitted arrays were sized against, so a frame can tell in O(1) whether the fit is
+    // still good: the render block, its generation (every dictionary change bumps it) and the pixel
+    // count (the mask rows' stride). A block that only SHRANK keeps its larger arrays; growth and a
+    // new layout re-carve the panel's block (Refit).
+    DynamicBlockDescriptor *FitBlockPtr = nullptr;
+    uint32_t FitGeneration = 0xFFFFFFFF;
+    uint16_t FitLedCount = 0;
+    // Why the last fit was refused, or Ok. Render() leaves the previous frame untouched on anything
+    // else, so a panel over the ceiling (TooManyFields) or out of heap (OutOfMemory) keeps showing
+    // the picture it had instead of losing parts.
+    Vysi1LayoutFile::Result FieldFitResult = Vysi1LayoutFile::Result::Ok;
 
     // Set by ApplyGeometryField when any geometry wrote a non-zero alpha this frame.
     // Textures/effects apply only inside the mask, so an empty mask skips them entirely.
     bool MaskAny = false;
 
-    // Bytes the heap block for `Leds` pixels and `Cells` layout cells needs - the figure the size
-    // budget is quoted in (see MaxLeds).
-    static constexpr uint32_t PanelBytes(uint32_t Leds, uint32_t Cells)
+    // Bytes the heap block for `Leds` pixels, `Cells` layout cells and `Fields` fitted parts needs -
+    // the figure the size budget is quoted in (see MaxLeds and MaxFields). One part adds
+    // BytesPerLed's last byte for every pixel plus 7 B of state, so the price of a richer picture is
+    // arithmetic: 1 B per pixel per part, + 7 B per part.
+    static constexpr uint32_t PanelBytes(uint32_t Leds, uint32_t Cells, uint32_t Fields)
     {
-        return Leds * BytesPerLed + Cells * (uint32_t)sizeof(uint16_t);
+        return Leds * BytesPerLed(Fields) + FieldStateBytes(Fields) +
+               Cells * (uint32_t)sizeof(uint16_t);
     }
 
     // The geometry cache's row for render part `Slot`: LedCount bytes, carved out of the panel's one
@@ -264,41 +314,53 @@ public:
     {
         uint8_t *Block = nullptr; // the allocation base; Buffer points at it
         ColourClass *Buffer = nullptr;
+        uint32_t *CachedFieldStamp = nullptr;
         uint16_t *Layout = nullptr;
         uint8_t *LedX = nullptr;
         uint8_t *LedY = nullptr;
         uint8_t *LedPresent = nullptr;
         uint8_t *Mask = nullptr;
         uint8_t *GeoMask = nullptr;
+        uint8_t *CachedFields = nullptr;
+        uint8_t *CachedFieldKind = nullptr;
+        uint8_t *CachedFieldOp = nullptr;
         uint32_t Leds = 0;
         uint32_t Cells = 0;
+        uint32_t Fields = 0;
     };
 
-    // Carves one block for `Leds` pixels and `Cells` cells, zeroed. Nothing is published: on a
-    // refusal the live arrays are still the ones the panel is using.
-    static Arrays MakeArrays(uint32_t Leds, uint32_t Cells)
+    // Carves one block for `Leds` pixels, `Cells` cells and `Fields` parts, zeroed. Nothing is
+    // published: on a refusal the live arrays are still the ones the panel is using.
+    //
+    // The per-part stamps come first among the field arrays because a u32 array needs 4-byte
+    // alignment: Buffer is 4 x Leds bytes, so the stamps start 4-aligned and the cell table after
+    // them does too. Everything after the cell table is byte-wide except GeoMask's row stride.
+    static Arrays MakeArrays(uint32_t Leds, uint32_t Cells, uint32_t Fields)
     {
         Arrays A;
         if (Leds == 0)
             return A; // a map that drives no LED needs no arrays
-        const uint32_t Bytes = PanelBytes(Leds, Cells);
+        const uint32_t Bytes = PanelBytes(Leds, Cells, Fields);
         uint8_t *Block = (uint8_t *)malloc(Bytes);
         if (!Block)
             return A;
         memset(Block, 0, Bytes);
         A.Block = Block;
         A.Buffer = (ColourClass *)Block;
-        // sizeof(ColourClass) is 4 and ColourClass needs no more than malloc's alignment, so the
-        // cell table starts on an even offset (and is 2-byte aligned) with the byte arrays after it.
-        A.Layout = (uint16_t *)(Block + Leds * (uint32_t)sizeof(ColourClass));
+        A.CachedFieldStamp = (uint32_t *)(Block + Leds * (uint32_t)sizeof(ColourClass));
+        A.Layout = (uint16_t *)(A.CachedFieldStamp + Fields);
         uint8_t *Cursor = (uint8_t *)(A.Layout + Cells);
         A.LedX = Cursor; Cursor += Leds;
         A.LedY = Cursor; Cursor += Leds;
         A.LedPresent = Cursor; Cursor += Leds;
         A.Mask = Cursor; Cursor += Leds;
-        A.GeoMask = Cursor;
+        A.GeoMask = Cursor; Cursor += Leds * Fields;
+        A.CachedFields = Cursor; Cursor += Fields;
+        A.CachedFieldKind = Cursor; Cursor += Fields;
+        A.CachedFieldOp = Cursor;
         A.Leds = Leds;
         A.Cells = Cells;
+        A.Fields = Fields;
         return A;
     }
 
@@ -315,8 +377,13 @@ public:
         LedPresent = A.LedPresent;
         Mask = A.Mask;
         GeoMask = A.GeoMask;
+        CachedFields = A.CachedFields;
+        CachedFieldKind = A.CachedFieldKind;
+        CachedFieldOp = A.CachedFieldOp;
+        CachedFieldStamp = A.CachedFieldStamp;
         LayoutCells = A.Cells;
         LedCount = (uint16_t)A.Leds;
+        SlotCapacity = (uint16_t)A.Fields;
         A = Arrays(); // ownership moved to the panel
     }
 
@@ -364,6 +431,86 @@ public:
         LayoutGen++;
     }
 
+    // ---- the per-part fit: the render block decides how many parts the panel caches --------------
+    // The display draws whatever block its Render Block register names, and that block is dynamic:
+    // its field set can move at any time (a setup restore appends parts, a script edits them). So the
+    // count is asked of the BLOCK - ListFields with a zero cap counts the distinct fields without
+    // writing a caller's buffer (RegisterService uses the same query for its meta reply) - and never
+    // guessed from a firmware constant.
+    DynamicBlockDescriptor *RenderBlock()
+    {
+        if (Per.RenderBlock < 0 || Per.RenderBlock >= DynamicBlockRegistry.BlockCount)
+            return nullptr;
+        return DynamicBlockRegistry.GetBlock((uint16_t)Per.RenderBlock);
+    }
+
+    // Distinct fields a block declares (0 when there is no block).
+    static uint32_t FieldCount(DynamicBlockDescriptor *Block)
+    {
+        return Block ? (uint32_t)Block->ListFields(nullptr, 0) : 0;
+    }
+
+    // Records that the live arrays were fitted against this block, at this generation, for this
+    // pixel count - the O(1) test EnsureFields makes every frame.
+    void RecordFit(DynamicBlockDescriptor *Block)
+    {
+        FitBlockPtr = Block;
+        FitGeneration = Block ? Block->Generation : 0xFFFFFFFF;
+        FitLedCount = LedCount;
+    }
+
+    // Re-carves the panel's block for `Fields` part slots, carrying the map across: the cell table
+    // and the per-LED coordinates are copied, the colour buffer and every mask start zeroed (a frame
+    // is rebuilt every pass anyway). The previous block stays live until the new one exists, so a
+    // heap refusal returns OutOfMemory and the last frame stays on the panel.
+    Vysi1LayoutFile::Result Refit(uint32_t Fields, DynamicBlockDescriptor *Block)
+    {
+        Arrays A = MakeArrays(LedCount, LayoutCells, Fields);
+        if (!A.Block)
+            return Vysi1LayoutFile::Result::OutOfMemory;
+        if (LayoutCells && Layout)
+            memcpy(A.Layout, Layout, LayoutCells * sizeof(uint16_t));
+        memcpy(A.LedX, LedX, LedCount);
+        memcpy(A.LedY, LedY, LedCount);
+        memcpy(A.LedPresent, LedPresent, LedCount);
+        Adopt(A);
+        CacheValid = false; // every part's mask is rebuilt into the new rows
+        CachedFieldCount = 0;
+        RecordFit(Block);
+        return Vysi1LayoutFile::Result::Ok;
+    }
+
+    // Makes the panel's per-part arrays exactly as long as the render block's picture. Called once
+    // per frame from Render(), this costs one pointer/generation/stride comparison until something
+    // moves; the allocation itself happens only when the block, its part count (growth) or the pixel
+    // count changed - never per frame, and never on the frame a refusal lands on.
+    //
+    // The count comes from the block (FieldCount), so a picture with 20 parts gets 20 rows and one
+    // with 3 gets 3. Over the ceiling the answer is TooManyFields, BY NAME: nothing is allocated, the
+    // arrays keep the shape they had, and Render() returns before it clears the buffer - so the
+    // previous picture stays lit rather than being redrawn from part of the block.
+    Vysi1LayoutFile::Result EnsureFields()
+    {
+        if (!Buffer || LedCount == 0)
+            return FieldFitResult = Vysi1LayoutFile::Result::Ok; // no map: nothing to fit
+
+        DynamicBlockDescriptor *Block = RenderBlock();
+        const uint32_t Gen = Block ? Block->Generation : 0xFFFFFFFF;
+        if (Block == FitBlockPtr && Gen == FitGeneration && LedCount == FitLedCount)
+            return FieldFitResult = Vysi1LayoutFile::Result::Ok; // nothing moved since the fit
+
+        const uint32_t Count = FieldCount(Block);
+        if (Count > MaxFields)
+            return FieldFitResult = Vysi1LayoutFile::Result::TooManyFields;
+
+        // A block that only shrank keeps its larger arrays (no allocation, no churn); growth or a
+        // new pixel count - the mask rows' stride - re-carves them.
+        if (LedCount != FitLedCount || Count > SlotCapacity)
+            return FieldFitResult = Refit(Count, Block); // Refit records the fit itself
+        RecordFit(Block);
+        return FieldFitResult = Vysi1LayoutFile::Result::Ok;
+    }
+
     // Drops the map and every array the panel owned: the panel has none. Used at construction and by
     // the boot path when the named layout file cannot be loaded - never to install a firmware-side
     // table (owner rule, 2026-11-03: "No layout should be pre-loaded in the firmware"). With no map
@@ -376,14 +523,21 @@ public:
         Lw = 0;
         Lh = 0;
         BrightnessLimit = 0;
+        // No slots and no fit: the next map is carved for whatever block is live when it loads.
+        FitBlockPtr = nullptr;
+        FitGeneration = 0xFFFFFFFF;
+        FitLedCount = 0;
+        CachedFieldCount = 0;
+        CacheValid = false;
         LayoutGen++; // a map was in use before: invalidate the geometry cache
     }
 
     // Installs a cell table as this panel's map: the ONE commit step a layout load ends in (and the
     // entry point the host tests use, which have no flash). The arrays are allocated for the table's
-    // highest index + 1, so the count - and the RAM - follow the map. A cell at or above MaxLeds, a
-    // header that disagrees with the table, or a heap refusal changes nothing: the named result is
-    // returned and the previous layout and count stay live.
+    // highest index + 1, so the count - and the RAM - follow the map, and the per-part slots are
+    // sized from the block the panel draws right now (Render re-fits them if that block changes). A
+    // cell at or above MaxLeds, a header that disagrees with the table, or a heap refusal changes
+    // nothing: the named result is returned and the previous layout and count stay live.
     Vysi1LayoutFile::Result InstallMap(const uint16_t *Cells, uint32_t Entries, uint8_t Brightness,
                                        uint8_t W, uint8_t H)
     {
@@ -392,12 +546,18 @@ public:
         if (Vysi1LayoutFile::ParseTable(Cells, Entries, (uint16_t)MaxLeds) != Vysi1LayoutFile::Result::Ok)
             return Vysi1LayoutFile::Result::IndexBeyondCapacity;
         const uint32_t Leds = Vysi1LayoutFile::Count(Cells, Entries); // highest index + 1, 0 = none
-        Arrays A = MakeArrays(Leds, Entries);
+        // The per-part arrays are fitted to the picture this panel draws. A block over the ceiling
+        // does NOT refuse the map (a picture's size is not the map's business): the panel installs
+        // with no slots and Render() refuses that block by name, leaving the previous frame lit.
+        DynamicBlockDescriptor *Block = RenderBlock();
+        const uint32_t Declared = FieldCount(Block);
+        Arrays A = MakeArrays(Leds, Entries, Declared <= MaxFields ? Declared : 0);
         if (Leds != 0 && !A.Block)
             return Vysi1LayoutFile::Result::OutOfMemory; // no heap for this panel: previous map stays
         if (A.Layout)
             memcpy(A.Layout, Cells, Entries * sizeof(uint16_t));
         AdoptLayout(A, Brightness, W, H);
+        RecordFit(Block);
         return Vysi1LayoutFile::Result::Ok;
     }
 
@@ -437,7 +597,8 @@ public:
         // Read the cell table into a temporary block of its own (width * height u16 = at most 8 KB for
         // a 4096-cell grid, freed below) and hand it to the commit step, which validates every index
         // and sizes the panel's block. The table stays off the task stack (a ceiling layout is 8 KB of
-        // cells), and the panel's own block - 20 B per pixel - is what decides whether a layout fits.
+        // cells), and the panel's own block - BytesPerLed(parts) per pixel plus the parts' rows - is
+        // what decides whether a layout fits.
         uint16_t *Cells = (uint16_t *)malloc(Entries * sizeof(uint16_t));
         if (!Cells)
             return Vysi1LayoutFile::Result::OutOfMemory;
@@ -452,13 +613,22 @@ public:
     }
 };
 
-// The pixel arrays live in a heap block sized per layout, so there are no array sizes left to assert.
-// What is pinned instead is the price the ceiling is quoted in, and the two things a file cannot move:
-// one pixel + one cell, and the built-in table (data only: PreloadVysiLayout writes it into STORAGE as
-// LAY_1 on a Valu, it is never installed on a panel) which must fit the ceiling.
-static_assert(Vysi1Display::PanelBytes(1, 1) == 22,
-              "one pixel (4 B colour + 4 B coordinates/flags/mask + 12 B geometry masks) plus one layout "
-              "cell (2 B) must cost 22 B - that is the per-LED figure the size budget is quoted in");
+// The panel arrays live in a heap block sized per layout and per block, so there are no array sizes
+// left to assert. What is pinned instead is the price the ceilings are quoted in: one pixel + one
+// cell at the old 12-part width, the per-part cost, and a realistic 20-part picture on a 256-pixel
+// panel (the figure the size budget is quoted in). The built-in table (data only: PreloadVysiLayout
+// writes it into STORAGE as LAY_1 on a Valu, it is never installed on a panel) must fit the ceiling.
+static_assert(Vysi1Display::BytesPerLed(12) == 20 && Vysi1Display::PanelBytes(1, 1, 12) == 106,
+              "at the old 12-part width a pixel is 20 B and the state that used to be static (12 * 7 "
+              "= 84 B) now sits in the panel's block: 20 + 2 + 84 = 106 B for one pixel and one cell");
+static_assert(Vysi1Display::BytesPerLed(20) == 28,
+              "a pixel costs 8 fixed bytes plus ONE geometry-mask byte per fitted part: 20 parts = 28 B");
+static_assert(Vysi1Display::FieldStateBytes(20) == 140,
+              "each part costs 7 B of state (field index, kind, mask op, content stamp)");
+static_assert(Vysi1Display::PanelBytes(256, 256, 20) == 7820,
+              "a 20-part picture on a 16x16 panel: 256 * 28 + 140 + 512 - quote this, not a constant");
+static_assert(Vysi1Display::PanelBytes(256, 256, 64) == 19392,
+              "the field ceiling at 256 px is 19 392 B (~18.9 KB of the core's 98 KB footprint)");
 static_assert(alignof(ColourClass) <= alignof(std::max_align_t),
               "the colour buffer sits at the block's start, so malloc's alignment must satisfy it");
 

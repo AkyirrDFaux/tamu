@@ -30,6 +30,7 @@ namespace Vysi1LayoutFile
         ReadFailed,          // storage returned fewer bytes than the file claims
         IndexBeyondCapacity, // a cell addresses an LED at or above the panel ceiling
         OutOfMemory,         // the heap refused the panel's per-LED arrays
+        TooManyFields,       // the render block declares more parts than one panel may cache
     };
 
     // Human-readable form of a load result, for a log line or a diagnostic field.
@@ -46,6 +47,7 @@ namespace Vysi1LayoutFile
         case Result::ReadFailed: return "storage returned fewer bytes than the file claims";
         case Result::IndexBeyondCapacity: return "a cell addresses an LED at or above the panel ceiling (4096)";
         case Result::OutOfMemory: return "not enough free heap for this panel's per-LED arrays";
+        case Result::TooManyFields: return "the render block declares more parts than a panel may cache (64)";
         }
         return "unknown";
     }

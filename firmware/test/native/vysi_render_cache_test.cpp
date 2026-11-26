@@ -90,7 +90,8 @@ static void DropField(DynamicBlockDescriptor &B, uint8_t F) {
 }
 
 static void PoisonSlots(Vysi1Display &D) {
-    memset((void *)D.GeoMask, 0xA5, (size_t)D.LedCount * Vysi1Display::MaxCachedFields);
+    // Every slot the panel fitted (the render block's own part count - the arrays are sized from it).
+    memset((void *)D.GeoMask, 0xA5, (size_t)D.LedCount * D.SlotCapacity);
 }
 
 static bool SlotPoisoned(const Vysi1Display &D, uint16_t Slot) {

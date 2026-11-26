@@ -393,81 +393,95 @@ inline void Vysi1Display::ShiftHue(ColourClass &Colour, Number HueDeg)
 inline void Vysi1Display::Render()
 {
     // No map, no arrays: a panel whose layout file was not loaded has nothing to draw into (and
-    // Render must never allocate - the block is carved by a layout load only).
+    // Render must never allocate for the frame itself - the block is carved by a layout load and by
+    // the fit below, both on change).
     if (!Buffer || LedCount == 0)
         return;
+
+    // ---- the per-part fit: the render block decides how many parts the panel caches --------------
+    // Before a single pixel is touched. A block whose picture cannot be honoured - more parts than
+    // MaxFields, or no heap for the rows - leaves the PREVIOUS picture exactly as it was. That is the
+    // point: the old fixed-width cache drew the first 12 parts of a bigger picture and said nothing.
+    if (EnsureFields() != Vysi1LayoutFile::Result::Ok)
+        return; // FieldFitResult names why (TooManyFields / OutOfMemory)
+
+    DynamicBlockDescriptor *Block = RenderBlock();
+
+    if (Block)
+    {
+        // ---- geometry cache (mask): recompute only the parts that actually changed ----
+        const Matrix<2, 3> &Off = Per.Offset;
+        bool OffsetChanged = false;
+        for (int i = 0; i < 6; i++)
+            if (Off.Buffer.Data[i].Value != CacheOffset[i]) { OffsetChanged = true; break; }
+
+        // What a scene change (a layout load, a different render block, an Offset write) does: every
+        // part's mask depends on the shared transform, so all of them are rebuilt. A write to the
+        // block only invalidates the parts whose own dictionary content moved - the stamp below.
+        const bool SceneChanged = !CacheValid || Block != CacheBlockPtr || OffsetChanged ||
+                                  LayoutGen != CacheLayoutGen;
+        const bool BlockChanged = Block->Generation != CacheBlockGen;
+
+        if (SceneChanged || BlockChanged)
+        {
+            for (int i = 0; i < 6; i++)
+                CacheOffset[i] = Off.Buffer.Data[i].Value;
+            CacheBlockPtr = Block;
+            CacheBlockGen = Block->Generation;
+            CacheLayoutGen = LayoutGen;
+            CacheValid = true;
+
+            // Collect the block's distinct field indexes (the render "parts") and classify each once;
+            // the per-frame pass below reuses this instead of re-reading the type. `Listed` is the
+            // CEILING wide (the same bound EnsureFields refused above), not a cap on the picture: the
+            // count it returns is the slot count the arrays were fitted for, so nothing is cut off.
+            uint8_t Listed[MaxFields];
+            const uint16_t Count = (uint16_t)Block->ListFields(Listed, MaxFields);
+            if (Count > MaxFields)
+                return; // unreachable: EnsureFields fitted the slots to this block's count
+
+            // A field list whose slots kept their field index lets each part keep its cached mask.
+            // A part added or removed shifts the slots, so every mask is rebuilt for that pass.
+            bool SlotsKept = !SceneChanged && Count == CachedFieldCount;
+            for (uint16_t Fi = 0; SlotsKept && Fi < Count; Fi++)
+                if (CachedFields[Fi] != Listed[Fi]) SlotsKept = false;
+
+            for (uint16_t Fi = 0; Fi < Count; Fi++)
+            {
+                const uint8_t Field = Listed[Fi];
+                CachedFields[Fi] = Field;
+                uint16_t TypeId = ValueInfoType(Block->GetKey(Field, 0).Meta.Type);
+                if (TypeId == (uint16_t)DataType::Geometry)
+                {
+                    CachedFieldKind[Fi] = 1;
+                    const uint32_t Stamp = FieldStamp(Block, Field);
+                    if (!SlotsKept || Stamp != CachedFieldStamp[Fi])
+                    {
+                        RenderGeometryField(Block, Field, Fi);
+                        CachedFieldStamp[Fi] = Stamp;
+                        CachedFieldOp[Fi] = (uint8_t)Block->GetKeyValue<GeometryOperation>(
+                            Field, (uint8_t)GeometryKey::Operation, DataType::Enum,
+                            GeometryOperation::Replace);
+                    }
+                }
+                else
+                {
+                    CachedFieldKind[Fi] = (TypeId == (uint16_t)DataType::Texture) ? 2 : 0;
+                    CachedFieldStamp[Fi] = 0; // not a cached mask: nothing to compare
+                }
+            }
+            CachedFieldCount = Count;
+        }
+    }
 
     // Textures apply into the LED buffer ("texture always clears the buffer and
     // applies the texture in the given areas"), so the buffer must be cleared every
     // frame or pixels not covered by the current render would keep stale colours.
     memset((void *)Buffer, 0, LedCount * sizeof(ColourClass));
 
-    if (Per.RenderBlock < 0 || Per.RenderBlock >= DynamicBlockRegistry.BlockCount)
-        return;
-    DynamicBlockDescriptor *Block = DynamicBlockRegistry.GetBlock((uint16_t)Per.RenderBlock);
+    // No block: the frame is a dark one (the panel has a map but nothing to draw).
     if (!Block)
         return;
-
-    // ---- geometry cache (mask): recompute only the parts that actually changed ----
-    const Matrix<2, 3> &Off = Per.Offset;
-    bool OffsetChanged = false;
-    for (int i = 0; i < 6; i++)
-        if (Off.Buffer.Data[i].Value != CacheOffset[i]) { OffsetChanged = true; break; }
-
-    // What a scene change (a layout load, a different render block, an Offset write) does: every
-    // part's mask depends on the shared transform, so all of them are rebuilt. A write to the
-    // block only invalidates the parts whose own dictionary content moved - the stamp below.
-    const bool SceneChanged = !CacheValid || Block != CacheBlockPtr || OffsetChanged ||
-                              LayoutGen != CacheLayoutGen;
-    const bool BlockChanged = Block->Generation != CacheBlockGen;
-
-    if (SceneChanged || BlockChanged)
-    {
-        for (int i = 0; i < 6; i++)
-            CacheOffset[i] = Off.Buffer.Data[i].Value;
-        CacheBlockPtr = Block;
-        CacheBlockGen = Block->Generation;
-        CacheLayoutGen = LayoutGen;
-        CacheValid = true;
-
-        // Collect the block's distinct field indexes (the render "parts") and classify each once;
-        // the per-frame pass below reuses this instead of re-reading the type.
-        uint8_t Fields[MaxCachedFields];
-        uint16_t Count = Block->ListFields(Fields, MaxCachedFields);
-        if (Count > MaxCachedFields) Count = MaxCachedFields;
-
-        // A field list whose slots kept their field index lets each part keep its cached mask.
-        // A part added or removed shifts the slots, so every mask is rebuilt for that pass.
-        bool SlotsKept = !SceneChanged && Count == CachedFieldCount;
-        for (uint16_t Fi = 0; SlotsKept && Fi < Count; Fi++)
-            if (CachedFields[Fi] != Fields[Fi]) SlotsKept = false;
-
-        for (uint16_t Fi = 0; Fi < Count; Fi++)
-        {
-            uint8_t Field = Fields[Fi];
-            CachedFields[Fi] = Field;
-            uint16_t TypeId = ValueInfoType(Block->GetKey(Field, 0).Meta.Type);
-            if (TypeId == (uint16_t)DataType::Geometry)
-            {
-                CachedFieldKind[Fi] = 1;
-                const uint32_t Stamp = FieldStamp(Block, Field);
-                if (!SlotsKept || Stamp != CachedFieldStamp[Fi])
-                {
-                    RenderGeometryField(Block, Field, Fi);
-                    CachedFieldStamp[Fi] = Stamp;
-                    CachedFieldOp[Fi] = (uint8_t)Block->GetKeyValue<GeometryOperation>(
-                        Field, (uint8_t)GeometryKey::Operation, DataType::Enum,
-                        GeometryOperation::Replace);
-                }
-            }
-            else
-            {
-                CachedFieldKind[Fi] = (TypeId == (uint16_t)DataType::Texture) ? 2 : 0;
-                CachedFieldStamp[Fi] = 0; // not a cached mask: nothing to compare
-            }
-        }
-        CachedFieldCount = Count;
-    }
 
     // ---- per-frame field pass: build the mask (geometries) and fill it (textures) ----
     memset((void *)Mask, 0, LedCount);

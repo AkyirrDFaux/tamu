@@ -1,6 +1,7 @@
-// Host-side test for the panel's per-layout heap sizing (t_e7962e46): the display's per-LED arrays
-// are one heap block sized by the layout file, so a panel costs what it is, not what the biggest
-// panel could be - and the firmware's only limit is ONE ceiling constant.
+// Host-side test for the panel's per-layout heap sizing (t_e7962e46) and its per-block part fit
+// (t_982875fe): the display's arrays are one heap block sized by the LAYOUT (pixels, cells) and by
+// the RENDER BLOCK (parts), so a panel costs what it is, not what the biggest panel or the busiest
+// picture could be - and the firmware's only limits are ONE pixel ceiling and ONE part ceiling.
 //
 // The real Blocks/Vysi1Render.h is compiled unmodified (the same four device-layer stubs as
 // vysi_render_kind_test.cpp / vysi_render_cache_test.cpp), and `malloc` is redirected to a test
@@ -8,19 +9,22 @@
 //
 // What is pinned here:
 //   - a panel with no map owns no arrays at all, and Render() on it touches nothing;
-//   - a 16x16 snake panel (515-byte file, 256 pixels) installs for 5632 B, and the screen
-//     coordinates of the snake's mirrored row are right (a mirrored half looks plausible otherwise);
+//   - a 16x16 snake panel (515-byte file, 256 pixels) installs for its pixel/cell price, and the
+//     screen coordinates of the snake's mirrored row are right (a mirrored half looks plausible
+//     otherwise);
+//   - the per-part rows arrive with the render block: before a block is named the panel carries no
+//     slots, after the first Render it carries exactly the block's two parts;
 //   - Render() fills exactly the installed pixels with the block-sized arrays;
-//   - the 4096-pixel ceiling installs (90 112 B) and one index over it is refused with the previous
-//     count and map still live;
+//   - the 4096-pixel ceiling installs and one index over it is refused with the previous count and
+//     map still live;
 //   - two panels are independent: a 256-pixel panel on Display1 does not enlarge Display2;
 //   - a heap refusal leaves the previous layout live (no half-built panel);
-//   - the block is ONE allocation whose last geometry-mask byte stays inside it;
+//   - the block is ONE allocation whose last part array stays inside it;
 //   - the frame-time model the ceiling is quoted in (30 us per pixel, blocking) is linear.
 //
 // This proves the ALLOCATION and the count arithmetic on the host. The file -> panel path on the
-// board (Storage read, boot log line "layout 1 'LAY_16': ok, 256 px, 5632 B") is not exercised
-// here: it needs storage and a device.
+// board (Storage read, boot log line "layout 1 'LAY_16': ok, 256 px, 21 part(s), 8083 B") is not
+// exercised here: it needs storage and a device.
 
 #include <cstdint>
 #include <cstdio>
@@ -104,11 +108,12 @@ int main()
     CHECK(PanelA.Layout == nullptr);
     CHECK(PanelA.Mask == nullptr);
     CHECK(PanelA.GeoMask == nullptr);
-    CHECK_EQ(Vysi1Display::PanelBytes(0, 0), 0);
+    CHECK_EQ(PanelA.SlotCapacity, 0);
+    CHECK_EQ(Vysi1Display::PanelBytes(0, 0, 0), 0);
     PanelA.Render(); // must not touch a null buffer
     CHECK_EQ(PanelA.LedCount, 0);
-    std::printf("no map: %u px, buffer %s\n", (unsigned)PanelA.LedCount,
-                PanelA.Buffer ? "allocated" : "none");
+    std::printf("no map: %u px, %u slot(s), buffer %s\n", (unsigned)PanelA.LedCount,
+                (unsigned)PanelA.SlotCapacity, PanelA.Buffer ? "allocated" : "none");
 
     // ---- B: the 16x16 snake panel ---------------------------------------------------------------
     static uint16_t Cells[Vysi1Display::MaxLeds];
@@ -120,7 +125,11 @@ int main()
     CHECK_EQ(PanelA.Lh, 16);
     CHECK_EQ(PanelA.BrightnessLimit, 102); // the file's 40 % cap travels with the map
     CHECK(PanelA.Buffer != nullptr && PanelA.GeoMask != nullptr);
-    CHECK_EQ(Vysi1Display::PanelBytes(PanelA.LedCount, PanelA.LayoutCells), 5632); // 256 * 22
+    // No render block is named yet (PerA.RenderBlock is -1), so the picture declares no parts and
+    // the panel carries no mask rows: the block is pixels + cells only.
+    CHECK_EQ(PanelA.SlotCapacity, 0);
+    CHECK_EQ(Vysi1Display::PanelBytes(PanelA.LedCount, PanelA.LayoutCells, 0), 2560); // 256 * 8 + 512
+                                                                                       
     // Row 0 is left-to-right: LED 0 sits at the left of the TOP row (screen y = 15), LED 15 at the
     // right. Row 1 is mirrored: wire 16 is the LAST cell of row 1 (screen x 15, y 14), wire 31 is its
     // first.
@@ -140,22 +149,30 @@ int main()
     for (uint32_t i = 0; i < 256; i++)
         AllPresent = AllPresent && PanelA.LedPresent[i];
     CHECK(AllPresent);
-    // The geometry cache's last byte is inside the one block (12 rows of 256).
-    const uintptr_t LastByte = (uintptr_t)(PanelA.GeoMaskRow(Vysi1Display::MaxCachedFields - 1) + 255);
-    CHECK(LastByte >= (uintptr_t)PanelA.Buffer);
-    CHECK(LastByte - (uintptr_t)PanelA.Buffer < Vysi1Display::PanelBytes(256, 256));
-    std::printf("16x16 snake: %u px, %u cells, block %u B, LED16 at (%u,%u)\n", (unsigned)PanelA.LedCount,
-                (unsigned)PanelA.LayoutCells,
-                (unsigned)Vysi1Display::PanelBytes(PanelA.LedCount, PanelA.LayoutCells),
+    std::printf("16x16 snake: %u px, %u cells, %u slot(s), block %u B, LED16 at (%u,%u)\n",
+                (unsigned)PanelA.LedCount, (unsigned)PanelA.LayoutCells, (unsigned)PanelA.SlotCapacity,
+                (unsigned)Vysi1Display::PanelBytes(PanelA.LedCount, PanelA.LayoutCells,
+                                                   PanelA.SlotCapacity),
                 (unsigned)PanelA.LedX[16], (unsigned)PanelA.LedY[16]);
 
-    // ---- C: Render() fills exactly the installed pixels -----------------------------------------
+    // ---- C: Render() fits the parts and fills exactly the installed pixels ----------------------
     CHECK(DynamicBlockRegistry.AddBlock());
     PerA.RenderBlock = 0;
     DynamicBlockDescriptor &Block = *DynamicBlockRegistry.GetBlock(0);
-    Scene(Block, ColourClass(255, 255, 255, 255));
+    Scene(Block, ColourClass(255, 255, 255, 255)); // 2 parts: one geometry, one texture
     VolA.Brightness = 100;
     PanelA.Render();
+    // The block's own two parts are what the panel now carries - the fit followed the picture.
+    CHECK_EQ(PanelA.SlotCapacity, 2);
+    CHECK_EQ(PanelA.CachedFieldCount, 2);
+    CHECK_EQ(Vysi1Display::PanelBytes(256, 256, 2), 3086); // 256 * 10 + 14 + 512
+    // The panel's block is still ONE allocation: its last part array ends inside it.
+    const uintptr_t LastByte = (uintptr_t)(PanelA.CachedFieldOp + PanelA.SlotCapacity - 1);
+    CHECK(LastByte >= (uintptr_t)PanelA.Buffer);
+    CHECK(LastByte - (uintptr_t)PanelA.Buffer < Vysi1Display::PanelBytes(256, 256, 2));
+    // ... and its last geometry-mask byte does too (the row stride is the pixel count).
+    CHECK((uintptr_t)(PanelA.GeoMaskRow(PanelA.SlotCapacity - 1) + 255) <
+          (uintptr_t)(PanelA.CachedFields));
     bool Lit = true;
     for (uint32_t i = 0; i < 256; i++)
         Lit = Lit && PanelA.Buffer[i].Red != 0 && PanelA.Buffer[i].Green != 0;
@@ -164,8 +181,10 @@ int main()
     // (brightness limit 102) that scales a full-brightness white to 101, not a 256-pixel shortening.
     CHECK_EQ(PanelA.Buffer[255].Red, 101);
     CHECK_EQ(PanelA.Buffer[0].Red, 101);
-    std::printf("render: 256 px lit, LED255 = (%u,%u,%u)\n", (unsigned)PanelA.Buffer[255].Red,
-                (unsigned)PanelA.Buffer[255].Green, (unsigned)PanelA.Buffer[255].Blue);
+    std::printf("render: 256 px lit, 2 slots fitted, block %u B, LED255 = (%u,%u,%u)\n",
+                (unsigned)Vysi1Display::PanelBytes(256, 256, 2),
+                (unsigned)PanelA.Buffer[255].Red, (unsigned)PanelA.Buffer[255].Green,
+                (unsigned)PanelA.Buffer[255].Blue);
 
     // ---- D: two panels are independent ----------------------------------------------------------
     uint16_t Small[110];
@@ -173,12 +192,11 @@ int main()
         Small[i] = (uint16_t)(i < 87 ? i : Vysi1LayoutFile::Unused);
     CHECK(PanelB.InstallMap(Small, 110, 178, 11, 10) == Vysi1LayoutFile::Result::Ok);
     CHECK_EQ(PanelB.LedCount, 87);
-    CHECK_EQ(PanelA.LedCount, 256); // sizing Display2 changed nothing on Display1
+    CHECK_EQ(PanelB.SlotCapacity, 0); // Display2 names no render block: no parts, no rows
+    CHECK_EQ(PanelA.LedCount, 256);   // sizing Display2 changed nothing on Display1
     CHECK(PanelA.Buffer != PanelB.Buffer);
-    CHECK_EQ(Vysi1Display::PanelBytes(PanelB.LedCount, PanelB.LayoutCells), 1960); // 87 * 20 + 110 * 2
-    std::printf("independent panels: A 256 px / %u B, B 87 px / %u B\n",
-                (unsigned)Vysi1Display::PanelBytes(PanelA.LedCount, PanelA.LayoutCells),
-                (unsigned)Vysi1Display::PanelBytes(PanelB.LedCount, PanelB.LayoutCells));
+    CHECK_EQ(Vysi1Display::PanelBytes(PanelB.LedCount, PanelB.LayoutCells, 0), 916); // 87 * 8 + 220
+    std::printf("independent panels: A 256 px / 2 slots, B 87 px / 0 slots\n");
 
     // ---- E: the ceiling -------------------------------------------------------------------------
     static uint16_t Big[Vysi1Display::MaxLeds];
@@ -187,9 +205,16 @@ int main()
     CHECK(PanelA.InstallMap(Big, 4096, 178, 64, 64) == Vysi1LayoutFile::Result::Ok);
     CHECK_EQ(PanelA.LedCount, 4096);
     CHECK_EQ(PanelA.LayoutCells, 4096);
-    CHECK_EQ(Vysi1Display::PanelBytes(4096, 4096), 90112); // 20 B/px + 2 B/cell
-    std::printf("ceiling: %u px, block %u B\n", (unsigned)PanelA.LedCount,
-                (unsigned)Vysi1Display::PanelBytes(PanelA.LedCount, PanelA.LayoutCells));
+    CHECK_EQ(PanelA.SlotCapacity, 2); // the same two parts travel with the new map
+    // At the old 12-part width the ceiling panel costs what it did before this change - the old
+    // 90 112 B (4096 * 20 + 4096 * 2) plus the 84 B of per-part state that used to be static
+    // members - while the panel here carries this block's 2 parts and is much cheaper.
+    CHECK_EQ(Vysi1Display::PanelBytes(4096, 4096, 12), 90196); // 90112 + 12 * 7
+    CHECK_EQ(Vysi1Display::PanelBytes(4096, 4096, 2), 49166);  // 4096 * 10 + 14 + 8192
+    std::printf("ceiling: %u px, %u part(s), block %u B (12 parts would be %u B)\n",
+                (unsigned)PanelA.LedCount, (unsigned)PanelA.SlotCapacity,
+                (unsigned)Vysi1Display::PanelBytes(4096, 4096, 2),
+                (unsigned)Vysi1Display::PanelBytes(4096, 4096, 12));
     const ColourClass *KeptBuffer = PanelA.Buffer;
     const uint16_t KeptCount = PanelA.LedCount;
 

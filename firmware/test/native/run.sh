@@ -357,22 +357,67 @@ if [ "$(grep -c 'memcpy(A.Layout, Cells' "$VYSI_LAYOUT_SRC")" != 1 ] ||
     vysi_fail=1
 fi
 
-# The live arrays change in ONE place (Adopt), reached only from ClearLayout (which frees them and
-# installs nothing) and AdoptLayout (which InstallMap ends in, the loader's own commit step). One
-# allocation site for the whole block, in MakeArrays, and NONE in the render path: Render() must
-# never allocate.
+# The live arrays change in ONE place (Adopt), reached from ClearLayout (which frees them and installs
+# nothing), AdoptLayout (which InstallMap ends in, the loader's own commit step) and Refit (which
+# re-carves them for a new part count, carrying the map across). One allocation site for the whole
+# block, in MakeArrays, and NONE in the render path: Render() must never allocate.
 if [ "$(grep -c '^        if (Buffer)$' "$VYSI_LAYOUT_SRC")" != 1 ] ||
    [ "$(grep -c '^        Adopt(Empty);' "$VYSI_LAYOUT_SRC")" != 1 ] ||
-   [ "$(grep -c '^        Adopt(A);' "$VYSI_LAYOUT_SRC")" != 1 ] ||
+   [ "$(grep -c '^        Adopt(A);' "$VYSI_LAYOUT_SRC")" != 2 ] ||
    [ "$(grep -c 'AdoptLayout(A,' "$VYSI_LAYOUT_SRC")" != 1 ]; then
-    echo "FAIL $VYSI_LAYOUT_SRC: the live arrays must change only in Adopt(), from ClearLayout and AdoptLayout"
-    echo "      (AdoptLayout reached by InstallMap, the one commit step)"
+    echo "FAIL $VYSI_LAYOUT_SRC: the live arrays must change only in Adopt(), from ClearLayout, AdoptLayout"
+    echo "      (AdoptLayout reached by InstallMap, the one commit step) and Refit (a part-count change)"
     vysi_fail=1
 fi
 if [ "$(grep -c 'malloc(Bytes)' "$VYSI_LAYOUT_SRC")" != 1 ] ||
    grep -q 'malloc' "$VYSI_RENDER_SRC"; then
     echo "FAIL $VYSI_LAYOUT_SRC / $VYSI_RENDER_SRC: the panel's block is allocated once, in MakeArrays, on a layout"
-    echo "      load only - the render path must never allocate"
+    echo "      load or a part-count change only - the render path must never allocate"
+    vysi_fail=1
+fi
+
+# t_982875fe: the parts-per-picture limit is the PICTURE's, with one named ceiling. Pinned on the
+# source because the numbers live in a header the tests cannot link:
+#   - exactly one part ceiling (MaxFields = 64), and the old fixed-width cache (MaxCachedFields, the
+#     buffer it filled and the clamp that silently dropped parts) is gone for good;
+#   - the per-part arrays are POINTERS into the panel's block, not fixed-size members, so their
+#     length is the fitted count;
+#   - the count comes from the block (ListFields with a zero cap = "how many", no buffer), and Render
+#     lists into a CEILING-wide buffer with no clamp after it - a shorter buffer is what truncated.
+if ! grep -q 'static const uint32_t MaxFields = 64;' "$VYSI_LAYOUT_SRC"; then
+    echo "FAIL $VYSI_LAYOUT_SRC: MaxFields is no longer 64 - re-argue the ceiling's RAM cost and update"
+    echo "      test/native/vysi_parts_test.cpp"
+    vysi_fail=1
+fi
+if grep -qE '^[^/]*(MaxCachedFields|Fields\[MaxFields\])' "$VYSI_LAYOUT_SRC" "$VYSI_RENDER_SRC" ||
+   grep -qE '^[^/]*Count = MaxFields' "$VYSI_RENDER_SRC"; then
+    echo "FAIL $VYSI_LAYOUT_SRC / $VYSI_RENDER_SRC: the fixed-width part cache is back (a constant-sized"
+    echo "      field list, or a clamp after ListFields) - a picture over it would lose parts in silence"
+    vysi_fail=1
+fi
+if [ "$(grep -c 'uint8_t \*CachedFields = nullptr;' "$VYSI_LAYOUT_SRC")" != 2 ] ||
+   [ "$(grep -c 'uint32_t \*CachedFieldStamp = nullptr;' "$VYSI_LAYOUT_SRC")" != 2 ] ||
+   [ "$(grep -c 'uint8_t \*CachedFieldKind = nullptr;' "$VYSI_LAYOUT_SRC")" != 2 ] ||
+   [ "$(grep -c 'uint8_t \*CachedFieldOp = nullptr;' "$VYSI_LAYOUT_SRC")" != 2 ] ||
+   grep -qE '^[^/]*CachedField[A-Za-z]*\[' "$VYSI_LAYOUT_SRC"; then
+    echo "FAIL $VYSI_LAYOUT_SRC: the per-part arrays must be pointers into the panel's block (declared in"
+    echo "      Arrays and in the panel, sized by the fitted count), never a fixed-size member"
+    vysi_fail=1
+fi
+if [ "$(grep -c 'ListFields(nullptr, 0)' "$VYSI_LAYOUT_SRC")" != 1 ] ||
+   [ "$(grep -c 'Block->ListFields(Listed, MaxFields)' "$VYSI_RENDER_SRC")" != 1 ]; then
+    echo "FAIL: the part count must be asked of the block (FieldCount: ListFields with a zero cap) and"
+    echo "      Render must list into a ceiling-wide buffer - a fitted-width call would be a cap again"
+    vysi_fail=1
+fi
+# One allocation site, two callers: the map load (InstallMap) and the fit (Refit, reached only from
+# EnsureFields). Anything else would allocate inside a frame or on a write nobody asked for.
+make_arrays=$(grep -c 'MakeArrays(' "$VYSI_LAYOUT_SRC" || true)
+if [ "$make_arrays" != 3 ] ||
+   [ "$(grep -c 'Refit(' "$VYSI_LAYOUT_SRC")" != 2 ]; then
+    echo "FAIL $VYSI_LAYOUT_SRC: MakeArrays must be called only by InstallMap (a map load) and Refit"
+    echo "      (a part-count change), and Refit only from EnsureFields - found $make_arrays MakeArrays,"
+    echo "      $(grep -c 'Refit(' "$VYSI_LAYOUT_SRC" || true) Refit references"
     vysi_fail=1
 fi
 
@@ -685,13 +730,26 @@ echo
 
 # t_e7962e46: no display size limitation. The per-LED arrays are ONE heap block per panel, sized from
 # the layout file (highest index + 1) and allocated only when a layout loads - so a 16x16 panel costs
-# 5 632 B on the heap and nothing in .bss, the 4096-pixel ceiling costs 90 112 B, two panels are
-# independent, an over-ceiling index keeps the previous layout, and a heap refusal leaves the panel
-# on the map it had. `malloc` is redirected inside the test, which is what makes the refusal path
-# runnable on the host. The frame-time model the ceiling is quoted in (30 us per pixel, blocking) is
-# printed here too.
+# its 8 B per pixel + 2 B per cell on the heap and nothing in .bss, two panels are independent, an
+# over-ceiling index keeps the previous layout, and a heap refusal leaves the panel on the map it
+# had. The per-part rows are fitted to the render block's own count (no block yet = no rows; two
+# parts = two rows), which is what t_982875fe's test below pins in earnest. `malloc` is redirected
+# inside the test, which is what makes the refusal path runnable on the host. The frame-time model
+# the ceiling is quoted in (30 us per pixel, blocking) is printed here too.
 echo "### native Vysi panel-sizing tests (heap per layout, ceiling, independence, heap refusal, frame time)"
 build_run "vysipanel" "vysi_panel_test.cpp" -DUSE_DYNAMIC_BLOCKS -Wno-unused-function
+echo
+
+# t_982875fe: no parts-per-display limit. The per-part arrays (mask rows + index/kind/op/stamp) are
+# carved from the panel's one heap block for the count the RENDER BLOCK reports (ListFields with a
+# zero cap), so a 21-part picture gets 21 slots and a 3-part one gets 3. The card's acceptance is
+# measured here: 20 single-cell parts + a fill render as 20 distinct lit cells (the old fixed
+# 12-part cache drew 12 masks and dropped the colour, i.e. a black frame - measured by compiling
+# .pio/probe/old_parts.cpp against HEAD's headers), a render pass allocates nothing, and a 65-part
+# block is refused BY NAME (TooManyFields) with the previous frame still lit, byte for byte. The
+# per-part cost (1 B per pixel + 7 B of state = 263 B at 256 px) is printed as arithmetic.
+echo "### native Vysi parts tests (per-block field sizing, 21 parts render, ceiling refusal by name)"
+build_run "vysiparts" "vysi_parts_test.cpp" -DUSE_DYNAMIC_BLOCKS -Wno-unused-function
 echo
 
 echo "### native BLE Settings tests (Just Works vs passkey policy, and the block table's offsets)"
