@@ -379,6 +379,12 @@ extern uint32_t RS485TxStintWorstMs; // defined in Devices/Tamu_v2.0A/RSBus.h (l
 // one lost echo - this is the counter that says the receive path was ever unarmed when it must not
 // have been. Zero in a healthy run (card t_25a57417, owner directive 2026-11-21).
 extern uint32_t RS485RxArmFails;
+// The receive transaction's own account (card t_bcd2d41d, defined in Devices/Tamu_v2.0A/RSBus.h
+// beside the watchdog that keeps them): recoveries of a receive the hardware abandoned, the ones
+// that failed to bring it back, and the driver events that ended without an EOF.
+extern uint32_t RS485RxStuckRecovers;
+extern uint32_t RS485RxRestarts;
+extern uint32_t RS485RxPartialEvents;
 // Bench diagnostic (card t_bcee813b): prints what each DMA transaction actually carried. Empty
 // unless the core is built with -DRS485_RX_TRACE=1, so a shipped image costs nothing for it.
 extern void RS485RxTraceDump();
@@ -733,6 +739,17 @@ inline void AppBusGateDrain()
                   (unsigned long)RS485TxStintWorstMs,
                   (unsigned long)AppBusCoreRequestLost, (unsigned long)AppBusRepeatsAnswered,
                   (unsigned long)AppBusRetryTotal, (unsigned long)AppBusGateStrayTotal);
+        // The receive transaction's own account (card t_bcd2d41d):
+        //   stuck     receive transactions the hardware abandoned and the watchdog rebuilt in place
+        //             (0 on a bus that never hits it);
+        //   restart   the ones that could not be rebuilt - the driver refuses to release a
+        //             controller whose receive state machine is not ENABLE - so the core restarted
+        //             itself. Kept in RTC memory: the count survives the restart it paid for;
+        //   partial   driver events that ended without an EOF (a descriptor that filled, or the
+        //             receive error behind the latch).
+        DeviceLog("BUSGATE", "rxtrans stuck=%lu restart=%lu partial=%lu",
+                  (unsigned long)RS485RxStuckRecovers, (unsigned long)RS485RxRestarts,
+                  (unsigned long)RS485RxPartialEvents);
         // The app's writes, named (card t_e707d153, E79). A repair hides the loss from the app, so
         // these are the only figures that say a write was lost at all - and the five causes say
         // WHICH mechanism. `writes = answered + refused + unrepaired`, `unrepaired = lost - repaired`

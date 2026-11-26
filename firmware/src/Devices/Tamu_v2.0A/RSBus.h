@@ -1,6 +1,8 @@
 #include "driver/uart.h"
 #include "driver/uhci.h"      // UHCI + AHB GDMA receive/transmit (SOC_UHCI_SUPPORTED = 1 on the C3)
 #include "soc/uart_struct.h" // UART1 register struct (wire-empty poll, see RS485TxWaitWireEmpty)
+#include "esp_attr.h"        // RTC_NOINIT_ATTR: the self-restart count (card t_bcd2d41d)
+#include "esp_system.h"      // esp_restart, the last self-recovery left when the driver latches
 #include <string.h>
 #include "Core/Functions/Bus.h"
 #include "Core/Functions/Bootloader.h" // Bootloader::ClassifyEchoByte: echo vs early reply vs collision
@@ -76,6 +78,60 @@ static volatile uint32_t RxOverflows = 0; // bytes dropped because the ring was 
 // send reports a collision the wire never had. BUSGATE totals line prints it as rxarmfail=.
 uint32_t RS485RxArmFails = 0;
 static volatile bool RxNeedArm = false;   // set by the ISR, cleared by the re-arm task
+
+// ---------------------------------------------------------------------------------------------
+// The receive transaction's watchdog (card t_bcd2d41d)
+//
+// The UHCI receive is a ONE-SHOT hardware transaction: it ends on the line's idle EOF, the ISR
+// copies the burst and clears RxArmed, and RS485RxTask arms the next one. The IDF driver
+// (esp_driver_uart/uhci.c, uhci_gdma_rx_callback_done) ends a transaction in two ways, and only
+// one of them gives the hardware back:
+//
+//   * normal EOF   - it stops and resets the GDMA channel and sets rx_fsm = ENABLE, so the next
+//                    uhci_receive() can start;
+//   * ABNORMAL end - a receive error (a framing error the receiver refused, a FIFO overrun) is
+//                    reported as an event with `totally_received == false`; the driver hands its
+//                    descriptor on and leaves rx_fsm in RUN with the channel stopped. No further
+//                    event ever arrives, uhci_receive() refuses from then on - and this file's
+//                    RxArmed is still TRUE, so RS485RxArm()'s `if (RxArmed) return true`
+//                    short-circuits and nothing is ever armed again.
+//
+// That second case is a PERMANENT receive death, and it is D3: AppBusRxBytes freezes, the node
+// looks silent while it is healthy, every send fails its echo read (so sendfails rises one per
+// request), rxarmfail stays 0 because no arm is even attempted, and only a reset clears it -
+// nothing in the code path could. Measured on the rig: 3 % answer loss at app request rates, then
+// a silence that survived detaching the debugger and needed a power cycle.
+//
+// The watchdog below REMOVES the latch rather than kicking around it. It looks for the state at
+// the hardware, not at a clock: a transaction is armed AND the UART's own RX FIFO holds bytes that
+// no transaction is taking. A live transaction drains the FIFO in microseconds, so a FIFO that
+// stays occupied is the proof that the armed transaction is dead. The silence of an idle bus is
+// NOT a symptom (an armed transaction simply waits for the next burst), so a quiet line can never
+// trigger it. Recovery tears the UHCI down and starts it again - the same construction the setup
+// uses - and counts both outcomes.
+// The watchdog can be compiled OUT and the latch INJECTED, both for the bench: the control shows
+// that the injected state is a receive no code path recovers from (AppBusRxBytes frozen, every
+// send failing its echo, nothing in any counter), and the fixed build shows the same injection
+// detected and cleared (`rxtrans stuck=1`).
+#ifndef RS485_NO_RX_WATCHDOG
+#define RS485_NO_RX_WATCHDOG 0
+#endif
+#ifndef RS485_INJECT_RX_STALL
+#define RS485_INJECT_RX_STALL 0 // polls between boot and the injected stall (0 = never)
+#endif
+#define RS485_RX_STUCK_US 20000        // a live transaction drains the FIFO in us, not ms
+uint32_t RS485RxStuckRecovers = 0;     // the latch was found and the receiver rebuilt WITHOUT a restart
+uint32_t RS485RxPartialEvents = 0;     // driver events that ended without an EOF
+static int64_t RS485RxStuckSinceUs = 0;
+
+// How many times this core had to restart itself to get its receiver back (D3). RTC memory is not
+// cleared by esp_restart(), so the count survives the recovery and is printed by every later
+// BUSGATE dump - a recovery you cannot count is a recovery nobody will notice. Only a power cycle
+// (or a new image) clears it, which is what makes `restart=` in a dump mean what it says.
+#define RS485_RX_LATCH_MAGIC 0x52585354u
+RTC_NOINIT_ATTR static uint32_t RS485RxLatchMagic;
+RTC_NOINIT_ATTR static uint32_t RS485RxLatchCount;
+uint32_t RS485RxRestarts = 0;
 
 // ---------------------------------------------------------------------------------------------
 // Bench diagnostic: what each DMA transaction actually carried (card t_bcee813b)
@@ -215,10 +271,18 @@ static bool OnUhciRx(uhci_controller_handle_t, const uhci_rx_event_data_t *Event
             vTaskNotifyGiveFromISR(RxArmTask, &Woke);
         return Woke == pdTRUE;
     }
+    // An event without an EOF is one of two things the driver does not tell apart: a descriptor
+    // that filled before the line went idle (its transaction continues into the next descriptor -
+    // nothing to do here) or the receive error that stops the driver's receive state machine for
+    // good. It is counted, and RS485RxWatchdog() identifies the second case at the hardware
+    // (a FIFO no transaction takes) instead of guessing from the event.
+    RS485RxPartialEvents = RS485RxPartialEvents + 1;
     return false;
 }
 
-// Arms the next DMA transaction and returns true once one is armed. The UHCI driver refuses a
+// Arms the next DMA transaction. A failure here is retried by the task on the next notification;
+// a receiver the hardware has abandoned is the watchdog's case (RS485RxWatchdog below), not this
+// one's. The UHCI driver refuses a
 // receive while its previous transaction is still closing, so a failure is retried briefly (a
 // few tens of microseconds) instead of being dropped - the FIFO only backs us for 128 B.
 // Takes every byte the UART's own RX FIFO holds right now into the software ring.
@@ -308,6 +372,118 @@ static void RS485RxTask(void *)
         if (!RS485RxArm())
             RS485RxArmFails = RS485RxArmFails + 1;
     }
+}
+
+// Creates the UHCI controller and its receive callbacks. Used by the setup and by the watchdog's
+// recovery, so the two can never drift apart (a second, slightly different construction is how a
+// recovered receiver ends up with a different EOF threshold than a booted one).
+static bool RS485RxControllerStart()
+{
+    uhci_controller_config_t UhciConfig = {};
+    UhciConfig.uart_port = UART_NUM_1;
+    UhciConfig.tx_trans_queue_depth = 4;
+    UhciConfig.max_transmit_size = RSBUS_TX_TRANS;
+    UhciConfig.max_receive_internal_mem = RSBUS_RX_DMA_POOL;
+    UhciConfig.dma_burst_size = 0;
+    // One burst per EXCHANGE: the transaction ends on the UART's idle EOF (the threshold is
+    // written below), so no transaction boundary can fall between this core's frame and the answer
+    // to it (card t_bcee813b).
+    UhciConfig.rx_eof_flags.idle_eof = 1;
+    if (uhci_new_controller(&UhciConfig, &BusUhci) != ESP_OK)
+    {
+        BusUhci = nullptr;
+        return false;
+    }
+
+    // How much line silence ends a receive transaction, in BIT TIMES (BusRate.h
+    // RS485_RX_IDLE_BITS).
+    UART1.idle_conf.rx_idle_thrhd = RS485_RX_IDLE_BITS;
+
+    uhci_event_callbacks_t Callbacks = {};
+    Callbacks.on_rx_trans_event = OnUhciRx;
+    if (uhci_register_event_callbacks(BusUhci, &Callbacks, nullptr) != ESP_OK)
+    {
+        (void)uhci_del_controller(BusUhci);
+        BusUhci = nullptr;
+        return false;
+    }
+    return true;
+}
+
+// Clears a receive transaction the hardware has abandoned (see the watchdog block above): the
+// controller is torn down and rebuilt, the bytes the UART still holds are moved into the ring
+// first (they are older than anything a new transaction can capture), and the next transaction is
+// armed. Every recovery is counted, so a receiver that keeps needing this is a number on the
+// BUSGATE line, never a silent repair.
+static void RS485RxRecover()
+{
+    RS485RxStuckSinceUs = 0;
+    RxArmed = false;
+    RxNeedArm = false;
+    // The controller can only be released while the driver's own receive state machine is back in
+    // ENABLE. In the latched state it is not, and del_controller says so:
+    //   "RX transaction is not finished, delete controller failed"  (uhci.c, ESP_ERR_INVALID_STATE)
+    // so a rebuild from here succeeds only for a transaction that merely wedged for a moment.
+    bool Released = (BusUhci == nullptr);
+    if (BusUhci != nullptr)
+        Released = (uhci_del_controller(BusUhci) == ESP_OK);
+    if (Released)
+    {
+        BusUhci = nullptr;
+        RS485DrainRxFifo();
+        if (RS485RxControllerStart() && RS485RxArm())
+        {
+            RS485RxStuckRecovers = RS485RxStuckRecovers + 1;
+            return;
+        }
+    }
+    // The driver will not give the controller back, and nothing else in this layer can move its
+    // receive state machine: the honest self-recovery left is a restart. It is counted in RTC
+    // memory first, so every one of them is visible after the fact (card t_bcd2d41d: a stall must
+    // no longer need a power cycle, and a restart nobody can count is not a fix).
+    RS485RxLatchCount = (RS485RxLatchMagic == RS485_RX_LATCH_MAGIC) ? RS485RxLatchCount + 1 : 1;
+    RS485RxLatchMagic = RS485_RX_LATCH_MAGIC;
+    RS485RxRestarts = RS485RxLatchCount;
+    esp_restart();
+}
+
+#if RS485_INJECT_RX_STALL && defined(TYPE_CORE)
+// Bench switch (card t_bcd2d41d): after RS485_INJECT_RX_STALL receive polls, run the watchdog's
+// recovery ONCE, without the latch. It exists to prove the recovery ACTION on the hardware - that
+// tearing the UHCI down and starting it again inside a running main loop leaves a receiving bus -
+// which is the half a source reading cannot establish. It does not fake the latch: the detector's
+// own predicate is quoted in the comment above RS485RxWatchdog().
+static uint32_t RS485InjectPolls = 0;
+static bool RS485Injected = false;
+#endif
+
+// Looks for the latch at the hardware and clears it. Called from the receive poll (the same call
+// that reads the ring), so it costs one register read when the receiver is healthy.
+//
+// The test is deliberately a hardware fact rather than a timeout on the line: `RxArmed` is true
+// when the driver believes a transaction is open, and `UART1.status.rxfifo_cnt` is the
+// peripheral's own count of the bytes it is holding. A live transaction drains that FIFO in
+// microseconds; a dead one leaves the bytes there. An idle line is not this state - the FIFO is
+// empty and the transaction simply waits - so silence can never be mistaken for the latch.
+static void RS485RxWatchdog()
+{
+#if RS485_NO_RX_WATCHDOG
+    return; // bench control: the latch is left in place
+#else
+    if (!RxArmed || UART1.status.rxfifo_cnt == 0)
+    {
+        RS485RxStuckSinceUs = 0;
+        return;
+    }
+    const int64_t Now = esp_timer_get_time();
+    if (RS485RxStuckSinceUs == 0)
+    {
+        RS485RxStuckSinceUs = Now;
+        return;
+    }
+    if (Now - RS485RxStuckSinceUs >= RS485_RX_STUCK_US)
+        RS485RxRecover();
+#endif
 }
 
 // Bytes captured but not yet consumed.
@@ -460,36 +636,16 @@ void SetupRS485()
     ESP_ERROR_CHECK(uart_set_pin(UART_NUM_1, TXD_PIN, RXD_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
     // No uart_driver_install(): UHCI owns the RX stream (see the block comment above).
-    uhci_controller_config_t UhciConfig = {};
-    UhciConfig.uart_port = UART_NUM_1;
-    UhciConfig.tx_trans_queue_depth = 4;
-    UhciConfig.max_transmit_size = RSBUS_TX_TRANS;
-    UhciConfig.max_receive_internal_mem = RSBUS_RX_DMA_POOL;
-    UhciConfig.dma_burst_size = 0;
-    // End the transaction on line silence, with the threshold in UART1.idle_conf set below: one
-    // burst per EXCHANGE, so the ring is fed once per exchange instead of once per 2 KB of traffic
-    // - and, more importantly, so no transaction boundary can fall between this core's frame and
-    // the answer to it (card t_bcee813b).
-    UhciConfig.rx_eof_flags.idle_eof = 1;
-    ESP_ERROR_CHECK(uhci_new_controller(&UhciConfig, &BusUhci));
+    // Adopt the restart count a previous life left in RTC memory (RS485RxLatchCount above).
+    RS485RxRestarts = (RS485RxLatchMagic == RS485_RX_LATCH_MAGIC) ? RS485RxLatchCount : 0;
+    RS485RxLatchMagic = RS485_RX_LATCH_MAGIC;
 
-    // How much line silence ends a receive transaction. The UART's frame-end threshold, in BIT
-    // TIMES (`idle_conf.rx_idle_thrhd`, 10 bits), is what the UHCI's idle EOF fires on.
-    //
-    // The threshold is chosen from the exchange, not from a frame. A target answers one CSMA
-    // silence window after our last bit, and until then the line is IDLE - so with a threshold
-    // shorter than that window the transaction closes in the gap and the answer is received by a
-    // NEWLY started transaction. Measured on this rig (card t_bcee813b): in that case the answer's
-    // leading 1-2 bytes never reach the ring - no framing error, no overflow, the rest of the
-    // frame intact - and a frame without its 0xAA can never be assembled, which is exactly the
-    // "the node did not answer" the BUSGATE ring reported (rx>0, rej=0, asm=0/0/0).
-    // RS485_RX_IDLE_BITS (Core/Functions/BusRate.h) is the largest value the field holds, so the
-    // transaction spans the gap at every rate this tree supports.
-    UART1.idle_conf.rx_idle_thrhd = RS485_RX_IDLE_BITS;
-
-    uhci_event_callbacks_t Callbacks = {};
-    Callbacks.on_rx_trans_event = OnUhciRx;
-    ESP_ERROR_CHECK(uhci_register_event_callbacks(BusUhci, &Callbacks, nullptr));
+    // The controller, its callbacks and the EOF threshold: one construction, shared with the
+    // watchdog's recovery (RS485RxControllerStart below). The threshold itself is derived in
+    // BusRate.h (RS485_RX_IDLE_BITS): long enough to span the gap between our last bit and a
+    // node's answer, so the answer is received by the transaction that was already running
+    // (card t_bcee813b).
+    ESP_ERROR_CHECK(RS485RxControllerStart() ? ESP_OK : ESP_FAIL);
 
     xTaskCreate(RS485RxTask, "rs485_rx", RSBUS_RX_TASK_STACK, nullptr, RSBUS_RX_TASK_PRIO, &RxArmTask);
     if (!RS485RxArm())
@@ -924,6 +1080,16 @@ bool RS485SendRaw(const uint8_t *Data, size_t Len)
 // partial frame that used to be discarded (card t_4c9c5fa8).
 int ReceivePacket(PacketFrame *Data)
 {
+#if RS485_INJECT_RX_STALL && defined(TYPE_CORE)
+    if (!RS485Injected && ++RS485InjectPolls >= (uint32_t)RS485_INJECT_RX_STALL)
+    {
+        RS485Injected = true;
+        RS485RxRecover(); // bench: the recovery action, at a known moment
+    }
+#endif
+    // The latch check, at the one place that runs whenever the bus is polled (the store save and
+    // the boot paths poll through this same call). One register read when the receiver is healthy.
+    RS485RxWatchdog();
     return ReceivePacketFrame(Data, [](uint8_t &Byte) -> bool {
         for (;;) {
             if (!RxKeep.Pop(Byte) && !RS485RxReadByte(Byte))
