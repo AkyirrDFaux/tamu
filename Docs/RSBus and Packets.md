@@ -1,22 +1,28 @@
-RS485 bus with CSMA/CD at 460.8k baud. Supply voltage for a device is 3.3 V, or directly from USB PD (9 V to 20 V). The topology is a tree, with no time slots and no master: a device sends when the line is silent.
+RS485 bus with CSMA/CD at one rate for the whole tree. Supply voltage for a device is 3.3 V, or directly from USB PD (9 V to 20 V). The topology is a tree, with no time slots and no master: a device sends when the line is silent.
 ### Network Structure
 The core is the main device in each network, and it assigns addresses. Routers are oriented with their main bus towards the core.
 
 A router's other buses are branches. Another router may sit on a branch, but routers always point towards the core.
 
 No nodes are allowed on buses crossing nets, which prevents discovery issues; only routers may connect through their branch buses.
+#### Bus Rate
+The rate is one symbol for the whole tree, `RSBUS_BAUD`, fixed at build time: 2 MBaud in the shipped build, with 1 MBaud and 460800 as the other supported values. A core and every node it addresses - app and bootloader alike - are built for the same rate, so the rate belongs to the tree and a device built for another one is not heard on it. Every wire timing derives from it: a byte is 10 bit times (8N1), which is 5 µs at 2 MBaud and 22 µs at 460800, and a frame is 129 bytes including the sync byte.
 #### Sender
 A transmission may start when the line has been silent for the time equivalent of:
 
 	8 bytes + (packet priority / 8) bytes + a small random delay of 0 to 3 bytes.
 
-The sent data is verified while it is being sent, as a feedback loop. If a collision happens, the transmission stops and the sender waits for silence with a new random delay.
+The window is counted in wire bytes, so it shortens as the rate rises, but it keeps a floor of 10 µs: the transceiver's driver-enable delay and a receiver's own turnaround do not get faster when the wire does.
+
+The sent data is verified against its own echo, as a feedback loop. The whole frame leaves before the echo is compared, so a collision cannot truncate it: it costs the attempt, and the sender waits for silence with a new random delay before repeating it. On a core the frame leaves in one DMA transaction and the driver is released at its last bit, before the echo is compared, so the line is free the moment the target begins to answer.
 
 A start/sync byte, `0xAA`, is sent before the transmission begins.
 #### Receiver
 A simple state machine. It starts receiving when `0xAA` arrives, and the sync byte itself is dropped. If the target ID does not match the device, including broadcasts and invalid addresses when unassigned, the packet is discarded and the receiver waits for another start.
 
 Packet validity is checked separately from the main loop, through the `ProcessBus` function.
+
+On a core the bytes arrive by DMA: one transaction per burst, opened before a frame is sent and held across the gap in front of the answer, so an answer is taken by the transaction that was already running when it began. That gap is wall clock - the target's silence window plus its own build time - and a byte that arrives while no transaction is open is not received at all. The transaction ends on line silence longer than a threshold derived from a 900 µs target, `RS485_RX_IDLE_BITS`, clamped to the 10bit field the hardware provides: 900 µs at 460800, 511 µs at 2 MBaud. Its burst is copied into a ring that holds two whole transactions, so the assembler reads at the main loop's pace.
 ### Packets
 | Section | Part           | Size          | Note |
 | ------- | -------------- | ------------- | ---- |
