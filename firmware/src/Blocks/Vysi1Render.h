@@ -52,8 +52,9 @@ static inline void ReadSize2(DynamicBlockDescriptor *Block, uint16_t Field, uint
 // Expensive per-LED shape math; only called when the block/offset/layout changed.
 inline void Vysi1Display::RenderGeometryField(DynamicBlockDescriptor *Block, uint16_t Field, uint16_t Slot)
 {
-    for (uint16_t i = 0; i < LedNum; i++)
-        GeoMask[Slot][i] = 0;
+    uint8_t *Row = GeoMaskRow(Slot);
+    for (uint16_t i = 0; i < LedCount; i++)
+        Row[i] = 0;
 
     GeometryParams Params;
     Params.Shape = Block->GetKeyValue<Geometries>(Field, (uint8_t)GeometryKey::Shape, DataType::Enum, Geometries::None);
@@ -85,14 +86,14 @@ inline void Vysi1Display::RenderGeometryField(DynamicBlockDescriptor *Block, uin
     if (Params.Shape == Geometries::Fill)
     {
         uint8_t Alpha = (uint8_t)((Number(255) * Params.Alpha).RoundToInt());
-        for (uint16_t Led = 0; Led < LedNum; Led++)
+        for (uint16_t Led = 0; Led < LedCount; Led++)
             if (LedPresent[Led])
-                GeoMask[Slot][Led] = Alpha;
+                Row[Led] = Alpha;
         return;
     }
     if (Params.Shape == Geometries::HalfFill)
     {
-        for (uint16_t Led = 0; Led < LedNum; Led++)
+        for (uint16_t Led = 0; Led < LedCount; Led++)
         {
             if (!LedPresent[Led])
                 continue;
@@ -101,12 +102,12 @@ inline void Vysi1Display::RenderGeometryField(DynamicBlockDescriptor *Block, uin
             uint8_t Alpha = FadeAlpha(Dy, Params);
             if (Alpha == 0)
                 continue;
-            GeoMask[Slot][Led] = (uint8_t)((Number(Alpha) * Params.Alpha).RoundToInt());
+            Row[Led] = (uint8_t)((Number(Alpha) * Params.Alpha).RoundToInt());
         }
         return;
     }
 
-    for (uint16_t Led = 0; Led < LedNum; Led++)
+    for (uint16_t Led = 0; Led < LedCount; Led++)
     {
         if (!LedPresent[Led])
             continue;
@@ -116,7 +117,7 @@ inline void Vysi1Display::RenderGeometryField(DynamicBlockDescriptor *Block, uin
         if (Alpha == 0)
             continue;
         // a is already 0..255; scale by the geometry Alpha (0..1) back to 0..255.
-        GeoMask[Slot][Led] = (uint8_t)((Number(Alpha) * Params.Alpha).RoundToInt());
+        Row[Led] = (uint8_t)((Number(Alpha) * Params.Alpha).RoundToInt());
     }
 }
 
@@ -163,9 +164,10 @@ inline uint32_t Vysi1Display::FieldStamp(DynamicBlockDescriptor *Block, uint8_t 
 inline void Vysi1Display::ApplyGeometryField(uint16_t Slot)
 {
     const GeometryOperation Op = (GeometryOperation)CachedFieldOp[Slot];
-    for (uint16_t Led = 0; Led < LedNum; Led++)
+    const uint8_t *Row = GeoMaskRow(Slot);
+    for (uint16_t Led = 0; Led < LedCount; Led++)
     {
-        uint16_t Geo = GeoMask[Slot][Led];
+        uint16_t Geo = Row[Led];
         uint16_t MaskVal = Mask[Led];
         switch (Op)
         {
@@ -203,7 +205,7 @@ inline void Vysi1Display::RenderTextureField(DynamicBlockDescriptor *Block, uint
     case Textures2D::Fill:
     {
         ColourClass Colour = Block->GetKeyValue<ColourClass>(Field, (uint8_t)TextureKey::Colour1, DataType::Colour, ColourClass(0, 0, 0, 0));
-        for (uint16_t Led = 0; Led < LedNum; Led++)
+        for (uint16_t Led = 0; Led < LedCount; Led++)
         {
             uint8_t Alpha = Mask[Led];
             if (Alpha == 0)
@@ -226,7 +228,7 @@ inline void Vysi1Display::RenderTextureField(DynamicBlockDescriptor *Block, uint
         if (ExtentY.Value <= 0) ExtentY = N(1);
         const Number InvExtentX = N(1) / ExtentX; // constant per field: hoisted out of the loop
         const Number InvExtentY = N(1) / ExtentY;
-        for (uint16_t Led = 0; Led < LedNum; Led++)
+        for (uint16_t Led = 0; Led < LedCount; Led++)
         {
             uint8_t Alpha = Mask[Led];
             if (Alpha == 0 || !LedPresent[Led])
@@ -247,7 +249,7 @@ inline void Vysi1Display::RenderTextureField(DynamicBlockDescriptor *Block, uint
     // geometries); the mask persists across texture fields, so an effect following a
     // Fill modifies that Fill's area. A Fill before an effect is the expected setup.
     case Textures2D::InvertColour:
-        for (uint16_t Led = 0; Led < LedNum; Led++)
+        for (uint16_t Led = 0; Led < LedCount; Led++)
         {
             if (Mask[Led] == 0)
                 continue;
@@ -260,7 +262,7 @@ inline void Vysi1Display::RenderTextureField(DynamicBlockDescriptor *Block, uint
     case Textures2D::HueShift:
     {
         Number Amount = Block->GetKeyValue<Number>(Field, (uint8_t)TextureKey::Amount, DataType::Number, N(0));
-        for (uint16_t Led = 0; Led < LedNum; Led++)
+        for (uint16_t Led = 0; Led < LedCount; Led++)
         {
             if (Mask[Led] == 0)
                 continue;
@@ -272,7 +274,7 @@ inline void Vysi1Display::RenderTextureField(DynamicBlockDescriptor *Block, uint
     case Textures2D::Contrast:
     {
         Number Amount = Block->GetKeyValue<Number>(Field, (uint8_t)TextureKey::Amount, DataType::Number, N(1));
-        for (uint16_t Led = 0; Led < LedNum; Led++)
+        for (uint16_t Led = 0; Led < LedCount; Led++)
         {
             if (Mask[Led] == 0)
                 continue;
@@ -286,7 +288,7 @@ inline void Vysi1Display::RenderTextureField(DynamicBlockDescriptor *Block, uint
     case Textures2D::Brightness:
     {
         Number Amount = Block->GetKeyValue<Number>(Field, (uint8_t)TextureKey::Amount, DataType::Number, N(1));
-        for (uint16_t Led = 0; Led < LedNum; Led++)
+        for (uint16_t Led = 0; Led < LedCount; Led++)
         {
             if (Mask[Led] == 0)
                 continue;
@@ -390,10 +392,15 @@ inline void Vysi1Display::ShiftHue(ColourClass &Colour, Number HueDeg)
 // Renders the configured render block into the LED buffer, applying brightness and gamma correction.
 inline void Vysi1Display::Render()
 {
+    // No map, no arrays: a panel whose layout file was not loaded has nothing to draw into (and
+    // Render must never allocate - the block is carved by a layout load only).
+    if (!Buffer || LedCount == 0)
+        return;
+
     // Textures apply into the LED buffer ("texture always clears the buffer and
     // applies the texture in the given areas"), so the buffer must be cleared every
     // frame or pixels not covered by the current render would keep stale colours.
-    memset((void *)Buffer, 0, LedNum * sizeof(ColourClass));
+    memset((void *)Buffer, 0, LedCount * sizeof(ColourClass));
 
     if (Per.RenderBlock < 0 || Per.RenderBlock >= DynamicBlockRegistry.BlockCount)
         return;
@@ -463,7 +470,7 @@ inline void Vysi1Display::Render()
     }
 
     // ---- per-frame field pass: build the mask (geometries) and fill it (textures) ----
-    memset((void *)Mask, 0, LedNum);
+    memset((void *)Mask, 0, LedCount);
     MaskAny = false;
     for (uint16_t Fi = 0; Fi < CachedFieldCount; Fi++)
     {
@@ -496,7 +503,7 @@ inline void Vysi1Display::Render()
     if (BrightnessScale >= 256)
         return;
 
-    for (uint16_t i = 0; i < LedNum; i++)
+    for (uint16_t i = 0; i < LedCount; i++)
     {
         uint32_t Red = (Buffer[i].Red * BrightnessScale) >> 8;
         uint32_t Green = (Buffer[i].Green * BrightnessScale) >> 8;

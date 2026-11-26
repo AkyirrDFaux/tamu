@@ -289,8 +289,11 @@ Script.BootLoad();         // loads SCR_XXX scripts flagged load-on-boot (Docs/S
             Name[8] = '\0';
             for (int i = 7; i >= 0 && (Name[i] == ' ' || Name[i] == '\0'); i--)
                 Name[i] = '\0';
-            ESP_LOGI("INIT", "layout %u '%s': %s, %u px", (unsigned)(Panel + 1), Name,
-                     Vysi1LayoutFile::ResultName(Applied), (unsigned)Disp.LedCount);
+            // The panel's pixel count and the heap block that count bought: the two figures that say
+            // what the fitted panel costs (Vysi1Display::BytesPerLed = 20 B per pixel + 2 B per cell).
+            ESP_LOGI("INIT", "layout %u '%s': %s, %u px, %u B", (unsigned)(Panel + 1), Name,
+                     Vysi1LayoutFile::ResultName(Applied), (unsigned)Disp.LedCount,
+                     (unsigned)Vysi1Display::PanelBytes(Disp.LedCount, Disp.LayoutCells));
         }
     }
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b3 appif"); }
@@ -447,16 +450,15 @@ LED.Setup();
         Display1.Render();
         Display2.Render();
         // The pixel count comes from each panel's own layout file (highest LED index it carries,
-        // + 1), not from a firmware constant: a panel whose layout addresses LED 86 sends 87
-        // pixels on the same image as one that addresses 86. Both strips share one bit timeline,
-        // so the longer count is sent - a shorter chain passes the extra pixels out of its last
-        // LED (a WS2812 latches the first N values it sees) and stays dark past its end.
-        const uint16_t SendLen = Display1.LedCount > Display2.LedCount ? Display1.LedCount : Display2.LedCount;
-        // No map, no frame: a panel whose layout file was not loaded (LedCount 0) is not driven at
-        // all. A strip that was never latched - a fresh board, or one whose layout could not be
-        // loaded - therefore stays dark instead of showing a frame built from nothing.
-        if (SendLen > 0)
-            LED.SendParallel(Display1.Buffer, Display2.Buffer, SendLen);
+        // + 1) and each panel's arrays are sized from it, so the two counts are independent: a 16x16
+        // panel on Display1 does not enlarge Display2's RAM or its send. Both strips share one bit
+        // timeline, so the frame lasts as long as the LONGER chain and the shorter one is fed black
+        // past its own last pixel (it has no buffer there to read - the driver takes both lengths).
+        // No map, no frame: a panel whose layout file was not loaded (LedCount 0, no arrays) is not
+        // driven at all. A strip that was never latched - a fresh board, or one whose layout could
+        // not be loaded - therefore stays dark instead of showing a frame built from nothing.
+        if (Display1.LedCount > 0 || Display2.LedCount > 0)
+            LED.SendParallel(Display1.Buffer, Display1.LedCount, Display2.Buffer, Display2.LedCount);
         {
             // FPS EMA weights (alpha = 0.1) in 16.16 fixed point; the pair sums to exactly
             // 1.0 so the average does not drift.

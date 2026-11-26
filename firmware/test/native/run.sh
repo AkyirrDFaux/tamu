@@ -289,14 +289,15 @@ build_run "align" "align_test.cpp"
 echo
 
 # The panel's LED count is the layout file's: 86-index and 87-index layouts must load on the SAME
-# binary (the count is the highest index + 1, and the per-panel send follows it), while a cell one
-# past the chain capacity is a named refusal instead of a silent 0xFFFF.
-echo "### native Vysi layout-file tests (86- and 87-LED layouts in one binary; over-capacity is named)"
+# binary (the count is the highest index + 1, and the per-panel send follows it), a 16x16 panel must
+# need no firmware change, and only ONE firmware constant - the ceiling - can refuse a layout.
+echo "### native Vysi layout-file tests (86/87/256/4096-pixel layouts in one binary; over-ceiling is named)"
 build_run "vysilayout" "vysi1_layout_test.cpp"
-# The test models the board's chain capacity as its own constant because Vysi1Layout.h pulls the
-# register bus and cannot be linked on the host. Keep the modelled figure equal to the header's.
-if ! grep -q 'static const uint32_t LedNum = 87;' src/Blocks/Vysi1Layout.h; then
-    echo "FAIL src/Blocks/Vysi1Layout.h: LedNum is no longer 87 - update Capacity in test/native/vysi1_layout_test.cpp"
+# The test models the panel ceiling and the cell ceiling as its own constants because Vysi1Layout.h
+# pulls the register bus and cannot be linked on the host. Keep the modelled figures equal to the
+# header's (both are Vysi1Display::MaxLeds).
+if ! grep -q 'static const uint32_t MaxLeds = 4096;' src/Blocks/Vysi1Layout.h; then
+    echo "FAIL src/Blocks/Vysi1Layout.h: MaxLeds is no longer 4096 - update Capacity/MaxEntries in test/native/vysi1_layout_test.cpp"
     fail=$((fail + 1))
 fi
 echo
@@ -307,15 +308,18 @@ echo
 # cannot be linked on the host (it pulls the ESP-IDF, the app link and the whole static memory), so
 # the invariant is asserted on the source:
 #   - the display starts with NO map, the only writer of a map is LoadLayoutFromStorage (fed by a
-#     file), and ClearLayout writes "no LED" only - no built-in table is ever installed;
+#     file) through InstallMap's commit step, and ClearLayout writes "no LED" only - no built-in
+#     table is ever installed;
 #   - the compiled-in table is referenced only outside the class (PreloadVysiLayout writes it into
 #     STORAGE as LAY_1 on a Valu; MaxBuiltinLayoutIndex checks it at compile time), never by a
 #     member that could install it;
 #   - the boot load runs once per panel, after LoadAllBackups() and before the first Render;
-#   - a refusal (blank name, missing/bad file) clears the map, so the panel renders nothing.
+#   - a refusal (blank name, missing/bad file, a cell over the ceiling, no heap) clears the map, so
+#     the panel renders nothing.
 echo "### source guard: no layout is pre-loaded - each panel's map is the file its register names"
 VYSI_MAIN_SRC="src/Devices/Tamu_v2.0A/Main.h"
 VYSI_LAYOUT_SRC="src/Blocks/Vysi1Layout.h"
+VYSI_RENDER_SRC="src/Blocks/Vysi1Render.h"
 vysi_fail=0
 
 if grep -q 'LoadDefaultLayout' "$VYSI_LAYOUT_SRC"; then
@@ -339,12 +343,36 @@ else
     fi
 fi
 
-# Every write to the map is either ClearLayout's "no LED" or the loader's committed file cells.
-map_writes=$(grep -cE '^ +Layout\[[^]]*\] = ' "$VYSI_LAYOUT_SRC" || true)
-if [ "$map_writes" != 2 ] ||
-   ! grep -qE '^ +Layout\[[^]]*\] = Vysi1LayoutFile::Unused;' "$VYSI_LAYOUT_SRC" ||
-   ! grep -qE '^ +Layout\[[^]]*\] = Pending\[i\];' "$VYSI_LAYOUT_SRC"; then
-    echo "FAIL $VYSI_LAYOUT_SRC: the map must only be written by ClearLayout (no LED) and LoadLayoutFromStorage (file cells) - found $map_writes write(s)"
+# The map cells are written in exactly ONE place - InstallMap's copy - and every caller of it is fed
+# by data that was already validated: the loader parses the file's header, reads the cells and hands
+# them over (InstallMap checks each index against the ceiling), and a member must never write a cell
+# on its own authority (`Layout[i] = ...` must not come back). ClearLayout writes no cells at all any
+# more - it frees the block.
+if [ "$(grep -c 'memcpy(A.Layout, Cells' "$VYSI_LAYOUT_SRC")" != 1 ] ||
+   [ "$(grep -c 'InstallMap(Cells, Entries, Hdr\[0\]' "$VYSI_LAYOUT_SRC")" != 1 ] ||
+   grep -qE '^ +Layout\[[^]]*\] = ' "$VYSI_LAYOUT_SRC" ||
+   grep -qE '^ +[A-Za-z_]+\.Layout\[[^]]*\] = ' "$VYSI_LAYOUT_SRC"; then
+    echo "FAIL $VYSI_LAYOUT_SRC: the map must only be written by InstallMap's commit of a ceiling-checked table"
+    echo "      (fed by LoadLayoutFromStorage's file cells) - found no such writer, or an authority-less cell write"
+    vysi_fail=1
+fi
+
+# The live arrays change in ONE place (Adopt), reached only from ClearLayout (which frees them and
+# installs nothing) and AdoptLayout (which InstallMap ends in, the loader's own commit step). One
+# allocation site for the whole block, in MakeArrays, and NONE in the render path: Render() must
+# never allocate.
+if [ "$(grep -c '^        if (Buffer)$' "$VYSI_LAYOUT_SRC")" != 1 ] ||
+   [ "$(grep -c '^        Adopt(Empty);' "$VYSI_LAYOUT_SRC")" != 1 ] ||
+   [ "$(grep -c '^        Adopt(A);' "$VYSI_LAYOUT_SRC")" != 1 ] ||
+   [ "$(grep -c 'AdoptLayout(A,' "$VYSI_LAYOUT_SRC")" != 1 ]; then
+    echo "FAIL $VYSI_LAYOUT_SRC: the live arrays must change only in Adopt(), from ClearLayout and AdoptLayout"
+    echo "      (AdoptLayout reached by InstallMap, the one commit step)"
+    vysi_fail=1
+fi
+if [ "$(grep -c 'malloc(Bytes)' "$VYSI_LAYOUT_SRC")" != 1 ] ||
+   grep -q 'malloc' "$VYSI_RENDER_SRC"; then
+    echo "FAIL $VYSI_LAYOUT_SRC / $VYSI_RENDER_SRC: the panel's block is allocated once, in MakeArrays, on a layout"
+    echo "      load only - the render path must never allocate"
     vysi_fail=1
 fi
 
@@ -653,6 +681,17 @@ echo
 # each GeoMask slot: a slot the renderer rebuilt no longer holds it.
 echo "### native Vysi render-cache tests (only a changed part's mask is recomputed)"
 build_run "vysicache" "vysi_render_cache_test.cpp" -DUSE_DYNAMIC_BLOCKS -Wno-unused-function
+echo
+
+# t_e7962e46: no display size limitation. The per-LED arrays are ONE heap block per panel, sized from
+# the layout file (highest index + 1) and allocated only when a layout loads - so a 16x16 panel costs
+# 5 632 B on the heap and nothing in .bss, the 4096-pixel ceiling costs 90 112 B, two panels are
+# independent, an over-ceiling index keeps the previous layout, and a heap refusal leaves the panel
+# on the map it had. `malloc` is redirected inside the test, which is what makes the refusal path
+# runnable on the host. The frame-time model the ceiling is quoted in (30 us per pixel, blocking) is
+# printed here too.
+echo "### native Vysi panel-sizing tests (heap per layout, ceiling, independence, heap refusal, frame time)"
+build_run "vysipanel" "vysi_panel_test.cpp" -DUSE_DYNAMIC_BLOCKS -Wno-unused-function
 echo
 
 echo "### native BLE Settings tests (Just Works vs passkey policy, and the block table's offsets)"

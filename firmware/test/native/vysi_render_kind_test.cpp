@@ -65,16 +65,11 @@ int main() {
     Vysi1Persistent Per;
     Vysi1Display Disp(Vol, Per);
 
-    // One LED on the panel: cell 0 carries it, so the fill pass has somewhere to write.
-    Disp.Lw = 1;
-    Disp.Lh = 1;
-    Disp.Layout[0] = 1;
-    Disp.LedPresent[0] = true;
-    Disp.LedX[0] = 0;
-    Disp.LedY[0] = 0;
-    Disp.LedCount = 1;
-    Disp.BrightnessLimit = 255; // the layout's cap: Brightness is used unscaled
-    Disp.LayoutGen++;
+    // One LED on the panel: a 1x1 map carrying LED 0, so the fill pass has somewhere to write. The
+    // map (and the arrays sized from it) comes in through the same commit step a layout load uses.
+    static const uint16_t OneCell[1] = {0};
+    CHECK(Disp.InstallMap(OneCell, 1, 255, 1, 1) == Vysi1LayoutFile::Result::Ok); // 255 = no cap
+    CHECK_EQ(Disp.LedCount, 1);
     Vol.Brightness = 100;
 
     CHECK(DynamicBlockRegistry.AddBlock());

@@ -90,23 +90,23 @@ static void DropField(DynamicBlockDescriptor &B, uint8_t F) {
 }
 
 static void PoisonSlots(Vysi1Display &D) {
-    memset((void *)D.GeoMask, 0xA5, sizeof(D.GeoMask));
+    memset((void *)D.GeoMask, 0xA5, (size_t)D.LedCount * Vysi1Display::MaxCachedFields);
 }
 
 static bool SlotPoisoned(const Vysi1Display &D, uint16_t Slot) {
-    for (uint16_t i = 0; i < Vysi1Display::LedNum; i++)
-        if (D.GeoMask[Slot][i] != 0xA5) return false;
+    for (uint16_t i = 0; i < D.LedCount; i++)
+        if (D.GeoMaskRow(Slot)[i] != 0xA5) return false;
     return true;
 }
 
 // ColourClass has a user-defined copy assignment, so frames are copied and compared component by
 // component instead of with memcmp on the buffer.
 static void SaveFrame(const Vysi1Display &D, ColourClass *Out) {
-    for (uint16_t i = 0; i < Vysi1Display::LedNum; i++) Out[i] = D.Buffer[i];
+    for (uint16_t i = 0; i < D.LedCount; i++) Out[i] = D.Buffer[i];
 }
 
 static bool BufferEqual(const Vysi1Display &A, const ColourClass *Other) {
-    for (uint16_t i = 0; i < Vysi1Display::LedNum; i++) {
+    for (uint16_t i = 0; i < A.LedCount; i++) {
         if (A.Buffer[i].Red != Other[i].Red || A.Buffer[i].Green != Other[i].Green ||
             A.Buffer[i].Blue != Other[i].Blue || A.Buffer[i].Alpha != Other[i].Alpha)
             return false;
@@ -114,13 +114,15 @@ static bool BufferEqual(const Vysi1Display &A, const ColourClass *Other) {
     return true;
 }
 
+// The Vysi v1.0 11x10 map (1-based in the built-in table, 0 = no LED) through the commit step a
+// layout file load ends in - the panel is then 87 pixels and owns its own 1960-byte block.
 static void MapPanel(Vysi1Display &D) {
+    uint16_t Cells[sizeof(LayoutVysiv1_0) / sizeof(LayoutVysiv1_0[0])];
     for (uint32_t i = 0; i < sizeof(LayoutVysiv1_0); i++)
-        D.Layout[i] = (uint16_t)(LayoutVysiv1_0[i] == 0 ? 0xFFFF : LayoutVysiv1_0[i] - 1);
-    D.Lw = 11;
-    D.Lh = 10;
-    D.BrightnessLimit = 178;
-    D.RebuildLedTable();
+        Cells[i] = (uint16_t)(LayoutVysiv1_0[i] == 0 ? Vysi1LayoutFile::Unused : LayoutVysiv1_0[i] - 1);
+    CHECK(D.InstallMap(Cells, sizeof(Cells) / sizeof(Cells[0]), 178, 11, 10) ==
+          Vysi1LayoutFile::Result::Ok);
+    CHECK_EQ(D.LedCount, 86); // the built-in table's highest 1-based index is 86 -> 86 pixels
     D.Vol.Brightness = Number(30);
 }
 
@@ -145,7 +147,7 @@ int main() {
     // ---- pass A: no write at all.
     Frames.Render();
     Observed.Render();
-    ColourClass First[Vysi1Display::LedNum];
+    ColourClass First[146];
     SaveFrame(Frames, First);
     CHECK(Frames.CachedFieldCount == 3);
     CHECK(Frames.CachedFieldKind[0] == 1 && Frames.CachedFieldKind[1] == 1 &&
@@ -183,7 +185,7 @@ int main() {
     CHECK(!SlotPoisoned(Observed, 1)); // the changed part only
     Frames.Render();
     CHECK(!BufferEqual(Frames, First)); // and the frame really did change (a smaller iris)
-    ColourClass Moved[Vysi1Display::LedNum];
+    ColourClass Moved[146];
     SaveFrame(Frames, Moved);
     std::printf("pass C: one part changed -> only that part's mask recomputed\n");
 
@@ -208,10 +210,12 @@ int main() {
     std::printf("pass D: a part removed or added -> every mask rebuilt, frames converge\n");
 
     // ---- pass E: the panel's map changes (a layout-file write). Every mask depends on the shared
-    // transform, so all of them are rebuilt.
-    Frames.Layout[0] = 0xFFFF; // unplug one LED from the map
+    // transform, so all of them are rebuilt. The edit is a real one for the allocated block: cell 0
+    // gains LED 0 (the Vysi table leaves it unmapped), which moves LED 0's screen position.
+    CHECK_EQ(Frames.Layout[0], Vysi1LayoutFile::Unused);
+    Frames.Layout[0] = 0;
     Frames.RebuildLedTable();
-    Observed.Layout[0] = 0xFFFF;
+    Observed.Layout[0] = 0;
     Observed.RebuildLedTable();
     PoisonSlots(Observed);
     Observed.Render();

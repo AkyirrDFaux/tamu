@@ -14,6 +14,7 @@
 #include "Core/Types/Vector.h"
 
 #include <cstddef> // offsetof
+#include <cstdlib> // malloc/free: the panel arrays are one heap block per layout load
 
 // The compiled-in layout: 11x10 cells, 1-based LED indexes (0 = a cell with no LED). DATA ONLY -
 // its one reader is PreloadVysiLayout(), which writes it into STORAGE as the file LAY_1 (Valu); it
@@ -111,18 +112,39 @@ const BlockEntry Vysi1_Entries[] = {
 // Renders the configured render block into the LED buffer, applying brightness and gamma correction.
 // Performance-oriented rewrite: geometry contributions are cached per block generation
 // (mask cache), so an unchanged scene costs one buffer clear + a per-LED fill pass per frame.
+//
+// SIZE: there is no compiled-in panel size. The layout file decides how many pixels the panel has
+// (the highest LED index it maps, + 1) and the firmware only sets a ceiling (MaxLeds). The per-LED
+// arrays are ONE heap block per panel, allocated when a layout is loaded and released when it is
+// replaced, so a board carries the arrays for the panel actually fitted instead of the largest one
+// it could ever drive. Load time is the only place anything allocates: Render() and the send path
+// walk the arrays that are already there.
 class Vysi1Display
 {
 public:
-    static const uint32_t MaxLayoutEntries = 256;
-    // Chain capacity: the most LEDs this board can drive, i.e. the buffers below hold indices
-    // 0…86. It is NOT "the panel's LED count" - that comes from the layout file (LedCount), so a
-    // file addressing 86 LEDs and one addressing 87 load on the same image. This constant only
-    // bounds the buffers and the loader's index check.
-    static const uint32_t LedNum = 87;
     // Maximum render "parts" (geometry/texture fields) cached per block; 12 leaves headroom
     // for richer scenes.
     static const uint32_t MaxCachedFields = 12;
+
+    // THE ceiling: no layout cell may carry an index at or above this, so no panel may have more
+    // pixels than this, and no layout grid may hold more cells than this (a 64x64 panel uses exactly
+    // 4096 cells and 4096 pixels). One index over it is a NAMED load failure
+    // (Vysi1LayoutFile::Result::IndexBeyondCapacity) and the panel keeps the layout and count it
+    // already had - never a clamp, never a truncated pixel, on either panel.
+    //
+    // What the ceiling costs when a layout really is that big: one pixel costs BytesPerLed (20 B) and
+    // one layout cell 2 B, so a dense 64x64 panel needs 4096 * 20 + 4096 * 2 = 90 112 B of heap on
+    // THAT panel - about 28 % of the core's 327 680 B of RAM, and 180 224 B for both panels (55 %,
+    // which may well fail with Result::OutOfMemory on a loaded board; the failure is named and the
+    // previous layout stays). The real limit on a panel this size is time, not RAM: the strips are
+    // sent bit-banged, blocking, at ~30 us per pixel, so 4096 px blocks the main loop for ~123 ms
+    // (see the frame-time note in Devices/Tamu_v2.0A/LED.h). The ceiling bounds memory; time is what
+    // bounds a panel in practice.
+    static const uint32_t MaxLeds = 4096;
+    // Bytes one pixel's arrays cost: the colour buffer (ColourClass = 4 B), its screen x, its screen
+    // y, its presence flag and its mask byte (4 B) and its geometry alpha in each cached field
+    // (MaxCachedFields = 12 B). Its layout cell is another 2 B.
+    static const uint32_t BytesPerLed = sizeof(ColourClass) + 4 + MaxCachedFields;
 
     // The block's two halves live in the board's static spaces; the display holds references.
     Vysi1Volatile &Vol;
@@ -134,7 +156,27 @@ public:
     static Vysi1Display *Instances[MaxInstances];
     static uint32_t InstanceCount;
 
-    uint16_t Layout[MaxLayoutEntries] = {}; // cleared to "no LED" by ClearLayout()
+    // ---- the panel's arrays: one heap block per layout load -------------------------------------
+    // Block layout: ColourClass Buffer[LedCount] | uint16_t Layout[LayoutCells] | LedX |
+    // LedY | LedPresent | Mask | GeoMask (MaxCachedFields rows of LedCount). All null while the panel
+    // has no map: an unloaded panel owns no memory at all.
+    ColourClass *Buffer = nullptr;
+    // The panel's map: Lw x Lh cells, each the LED index that cell drives or Vysi1LayoutFile::Unused.
+    uint16_t *Layout = nullptr;
+    // Cells the block holds; a cell table is written by a layout load only.
+    uint32_t LayoutCells = 0;
+    // LED-centric screen coordinates (rebuilt when a layout loads). Screen y = 0 at the
+    // bottom; the layout array is row-first with its first row on top.
+    uint8_t *LedX = nullptr;
+    uint8_t *LedY = nullptr;
+    uint8_t *LedPresent = nullptr;
+    // Mask: per-LED alpha (0..255) of the current mask section. Textures consume and
+    // reset it; geometries accumulate into it.
+    uint8_t *Mask = nullptr;
+    // Cached per-field geometry alpha (0..255), invalidated on block/offset/layout change:
+    // MaxCachedFields rows of LedCount bytes (12 B per pixel; see BytesPerLed).
+    uint8_t *GeoMask = nullptr;
+
     // 0 x 0 = no map. The grid size is the loaded file's header; nothing in the firmware gives
     // the panel a size (or a map) of its own.
     uint8_t Lw = 0;
@@ -144,27 +186,12 @@ public:
     // no layout is loaded, so an unloaded panel cannot show anything even if something filled its
     // buffer.
     uint8_t BrightnessLimit = 0;
-    ColourClass Buffer[LedNum];
-    // How many of those pixels this panel's layout actually uses: the highest LED index the loaded
-    // layout carries, + 1. The per-panel send walks `LedCount` pixels, so the count follows the
-    // layout file rather than a firmware figure (Vysi1LayoutFile::Count).
+    // How many pixels the block holds: the highest LED index the loaded layout carries, + 1. The
+    // per-panel send walks `LedCount` pixels, so the count - and the RAM - follow the layout file
+    // rather than a firmware figure (Vysi1LayoutFile::Count).
     uint16_t LedCount = 0;
-
-    // LED-centric screen coordinates (rebuilt when a layout loads). Screen y = 0 at
-    // the bottom; the layout array is row-first with its first row on top.
-    uint8_t LedX[LedNum];
-    uint8_t LedY[LedNum];
-    bool LedPresent[LedNum];
     uint32_t LayoutGen = 0;
 
-    // Mask: per-LED alpha (0..255) of the current mask section. Textures consume and
-    // reset it; geometries accumulate into it.
-    uint8_t Mask[LedNum];
-
-    // Cached per-field geometry alpha (0..255), invalidated on block/offset/layout change.
-    // MaxCachedFields x LedNum bytes per display (~1 KB at the 87-LED capacity); two displays cost
-    // 2 KB of static RAM.
-    uint8_t GeoMask[MaxCachedFields][LedNum];
     DynamicBlockDescriptor *CacheBlockPtr = nullptr;
     uint32_t CacheBlockGen = 0xFFFFFFFF;
     int32_t CacheOffset[6] = {0, 0, 0, 0, 0, 0};
@@ -190,10 +217,23 @@ public:
     // Textures/effects apply only inside the mask, so an empty mask skips them entirely.
     bool MaskAny = false;
 
+    // Bytes the heap block for `Leds` pixels and `Cells` layout cells needs - the figure the size
+    // budget is quoted in (see MaxLeds).
+    static constexpr uint32_t PanelBytes(uint32_t Leds, uint32_t Cells)
+    {
+        return Leds * BytesPerLed + Cells * (uint32_t)sizeof(uint16_t);
+    }
+
+    // The geometry cache's row for render part `Slot`: LedCount bytes, carved out of the panel's one
+    // heap block.
+    uint8_t *GeoMaskRow(uint16_t Slot) { return GeoMask + (uint32_t)Slot * LedCount; }
+    const uint8_t *GeoMaskRow(uint16_t Slot) const { return GeoMask + (uint32_t)Slot * LedCount; }
+
     Vysi1Display(Vysi1Volatile &Vol, Vysi1Persistent &Per) : Vol(Vol), Per(Per) {
         if (InstanceCount < MaxInstances) Instances[InstanceCount++] = this;
-        // Starts with NO map: nothing is pre-loaded. The panel's map arrives when the boot path
-        // loads the file the Layout File Name register names (ApplyLayoutFromStorage).
+        // Starts with NO map and with no arrays at all: nothing is pre-loaded and nothing is
+        // allocated. The panel's map (and its RAM) arrives when the boot path loads the file the
+        // Layout File Name register names (ApplyLayoutFromStorage).
         ClearLayout();
     }
 
@@ -217,64 +257,157 @@ public:
     ColourClass LerpColour(const ColourClass &C1, const ColourClass &C2, Number Factor);
     void ShiftHue(ColourClass &Colour, Number HueDeg);
 
-    // Rebuilds the per-LED screen-coordinate table from the current layout, recomputes the panel's
-    // LED count and bumps LayoutGen (invalidates the geometry cache).
+    // A freshly built block, before it becomes the live one: MakeArrays carves the block and hands
+    // its pointers out (all null when the heap refuses, or when the map drives no LED and therefore
+    // needs no arrays), Adopt() makes it live and releases the previous block.
+    struct Arrays
+    {
+        uint8_t *Block = nullptr; // the allocation base; Buffer points at it
+        ColourClass *Buffer = nullptr;
+        uint16_t *Layout = nullptr;
+        uint8_t *LedX = nullptr;
+        uint8_t *LedY = nullptr;
+        uint8_t *LedPresent = nullptr;
+        uint8_t *Mask = nullptr;
+        uint8_t *GeoMask = nullptr;
+        uint32_t Leds = 0;
+        uint32_t Cells = 0;
+    };
+
+    // Carves one block for `Leds` pixels and `Cells` cells, zeroed. Nothing is published: on a
+    // refusal the live arrays are still the ones the panel is using.
+    static Arrays MakeArrays(uint32_t Leds, uint32_t Cells)
+    {
+        Arrays A;
+        if (Leds == 0)
+            return A; // a map that drives no LED needs no arrays
+        const uint32_t Bytes = PanelBytes(Leds, Cells);
+        uint8_t *Block = (uint8_t *)malloc(Bytes);
+        if (!Block)
+            return A;
+        memset(Block, 0, Bytes);
+        A.Block = Block;
+        A.Buffer = (ColourClass *)Block;
+        // sizeof(ColourClass) is 4 and ColourClass needs no more than malloc's alignment, so the
+        // cell table starts on an even offset (and is 2-byte aligned) with the byte arrays after it.
+        A.Layout = (uint16_t *)(Block + Leds * (uint32_t)sizeof(ColourClass));
+        uint8_t *Cursor = (uint8_t *)(A.Layout + Cells);
+        A.LedX = Cursor; Cursor += Leds;
+        A.LedY = Cursor; Cursor += Leds;
+        A.LedPresent = Cursor; Cursor += Leds;
+        A.Mask = Cursor; Cursor += Leds;
+        A.GeoMask = Cursor;
+        A.Leds = Leds;
+        A.Cells = Cells;
+        return A;
+    }
+
+    // Makes a freshly built block the live arrays and releases the previous one. This is the only
+    // place the live pointers change, so Render() and the send path never see a half-built set.
+    void Adopt(Arrays &A)
+    {
+        if (Buffer)
+            free(Buffer); // the block's base pointer is Buffer
+        Buffer = A.Buffer;
+        Layout = A.Layout;
+        LedX = A.LedX;
+        LedY = A.LedY;
+        LedPresent = A.LedPresent;
+        Mask = A.Mask;
+        GeoMask = A.GeoMask;
+        LayoutCells = A.Cells;
+        LedCount = (uint16_t)A.Leds;
+        A = Arrays(); // ownership moved to the panel
+    }
+
+    // Takes a freshly built, already cell-filled block as the live map and rebuilds the per-LED
+    // table from it. The loader and InstallMap share this commit step.
+    void AdoptLayout(Arrays &A, uint8_t Brightness, uint8_t W, uint8_t H)
+    {
+        Adopt(A);
+        BrightnessLimit = Brightness;
+        Lw = W;
+        Lh = H;
+        RebuildLedTable();
+    }
+
+    // Rebuilds the per-LED screen-coordinate table from the committed map and bumps LayoutGen
+    // (invalidates the geometry cache). The pixel count is not recomputed here: a load allocates the
+    // block for the map's highest index + 1, so LedCount IS the array length, not a second guess.
     void RebuildLedTable()
     {
-        for (uint32_t i = 0; i < LedNum; i++)
+        if (!LedPresent)
         {
-            LedPresent[i] = false;
+            LayoutGen++;
+            return;
+        }
+        for (uint32_t i = 0; i < LedCount; i++)
+        {
+            LedPresent[i] = 0;
             LedX[i] = 0;
             LedY[i] = 0;
         }
         uint32_t Used = (uint32_t)Lw * Lh;
-        if (Used > MaxLayoutEntries)
-            Used = MaxLayoutEntries;
+        if (Used > LayoutCells)
+            Used = LayoutCells;
         for (uint32_t Index = 0; Index < Used; Index++)
         {
             uint16_t Idx = Layout[Index];
-            // The loader rejects an index beyond the chain before committing, so this guard only
-            // covers a future writer of Layout[] (there is no firmware-side table any more).
-            if (Idx == 0xFFFF || Idx >= LedNum)
+            // The loader refuses an index at or above the count before committing, so this guard
+            // only covers a writer that sized the block itself (InstallMap, the host tests).
+            if (Idx == Vysi1LayoutFile::Unused || Idx >= LedCount)
                 continue;
             LedX[Idx] = (uint8_t)(Index % Lw);
             LedY[Idx] = (uint8_t)(Lh - 1 - (Index / Lw)); // screen y, 0 at bottom
-            LedPresent[Idx] = true;
+            LedPresent[Idx] = 1;
         }
-        // The panel's LED count is whatever the cells in use address: highest index + 1.
-        LedCount = Vysi1LayoutFile::Count(Layout, Used);
         LayoutGen++;
     }
 
-    // Drops the map: the panel has none. Used at construction and by the boot path when the named
-    // layout file cannot be loaded - never to install a firmware-side table (owner rule,
-    // 2026-11-03: "No layout should be pre-loaded in the firmware"). With no map every cell is
-    // "no LED", LedX/LedY/LedPresent are empty and LedCount is 0, so Render() fills nothing (its
-    // mask stays empty because no LED is present), the buffer stays cleared, and the per-panel send
-    // walks 0 pixels: the panel shows nothing.
+    // Drops the map and every array the panel owned: the panel has none. Used at construction and by
+    // the boot path when the named layout file cannot be loaded - never to install a firmware-side
+    // table (owner rule, 2026-11-03: "No layout should be pre-loaded in the firmware"). With no map
+    // every cell is "no LED", there are no arrays, and LedCount is 0, so Render() fills nothing, the
+    // per-panel send walks 0 pixels and the panel shows nothing.
     void ClearLayout()
     {
+        Arrays Empty;
+        Adopt(Empty); // frees the block; Buffer/Layout/LedX/LedY/LedPresent/Mask/GeoMask go null
         Lw = 0;
         Lh = 0;
         BrightnessLimit = 0;
-        for (uint32_t i = 0; i < MaxLayoutEntries; i++)
-            Layout[i] = Vysi1LayoutFile::Unused;
-        for (uint32_t i = 0; i < LedNum; i++)
-        {
-            LedPresent[i] = false;
-            LedX[i] = 0;
-            LedY[i] = 0;
-        }
-        LedCount = 0;
         LayoutGen++; // a map was in use before: invalidate the geometry cache
+    }
+
+    // Installs a cell table as this panel's map: the ONE commit step a layout load ends in (and the
+    // entry point the host tests use, which have no flash). The arrays are allocated for the table's
+    // highest index + 1, so the count - and the RAM - follow the map. A cell at or above MaxLeds, a
+    // header that disagrees with the table, or a heap refusal changes nothing: the named result is
+    // returned and the previous layout and count stay live.
+    Vysi1LayoutFile::Result InstallMap(const uint16_t *Cells, uint32_t Entries, uint8_t Brightness,
+                                       uint8_t W, uint8_t H)
+    {
+        if (W == 0 || H == 0 || Entries != (uint32_t)W * H || Entries > MaxLeds)
+            return Vysi1LayoutFile::Result::BadHeader;
+        if (Vysi1LayoutFile::ParseTable(Cells, Entries, (uint16_t)MaxLeds) != Vysi1LayoutFile::Result::Ok)
+            return Vysi1LayoutFile::Result::IndexBeyondCapacity;
+        const uint32_t Leds = Vysi1LayoutFile::Count(Cells, Entries); // highest index + 1, 0 = none
+        Arrays A = MakeArrays(Leds, Entries);
+        if (Leds != 0 && !A.Block)
+            return Vysi1LayoutFile::Result::OutOfMemory; // no heap for this panel: previous map stays
+        if (A.Layout)
+            memcpy(A.Layout, Cells, Entries * sizeof(uint16_t));
+        AdoptLayout(A, Brightness, W, H);
+        return Vysi1LayoutFile::Result::Ok;
     }
 
     // Loads the layout file named by Per.LayoutFile (8-char storage name form). This is the ONLY
     // way a map reaches the panel - there is no firmware-side table to fall back to. The file's
-    // cells decide how many LEDs the panel has (LedCount); the only limit the firmware adds is the
-    // chain capacity, and a cell beyond it rejects the whole file instead of blanking that pixel.
-    // The map is left untouched on any non-Ok result (blank name, missing/unreadable/bad file), so a
-    // failed write leaves the previous map in use.
+    // cells decide how many LEDs the panel has (LedCount) and how much RAM it takes (the block is
+    // sized from the highest index); the only limit the firmware adds is MaxLeds, and a cell over it
+    // rejects the whole file instead of blanking that pixel.
+    // The map is left untouched on any non-Ok result (blank name, missing/unreadable/bad file, heap
+    // refusal), so a failed write leaves the previous map and count in use.
     Vysi1LayoutFile::Result LoadLayoutFromStorage()
     {
         // Blank name (all spaces or NULs; character fields are NUL-padded since B10): the register
@@ -297,41 +430,37 @@ public:
         else if (StorageFlash.Read(Off, Hdr, 3) != 3)
             Res = Vysi1LayoutFile::Result::ReadFailed;
         else
-            Res = Vysi1LayoutFile::ParseHeader(Hdr, Size, MaxLayoutEntries, Entries);
+            Res = Vysi1LayoutFile::ParseHeader(Hdr, Size, MaxLeds, Entries);
         if (Res != Vysi1LayoutFile::Result::Ok)
             return Res;
 
-        // Read into a scratch buffer and only commit to the display once the whole read
-        // succeeded, so a failed read leaves the previous layout/state untouched.
-        uint16_t Pending[MaxLayoutEntries];
-        if (StorageFlash.Read(Off + 3, (void *)Pending, Entries * 2) != Entries * 2)
+        // Read the cell table into a temporary block of its own (width * height u16 = at most 8 KB for
+        // a 4096-cell grid, freed below) and hand it to the commit step, which validates every index
+        // and sizes the panel's block. The table stays off the task stack (a ceiling layout is 8 KB of
+        // cells), and the panel's own block - 20 B per pixel - is what decides whether a layout fits.
+        uint16_t *Cells = (uint16_t *)malloc(Entries * sizeof(uint16_t));
+        if (!Cells)
+            return Vysi1LayoutFile::Result::OutOfMemory;
+        if (StorageFlash.Read(Off + 3, Cells, Entries * 2) != Entries * 2)
+        {
+            free(Cells);
             return Vysi1LayoutFile::Result::ReadFailed;
-        Res = Vysi1LayoutFile::ParseTable(Pending, Entries, (uint16_t)LedNum);
-        if (Res != Vysi1LayoutFile::Result::Ok)
-            return Res;
-
-        for (uint32_t i = 0; i < Entries; i++)
-            Layout[i] = Pending[i];
-        BrightnessLimit = Hdr[0];
-        Lw = Hdr[1];
-        Lh = Hdr[2];
-        RebuildLedTable(); // recomputes LedCount from the committed cells
-        return Vysi1LayoutFile::Result::Ok;
+        }
+        Res = InstallMap(Cells, Entries, Hdr[0], Hdr[1], Hdr[2]);
+        free(Cells);
+        return Res; // a refusal above left the panel on the layout it had
     }
 };
 
-// The LED count is the layout file's, so these guard the two things a file cannot move: the
-// per-LED buffers are capacity-sized from LedNum (one number in one place), and the built-in table
-// (data only: PreloadVysiLayout writes it into STORAGE as LAY_1 on a Valu, it is never installed on
-// a panel) must fit that capacity. Both fail the build rather than the panel.
-static_assert(sizeof(Vysi1Display::Buffer) == Vysi1Display::LedNum * sizeof(ColourClass),
-              "Buffer must hold one ColourClass per LED of the chain capacity");
-static_assert(sizeof(Vysi1Display::Mask) == Vysi1Display::LedNum, "Mask must be one byte per LED");
-static_assert(sizeof(Vysi1Display::LedX) == Vysi1Display::LedNum, "LedX must be one byte per LED");
-static_assert(sizeof(Vysi1Display::LedY) == Vysi1Display::LedNum, "LedY must be one byte per LED");
-static_assert(sizeof(Vysi1Display::LedPresent) == Vysi1Display::LedNum, "LedPresent must be one flag per LED");
-static_assert(sizeof(Vysi1Display::GeoMask) == Vysi1Display::MaxCachedFields * Vysi1Display::LedNum,
-              "GeoMask must be one byte per LED per cached field");
+// The pixel arrays live in a heap block sized per layout, so there are no array sizes left to assert.
+// What is pinned instead is the price the ceiling is quoted in, and the two things a file cannot move:
+// one pixel + one cell, and the built-in table (data only: PreloadVysiLayout writes it into STORAGE as
+// LAY_1 on a Valu, it is never installed on a panel) which must fit the ceiling.
+static_assert(Vysi1Display::PanelBytes(1, 1) == 22,
+              "one pixel (4 B colour + 4 B coordinates/flags/mask + 12 B geometry masks) plus one layout "
+              "cell (2 B) must cost 22 B - that is the per-LED figure the size budget is quoted in");
+static_assert(alignof(ColourClass) <= alignof(std::max_align_t),
+              "the colour buffer sits at the block's start, so malloc's alignment must satisfy it");
 
 // Highest 1-based index the compiled-in table uses (0 = a cell with no LED).
 constexpr uint16_t MaxBuiltinLayoutIndex()
@@ -342,8 +471,8 @@ constexpr uint16_t MaxBuiltinLayoutIndex()
             Max = LayoutVysiv1_0[i];
     return Max;
 }
-static_assert(MaxBuiltinLayoutIndex() >= 1 && MaxBuiltinLayoutIndex() <= Vysi1Display::LedNum,
-              "the compiled-in layout must address LEDs that fit the chain capacity");
+static_assert(MaxBuiltinLayoutIndex() >= 1 && MaxBuiltinLayoutIndex() <= Vysi1Display::MaxLeds,
+              "the compiled-in layout must address LEDs that fit the panel ceiling");
 
 inline Vysi1Display *Vysi1Display::Instances[Vysi1Display::MaxInstances] = {};
 inline uint32_t Vysi1Display::InstanceCount = 0;
@@ -366,8 +495,9 @@ inline Vysi1LayoutFile::Result ApplyLayoutFromStorage(Vysi1Display &Disp)
 
 // Layout-file write trigger: stores the new Name and loads the layout file immediately
 // so the stored name always matches the layout in use. A name that cannot be loaded - blank, a
-// missing file, a bad file, a cell past the chain - is refused and the previous name (and map)
-// stay, so the register never claims a layout the panel is not showing. The owning Vysi1Display is
+// missing file, a bad file, a cell at or above the panel ceiling, no heap for the panel's arrays -
+// is refused and the previous name (and map) stay, so the register never claims a layout the panel
+// is not showing. The owning Vysi1Display is
 // recovered from the block's persistent half, which recovers the per-display runtime layout.
 inline bool OnVysi1FieldWrite(const StaticBlockDescriptor& Block, uint16_t Index, const void* Data, uint16_t Len)
 {

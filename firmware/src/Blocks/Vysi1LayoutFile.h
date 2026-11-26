@@ -11,9 +11,9 @@
 //
 // The LED count belongs to the FILE, not to the firmware: the count is the highest index the table
 // carries + 1, so an 86-index layout and an 87-index layout both load on the same binary and the
-// per-panel send walks as many pixels as the file addresses. The one figure a file cannot move is
-// the board's chain capacity (Vysi1Display::LedNum): a cell at or above it is a load error with a
-// name, never a silent 0xFFFF.
+// per-panel send walks as many pixels as the file addresses. The firmware adds one ceiling
+// (Vysi1Display::MaxLeds, same for every panel and every image): a cell at or above it is a load
+// error with a name, never a silent 0xFFFF, and a panel over the ceiling keeps the layout it had.
 namespace Vysi1LayoutFile
 {
     // A cell that drives no LED.
@@ -25,10 +25,11 @@ namespace Vysi1LayoutFile
         NoName,              // the Layout File Name register is blank: the panel has no layout
         Missing,             // the storage file could not be found
         TooSmall,            // shorter than the 3-byte header
-        BadHeader,           // zero width or height, or more cells than the layout can hold
+        BadHeader,           // zero width or height, or more cells than a layout may hold
         ShortTable,          // shorter than 3 + width*height*2 bytes
         ReadFailed,          // storage returned fewer bytes than the file claims
-        IndexBeyondCapacity, // a cell addresses an LED this board's chain cannot drive
+        IndexBeyondCapacity, // a cell addresses an LED at or above the panel ceiling
+        OutOfMemory,         // the heap refused the panel's per-LED arrays
     };
 
     // Human-readable form of a load result, for a log line or a diagnostic field.
@@ -40,10 +41,11 @@ namespace Vysi1LayoutFile
         case Result::NoName: return "no layout file name";
         case Result::Missing: return "layout file not found";
         case Result::TooSmall: return "file shorter than the 3-byte header";
-        case Result::BadHeader: return "bad header (zero width/height, or more cells than the layout holds)";
+        case Result::BadHeader: return "bad header (zero width/height, or more cells than a layout may hold)";
         case Result::ShortTable: return "file shorter than its width*height cell table";
         case Result::ReadFailed: return "storage returned fewer bytes than the file claims";
-        case Result::IndexBeyondCapacity: return "a cell addresses an LED beyond this panel's chain";
+        case Result::IndexBeyondCapacity: return "a cell addresses an LED at or above the panel ceiling (4096)";
+        case Result::OutOfMemory: return "not enough free heap for this panel's per-LED arrays";
         }
         return "unknown";
     }
@@ -59,7 +61,7 @@ namespace Vysi1LayoutFile
         return true;
     }
 
-    // Validates the 3-byte header against the file's size and the layout's entry capacity, and
+    // Validates the 3-byte header against the file's size and the layout's cell ceiling, and
     // yields the cell count (width * height) the table must carry.
     inline Result ParseHeader(const uint8_t Header[3], uint32_t FileSize, uint32_t MaxEntries,
                               uint32_t &OutCells)
@@ -92,9 +94,10 @@ namespace Vysi1LayoutFile
         return (uint16_t)(Any ? Highest + 1 : 0);
     }
 
-    // Validates every cell against the board's chain capacity (the only firmware limit). An index at
-    // or above `Capacity` rejects the whole file: the loader never rewrites it to Unused, because a
-    // panel silently missing pixels is worse than a layout the operator is told about.
+    // Validates every cell against the panel ceiling (the only firmware limit). An index at or
+    // above `Capacity` rejects the whole file: the loader never rewrites it to Unused, because a
+    // panel silently missing pixels is worse than a layout the operator is told about, and it
+    // never clamps, because a map the file did not ask for is a lie about the wiring.
     inline Result ParseTable(const uint16_t *Cells, uint32_t Entries, uint16_t Capacity)
     {
         for (uint32_t i = 0; i < Entries; i++)

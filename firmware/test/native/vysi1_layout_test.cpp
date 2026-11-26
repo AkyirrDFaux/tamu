@@ -2,13 +2,14 @@
 // display's loader that decides whether a layout file is accepted and how many LEDs it implies.
 //
 // The point of the split: the panel's LED count follows the layout FILE, so an 86-index layout and
-// an 87-index layout both load on the same binary. This test drives exactly the three calls the
-// loader makes (ParseHeader, ParseTable, Count) against in-memory file images, so both cases are
-// proven in one binary - and an over-capacity index is shown to be a NAMED refusal rather than the
-// silent 0xFFFF the loader used to write.
+// an 87-index layout both load on the same binary, a 16x16 panel needs no firmware change, and a
+// panel at the ceiling is still refused only by the ONE ceiling constant. This test drives exactly
+// the three calls the loader makes (ParseHeader, ParseTable, Count) against in-memory file images,
+// and an over-ceiling index is shown to be a NAMED refusal rather than the silent 0xFFFF the loader
+// used to write.
 //
-// `Capacity` mirrors Vysi1Display::LedNum (Blocks/Vysi1Layout.h); run.sh greps that header so the
-// two cannot drift apart. `MaxEntries` mirrors Vysi1Display::MaxLayoutEntries.
+// `Capacity` mirrors Vysi1Display::MaxLeds and `MaxEntries` mirrors the cell ceiling (the same
+// constant) in Blocks/Vysi1Layout.h; run.sh greps that header so the two cannot drift apart.
 
 #include <cstdint>
 #include <cstdio>
@@ -18,8 +19,8 @@
 
 #include "check.h"
 
-static const uint16_t Capacity = 87;  // Vysi1Display::LedNum
-static const uint32_t MaxEntries = 256; // Vysi1Display::MaxLayoutEntries
+static const uint16_t Capacity = 4096;   // Vysi1Display::MaxLeds
+static const uint32_t MaxEntries = 4096; // Vysi1Display::MaxLeds (a layout may hold this many cells)
 
 // Builds a layout-file image: u8 brightness limit, u8 width, u8 height, then `CellCount` u16 LE
 // cells (the format Docs/Modules and blocks/LED display.md specifies).
@@ -38,16 +39,17 @@ static uint32_t BuildFile(uint8_t *Out, uint8_t Width, uint8_t Height, const uin
 }
 
 // The loader's sequence, over an in-memory image: header, table, then the count the per-panel send
-// walks. Nothing here is test-only logic - these are the same three calls LoadLayoutFromStorage
-// makes after it has read the bytes out of storage.
-static Vysi1LayoutFile::Result LoadImage(const uint8_t *File, uint32_t Size, uint16_t &OutCount)
+// walks - and the heap block that count buys. Nothing here is test-only logic: these are the same
+// calls LoadLayoutFromStorage makes after it has read the bytes out of storage.
+static Vysi1LayoutFile::Result LoadImage(const uint8_t *File, uint32_t Size, uint16_t &OutCount,
+                                         uint32_t *OutBlockBytes = nullptr)
 {
     uint32_t Cells = 0;
     Vysi1LayoutFile::Result Result = Vysi1LayoutFile::ParseHeader(File, Size, MaxEntries, Cells);
     if (Result != Vysi1LayoutFile::Result::Ok)
         return Result;
 
-    uint16_t Table[MaxEntries];
+    static uint16_t Table[MaxEntries];
     for (uint32_t i = 0; i < Cells; i++)
         Table[i] = (uint16_t)(File[3 + 2 * i] | (File[4 + 2 * i] << 8));
 
@@ -56,29 +58,34 @@ static Vysi1LayoutFile::Result LoadImage(const uint8_t *File, uint32_t Size, uin
         return Result;
 
     OutCount = Vysi1LayoutFile::Count(Table, Cells);
+    if (OutBlockBytes)
+        *OutBlockBytes = (uint32_t)OutCount * 20u + Cells * 2u; // Vysi1Display::PanelBytes
     return Result;
 }
 
 int main()
 {
-    uint8_t File[3 + MaxEntries * 2];
-    uint16_t Cells[MaxEntries];
+    static uint8_t File[3 + MaxEntries * 2];
+    static uint16_t Cells[MaxEntries];
     uint16_t Count = 0;
     uint32_t Size = 0;
+    uint32_t BlockBytes = 0;
 
     // ---- an 86-LED layout: 11x10 cells carrying LED 0..85, the rest unused ----
     for (uint32_t i = 0; i < 110; i++)
         Cells[i] = (uint16_t)(i < 86 ? i : Vysi1LayoutFile::Unused);
     Size = BuildFile(File, 11, 10, Cells, 110);
-    CHECK(LoadImage(File, Size, Count) == Vysi1LayoutFile::Result::Ok);
+    CHECK(LoadImage(File, Size, Count, &BlockBytes) == Vysi1LayoutFile::Result::Ok);
     CHECK_EQ(Count, 86);
+    CHECK_EQ(BlockBytes, 86u * 20u + 110u * 2u); // 1940 B: the block an 86-pixel 11x10 panel takes
 
     // ---- an 87-LED layout: one more cell carries LED 86 (the owner's extra LED) ----
     for (uint32_t i = 0; i < 110; i++)
         Cells[i] = (uint16_t)(i < 87 ? i : Vysi1LayoutFile::Unused);
     Size = BuildFile(File, 11, 10, Cells, 110);
-    CHECK(LoadImage(File, Size, Count) == Vysi1LayoutFile::Result::Ok);
+    CHECK(LoadImage(File, Size, Count, &BlockBytes) == Vysi1LayoutFile::Result::Ok);
     CHECK_EQ(Count, 87);
+    CHECK_EQ(BlockBytes, 87u * 20u + 110u * 2u); // 1960 B
 
     // The count is the highest index the file carries + 1, not the cell count: a layout whose only
     // cell for LED 86 sits in the middle of a 5x2 table still sends 87 pixels.
@@ -96,10 +103,37 @@ int main()
     CHECK(LoadImage(File, Size, Count) == Vysi1LayoutFile::Result::Ok);
     CHECK_EQ(Count, 0);
 
-    // ---- one LED past the chain capacity: refused BY NAME, the previous layout untouched ----
+    // ---- the Christmas rig's 16x16 snake panel: 515-byte file, 256 pixels, no firmware change ----
+    // Row-first snake: row 0 left-to-right (0..15), row 1 right-to-left (16..31), alternating. The
+    // decode is what is proven here (the renderer's coordinates are proven in vysi_panel_test.cpp).
+    for (uint32_t Row = 0; Row < 16; Row++)
+        for (uint32_t Col = 0; Col < 16; Col++)
+        {
+            const uint32_t Wire = (Row % 2 == 0) ? (Row * 16 + Col) : (Row * 16 + (15 - Col));
+            Cells[Row * 16 + Col] = (uint16_t)Wire;
+        }
+    Size = BuildFile(File, 16, 16, Cells, 256, 102);
+    CHECK_EQ(Size, 515u); // 3 + 256 * 2 - the file the setup lane authors
+    CHECK(LoadImage(File, Size, Count, &BlockBytes) == Vysi1LayoutFile::Result::Ok);
+    CHECK_EQ(Count, 256);
+    CHECK_EQ(BlockBytes, 256u * 20u + 256u * 2u); // 5632 B on the heap, for this panel only
+    CHECK_EQ(File[0], 102); // the layout's own brightness cap (40 % of 255) survives the decode
+
+    // ---- the ceiling itself: a dense 64x64 panel (4096 pixels, 4096 cells) loads ----
+    // 8195-byte file; the block it implies is quoted, not allocated here (vysi_panel_test.cpp
+    // allocates it for real).
+    for (uint32_t i = 0; i < 4096; i++)
+        Cells[i] = (uint16_t)i;
+    Size = BuildFile(File, 64, 64, Cells, 4096);
+    CHECK_EQ(Size, 8195u);
+    CHECK(LoadImage(File, Size, Count, &BlockBytes) == Vysi1LayoutFile::Result::Ok);
+    CHECK_EQ(Count, 4096);
+    CHECK_EQ(BlockBytes, 4096u * 20u + 4096u * 2u); // 90 112 B: the ceiling's price on one panel
+
+    // ---- one index OVER the ceiling: refused BY NAME, the previous layout untouched ----
     for (uint32_t i = 0; i < 110; i++)
         Cells[i] = (uint16_t)(i < 87 ? i : Vysi1LayoutFile::Unused);
-    Cells[87] = 87; // Capacity is 87, so index 87 cannot be driven
+    Cells[87] = Capacity; // 4096 - the highest index a cell may NOT carry
     Size = BuildFile(File, 11, 10, Cells, 110);
     Count = 0xFFFF; // must not be written on a refusal
     CHECK(LoadImage(File, Size, Count) == Vysi1LayoutFile::Result::IndexBeyondCapacity);
@@ -107,13 +141,22 @@ int main()
     CHECK(std::strcmp(Vysi1LayoutFile::ResultName(Vysi1LayoutFile::Result::IndexBeyondCapacity),
                       Vysi1LayoutFile::ResultName(Vysi1LayoutFile::Result::Ok)) != 0);
     CHECK(std::strstr(Vysi1LayoutFile::ResultName(Vysi1LayoutFile::Result::IndexBeyondCapacity),
-                      "chain") != nullptr);
+                      "ceiling") != nullptr);
+    // ... and one index past that (the u16 limit the file could carry) is still refused, not wrapped.
+    Cells[87] = 4097;
+    Size = BuildFile(File, 11, 10, Cells, 110);
+    CHECK(LoadImage(File, Size, Count) == Vysi1LayoutFile::Result::IndexBeyondCapacity);
+    Cells[87] = 0xFFFF - 1;
+    Size = BuildFile(File, 11, 10, Cells, 110);
+    CHECK(LoadImage(File, Size, Count) == Vysi1LayoutFile::Result::IndexBeyondCapacity);
 
-    // The largest index the capacity allows still loads (87 is the limit, 86 the highest LED).
-    Cells[87] = 86;
+    // The largest index the ceiling allows still loads: 4095 -> 4096 pixels, never a clamp.
+    for (uint32_t i = 0; i < 110; i++)
+        Cells[i] = Vysi1LayoutFile::Unused;
+    Cells[0] = 4095;
     Size = BuildFile(File, 11, 10, Cells, 110);
     CHECK(LoadImage(File, Size, Count) == Vysi1LayoutFile::Result::Ok);
-    CHECK_EQ(Count, 87);
+    CHECK_EQ(Count, 4096);
 
     // ---- the layouts the akyirr_v2 setup actually ships, through the same decode ----
     // Byte-for-byte cell tables from akyirr_setup's `layouts` (semantic form: null -> Unused).
@@ -180,11 +223,17 @@ int main()
     Hdr[2] = 0;
     CHECK(Vysi1LayoutFile::ParseHeader(Hdr, 1000, MaxEntries, Parsed) ==
           Vysi1LayoutFile::Result::BadHeader);
-    // More cells than the layout can hold (256): 17 x 16 = 272.
-    Hdr[1] = 17;
-    Hdr[2] = 16;
-    CHECK(Vysi1LayoutFile::ParseHeader(Hdr, 1000, MaxEntries, Parsed) ==
+    // More cells than a layout may hold (4096): 65 x 64 = 4160.
+    Hdr[1] = 65;
+    Hdr[2] = 64;
+    CHECK(Vysi1LayoutFile::ParseHeader(Hdr, 20000, MaxEntries, Parsed) ==
           Vysi1LayoutFile::Result::BadHeader);
+    // ... 64 x 64 = 4096 is the largest grid accepted.
+    Hdr[1] = 64;
+    Hdr[2] = 64;
+    CHECK(Vysi1LayoutFile::ParseHeader(Hdr, 3 + 4096 * 2, MaxEntries, Parsed) ==
+          Vysi1LayoutFile::Result::Ok);
+    CHECK_EQ(Parsed, 4096);
     // A header that promises more cells than the file carries.
     Hdr[1] = 11;
     Hdr[2] = 10;
@@ -194,12 +243,14 @@ int main()
     CHECK(Vysi1LayoutFile::ParseHeader(Hdr, 3 + 110 * 2, MaxEntries, Parsed) ==
           Vysi1LayoutFile::Result::Ok);
     CHECK_EQ(Parsed, 110);
-    // Every refusal has a name, and they are all distinct.
+    // Every refusal has a name, and they are all distinct (OutOfMemory is the heap refusal, which the
+    // loader - not the decode - is what can hit; it still has to be distinguishable in a log line).
     const Vysi1LayoutFile::Result All[] = {
         Vysi1LayoutFile::Result::NoName, Vysi1LayoutFile::Result::Missing,
         Vysi1LayoutFile::Result::TooSmall,
         Vysi1LayoutFile::Result::BadHeader, Vysi1LayoutFile::Result::ShortTable,
-        Vysi1LayoutFile::Result::ReadFailed, Vysi1LayoutFile::Result::IndexBeyondCapacity};
+        Vysi1LayoutFile::Result::ReadFailed, Vysi1LayoutFile::Result::IndexBeyondCapacity,
+        Vysi1LayoutFile::Result::OutOfMemory};
     for (uint32_t i = 0; i < sizeof(All) / sizeof(All[0]); i++)
     {
         CHECK(std::strcmp(Vysi1LayoutFile::ResultName(All[i]), "unknown") != 0);

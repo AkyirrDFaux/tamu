@@ -46,7 +46,7 @@ private:
     uint32_t PinMaskB; // secondary strip (0 when unused)
 
 public:
-    // pinB is optional: -1 keeps the driver single-strip (SendParallel with an empty mask).
+    // pinB is optional: -1 keeps the driver single-strip (SendParallel with a zero LengthB).
     LEDDriver(int PinA, int PinB = -1)
         : PinMaskA(1ULL << PinA), PinMaskB(PinB >= 0 ? (1ULL << PinB) : 0) {}
 
@@ -64,22 +64,38 @@ public:
         gpio_config(&IoConf);
     }
 
-    // Sends `length` pixels to BOTH strips in parallel (pins A and B). Each bit-slot
-    // drives both data lines from `pixelsA`/`pixelsB`: both go high, then pins carrying a
-    // "0" drop at T0H and pins carrying a "1" drop at T1H (see class comment). Reorders
-    // channels to GRB and finishes with a shared reset latch.
-    void IRAM_ATTR SendParallel(ColourClass *PixelsA, ColourClass *PixelsB, uint16_t Length)
+    // Sends `LengthA` pixels to strip A and `LengthB` to strip B in parallel (pins A and B). Each
+    // bit-slot drives both data lines from `PixelsA`/`PixelsB`: both go high, then pins carrying a
+    // "0" drop at T0H and pins carrying a "1" drop at T1H (see class comment). The frame lasts as
+    // long as the LONGER strip; a strip shorter than that is fed black past its own last pixel, so
+    // the two panels keep independent sizes (their buffers are sized from their own layouts, and
+    // neither may be read past its end). Reorders channels to GRB and finishes with a shared reset
+    // latch.
+    //
+    // TIME: the bit slot is blocking, inside a critical section - 24 bits per pixel at ~1.25 us per
+    // bit (NOP36/NOP108/NOP64 at 160 MHz), i.e. ~30 us per pixel, the same for both strips because
+    // they share the timeline. A frame costs 30 us * max(LengthA, LengthB): 256 px ~ 7.7 ms,
+    // 1024 px ~ 31 ms, 2048 px ~ 61 ms, the 4096 px ceiling (Vysi1Display::MaxLeds) ~ 123 ms. That,
+    // not RAM, is what bounds a panel: the main loop's Sleep(2) heartbeat becomes a small fraction
+    // of the pass, so bus polls, script passes and the RefreshRate the display reports all stretch
+    // by the frame time.
+    void IRAM_ATTR SendParallel(ColourClass *PixelsA, uint16_t LengthA, ColourClass *PixelsB, uint16_t LengthB)
     {
         uint32_t Mask = PinMaskA | PinMaskB;
         static portMUX_TYPE Mux = portMUX_INITIALIZER_UNLOCKED;
+        // A pixel a shorter strip does not have: black, so its chain latches "off" past its end.
+        const ColourClass Blank(0, 0, 0, 0);
+        const uint16_t Length = LengthA > LengthB ? LengthA : LengthB;
 
         portENTER_CRITICAL(&Mux);
 
         for (uint16_t i = 0; i < Length; i++)
         {
+            const ColourClass &Pa = (i < LengthA) ? PixelsA[i] : Blank;
+            const ColourClass &Pb = (i < LengthB) ? PixelsB[i] : Blank;
             // Explicitly order GRB for WS2812 compatibility
-            uint8_t DataA[3] = {PixelsA[i].Green, PixelsA[i].Red, PixelsA[i].Blue};
-            uint8_t DataB[3] = {PixelsB[i].Green, PixelsB[i].Red, PixelsB[i].Blue};
+            uint8_t DataA[3] = {Pa.Green, Pa.Red, Pa.Blue};
+            uint8_t DataB[3] = {Pb.Green, Pb.Red, Pb.Blue};
 
             for (uint8_t Ch = 0; Ch < 3; Ch++)
             {
