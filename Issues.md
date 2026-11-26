@@ -2524,3 +2524,37 @@ bootloader-visible input that is not flash state (candidates in the card's comme
 `RTC_CNTL_STORE0` handoff, a hand-written otadata rollback mark, or refusing CID 4 on the core and
 keeping it button-entered). Verification of either half still needs the factory-partition reflash
 above and the rig.
+
+## E94 A storage pointer page holding a non-filesystem value disables the whole filesystem: no node can ever register, and the device says "Registry full" (2026-11-26, card t_cca83751)
+
+Found on the xmas rig's core (`26.11.26.21`, storage partition `0x313000`+`0xED000` per the flashed
+`partitions.csv`). `StorageBlockFS::Init` found a pointer in the first page, `ValidateTable()` rejected
+the table it named, and the read of entry 0 at that offset failed, so it took the "table entry 0
+unreadable - NOT formatting" branch and left storage disabled for the session. Measured consequences,
+all on one image: every Storage read answers `FLAG_FAIL` with an empty payload (`.TABLE`, `.SNREG`,
+`.SV`, `.SUBREQ` all four); `SNDB` logs `Registry file creation failed!` (its `SNREG` file cannot be
+created either, so `NewDevice` has nowhere to write); the DAS's Discover broadcast *does* reach the
+core every ~500 ms (`DISP: local interest IdTgt=65535 IdSrc=0 Cmd=0x0000 Trid=0x005F..`), and the core
+then answers `CORE: Registry full! Cannot register: CDABB9640000...` - a line that blames capacity for
+a filesystem that was never opened. A byte dump of the partition shows the cause: the whole 970752-byte
+partition was `0xFF` except the first 4 KB, which held 3815 non-`0xFF` bytes of non-filesystem data
+(old setup text such as "Modre oko" / "Eye Movement" and dispatch/script words), so `FindFiletable` saw
+971 of its 1024 four-byte slots as "valid pointers" and the newest read `0xFFFF00B4` - far outside the
+partition.
+
+Recovery: `Storage Format` (CID `3:0`) answered `flags 0x2E`, after which `.TABLE` reads return
+fragments, `SNDB` created `.SNREG` (4096 B) and the node registered at `3.2` within one second. The
+refusal-to-format rule is right for a transient read error, but the *state* is invisible: nothing on the
+bus or in the System block says "storage is disabled", the only symptom is a bus where no node can ever
+appear, and the one log line that names the truth is dropped whenever an app link is up.
+
+## E95 The xmas core's factory partition is not bootable, so the factory image can never be re-armed (2026-11-26, card t_cca83751)
+
+Boot log of the same core on every reset: `esp_image: invalid segment length 0x7473616d` at the factory
+image's last segment, then `E boot: Factory app partition is not bootable`, then
+`E BOOT: factory boot re-arm failed: 5379`, and the bootloader loads `ota_0` (0x90000) as normal. The
+app itself is healthy (version `26.11.26.21`, traffic, panel); only the factory copy at 0x10000 is
+damaged, with text-like bytes (`0x7473616d` = "mast") where a segment header belongs - the same
+condition E93 already records as a prerequisite for judging the enter-bootloader leg. The core's update
+path therefore depends on `ota_0` alone until the factory partition is reflashed
+(`pio run -e Tamu_bootloader -t upload`, Akyirr's action).
