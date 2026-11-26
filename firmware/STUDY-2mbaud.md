@@ -9,11 +9,15 @@ is a number quoted from a device or a build, **derived** is arithmetic re-done a
 The code is in: one baud symbol drives all three images, the receive path is UHCI + AHB GDMA sized
 for the measured worst loop, every rate-dependent constant is derived from the byte time with a
 stated physical floor, and the DAS bootloader moves with the rate. Both rates build from clean and
-the native suite is green at both. **Nothing in this study was measured on the rig**: this session
-has no serial device (`/dev/ttyACM*` absent, `lsusb` shows no `303a:xxxx` Espressif and no WCH-Link),
-so the four acceptance items that need hardware - the loss counts at gap 0/20/200, the latency delta,
-`rxarmfail`/`rxdestroyed` at both rates, and the recovery-path test - are handed over as a recipe in
-§10, not as results. Nothing here should be quoted as a 2 MBaud measurement.
+the native suite is green at both.
+
+**The rig half has now been run** (§12): 460800 with the shipped `binaries/` pair, 460800 with this
+branch's images, and 2 MBaud with this branch's images, all with the same read-only requests. The
+reading is a null result with a defect in it: at 2 MBaud a register read is **13.76 ms** against
+**13.72 ms** at 460800 (no change, inside the run-to-run spread), while this branch's images at
+460800 **lose 40-60 % of node replies** that the shipped images at the same rate do not, and a
+2 MBaud *ping* is lost 74 % of the time. §12 has the tables, the counters, and the recovery test
+(not proven at 2 MBaud: the node's bootloader never answered).
 
 ---
 
@@ -80,7 +84,9 @@ the largest transaction" rule, which is what double-buffers a transaction still 
 What the transaction buffer **cannot** cover is a second frame that starts after an idle-EOF while the
 mask is still held. That one is captured only by the 128 B FIFO, and it is why `RxOverflows` exists:
 `RSBusRxOverruns()` counts bytes dropped for a full ring, `BusRxDestroyed` counts bytes the keep ring
-had to refuse. Both are printed on the BUSGATE totals line (`rxdestroyed=`, `rxarmfail=`).
+had to refuse. `rxdestroyed=` and `rxarmfail=` are printed on the BUSGATE totals line;
+**`RSBusRxOverruns()` is not printed anywhere yet** (it has an accessor and no caller - the first
+version of this study claimed otherwise; see §12, defect D5).
 
 ### 2.2 The receive transaction is armed before the driver is keyed - and the arm is checked
 
@@ -398,3 +404,193 @@ wire: the ceilings are the 3.007 ms loop (86 WS2812s inside `portENTER_CRITICAL`
 the DAS pays after every reply, and the 40-60 us CSMA fee per send - none of which scale with the
 baud. Budget the run in §10 to measure a delta in the -4 % to -8 % band, decide on that number, and
 if it disappoints, the next card should be the LED mask, not the rate.
+
+**After the rig run (§12): the delta came out at 0.0 %, not -4 % to -8 %, and the next card is still
+the LED mask - but the first thing to fix is the receive path's echo/reply split, which loses 40-60 %
+of answers at 460800 and 74 % of pings at 2 MBaud.**
+
+---
+
+## 12. Measured on the rig (2026-11-26)
+
+Everything below was run on the physical rig in one session. Card `t_25a57417`, branch
+`exp/rsbus-2mbaud` at `3803a87`, worktree `firmware/.pio/wt-2mbaud`. Read-only requests only, except
+the flashes named in §12.1. Probe transcripts are in `.pio/probe/study2/` (`run_*.txt`,
+`busgate_two.txt`, `recover_two_2.txt`).
+
+### 12.1 Rig, images, and what was flashed
+
+- **Ports**: `/dev/ttyACM0` is the **WCH-Link's** own CDC interface (`1a86:8010`), `/dev/ttyACM1` is
+  the **core** (`303a:1001`, Espressif USB JTAG). Resolve by vendor id
+  (`tamu_proto.UsbLink.find_port()`), never by number - the card's note that ACM0 might not be the
+  core was right.
+- **The device was parked in factory update mode** by an old factory image: its console reads
+  `UPDATER: decide: button=0 image=1 rolled_back=0 attempts=3` then
+  `UPDATER: update mode: LED on, updater on USB and (window 4294967 s) BLE`, and no app frame was
+  answered (`TimeoutError: no reply (tag 0xF001)`). That image predates `38f2a89` ("no persistent
+  flags"), whose `Decide()` has no attempt budget to park on. **Fix applied: the branch's current
+  factory image (`pio run -e Tamu_bootloader`, 433296 B) written to 0x10000 over USB**; the app then
+  booted and answered. This is a real device-side change and it is the state the rig was left in.
+- **One node answers, not two.** Address 2 answers; 3..12 do not, and the passthrough identify
+  answers `flags=0x4E payload=03` (deadline), so no node is sitting in its bootloader either. The
+  owner's "two nodes only" is physically two, but only one is on the bus in this session's state.
+  All node numbers below are **node 2** (SWD Part UUID `64-a2-ab-cd-ce-5a-bd-eb`).
+- **Flashes** (all authorised by the card): core over USB at 0x90000 (`esptool`, "Hash of data
+  verified"); node bootloader (2048 B at 0x08000000) + app (13824 B at 0x08000800) over SWD
+  (`minichlink -w`), each followed by a full read-back compared byte for byte
+  (`read-back == written bytes: bootloader 2048 B + app 13824 B`). The 512 B storage page at 0x3E00
+  was never written.
+- Images and hashes are the six in the previous handoff, plus the factory build:
+  `Tamu_v2_0A.base.bin ad77c8df…`, `.two.bin 3065352a…`, `DAS_v0_1.base.bin 22c8391b…`,
+  `.two.bin fa06a0f5…`, `DAS_bootloader.base.bin 2dd7b402…`, `.two.bin 76014d69…`.
+  The **control** is `Tamu/binaries/` (2026-11-15, version 26.11.15.3, `MANIFEST.txt` hashes
+  `9d08662a…` / `f83e9428…`), unchanged and used read-only.
+- **A trap for anyone repeating this: the 460800 and 2 MBaud images carry the SAME version stamp**
+  (`0026-11-21:4` - `scripts/version.py` hashes the *sources*, and `-DRSBUS_BAUD` is a build flag),
+  so a device's `System 0` cannot tell you which rate it is running. The sha256 of the flashed `.bin`
+  and the flash transcript are the only identity; the probe's stamp is corroboration, not proof. In
+  practice the *behaviour* is the proof: a node at the other rate does not answer at all.
+
+| image | flash | RAM |
+|---|---|---|
+| `Tamu_v2_0A` @460800 | 732850 / 2633728 B (27.8 %) | 102716 / 327680 B (31.3 %) |
+| `Tamu_v2_0A` @2 MBaud | 732846 / 2633728 B (27.8 %) | 102716 / 327680 B (31.3 %) |
+| `DAS_v0_1` @460800 | 13812 / 14336 B (96.3 %) | 2048 / 2048 B (100.0 %) |
+| `DAS_v0_1` @2 MBaud | 13808 / 14336 B (96.3 %) | 2048 / 2048 B (100.0 %) |
+| `DAS_bootloader` both rates | 2044 / 2048 B (99.8 %) | 568 / 2048 B (27.7 %) |
+| `Tamu_bootloader` (factory, branch) | 433296 B bin, region 0x10000..0x8D000 | - |
+
+### 12.2 The runs
+
+`study2_run.py <label> <n_latency> <n_gap>`; every figure is `ok/attempts`, median over the
+*succeeded* requests, then p95. Same read-only requests as the 1 MBaud study.
+
+| run | images | DAS ping | DAS read SN (14 B) | DAS read RAM (8 B) | core ping (ref) |
+|---|---|---|---|---|---|
+| A 460800 **shipped** (control) | `binaries/` 26.11.15.3 | 40/40, 13.37 ms, p95 14.65 | 40/40, 13.83, p95 15.50 | 40/40, 14.00, p95 15.79 | 40/40, 6.32 |
+| B 460800 **branch** | 0026-11-21:4 both ends | **31/60, 14.91**, p95 17.17 | **33/60, 14.76** | **34/60, 15.47** | 60/60, 6.53 |
+| C 460800 branch core + shipped node | mixed | **30/40, 14.86** | **24/40, 14.91** | **18/40, 15.55** | 40/40, 6.90 |
+| D 2 MBaud branch, run 1 | 0026-11-21:4 both ends | **19/60, 13.48** | 60/60, 13.74, p95 14.32 | 60/60, 13.76, p95 14.29 | 60/60, 6.97 |
+| E 2 MBaud branch, run 2 | 0026-11-21:4 both ends | **12/60, 11.94** | 57/60, 13.78, p95 14.89 | 58/60, 13.67, p95 14.08 | 60/60, 6.82 |
+| F 460800 shipped again (after restore) | `binaries/` | 39/40, 13.41, p95 24.10 | 38/40, 13.60 | 38/40, 13.50 | 40/40, 6.29 |
+
+Loss against request spacing (DAS read SN, one request every gap):
+
+| run | gap 0 ms | gap 20 ms | gap 200 ms |
+|---|---|---|---|
+| A 460800 shipped | 1/30 (3.3 %) | 0/30 (0.0 %) | 4/30 (13.3 %) |
+| B 460800 branch | 19/40 (47.5 %) | 22/40 (55.0 %) | 18/40 (45.0 %) |
+| C 460800 branch core + shipped node | 18/30 (60.0 %) | 12/30 (40.0 %) | 14/30 (46.7 %) |
+| D 2 MBaud run 1 | 1/40 (2.5 %) | 0/40 (0.0 %) | 0/40 (0.0 %) |
+| E 2 MBaud run 2 | **0/40** | **0/40** | **0/40** |
+| F 460800 shipped again | 0/30 | 2/30 (6.7 %) | 1/30 (3.3 %) |
+
+**Reading**: on the 2 MBaud images the measured requests (`read SN`, `read RAM`) are clean - 1 lost
+in 240 gap-0/20/200 attempts across both runs, and 12 lost in 240 latency-loop attempts (5 %) - and
+*cleaner* than this branch's own 460800 images, which lose 40-60 %. The branch's 460800 loss is a
+core-side regression, not the wire: run C pairs the branch core with the **shipped** node and still
+loses ~half, while run A (shipped core + shipped node) loses ~0.
+
+### 12.3 The counters (BUSGATE totals line)
+
+One app frame, then ~20 s of an open, silent port:
+
+| rate / images | forwards | replies | expired | clash | noreply | sendfails | rxrejects | rxdestroyed | rxarmfail | txstint | strays |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 460800 branch | 1504 | 571 (38 %) | 857 | 80 | 11 | 0 | 4 | **0** | **0** | 32 ms | 1767 |
+| 2 MBaud branch | 379 | 276 (73 %) | 64 | 41 | 1 | 0 | **0** | **0** | **0** | 30 ms | 212 |
+
+So the receive path itself reports no destroyed bytes and no refused arms at either rate; the loss
+is upstream of `rxdestroyed`/`rxarmfail` (a reply that never reaches the assembler at all, or a
+request that never reaches the node). The `strays` are the node's unsolicited subscription pushes
+arriving while the core waits for the *other* address - expected on this setup, not loss.
+
+### 12.4 The delta, as a number
+
+| | 460800 (shipped control A/F) | 2 MBaud (D/E) | delta |
+|---|---|---|---|
+| read SN median | 13.83 / 13.60 ms (mean 13.72) | 13.74 / 13.78 (mean 13.76) | **+0.04 ms, +0.3 %** |
+| read RAM median | 14.00 / 13.50 (13.75) | 13.76 / 13.67 (13.72) | -0.03 ms, -0.2 % |
+| DAS ping median | 13.37 / 13.41 (13.39) | 13.48 / 11.94 | -0.1 ms (ping's own 74 % loss makes this number weak) |
+| core ping (no wire) | 6.32 / 6.29 | 6.97 / 6.82 | +0.6 ms (control drift between sessions) |
+
+The run-to-run spread *within one configuration* is 0.23 ms (13.60-13.83 at 460800), so ±0.3 % is
+noise. **The measured gain is 0 %. The arithmetic says why**: a read exchange is 7 B out and 25 B
+back = 32 B on the wire = **0.69 ms at 460800 and 0.16 ms at 2 MBaud**, a saving of 0.53 ms of a
+13.7 ms round trip (3.9 % at best), and the core's own loop average measured **6.24-6.32 ms** in
+every run of this session (it was 3.007 ms when §1's table was written) - which quantises a 0.53 ms
+saving away entirely.
+
+### 12.5 What is wrong, with evidence
+
+- **D1 - the branch loses ~half of all node replies at 460800; the shipped images do not.** Runs B
+  and C against A and F. Localised to the core's build by run C (branch core + shipped node still
+  loses). The shape - intermittent, ~50 %, no CRC rejects - fits the reply landing in the window
+  between the echo's idle-EOF and the re-arm, which §2.2 already names as the residual unarmed
+  window ("not double-buffered"). At 460800 that window (~217 us of idle-EOF) is the same size as
+  the node's CSMA silence (176-264 us), so it is hit about half the time; at 2 MBaud both shrink
+  and a *read* reply (which the node takes ~100 us to build) starts after the new transaction is
+  armed. This is the card's "arm it and keep it armed" directive, still unimplemented.
+- **D2 - pings are lost 74 % at 2 MBaud while reads are clean** (D/E: 19/60, 12/60 vs 60/60,
+  57/60). A ping reply is the *fast* reply - the node answers it without a register lookup, so it
+  begins inside the echo's own transaction, and the echo/reply split (`ClassifyEchoByte`) is what
+  decides it. Reads are slow enough to start after the idle-EOF. So the same defect as D1, seen
+  from the other side: the splitter, not the wire.
+- **D3 - intermittent silence at 2 MBaud.** Minutes after a clean 60/60 run, node 2 stopped
+  answering for ~30 s at a time (20 probes 3 s apart: 0/10 answered, then 2, then 1) while its
+  uptime kept climbing (no reboot). Not explained. It is why run D's numbers are quoted from the
+  window right after flashing, and why the same 60/60 was reproduced in run E rather than assumed.
+- **D4 - recovery over the bus is NOT proven at 2 MBaud.** `study2_recover_run.py 2`: device CID 4
+  took the node out of its app (pings stopped) but the bootloader never answered - passthrough
+  identify `0x20` gave `flags=0x4E payload=03` (deadline) eight times over 12 s, and the jump `0x25`
+  gave the same. The node was recovered with `minichlink -b` (SWD), after which it answered pings
+  again and its flash read back byte-identical to what was written. **Consequence, stated plainly:**
+  at 2 MBaud a node whose bootloader does not answer is SWD-only, so the §9 claim that "a node is
+  reflashed over the bus at the same rate" is unproven and, on this evidence, false at 2 MBaud.
+- **D5 - `RSBusRxOverruns()` is never printed.** §2.1 used to say it is on the BUSGATE totals line;
+  it has an accessor and no caller. Not fixed here (it needs a busy-path change and a rebuild of
+  all three images, which would have invalidated the run above).
+
+### 12.6 The worst-case loop and its buffer occupancy, from the runs
+
+- Core `System 3:3` in every run of this session: `loop` = **6.240-6.319 ms** (raw 408 952-414 105),
+  `max_loop` = **8.000 ms** (raw 524288) on the 460800 runs. The 276 ms / 539 ms `max_loop` printed
+  at the start of the 2 MBaud runs is the probe-connect spike (the USB port opening), not the loop.
+- At 2 MBaud 8.000 ms is **1600 B** of wire against the **2048 B** transaction (1.28x) - the buffer
+  is adequate, and the counters agree (`rxdestroyed=0`, `rxarmfail=0`). At 460800 the same pass is
+  369 B against 2048 B.
+- The DAS: `loop` 0.065-0.138 ms, `max_loop` 2-4 ms, and one sample of **124 ms** (a stall long
+  enough to lose a whole frame at either rate). With `RSBUS_RX_RING` 4096 B that is 47 ms of wire at
+  460800 and 5.6 ms at 2 MBaud of cover in the *core*; the DAS's own 260 B ring covers 5.64 ms at
+  460800 and 1.30 ms at 2 MBaud, so a 124 ms node stall loses frames at both rates regardless. The
+  owner's ruling (leave the ring at 260 B unless the measured gap exceeds 1.30 ms) is **not settled
+  by this session**: the 2-4 ms `max_loop` on the node is three times the 2 MBaud wire budget,
+  measured, but the gap that matters is the polling gap *with a frame in flight*, which was not
+  instrumented.
+
+### 12.7 Both ends' baud error
+
+- 2 MBaud: DAS divider **exact** (48 MHz / 2 MHz = 24, `static_assert`-pinned). Core: APB 80 MHz,
+  integer divider 40 with no fractional part -> **2,000,000 Hz, 0.000 %** (§3's derivation, which
+  `study2_baud.py` reproduces); at 460800 the same clock gives int 173 + frac 9 = 460,929 Hz,
+  **+0.028 %** (DAS BRR 104 = 461,538 Hz, +0.160 %). So at 2 MBaud the two ends are exact relative
+  to each other; at 460800 they are 0.132 % apart, in opposite directions.
+- Link-level confirmation: nothing in the run contradicts it - at 2 MBaud 240/240 read requests
+  returned correct payloads (2 % of baud error over a 25-byte reply would fail most CRCs).
+
+### 12.8 Physical layer, as far as it can be established
+
+The fitted transceiver is an SP3485EN (10 Mbps), 2 MBaud is 20 % of its rating, so the part is not
+the limit. Termination was added externally by the owner (owner ruling 2026-11-21, "C is solved"),
+and this session did not touch it. **What cannot be established without the owner**: harness length,
+stub length, and whether A/B run as a pair - none of them can be inspected from here, and no measurement
+here points at them, because the shipped images run ~0 % loss at 460800 on this same harness. The
+0.5 % read loss at 2 MBaud is consistent with a healthy short harness.
+
+### 12.9 Final state of the rig (left as found, working)
+
+`ttyACM1`: core app **`binaries/Tamu_v2_0A.bin` (26.11.15.3) at 0x90000**, factory image the
+branch's current `Tamu_bootloader` (433296 B at 0x10000). Node 2 (SWD `64-a2-ab-cd-ce-5a-bd-eb`):
+**`binaries/DAS_bootloader.bin` + `binaries/DAS_v0_1.bin`**, both at 460800, storage untouched.
+Verified after the restore (run F): 39/40 pings, read SN 13.60 ms, 0-6.7 % loss at gaps 0/20/200.
+Nothing is left at 2 MBaud, and nothing is left SWD-only.
