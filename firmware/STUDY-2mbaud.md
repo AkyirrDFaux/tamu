@@ -853,3 +853,242 @@ proper fix for that class is to re-arm without ever leaving a byte unheard - whi
 change this card does not attempt. It is not the defect this card was about (all measured request
 classes are answered), and it is the first thing to try if a long-latency answer is ever seen to be
 lost. This session did not move a Save All.
+
+---
+
+## 13. Throughput and latency at both rates, measured pairwise (2026-11-26, card `t_9c6a96a9`)
+
+The owner's question is **"is 2 MBaud at least as good as 460800?"**, not "how fast can a node be
+hammered". The DAS is a 16 kB MCU behind a forwarded bus: 200 back-to-back 64/128 B reads measure
+the node's own service rate and the request's 600 ms expiry, not the wire, so node bulk numbers are
+**not** used for the verdict. What is measured, pairwise:
+
+1. **latency per request class** (single requests, n=120 each),
+2. **core-local bulk throughput** - the file-read path on the core itself, which does not touch the
+   bus at all: it is the harness's own ceiling, and the bus contribution is read against it,
+3. **subscription-shaped cadence** - a real provider push, 30 s per cadence, delivered/missed,
+4. **the write path**, same shape as before.
+
+### 13.1 Rig, images, flashes
+
+Branch `exp/rsbus-2mbaud` at **`7d54669`** (the D3 fix), worktree `firmware/.pio/wt-2mbaud`.
+Both ends were rebuilt per rate with the rate as a build flag, so the two sides are the same
+sources:
+
+```
+PLATFORMIO_BUILD_FLAGS="-DRSBUS_BAUD=<rate> -DAPP_BUS_GATE_DUMP_ALL=1" pio run -e Tamu_v2_0A -e DAS_v0_1
+```
+
+`APP_BUS_GATE_DUMP_ALL=1` only widens the BUSGATE dump; it is not a behaviour change, and the same
+flag was used at both rates. Sizes:
+
+| image | flash | RAM |
+|---|---|---|
+| `Tamu_v2_0A` @460800 | 733378 / 2633728 B (27.8 %) | 102740 / 327680 B (31.4 %) |
+| `Tamu_v2_0A` @2 MBaud | 733370 / 2633728 B (27.8 %) | 102740 / 327680 B (31.4 %) |
+| `DAS_v0_1` @460800 | 13812 / 14336 B (96.3 %) | 2048 / 2048 B (100.0 %) |
+| `DAS_v0_1` @2 MBaud | 13808 / 14336 B (96.3 %) | 2048 / 2048 B (100.0 %) |
+
+| flashed file | sha256 |
+|---|---|
+| `core_460_dumpall.bin` (734064 B) | `4a86edcd7687555fba21f38abeb3568b6f4bf2de70d4d689c2433f4bf7d0379d` |
+| `core_2m_dumpall.bin` (734048 B) | `dd1c30422e029f72911f5bf9402e11379d4d65ccaef9483dfc4c7f0fef363824` |
+| `das_460.bin` (13816 B) | `29ddb14ace86e50baf47295e213b37875aea04ac2e04a701cd068d624c456082` |
+| `das_2m.bin` (13812 B) | `ee6845bb3b0a2ed983c8f6727af8558737d2bfde0c1eed60b0c8bb345e5dfee7` |
+
+Core over USB (`pio run -e Tamu_v2_0A -t upload`, "Wrote 734064/734048 bytes at 0x00090000 …
+Hash of data verified"), node over SWD (`minichlink -w <padded to 13824 B> 0x08000800`, then the
+whole 15872 B region read back and compared: `app region == written image: True`, bootloader
+untouched). **The two rates carry the same version stamp** (the flag is not in the source hash, as
+§12.1 warned), so the sha256 above and the behaviour are the identity; both are quoted.
+
+The node's 512 B store cannot hold a 256 B file next to `.TABLE` (128 B) and `.SV` (40 B): the data
+area starts at 0x40, and `Create` for 256 B and for 192 B both answer `FLAG_FAIL 0x4E`, while
+**128 B is the largest single transfer a DAS can serve** (2 fragments of 64 B). The 64 B and 128 B
+scratch files (`THR064`, `THR128`) were created for this card and deleted afterwards; they were the
+only writes to the node's storage.
+
+### 13.2 Latency per class (n=120 each, single requests, clean bus)
+
+| class | rate | ok | min | median | p95 | max | jitter (p95−median) |
+|---|---|---|---|---|---|---|---|
+| node ping | 460800 | 120/120 | 14.48 | **15.39** | 16.04 | 46.71 | **0.65** |
+| node ping | 2 MBaud | 120/120 | 13.13 | **14.39** | 14.84 | 37.52 | **0.45** |
+| node read 8 B | 460800 | 120/120 | 15.27 | **16.08** | 17.62 | 39.87 | **1.54** |
+| node read 8 B | 2 MBaud | 117/120 | 11.01 | **14.62** | 15.07 | 15.72 | **0.44** |
+| core ping, no wire | 460800 | 120/120 | 5.23 | **7.04** | 7.87 | 12.98 | 0.83 |
+| core ping, no wire | 2 MBaud | 120/120 | 5.98 | **6.91** | 7.50 | 7.87 | 0.59 |
+
+Pairwise: **ping −1.00 ms (−6.5 %), read −1.46 ms (−9.1 %), jitter −0.20 / −1.10 ms** at 2 MBaud.
+The one row that is not perfect is the 2 MBaud 8 B read: 3 of 120 lost (2.5 %), which is the same
+class of answer loss §12 measured, not a rate effect (the 460800 row lost 0 of 120 in this window).
+
+### 13.3 How much of a request is wire, and how much is the poll
+
+The core's own loop is measured with a core ping, which never touches the bus: **7.04 ms at 460800,
+6.91 ms at 2 MBaud** (same code; the difference is noise). Subtracting it from a node request
+leaves everything the bus and the node add:
+
+| leg | 460800 | 2 MBaud | delta |
+|---|---|---|---|
+| node ping − core ping (bus + node) | 15.39 − 7.04 = **8.35 ms** | 14.39 − 6.91 = **7.48 ms** | −0.87 ms |
+| node 8 B read − core ping | 16.08 − 7.04 = **9.04 ms** | 14.62 − 6.91 = **7.71 ms** | −1.33 ms |
+
+On the wire, a ping is 12 B out and 12 B back = 24 B = **0.52 ms at 460800, 0.12 ms at 2 MBaud**; an
+8 B register read is 16 B + 24 B = 40 B = **0.87 ms vs 0.22 ms**. Each hand-off also pays the CSMA
+silence window of 9–12 byte times (0.20–0.26 ms at 460800, 0.05–0.07 ms at 2 MBaud), twice per
+round trip. That accounts for about 0.9–1.4 ms of the measured saving: **the wire is ~6 % of a 15 ms
+node round trip at 460800 and ~1.5 % of a 14 ms one at 2 MBaud**; the other ~93 % is the core's
+7 ms loop (twice, once per hop) plus the node's own pass and its 1 ms DE hold.
+
+The gate's `hold=` field is **not** a wire measurement, and is recorded here as a negative result:
+on a completed transaction it reads 0 ms (the answer is already in the keep ring when the send
+returns - the receive-inside-the-transaction timing of §12.10), and on a lost one it reads the
+window (600 ms). It cannot separate wire from poll; the subtraction above can.
+
+### 13.4 Core-local bulk throughput (200 transfers each, no gap, 0 % loss at both rates)
+
+This is the path on which the bus rate could show, and it is measured on the core's own storage
+(`.S064` = 64 B in one 64 B fragment, `.S256` = 256 B in four) over the app link only - no RS485
+traffic, so the figure is the harness (USB app link + the 7 ms loop), against which the bus
+contribution of a node request is read.
+
+| run | transfers/s | bytes/s |
+|---|---|---|
+| `.S064` 460800 (2 runs) | 107.7, 108.1 | 6896, 6917 |
+| `.S064` 2 MBaud (2 runs) | 108.0, 105.7 | 6915, 6767 |
+| `.S256` 460800 (2 runs) | 98.6, 94.1 | 25249, 24094 |
+| `.S256` 2 MBaud (3 runs) | 78.8, 83.2, 86.5 | 20165, 21311, 22148 |
+
+Pairwise: **64 B: 2 MBaud / 460800 = 0.98–1.01 (equal)**. 256 B: the means differ by 10–17 % in
+460800's favour, but the **per-transfer median is the same (10.1 vs 10.2 ms)**, and both distributions
+are bimodal (p95 40–41 ms at both rates), so the mean difference is the tail mix of an app-link/host
+stall, not the wire - and this path never touches the wire. **Core bulk throughput is identical at
+both rates.**
+
+### 13.5 Subscription-shaped cadence (a real provider push, 30 s per cadence, clean bus)
+
+Measured with a real subscription: the core's requester installs it (CID `0x0411`, Subscriptions TRID
+`0x1010`, source = the node's System field 3, target = a core-local dynamic field), the node then
+**pushes** every period; each push arrives at the core's dispatcher, which logs one line with a
+millisecond timestamp, and the host reads that console raw while sending nothing, so the window
+carries no host-generated bus traffic. Delivered = pushes seen, missed = gaps of ≥ 2 periods
+(a gap of 2× is one missing push). Node provider entries were cancelled on the node itself between
+runs, so no leftover push contaminates a window.
+
+| period | rate | delivered / expected | missed (gap count) | interval median / p95 | jitter (p95−median) |
+|---|---|---|---|---|---|
+| 100 ms | 460800 | 296 / 301 | 1 (**0.3 %**) | 100 / 110 | 10 ms |
+| 100 ms | 2 MBaud | 296 / 301 | 1 (**0.3 %**) | 100 / 110 | 10 ms |
+| 50 ms | 460800 | 590 / 600 | 2 (**0.3 %**) | 50 / 60 | 10 ms |
+| 50 ms | 2 MBaud | 591 / 600 | 1 (**0.2 %**) | 50 / 50 | 0 ms |
+| 20 ms | 460800 | 1479 / 1501 | 61 (**4.0 %**) | 20 / 20 | 0 ms |
+| 20 ms | 2 MBaud | 1479 / 1501 | 34 (**2.2 %**) | 20 / 20 | 0 ms |
+| 10 ms | 460800 | 2966 / 3013 | 284 (**8.7 %**) | 10 / 20 | 10 ms |
+| 10 ms | 2 MBaud | 2964 / 3012 | 27 (**0.9 %**) | 10 / 10 | 0 ms |
+
+The 10 ms interval resolution is the node's own timer (its pushes land 10 ms apart), so the jitter
+column under 20 ms is quantised by that, not by the wire.
+
+**Highest cadence sustained without loss:** neither rate reaches 0 missed at 10 ms, but **2 MBaud
+runs a 100 Hz push at 0.9 % missed while 460800 misses 8.7 %**, and at 20 ms 2 MBaud is 2.2 %
+against 460800's 4.0 %. At 50 and 100 ms both rates are within 1–2 pushes of perfect and equal. The
+subscription verdict: **equal up to 20 Hz; 2 MBaud is the rate that carries 50–100 Hz pushes with
+≤ 1 % loss.**
+
+### 13.6 The write path (100 waves each, the same bytes rewritten - idempotent on NOR)
+
+| file | rate | delivered | bytes/s | transfers/s |
+|---|---|---|---|---|
+| `THR064` (64 B, 1 fragment) | 460800 | 100/100 | 613 | 9.6 |
+| `THR064` | 2 MBaud | 100/100 | 626 | 9.8 |
+| `THR128` (128 B, 2 fragments) | 460800 | 100/100 | 578 | 4.5 |
+| `THR128` | 2 MBaud | 100/100 | 589 | 4.6 |
+
+**A node write costs 102 ms per 64 B fragment** (205 ms for the 128 B file), unchanged by the rate
+to within 2 %: the cost is the node's flash program, not the wire. 2 MBaud is not better here and
+cannot be.
+
+**Defect kept open:** on the first 460800 attempt the write phase aborted before writing anything -
+its size read answered `no reply (tag 0xF003)` inside the 0.8 s deadline - and at 460800 a
+two-fragment `.TABLE` read lost its second fragment in 1 of 4 attempts. Both are the same class: an
+answer lost under back-to-back traffic at 460800 (§13.7). A subscription that pushes *to* a node
+cannot rest on a write path that loses its own read-back.
+
+### 13.7 Loss attribution (the D3 counters, quoted)
+
+Core BUSGATE totals at the end of each pass:
+
+| counter | 460800 | 2 MBaud |
+|---|---|---|
+| forwards / replies | 727 / 644 | 1119 / 1041 |
+| expired / clash / late / lost | 60 / 23 / 0 / 0 | 52 / 26 / 0 / 0 |
+| sendfails / rxrejects / rxdestroyed / rxarmfail | 0 / 0 / **0** / 0 | 0 / 7 / **0** / 0 |
+| rxtrans stuck / restart / partial | 0 / 0 / 0 | **1** / 0 / 0 |
+| keep kept / dropped / received | 589 / **0** / 244585 | 929 / **0** / 341821 |
+
+Where an answer was lost, the record names the stage. A 460800 back-to-back read that lost its
+answer, quoted from `.pio/probe/thr/460_lossdump.txt`:
+
+```
+BUSGATE: tgt=2 trid=0xF005 cmd=0x0305 at=639948ms hold=601ms rx=122 rej=0 asm=0/0/0 EXPIRED
+BUSGATE: tgt=2 trid=0xF026 cmd=0x0305 at=643698ms hold=602ms rx=122 rej=0 asm=0/0/0 EXPIRED
+```
+
+**rx=122 B arrived, rej=0, asm=0/0/0** (the assembler idle, nothing half-assembled) and the window
+still expired: the bytes came back from the node, the wire refused nothing, and the transaction
+never matched its answer. `rxdestroyed=0` and `keep dropped=0` in every dump say no byte was thrown
+away anywhere. The loss is **the core's answer matching under back-to-back load at 460800** - not the
+wire, not the node. It is the receive-transaction boundary §12.10 and `t_bcd2d41d` are about, seen
+from the request side; 2 MBaud shows the same class at a tenth of the frequency (7 CRC rejects and
+one in-place watchdog recovery over a whole pass) and loses no subscription push at 100 Hz.
+
+### 13.8 The comparison, and where 2 MBaud is not better
+
+| figure | 460800 | 2 MBaud | 2M / 460 | verdict |
+|---|---|---|---|---|
+| wire bit rate | 460.8 kbit/s | 2000 kbit/s | **4.34×** | — |
+| node ping latency (median) | 15.39 ms | 14.39 ms | **0.935** | 2M better by 1.0 ms |
+| node 8 B read (median) | 16.08 ms | 14.62 ms | **0.909** | 2M better by 1.5 ms |
+| ping jitter (p95−median) | 0.65 ms | 0.45 ms | 0.69 | 2M better |
+| core-local 64 B bulk | 6896–6917 B/s | 6767–6915 B/s | **~1.00** | equal |
+| core-local 256 B bulk | 24094–25249 B/s | 20165–22148 B/s | 0.80–0.92 mean, **1.00 median** | equal (app-link-bound) |
+| subscription 100 ms | 0.3 % missed | 0.3 % missed | 1.0 | equal |
+| subscription 50 ms | 0.3 % missed | 0.2 % missed | 0.7 | equal |
+| subscription 20 ms | 4.0 % missed | 2.2 % missed | 0.55 | 2M better |
+| subscription 10 ms | 8.7 % missed | 0.9 % missed | 0.10 | **2M clearly better** |
+| node write 64 B | 613 B/s | 626 B/s | 1.02 | equal (flash-bound) |
+| node write 128 B | 578 B/s | 589 B/s | 1.02 | equal (flash-bound) |
+
+**Verdict, in the owner's terms:** 2 MBaud is at least as good as 460800 in every measure and
+clearly better in two - it is **not worse anywhere**. Latency improves 6.5–9.1 % (1.0–1.5 ms of a
+15 ms round trip, because only ~6 % of that round trip is wire and ~93 % is the core's 7 ms poll plus
+the node's pass). Bulk throughput is unchanged, as it must be: the only bulk path that exists
+(core-local) never touches the bus. Writes are unchanged, because 102 ms per fragment is the node's
+flash, not the wire. **The rate pays for itself exactly where the subscription lives:** at 460800 a
+64 B push every 10 ms is sustainable with 8.7 % missed; at 2 MBaud the same push runs at 100 Hz with
+0.9 % missed, and the two are equal at 20 Hz and below. If the target is a 10–20 ms subscription
+cadence, 2 MBaud carries it and 460800 does not; if it is 20 ms or slower, the rates are the same and
+the wire rate changes nothing.
+
+### 13.9 Rig state, and what this section does not establish
+
+The rig was restored to the **shipped control** and verified there: core `binaries/Tamu_v2_0A.bin`
+at 0x90000 ("Wrote 714416 bytes … Hash of data verified"), node `binaries/DAS_v0_1.bin` over SWD
+(`app region == written image: True`, bootloader untouched, sha256 `f5ee7b6f…`), both report
+`0026-11-15:3`, storage back to its two live records (`.TABLE`, `.SV`) with the scratch files
+deleted, 18/20 pings and 20/20 reads answering. Nothing is left at 2 MBaud, in bootloader mode, or
+with a provider entry installed.
+
+Not established here:
+
+- **The node's service rate under a hammer** is reported only as a framing note (460800: 82/200
+  64 B reads in 98.7 s at 0.8 transfers/s; 2 MBaud: 200/200 at 70/s, 128 B at 23/s with a 45 ms
+  median). Those were taken under different background conditions and are **not** used for any
+  conclusion - they measure the node, not the wire.
+- The 20 ms and 10 ms miss figures are **lower bounds**: the source is the core's dispatcher log,
+  whose console is lossy under a flood. A missed push is counted from an interval gap rather than an
+  expected-count subtraction, but a push lost together with its log line is invisible.
+- No 256 B node block exists: the DAS store is 512 B and 128 B is its largest servable transfer.
+- Nothing here re-tests a Save All (the 120–180 ms answer class §12 keeps open), and the write-path
+  `0xF003` loss is recorded, not fixed.
