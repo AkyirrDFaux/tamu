@@ -258,10 +258,12 @@ for RSBUS in src/Devices/Tamu_v2.0A/RSBus.h src/Devices/DAS_v0.1/RSBus.h; do
         REPEAT_FAIL=1
     fi
 done
-# Every retry site uses the shared helper: Tamu 2 (packet + raw bootloader), DAS 1.
-if [ "$(grep -c 'RS485BackoffMs(' src/Devices/Tamu_v2.0A/RSBus.h)" != 2 ] ||
+# Every retry site uses the shared helper: Tamu 4 (packet retry, raw bootloader retry, and each
+# path's receive-arm refusal - an unarmed transaction is an attempt that must not key the driver),
+# DAS 1.
+if [ "$(grep -c 'RS485BackoffMs(' src/Devices/Tamu_v2.0A/RSBus.h)" != 4 ] ||
    [ "$(grep -c 'RS485BackoffMs(' src/Devices/DAS_v0.1/RSBus.h)" != 1 ]; then
-    echo "FAIL: every retry site must use RS485BackoffMs (Tamu 2: packet + raw bootloader, DAS 1)"
+    echo "FAIL: every retry site must use RS485BackoffMs (Tamu 4: 2 retries + 2 arm refusals, DAS 1)"
     REPEAT_FAIL=1
 fi
 # t_d7802076: the helper's address term must FOLD the whole short address. A group read from the low
@@ -1973,15 +1975,39 @@ if [ "$(grep -c 'RS485KeepBufferedRx' "$TAMU_RSBUS")" -lt 2 ]; then
     echo "FAIL $TAMU_RSBUS: the silence wait and the pre-TX read must both go through RS485KeepBufferedRx"
     rxbus_fail=1
 fi
-# The byte source: ReceivePacket() must take the keep ring first, then the UART.
+# The byte source: ReceivePacket() must take the keep ring first, then the DMA-fed ring. And the
+# UART driver is deliberately NOT installed on this branch (UHCI owns the stream), so a
+# uart_read_bytes/uart_write_bytes anywhere in the file would read from a driver that was never
+# started: that is the regression this half of the guard exists to catch.
 approx_src=$(sed -n '/^int ReceivePacket(PacketFrame \*Data)/,$p' "$TAMU_RSBUS")
 if ! printf '%s\n' "$approx_src" | grep -q 'RxKeep.Pop(Byte)' ||
-   ! printf '%s\n' "$approx_src" | grep -q 'uart_read_bytes(UART_NUM_1, &Byte, 1, 0)'; then
-    echo "FAIL $TAMU_RSBUS: ReceivePacket must read the keep ring first and then the UART"
+   ! printf '%s\n' "$approx_src" | grep -q 'RS485RxReadByte(Byte)'; then
+    echo "FAIL $TAMU_RSBUS: ReceivePacket must read the keep ring first and then the DMA ring"
+    rxbus_fail=1
+fi
+if grep -nE '(uart_read_bytes|uart_write_bytes)[[:space:]]*\(' "$TAMU_RSBUS" | grep -qvE ':[[:space:]]*(//|\*)'; then
+    echo "FAIL $TAMU_RSBUS: a uart_read_bytes/uart_write_bytes is back - the UART driver is not installed on this path"
     rxbus_fail=1
 fi
 if ! grep -q 'uint32_t BusRxDestroyed = 0;' "$BUS_H"; then
     echo "FAIL $BUS_H: BusRxDestroyed is gone - a dropped RX byte would be invisible again"
+    rxbus_fail=1
+fi
+# The receive transaction must be armed BEFORE the driver is keyed, and every arm must be CHECKED
+# (card t_25a57417). At 2 MBaud a 129-byte echo is 645 us of wire against a 128 B (640 us) FIFO, so
+# an attempt that keys DE with no transaction armed loses the echo's tail and reports a collision the
+# wire never had. Four sites are the two sends' pre-DE and post-TX arms, plus the re-arm task.
+CHECKED_ARMS=$(grep -c 'if (!RS485RxArm())' "$TAMU_RSBUS")
+if [ "$CHECKED_ARMS" -lt 5 ]; then
+    echo "FAIL $TAMU_RSBUS: only $CHECKED_ARMS checked RS485RxArm() site(s) - an unchecked arm loses the echo at 2 MBaud"
+    rxbus_fail=1
+fi
+if grep -qE '^[[:space:]]*RS485RxArm\(\);' "$TAMU_RSBUS"; then
+    echo "FAIL $TAMU_RSBUS: an unchecked RS485RxArm() is back - its refusal is how an echo is silently lost"
+    rxbus_fail=1
+fi
+if ! grep -q 'rxarmfail=%lu' "$APP_IFACE"; then
+    echo "FAIL $APP_IFACE: the BUSGATE totals line must report rxarmfail= beside rxdestroyed="
     rxbus_fail=1
 fi
 if ! grep -q 'rxdestroyed=%lu' "$APP_IFACE"; then
@@ -2023,6 +2049,45 @@ fi
 fail=$((fail + rxbus_fail))
 echo
 
+# t_bcee813b: the answer must be received by an ALREADY RUNNING DMA transaction, and DE must be
+# released as soon as the frame's last bit is out. Both are properties of the ORDER in the core's
+# RSBus.h and neither can be seen from a counter when it regresses (the symptom is a reply whose
+# leading 0xAA never arrived - silently dropped, no CRC reject, no destroyed byte), so they are
+# pinned on the source:
+#   (1) the receive transaction's frame-end threshold is written from RS485_RX_IDLE_BITS, and that
+#       constant spans the answer's latency (BusRate.h derives it from a microsecond target);
+#   (2) the packet send releases DE BEFORE it compares the echo - otherwise a transaction that
+#       spans the exchange would keep the driver enabled while the target answers;
+#   (3) a byte already in the UART's own RX FIFO is taken into the ring before the DMA is armed,
+#       because a transaction that is started with a byte in the FIFO does not deliver it.
+# RED: .pio/probe/red_idle_eof.py restores the 10-bit threshold and the echo-before-DE order and
+# expects this guard to fail.
+echo "### source guard: the answer is received inside a running transaction, DE drops at the last bit"
+idle_fail=0
+if ! grep -q 'UART1.idle_conf.rx_idle_thrhd = RS485_RX_IDLE_BITS;' "$TAMU_RSBUS"; then
+    echo "FAIL $TAMU_RSBUS: the receive frame-end threshold is no longer derived from RS485_RX_IDLE_BITS"
+    idle_fail=1
+fi
+if ! grep -q 'RS485_RX_IDLE_BITS' src/Core/Functions/BusRate.h; then
+    echo "FAIL src/Core/Functions/BusRate.h: RS485_RX_IDLE_BITS is missing"
+    idle_fail=1
+fi
+if ! grep -q 'RS485DrainRxFifo();' "$TAMU_RSBUS"; then
+    echo "FAIL $TAMU_RSBUS: a byte already in the UART FIFO is no longer taken into the ring at the arm"
+    idle_fail=1
+fi
+# The DE release must come BEFORE the echo comparison. Anchored on the packet send itself (the
+# first DE release in the file is SetupRS485's, which would make a plain line-number compare
+# vacuous): between the transmit submit and the echo chunk read there must be a DE release.
+SEND_BLOCK=$(awk '/RS485TxSubmit\(TxBuffer, TxLen\)/ { f=1 } f { print } /const int Got = RS485RxRead\(RxChunk/ { if (f) exit }' "$TAMU_RSBUS")
+if ! printf '%s\n' "$SEND_BLOCK" | grep -q 'gpio_set_level(RS485_EN_PIN, 0);'; then
+    echo "FAIL $TAMU_RSBUS: DE must be released between the transmit and the echo comparison"
+    idle_fail=1
+fi
+[ $idle_fail = 0 ] && echo "PASS: the receive transaction spans the answer, DE drops at the last bit, and the FIFO is drained before an arm"
+fail=$((fail + idle_fail))
+echo
+
 # t_049cbe93: the SEMANTICS of the destroyed-byte counter (the block above only checks that it
 # exists). BusRxDestroyed is the number that lets "the node never answered" be told apart from
 # "this core ate its answer" in a BUSGATE read-back, so it has to count destruction and nothing
@@ -2052,7 +2117,7 @@ fi
 # (2) and that site is inside `if (!RxKeep.Push(...)) { ... }` - it fires for a refused byte only.
 # The block is brace-matched from the refusal test, so an increment moved out of (or below) the
 # branch, or one that would fire for a byte the ring accepted, drops out of it.
-DESTROY_BLOCK=$(awk '/if \(!RxKeep\.Push\(Buf\[i\]\)\)/ { f=1; Depth=0 }
+DESTROY_BLOCK=$(awk '/if \(!RxKeep\.Push\(/ { f=1; Depth=0 }
     f { print; Op=gsub(/\{/, "{"); Cl=gsub(/\}/, "}"); Depth += Op - Cl;
         if (Depth == 0 && (Op + Cl) > 0) exit }' "$TAMU_RSBUS")
 if ! printf '%s\n' "$DESTROY_BLOCK" | grep -q 'BusRxDestroyed = BusRxDestroyed + 1;'; then
@@ -2119,7 +2184,7 @@ fi
 # (3) the kept counter: one increment, and it is the byte the ring ACCEPTED - the refusal branch
 # keeps BusRxDestroyed (pinned above), this one the `else` of the same test, so the two cannot swap.
 KEPT_SITES=$(grep -rc 'BusRxKept = BusRxKept + 1;' "$SRC_ROOT" | awk -F: '{ Total += $2 } END { print Total + 0 }')
-KEPT_BLOCK=$(awk '/if \(!RxKeep\.Push\(Buf\[i\]\)\)/ { f=1; Depth=0; Bodies=0 }
+KEPT_BLOCK=$(awk '/if \(!RxKeep\.Push\(/ { f=1; Depth=0; Bodies=0 }
     f { print; Op=gsub(/\{/, "{"); Cl=gsub(/\}/, "}"); Depth += Op - Cl;
         if (Depth == 0 && (Op + Cl) > 0) { Bodies++; if (Bodies == 2) exit } }' "$TAMU_RSBUS")
 KEPT_ELSE=$(printf '%s\n' "$KEPT_BLOCK" | sed -n '/^[ \t]*else[ \t]*$/,$p')
@@ -2140,12 +2205,20 @@ if [ -z "$RAWSEND" ]; then
 fi
 for NEEDLE in 'RS485_TX_STINT_MS' 'RS485RawStintCuts = RS485RawStintCuts + 1;' \
               'RS485_TX_DONE_TIMEOUT_MS' 'RS485RawTxStalls = RS485RawTxStalls + 1;' \
-              'RS485AppLinkTick()'; do
+              'RS485TxWaitWireEmpty('; do
     if ! printf '%s\n' "$RAWSEND" | grep -qF "$NEEDLE"; then
         echo "FAIL $TAMU_RSBUS: the raw send is missing '$NEEDLE' (its stint, its stall counter or its link tick)"
         e82_fail=1
     fi
 done
+# The link tick now lives in RS485TxWaitWireEmpty, which the raw send calls for its release-to-RX
+# step: the tick that used to sit in this function's own drain spin is inside that helper, and a
+# helper without it would stop the app link for the whole release window.
+WAITWIRE=$(sed -n '/^static bool RS485TxWaitWireEmpty(uint32_t TimeoutMs)$/,/^}$/p' "$TAMU_RSBUS")
+if ! printf '%s\n' "$WAITWIRE" | grep -qF 'RS485AppLinkTick()'; then
+    echo "FAIL $TAMU_RSBUS: RS485TxWaitWireEmpty must tick the app link while it waits"
+    e82_fail=1
+fi
 if printf '%s\n' "$RAWSEND" | grep -q 'while (UART1.status.txfifo_cnt != 0'; then
     echo "FAIL $TAMU_RSBUS: the unbounded release-to-RX spin is back - a FIFO that never drains would hold the line"
     e82_fail=1
@@ -2461,11 +2534,11 @@ if printf '%s\n' "$RAW_SEND" | grep -q 'memcmp'; then
     echo "FAIL $TAMU_RSBUS: the raw send compares a whole chunk again - an early reply fails the compare and is discarded"
     raw_fail=1
 fi
-if ! printf '%s\n' "$RAW_SEND" | grep -q 'uart_read_bytes(UART_NUM_1, &RxByte, 1,'; then
+if ! printf '%s\n' "$RAW_SEND" | grep -q 'RS485RxRead(&RxByte, 1,'; then
     echo "FAIL $TAMU_RSBUS: the raw send's echo must be read one byte at a time"
     raw_fail=1
 fi
-if ! printf '%s\n' "$RAW_SEND" | grep -q 'ClassifyEchoByte(Data\[Off + Echoed\], RxByte)'; then
+if ! printf '%s\n' "$RAW_SEND" | grep -q 'ClassifyEchoByte(Data\[Echoed\], RxByte)'; then
     echo "FAIL $TAMU_RSBUS: every echo byte must be classified (echo / reply / collision)"
     raw_fail=1
 fi

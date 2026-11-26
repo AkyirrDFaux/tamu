@@ -374,6 +374,20 @@ extern uint32_t BusRxCrcRejects;  // defined in Core/Functions/Bus.h (the RX ass
 extern uint32_t BusRxDestroyed;   // defined in Core/Functions/Bus.h (bytes the RX path had to drop)
 extern uint32_t BusRxKept;        // defined in Core/Functions/Bus.h (bytes the keep ring accepted)
 extern uint32_t RS485TxStintWorstMs; // defined in Devices/Tamu_v2.0A/RSBus.h (longest send, ms)
+// Times the DMA receive could not be re-armed for the echo (or for the reply behind it). At 2 MBaud
+// a 129-byte echo is 645 us of wire against a 128 B (640 us) FIFO, so one unarmed transaction is
+// one lost echo - this is the counter that says the receive path was ever unarmed when it must not
+// have been. Zero in a healthy run (card t_25a57417, owner directive 2026-11-21).
+extern uint32_t RS485RxArmFails;
+// The receive transaction's own account (card t_bcd2d41d, defined in Devices/Tamu_v2.0A/RSBus.h
+// beside the watchdog that keeps them): recoveries of a receive the hardware abandoned, the ones
+// that failed to bring it back, and the driver events that ended without an EOF.
+extern uint32_t RS485RxStuckRecovers;
+extern uint32_t RS485RxRestarts;
+extern uint32_t RS485RxPartialEvents;
+// Bench diagnostic (card t_bcee813b): prints what each DMA transaction actually carried. Empty
+// unless the core is built with -DRS485_RX_TRACE=1, so a shipped image costs nothing for it.
+extern void RS485RxTraceDump();
 
 // --- WHY an app-forwarded write went unanswered (card t_e707d153, E79) ------------------------
 //
@@ -719,11 +733,23 @@ inline void AppBusGateDrain()
         DeviceLog("BUSGATE", "link usb rejects=%lu drops=%lu | ble rejects=%lu drops=%lu",
                   (unsigned long)AppLinkFrameRejectsUsb, (unsigned long)AppLinkEnqueueDropsUsb,
                   (unsigned long)AppLinkFrameRejectsBle, (unsigned long)AppLinkEnqueueDropsBle);
-        DeviceLog("BUSGATE", "bus sendfails=%lu rxrejects=%lu rxdestroyed=%lu txstint=%lums corelost=%lu repeats=%lu retries=%lu strays=%lu",
+        DeviceLog("BUSGATE", "bus sendfails=%lu rxrejects=%lu rxdestroyed=%lu rxarmfail=%lu txstint=%lums corelost=%lu repeats=%lu retries=%lu strays=%lu",
                   (unsigned long)AppBusSendFails, (unsigned long)BusRxCrcRejects,
-                  (unsigned long)BusRxDestroyed, (unsigned long)RS485TxStintWorstMs,
+                  (unsigned long)BusRxDestroyed, (unsigned long)RS485RxArmFails,
+                  (unsigned long)RS485TxStintWorstMs,
                   (unsigned long)AppBusCoreRequestLost, (unsigned long)AppBusRepeatsAnswered,
                   (unsigned long)AppBusRetryTotal, (unsigned long)AppBusGateStrayTotal);
+        // The receive transaction's own account (card t_bcd2d41d):
+        //   stuck     receive transactions the hardware abandoned and the watchdog rebuilt in place
+        //             (0 on a bus that never hits it);
+        //   restart   the ones that could not be rebuilt - the driver refuses to release a
+        //             controller whose receive state machine is not ENABLE - so the core restarted
+        //             itself. Kept in RTC memory: the count survives the restart it paid for;
+        //   partial   driver events that ended without an EOF (a descriptor that filled, or the
+        //             receive error behind the latch).
+        DeviceLog("BUSGATE", "rxtrans stuck=%lu restart=%lu partial=%lu",
+                  (unsigned long)RS485RxStuckRecovers, (unsigned long)RS485RxRestarts,
+                  (unsigned long)RS485RxPartialEvents);
         // The app's writes, named (card t_e707d153, E79). A repair hides the loss from the app, so
         // these are the only figures that say a write was lost at all - and the five causes say
         // WHICH mechanism. `writes = answered + refused + unrepaired`, `unrepaired = lost - repaired`
@@ -761,6 +787,7 @@ inline void AppBusGateDrain()
         DeviceLog("BUSGATE", "keep kept=%lu dropped=%lu received=%lu",
                   (unsigned long)BusRxKept, (unsigned long)BusRxDestroyed,
                   (unsigned long)AppBusRxBytes);
+        RS485RxTraceDump(); // bench only: empty unless -DRS485_RX_TRACE=1
         // Every frame that took the wire while a transaction was owed an answer, newest last.
         for (uint8_t n = 0; n < APP_BUS_GATE_STRAY_SLOTS; n++)
         {

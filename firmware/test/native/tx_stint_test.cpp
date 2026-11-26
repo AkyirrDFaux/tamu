@@ -209,7 +209,10 @@ static void TestStintWorstCaseKeepsTheLinkServed()
     const uint8_t Shapes[] = {0x0, 0x7, 0x6};
     const char *Names[] = {"quiet bus, echo lost", "bus never quiet", "quiet, then busy"};
     const uint32_t UnservedLimitUs = (2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_SLICE_MS) * 1000u;
-    const uint32_t StintLimitMs = RS485_TX_STINT_MS + 2 * RS485_ECHO_TIMEOUT_MS +
+    // The deadline plus the last attempt's non-wait work, plus the 1 ms of silence that attempt can
+    // still spend: it starts while the spent time is under the deadline, so (start + deadline - start)
+    // is the deadline again, and a millisecond grid cannot spend less than 1 ms there.
+    const uint32_t StintLimitMs = RS485_TX_STINT_MS + 1u + 2 * RS485_ECHO_TIMEOUT_MS +
                                   RS485_TX_DONE_TIMEOUT_MS + RS485_BACKOFF_MAX_MS;
     uint32_t WorstTotalUs = 0;
     uint32_t WorstGapUs = 0;
@@ -298,7 +301,7 @@ static void TestStintWorstCaseKeepsTheLinkServed()
 static void TestRawStintWorstCaseKeepsTheLinkServed()
 {
     const uint32_t RawEchoWindows = 3; // 39-byte write request / 16-byte chunks
-    const uint32_t StintLimitMs = RS485_TX_STINT_MS + RawEchoWindows * RS485_ECHO_TIMEOUT_MS +
+    const uint32_t StintLimitMs = RS485_TX_STINT_MS + 1u + RawEchoWindows * RS485_ECHO_TIMEOUT_MS +
                                   RS485_TX_DONE_TIMEOUT_MS + RS485_BACKOFF_MAX_MS;
     // The three echo windows plus the first status poll of the drain (the tick after them), which is
     // what the device's `while (esp_timer_get_time() < DrainDeadline)` loop spends before it ticks.
@@ -352,7 +355,9 @@ static void TestRawStintWorstCaseKeepsTheLinkServed()
     CHECK_LE(P.MaxGapUs, UnservedLimitUs); // the three echo windows, back to back
     CHECK_LE(TotalMs, StintLimitMs);       // the deadline plus one attempt's non-wait work
     CHECK_LE(TotalMs, 400u);               // the card's ceiling, against the old ~460 ms
-    CHECK_EQ(StintLimitMs, 383u);          // the figure Bus.h's static_assert pins
+    // The figure Bus.h's static_assert pins, per rate: 384 ms at 460800 (300+1+30+20+33),
+    // 359 at 1 MBaud, 348 at 2 MBaud.
+    CHECK_EQ(StintLimitMs, RSBUS_BAUD == 460800 ? 384u : RSBUS_BAUD == 1000000 ? 359u : 348u);
 }
 
 int main()
