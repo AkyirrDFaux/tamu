@@ -5,6 +5,7 @@
 #include "esp_system.h"      // esp_restart, the last self-recovery left when the driver latches
 #include <string.h>
 #include "Core/Functions/Bus.h"
+#include "Core/Functions/ResetTrace.h" // the boot's reset record: mark this path's own esp_restart
 #include "Core/Functions/RxClaim.h" // the one-shot receive claim's discipline (card t_390f3d07)
 #include "Core/Functions/Bootloader.h" // Bootloader::ClassifyEchoByte: echo vs early reply vs collision
 
@@ -484,6 +485,11 @@ static void RS485RxRecover()
     RS485RxLatchCount = (RS485RxLatchMagic == RS485_RX_LATCH_MAGIC) ? RS485RxLatchCount + 1 : 1;
     RS485RxLatchMagic = RS485_RX_LATCH_MAGIC;
     RS485RxRestarts = RS485RxLatchCount;
+    // The boot record's breadcrumb (Core/Functions/ResetTrace.h): the next boot reads
+    // `reason=sw` with this site, which is how a recovery restart is told apart from every other
+    // way the core can come back (card t_f77e3134). The RTC counter above stays as it is - it is
+    // the BUSGATE dump's own account, and it is read by the dump, not by the boot.
+    ResetTraceMark(RESET_TRACE_SITE_RX_RESTART, TimeFromBoot());
     esp_restart();
 }
 

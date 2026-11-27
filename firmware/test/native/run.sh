@@ -38,6 +38,11 @@
 #                     live net and the core's NetID.1 address together, 0/0x3F are refused, and the
 #                     value the save paths mirror equals the one stored - so a Save All cannot
 #                     revert it
+#   reset_trace_test.cpp  the core's boot record (Core/Functions/ResetTrace.h): a cold or corrupted
+#                     RTC record is not believed, one boot shifts the previous boot's reason and
+#                     breadcrumb into the Prev* fields, the recovery's own restart reads as
+#                     (sw, rx-restart) and a boot that was in its loop does not, and the printed
+#                     line fits the text ring's 88-byte slot (68 at worst)
 #
 # The numeric core is built in three shapes: the core (64-bit) and the DAS (32-bit, no
 # Vector/Matrix) are the real targets; the third - 32-bit *with* Vector/Matrix - is a
@@ -1934,6 +1939,86 @@ echo
 
 echo "### native reset-cause tests (the DAS boot report's flag byte)"
 build_run "resetcause" "reset_test.cpp"
+echo
+
+# t_f77e3134: the core's boot record (Core/Functions/ResetTrace.h). The record's arithmetic is
+# driven by reset_trace_test.cpp above; what cannot be linked on the host is its WIRING, so it is
+# asserted here. Four things have to hold together, and each of them was missing before the card:
+#   - app_main shifts the record FIRST, with esp_reset_reason(), before the factory re-arm (which
+#     writes flash) and before ApplicationTask exists - a reset that lands in between must still be
+#     counted, and must name the step it was in;
+#   - both stores are ordered site-then-uptime (the RAM view and the RTC copy): a reset landing
+#     between the two must leave the right phase with an old time, never an old phase with a time;
+#   - the boot line's format string is the one reset_trace_test.cpp measures against the text
+#     ring's 88-byte slot - a truncated line is a reset that half-names itself;
+#   - the receive recovery's own esp_restart marks rx-restart before it, which is how the next boot
+#     tells that reset apart from every other one (acc3's `restart=0` could only exclude it because
+#     that counter existed; the breadcrumb is the same idea for every path).
+echo "### native boot-record tests (cold/garbage record, the shift, the names, the ring-line budget)"
+build_run "resettrace" "reset_trace_test.cpp"
+echo
+
+echo "### source guard: the boot record is shifted first, ordered, and closed by the print and the recovery"
+RESETTRACE_H="$ROOT/src/Core/Functions/ResetTrace.h"
+RESET_MAIN="$ROOT/src/Devices/Tamu_v2.0A/Main.h"
+RESET_BUS="$ROOT/src/Devices/Tamu_v2.0A/RSBus.h"
+resettrace_fail=0
+# Upstream of every reset-capable step in app_main.
+if [ "$(grep -c 'ResetTraceBegin((uint32_t)esp_reset_reason());' "$RESET_MAIN")" != 1 ]; then
+    echo "FAIL $RESET_MAIN: app_main must shift the record with esp_reset_reason() exactly once"
+    resettrace_fail=1
+fi
+RESET_BEGIN_LINE=$(grep -n 'ResetTraceBegin((uint32_t)esp_reset_reason());' "$RESET_MAIN" | cut -d: -f1 | head -1)
+RESET_REARM_LINE=$(grep -n 'esp_err_t ArmErr = esp_ota_set_boot_partition(Factory);' "$RESET_MAIN" | cut -d: -f1 | head -1)
+RESET_TASK_LINE=$(grep -n 'xTaskCreate(ApplicationTask' "$RESET_MAIN" | cut -d: -f1 | head -1)
+if [ -z "$RESET_BEGIN_LINE" ] || [ -z "$RESET_REARM_LINE" ] || [ -z "$RESET_TASK_LINE" ]; then
+    echo "FAIL $RESET_MAIN: the shift, the factory re-arm and the task creation must all be found"
+    resettrace_fail=1
+elif [ "$RESET_BEGIN_LINE" -ge "$RESET_REARM_LINE" ] || [ "$RESET_BEGIN_LINE" -ge "$RESET_TASK_LINE" ]; then
+    echo "FAIL $RESET_MAIN: the record must be shifted before the factory re-arm and the task creation"
+    echo "      (shift line $RESET_BEGIN_LINE, re-arm line $RESET_REARM_LINE, task line $RESET_TASK_LINE)"
+    resettrace_fail=1
+fi
+# Site before uptime, in both the RAM view and the RTC copy (a torn mark must not name a finished
+# phase with a fresh time). The anchors match the DEFINITION line, not its attributes: the mark is
+# noinline on purpose (see the header), so its prefix is an attribute, not `inline`.
+MARKIN_ORDER="$(awk '/^inline void ResetTraceMarkIn\(ResetTraceRecord/{f=1} f{print} f&&/^}/{exit}' "$RESETTRACE_H" \
+    | grep -n 'Record.Site = Site;\|Record.SiteUptimeMs = NowMs;' \
+    | sed 's/^[0-9]*:[[:space:]]*//' | tr '\n' '|')"
+RTCCOPY_ORDER="$(awk '/void ResetTraceMark\(uint32_t Site, uint32_t NowMs\)/{f=1} f{print} f&&/^}/{exit}' "$RESETTRACE_H" \
+    | grep -n 'ResetTraceRtc\.Site' \
+    | sed 's/^[0-9]*:[[:space:]]*//' | tr '\n' '|')"
+if [ "$MARKIN_ORDER" != "Record.Site = Site;|Record.SiteUptimeMs = NowMs;|" ]; then
+    echo "FAIL $RESETTRACE_H: ResetTraceMarkIn must store the site BEFORE its uptime (got '$MARKIN_ORDER')"
+    resettrace_fail=1
+fi
+if [ "$RTCCOPY_ORDER" != "ResetTraceRtc.Site = ResetTraceNow.Site;|ResetTraceRtc.SiteUptimeMs = ResetTraceNow.SiteUptimeMs;|" ]; then
+    echo "FAIL $RESETTRACE_H: the RTC copy must store the site BEFORE its uptime (got '$RTCCOPY_ORDER')"
+    resettrace_fail=1
+fi
+# The line the host test measures is the line the boot prints.
+if [ "$(grep -c '"boot %u: %s; prev %s at %s, up %u ms"' "$RESET_MAIN")" != 1 ]; then
+    echo "FAIL $RESET_MAIN: the boot line must be the format reset_trace_test.cpp measures'
+      \"boot %u: %s; prev %s at %s, up %u ms\""
+    resettrace_fail=1
+fi
+# The reason table is a copy of esp_reset_reason_t: every value it claims to know must be pinned.
+if [ "$(grep -c 'static_assert((int)ESP_RST_' "$RESETTRACE_H")" != 16 ]; then
+    echo "FAIL $RESETTRACE_H: all 16 esp_reset_reason_t values must be static_asserted against the table"
+    resettrace_fail=1
+fi
+# The recovery's own restart marks itself, before the esp_restart.
+RX_MARK_LINE=$(grep -n 'ResetTraceMark(RESET_TRACE_SITE_RX_RESTART' "$RESET_BUS" | cut -d: -f1 | head -1)
+RX_RESTART_LINE=$(grep -n '^    esp_restart();' "$RESET_BUS" | cut -d: -f1 | head -1)
+if [ -z "$RX_MARK_LINE" ] || [ -z "$RX_RESTART_LINE" ]; then
+    echo "FAIL $RESET_BUS: the recovery's mark and its esp_restart must both be found"
+    resettrace_fail=1
+elif [ "$RX_MARK_LINE" -ge "$RX_RESTART_LINE" ]; then
+    echo "FAIL $RESET_BUS: RS485RxRecover must mark rx-restart before its esp_restart (mark $RX_MARK_LINE, restart $RX_RESTART_LINE)"
+    resettrace_fail=1
+fi
+[ $resettrace_fail = 0 ] && echo "PASS: the record is shifted first, ordered site-before-uptime, printed in the measured format, and the recovery marks itself"
+fail=$((fail + resettrace_fail))
 echo
 
 # t_1381f097: the rail flags are computed in each device's sample loop (which pulls the chip

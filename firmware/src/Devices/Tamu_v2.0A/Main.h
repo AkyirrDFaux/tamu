@@ -1,5 +1,6 @@
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_system.h" // esp_reset_reason(): what ended the previous boot (Core/Functions/ResetTrace.h)
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
@@ -8,6 +9,10 @@
 #include "esp_efuse.h"
 #include "esp_efuse_table.h"
 #include "nvs.h"
+
+// Why this boot happened and what the previous one was last doing (card t_f77e3134). Included
+// before RSBus.h, whose receive recovery marks its own esp_restart in the same record.
+#include "Core/Functions/ResetTrace.h"
 
 #ifdef DEVICE_HAS_BOOTLOADER_ENTRY
 // Defined below, after the link headers it needs (Core/Functions/AppInterface.h + AppUSB.h):
@@ -250,12 +255,29 @@ static void CompleteAppLinkBeforeRestart()
 // Main FreeRTOS task: initialises hardware, broadcasts its serial number to find a short address, then runs the main control loop (bus, buttons, IMU, display).
 void ApplicationTask(void *PvParameters)
 {
+    // What ended the previous boot, and what it was doing when it ended (card t_f77e3134). Printed
+    // FIRST, before anything else can reset again, and through DeviceLog so the line is in the text
+    // ring whatever the link is doing - a host reads it back with the Log Handler service (CID 3
+    // GetTextLogs). The console copy reaches a raw port read too, because at this point nothing has
+    // been received on the app link yet.
+    //
+    //   boot N: this is boot N since the power was applied (a reset loop is this number rising)
+    //   reason: what ended the PREVIOUS boot (esp_reset_reason; the names are ResetTraceReasonName's,
+    //           the numeric code is the same value in the RTC record)
+    //   prev .. at .., up .. ms: the phase that boot was in when it last marked itself
+    DeviceLog("RESET", "boot %u: %s; prev %s at %s, up %u ms", (unsigned)ResetTraceNow.Boots,
+              ResetTraceReasonName(ResetTraceNow.Reason),
+              ResetTraceReasonName(ResetTraceNow.PrevReason),
+              ResetTraceSiteName(ResetTraceNow.PrevSite), (unsigned)ResetTraceNow.PrevUptimeMs);
+
 PinModeOutput(LED_NOTIFICATION_PIN);
     PinLow(LED_NOTIFICATION_PIN);
     DeviceStatus.ShortAddress = 0;
 
+    ResetTraceMark(RESET_TRACE_SITE_STORAGE, TimeFromBoot());
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b1 storage"); }
     Storage.Init();
+    ResetTraceMark(RESET_TRACE_SITE_BACKUPS, TimeFromBoot());
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b2 backups"); }
     LoadAllBackups(); // restores name + net-id from .SV too
     // The passkey lives in NVS, not in `.SV` (it is a secret and the Storage service streams
@@ -267,6 +289,7 @@ if (!AppInterface.Connected) { ESP_LOGI("INIT","b2 backups"); }
     // prime its presence flag after `.SV` has been recalled (Enabled/SSID) and before the loop.
     WifiSettingsInit();
 #endif
+    ResetTraceMark(RESET_TRACE_SITE_SCRIPT, TimeFromBoot());
 Script.BootLoad();         // loads SCR_XXX scripts flagged load-on-boot (Docs/Services/Script.md)
     // Each panel's map comes from the FILE its Layout File Name register names - the same load a
     // register write runs, done once here because the boot recall restores the field but does not
@@ -277,6 +300,7 @@ Script.BootLoad();         // loads SCR_XXX scripts flagged load-on-boot (Docs/S
     // the result, so a dark panel says why.
     {
         Vysi1Display *Panels[2] = {&Display1, &Display2};
+        ResetTraceMark(RESET_TRACE_SITE_LAYOUT, TimeFromBoot());
         for (uint32_t Panel = 0; Panel < 2; Panel++)
         {
             Vysi1Display &Disp = *Panels[Panel];
@@ -299,6 +323,7 @@ Script.BootLoad();         // loads SCR_XXX scripts flagged load-on-boot (Docs/S
         }
     }
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b3 appif"); }
+    ResetTraceMark(RESET_TRACE_SITE_APPIF, TimeFromBoot());
     AppInterface.Init();
 
     // BLE app link (Nordic UART service); advertised under the persisted System Name
@@ -307,19 +332,24 @@ if (!AppInterface.Connected) { ESP_LOGI("INIT","b3 appif"); }
     char BleName[SYSTEM_NAME_LEN + 1];
     SystemNameCString(BleName);
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b4 ble"); }
+    ResetTraceMark(RESET_TRACE_SITE_BLE, TimeFromBoot());
     AppBLEInit(BleName);
 
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b5 usb"); }
+    ResetTraceMark(RESET_TRACE_SITE_USB, TimeFromBoot());
     AppUSBInit(); AppUSBStartTask();
 
     // Seed PRNG with hardware RNG for CSMA backoff randomisation.
     SeedRand(esp_random());
 
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b6 rs485"); }
+    ResetTraceMark(RESET_TRACE_SITE_RS485, TimeFromBoot());
     SetupRS485();
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b7 pwm"); }
+    ResetTraceMark(RESET_TRACE_SITE_PWM, TimeFromBoot());
     SetupFanPWM();
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b8 imu"); }
+    ResetTraceMark(RESET_TRACE_SITE_IMU, TimeFromBoot());
     InitLSM6DS3();
 LED.Setup();
 
@@ -354,6 +384,9 @@ LED.Setup();
     // bus -> normal boot is aborted (issue logged; the main loop blinks the error LED) while
     // the core stays reachable via the app link to change the net-ID. The net is settled before
     // anything is pushed onto it.
+    // The net settle below is the last long step before the loop: a reset here means the core never
+    // reached its main loop (a net collision keeps it here for the whole 500 ms window).
+    ResetTraceMark(RESET_TRACE_SITE_NET, TimeFromBoot());
     PacketFrame Cd;
     PacketConstruct(&Cd, ADDR_ALL_CORES,
                     MakeService(ServiceType::Device, 0x10),
@@ -388,6 +421,10 @@ LED.Setup();
     while (1)
     {
         int64_t LoopStart = esp_timer_get_time();
+        // The breadcrumb this loop writes (card t_f77e3134): a reset leaves the last phase that
+        // marked itself, so the next boot names where it happened instead of "somewhere at runtime".
+        // Five marks per pass, two RTC stores each.
+        ResetTraceMark(RESET_TRACE_SITE_LOOP_TOP, (uint32_t)(LoopStart / 1000));
         // Net-ID collision (Core-discover): blink the error LED slowly (~1 Hz) until
         // the net is changed. Takes priority over identify and the LED-button state.
         if (CoreCollisionFlag())
@@ -414,6 +451,7 @@ LED.Setup();
         }
 
         ProcessBus();
+        ResetTraceMark(RESET_TRACE_SITE_LOOP_BUS, TimeFromBoot());
         Subscriptions.Tick(DeviceStatus.UptimeMs); // periodic provider triggers (docs: checked from the main loop)
         Script.Tick(DeviceStatus.UptimeMs);       // run loaded script programs (Docs/Services/Script.md)
 #ifdef TYPE_CORE
@@ -424,6 +462,7 @@ LED.Setup();
 #ifdef USE_WIFI_SETTINGS
         WifiSettingsSync(); // the WiFi Settings block's State/IP follow its configuration (no radio)
 #endif
+        ResetTraceMark(RESET_TRACE_SITE_LOOP_INPUT, TimeFromBoot());
         ButtonUpdate();
         // The GPIO8 BLE reset: one sample of its input per pass, the LED it owns while a sequence
         // runs, and the stack restart / bond clear when a threshold is crossed. After ButtonUpdate so
@@ -449,6 +488,7 @@ LED.Setup();
         // (pins 0,3) IN PARALLEL, tracking each display's achieved refresh rate (FPS,
         // averaged) in its Read-Only Refresh Rate field. The FPS reflects the FULL frame
         // period (loop start to loop start), i.e. the display's real update rate.
+        ResetTraceMark(RESET_TRACE_SITE_LOOP_DISPLAY, TimeFromBoot());
         Display1.Render();
         Display2.Render();
         // The pixel count comes from each panel's own layout file (highest LED index it carries,
@@ -459,6 +499,7 @@ LED.Setup();
         // No map, no frame: a panel whose layout file was not loaded (LedCount 0, no arrays) is not
         // driven at all. A strip that was never latched - a fresh board, or one whose layout could
         // not be loaded - therefore stays dark instead of showing a frame built from nothing.
+        ResetTraceMark(RESET_TRACE_SITE_LOOP_SEND, TimeFromBoot());
         if (Display1.LedCount > 0 || Display2.LedCount > 0)
             LED.SendParallel(Display1.Buffer, Display1.LedCount, Display2.Buffer, Display2.LedCount);
         {
@@ -482,6 +523,7 @@ LED.Setup();
         // Poll the bus again after the LED bit-bang (which masks interrupts for ~6 ms):
         // it halves the worst-case request->handler latency, which is the dominant term in
         // the TimeSync round-trip asymmetry (the node's clock accuracy).
+        ResetTraceMark(RESET_TRACE_SITE_LOOP_TAIL, TimeFromBoot());
         ProcessBus();
 
         Sleep(2); // short heartbeat: BLE request/response latency scales with this loop period
@@ -496,6 +538,13 @@ extern "C"
     // FreeRTOS entry point: spawns the application task.
     void app_main(void)
     {
+        // Why this boot happened, before anything else can reset again (card t_f77e3134). The RTC
+        // record is shifted here - not in ApplicationTask - so the re-arm and the task creation
+        // below are inside the breadcrumb too, and so a reset during the IDF startup is still
+        // visible as "no new boot was counted".
+        ResetTraceBegin((uint32_t)esp_reset_reason());
+        ResetTraceMark(RESET_TRACE_SITE_BOOT_REARM, TimeFromBoot());
+
         // Core bootloader (B1, Docs/Services/Bootloader.md): re-arm the factory slot so the
         // bootloader runs first on the next reset and can catch the button; it boots this app
         // again when the button is released. Updates only ever write ota_0, so the factory
@@ -523,6 +572,7 @@ extern "C"
 
         // 16 KB: LoadAllBackups places a MEMORY_BACKUP_CAP-sized buffer on this stack and
         // ProcessBus dispatches full request/response chains recursively beneath it.
+        ResetTraceMark(RESET_TRACE_SITE_TASK_START, TimeFromBoot());
         xTaskCreate(ApplicationTask, "app_task", 16384, NULL, 5, NULL);
     };
 }

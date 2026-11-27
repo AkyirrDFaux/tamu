@@ -2558,3 +2558,29 @@ damaged, with text-like bytes (`0x7473616d` = "mast") where a segment header bel
 condition E93 already records as a prerequisite for judging the enter-bootloader leg. The core's update
 path therefore depends on `ota_0` alone until the factory partition is reflashed
 (`pio run -e Tamu_bootloader -t upload`, Akyirr's action).
+
+## E96 The core could reset with nothing recorded - and the D3 run's reset still has no named trigger (2026-11-27, card t_f77e3134)
+
+Measured on the D3 image (2026-11-26): the final ten-minute run reset once mid-run, and the firmware
+had no record of it. `esp_reset_reason()` was called nowhere in the tree, the only RTC counter belonged
+to the receive recovery (`rxtrans restart=0` in the boot that followed, so it was not that), and the
+run's console was read only inside the probe's dump windows - the ROM banner and any panic banner went
+out on a wire nobody was reading. The same load shape in `acc2.log` reset once too (`acc.log` did not).
+
+What the one capture with the console open (`loadcap1.log`, same image) shows: `rst:0xc
+(RTC_SW_CPU_RST)` immediately after `E (480030) uhci: uhci_wait_all_tx_transaction_done(585): flush
+timeout`. `0xc` is a CPU software reset and covers a panic, an interrupt-watchdog reboot and a plain
+`esp_restart()` alike - the ROM banner cannot separate them (only the IDF hint in `RTC_CNTL_STORE6`
+can). The task watchdog cannot reset this image at all (`CONFIG_ESP_TASK_WDT_PANIC` not set).
+
+So the reset's cause is still unnamed: panic, interrupt watchdog, brownout and (argued against) a
+Device CID 4 software reset all remain possible. `firmware/STUDY-core-reset-paths.md` carries the full
+path table, the evidence and the per-path verdicts.
+
+What changed with the card: a 32-byte record in RTC slow memory (`firmware/src/Core/Functions/
+ResetTrace.h`, placed at `0x50000008` beside `RS485RxLatchCount`) that now stores the reason from
+`esp_reset_reason()`, the previous boot's reason and last main-loop phase, and a boot counter, and
+prints one line at boot (`boot 7: int_wdt; prev sw at loop:bus, up 279340 ms`) into the text ring
+(Log Handler CID 3) and the console. Cost: +1782 B flash, +136 B RAM on `Tamu_v2_0A`; the DAS image is
+unchanged. What is still open: the D3 occurrence itself stays unnamed until the record runs on the rig
+- boot the recorded image, then re-run the load shape with the port read raw for the whole run.
