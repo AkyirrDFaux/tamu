@@ -66,9 +66,12 @@ are hardware-only.
   Re-measured 2026-11-27 (clean build, card t_4597c319, the Storage size-query refusal): the gate at
   the head of `StorageService::Handle` - a request shorter than a name is answered `FLAG_FAIL`
   instead of dropped in silence - REPLACED the per-command payload checks it subsumes (and the read
-  path's `ReadOk` flag), so the image ends at `0x3DD4`, **13780 B of the 13824 B code space, 44 B
-  spare** (PIO: RAM 100.0 % 2048/2048, Flash 96.1 % 13776/14336), 32 B smaller than the 2026-11-11
-  figure above: a refusal answered once is cheaper than six scattered length checks.
+  path's `ReadOk` flag), so the image ended at `0x3DD4`, **13780 B of the 13824 B code space, 44 B
+  spare**, 32 B smaller than the 2026-11-11 figure above: a refusal answered once is cheaper than six
+  scattered length checks. The same card's review then found that one 8-byte threshold executes a
+  truncated Create/Resize/Rename on bytes past the declared payload (E98), so the gate now checks
+  each command's own wire form; that costs 20 B and the image ends at `0x3DE8`, **13800 B of the
+  13824 B code space, 24 B spare** (PIO: RAM 100.0 % 2048/2048, Flash 96.2 % 13796/14336).
   update's payload is the counter alone, with no value bytes behind it). Earlier headroom figures
   counted code only and ignored the 112 B `.data` image, so the real spare was always 112 B less than
   stated - 112 B at that measurement, **524 B since the 2026-10-27 `t_1e134fcc` diet** (image
@@ -2635,6 +2638,16 @@ and a write fragment, and the log-only branches of Create/Resize/Rename did the 
 only time out against silence. `StorageService::Handle` now refuses those once, before the switch,
 with the service's one failure shape (`FLAG_FAIL`, no payload, the request's CMD and TRID), and the
 per-command payload checks it subsumes came out, which is why the DAS shrank 32 B (E30).
+
+Review round 1 found the same defect class one length band higher, and it was real: with one 8-byte
+threshold, a Create or Resize frame declaring 8-11 B, or a Rename declaring 8-15 B, passed the gate
+and the handler then copied the size / read the new name from bytes beyond the declared payload -
+whatever the reused RX frame still held. Measured on the host against the delivered header: a
+Create with `PayloadLen=8` and `128` at `+8` created a 128 B file and answered `SUCCESS` (`0x2E`),
+Resize likewise resized, Rename renamed `OLDNAME1` to `NEWNAME1`. The gate now requires each
+command's own wire form (Docs/Services/Storage.md 03.0x): Format none, Read/Delete 8 B, Create/
+Resize and a write fragment 12 B, Rename 16 B, in the same one refusal shape; a request at its real
+length is executed as before. The DAS image ends at `0x3DE8`, 24 B spare (E30).
 
 Still open, and it needs the rig: send a Storage read of a name the node does NOT carry with an
 8-byte name (`write 'THR064'` against a node without the file) and confirm the app now receives

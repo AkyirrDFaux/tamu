@@ -228,6 +228,87 @@ int main()
         }
     }
 
+    // ---- D. A TRUNCATED multi-field request is REFUSED, not executed on stale bytes. ----
+    // A single 8-byte threshold is enough for a name but not for the longer wire forms: Create
+    // and Resize are [name 8][size 4] = 12 B and Rename is [old 8][new 8] = 16 B
+    // (Docs/Services/Storage.md, commands 03.01/03.03/03.04). A frame declaring 8..11 B of
+    // Create/Resize passes an 8-byte gate, and the handler then copies the size from bytes the
+    // reused RX frame still holds; Rename reads its new name the same way. These are the exact
+    // bands, with those out-of-band bytes present: nothing may be executed, and the whole store
+    // must be byte-identical afterwards - a refusal that half executed would still have spent
+    // table slots.
+    {
+        uint8_t Before[STORAGE_FLASH_SIZE];
+        auto Refused = [&](const char *What, const PacketFrame &F) {
+            memcpy(Before, Flash, sizeof(Before));
+            CHECK_EQ(Send(F), 1);
+            Show(What);
+            CHECK_EQ(ReplyCount, 1);
+            if (ReplyCount == 1) {
+                const PacketFrame &R = Replies[0];
+                CHECK_EQ(R.Flags, (uint8_t)(StatusFlags | FLAG_FAIL));
+                CHECK_EQ(R.Trid, F.Trid); // same tag as any answer to this request
+                CHECK_EQ(R.Cmd, F.Cmd);
+                CHECK_EQ(R.PayloadLen, 0);
+            }
+            CHECK(memcmp(Before, Flash, sizeof(Before)) == 0); // not even a table record
+        };
+
+        // The stale bytes past the declared payload: the size at +8 for Create/Resize, the new
+        // name at +8 for Rename. Request() fills them in and then the declared length is cut.
+        PacketFrame Create8 = Request(1, 0x7F20, "SHORT", 64);
+        Create8.PayloadLen = 8;
+        Refused("D. create, 8 B declared", Create8);
+        CHECK_EQ(Storage.FileExists("SHORT"), 0xFFFFFFFF);
+
+        PacketFrame Create11 = Request(1, 0x7F21, "SHORT", 96);
+        Create11.PayloadLen = 11;
+        Refused("D. create, 11 B declared", Create11);
+        CHECK_EQ(Storage.FileExists("SHORT"), 0xFFFFFFFF);
+
+        // Resize of the known 64 B file: a truncated New Size must not resize it.
+        PacketFrame Resize8 = Request(3, 0x7F22, "THR064", 32);
+        Resize8.PayloadLen = 8;
+        Refused("D. resize, 8 B declared", Resize8);
+        CHECK_EQ(Storage.FileExists("THR064"), 64);
+
+        PacketFrame Resize11 = Request(3, 0x7F23, "THR064", 16);
+        Resize11.PayloadLen = 11;
+        Refused("D. resize, 11 B declared", Resize11);
+        CHECK_EQ(Storage.FileExists("THR064"), 64);
+
+        // Rename: the new name sits at +8 (16 B form), so 8..15 B cannot carry it.
+        PacketFrame Rename8 = Request(4, 0x7F24, "THR064");
+        Name8((char *)Rename8.Payload + 8, "NEWNAME1");
+        Rename8.PayloadLen = 8;
+        Refused("D. rename, 8 B declared", Rename8);
+        CHECK_EQ(Storage.FileExists("THR064"), 64);
+        CHECK_EQ(Storage.FileExists("NEWNAME1"), 0xFFFFFFFF);
+
+        PacketFrame Rename15 = Request(4, 0x7F25, "THR064");
+        Name8((char *)Rename15.Payload + 8, "NEWNAME2");
+        Rename15.PayloadLen = 15;
+        Refused("D. rename, 15 B declared", Rename15);
+        CHECK_EQ(Storage.FileExists("THR064"), 64);
+        CHECK_EQ(Storage.FileExists("NEWNAME2"), 0xFFFFFFFF);
+
+        // The same request at its real length is EXECUTED: the gate refuses short forms, not
+        // the command. Renaming there and back also leaves the store as it was for the final
+        // check below.
+        PacketFrame RenameThere = Request(4, 0x7F26, "THR064");
+        Name8((char *)RenameThere.Payload + 8, "THR064B");
+        RenameThere.PayloadLen = 16;
+        CHECK_EQ(Send(RenameThere), 1);
+        CHECK(Replies[0].Flags & FLAG_SUCCESS);
+        CHECK_EQ(Storage.FileExists("THR064B"), 64);
+        PacketFrame RenameBack = Request(4, 0x7F27, "THR064B");
+        Name8((char *)RenameBack.Payload + 8, "THR064");
+        RenameBack.PayloadLen = 16;
+        CHECK_EQ(Send(RenameBack), 1);
+        CHECK(Replies[0].Flags & FLAG_SUCCESS);
+        CHECK_EQ(Storage.FileExists("THR064"), 64);
+    }
+
     // The success path is untouched: the same name still sizes after the refusals.
     CHECK_EQ(Send(Request(5, 0x7F10, "THR064")), 1);
     CHECK_EQ(Replies[0].Flags, ReadFragmentFlags);

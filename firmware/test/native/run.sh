@@ -306,8 +306,13 @@ echo
 # DAS's 512 B fake flash, and pins the contract: a known file sizes (one fragment echoing CMD/TRID),
 # an UNKNOWN name answers FLAG_FAIL with no payload under the same tag (the shape the app reads as
 # "no such file"), and a request too short to carry a name is REFUSED in that same shape instead of
-# being dropped in silence. RED: before the fix the four unparsable requests answer 0 replies each
-# (8 failed checks) - that is the silence.
+# being dropped in silence. The same gate must use each command's OWN wire form: a Create/Resize
+# declaring 8-11 B, or a Rename declaring 8-15 B, used to pass an 8-byte threshold and the handler
+# read the size/new name from bytes past the declared payload - so section D pins those bands as
+# refused with the whole flash image byte-identical, and a full-length Rename still executed.
+# RED: against the pre-gate header the four unparsable requests answer 0 replies each (8 failed
+# checks) - that is the silence; against the 8-byte gate the truncated multi-field frames answer
+# SUCCESS and mutate the store.
 echo "### native storage size-query tests (a known, an absent and an unreadable name all answer)"
 build_run "storagesize" "storage_size_query_test.cpp" -DBOARD_DAS_v0_1 -DSTORAGE_FLASH_SIZE=512 -DSTORAGE_BLOCK_SIZE=64 -DMEMORY_BACKUP_CAP=128
 echo

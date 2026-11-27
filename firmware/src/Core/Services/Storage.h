@@ -124,11 +124,12 @@ inline bool StorageReadFrags(const PacketFrame &Frame, const char *Name, uint32_
 // A Storage request the service cannot execute must ANSWER, not fall silent: the caller can only
 // run out its own timeout against silence, and cannot tell a dead node from a refused request -
 // the rig's size query reported "cannot size the file (no reply (tag 0xF003))" for exactly this
-// (card t_4597c319). Every "cannot read this request" path in Handle() goes through here, so the
-// refusal has one shape: FLAG_FAIL, echoing the request's CMD and TRID exactly as a success reply
-// does - the same shape as every other Storage failure (an absent name, a full table), so no
-// caller learns a second failure form. Silence is still the answer when the request did not ask
-// for one (no REQACK): that is the protocol's "respond only if requested", not an error.
+// (card t_4597c319). Every request Handle() cannot execute because its payload is shorter than
+// its command's wire form goes through here, so the refusal has one shape: FLAG_FAIL, echoing
+// the request's CMD and TRID exactly as a success reply does - the same shape as every other
+// Storage failure (an absent name, a full table), so no caller learns a second failure form.
+// Silence is still the answer when the request did not ask for one (no REQACK): that is the
+// protocol's "respond only if requested", not an error.
 inline void RefuseStorageRequest(const PacketFrame &Frame)
 {
     DeviceLog("STORAGE", "refused an unreadable request: cid=%u payload=%u B",
@@ -294,13 +295,22 @@ inline bool StorageService::Handle(const PacketFrame &Frame)
         return true;
     }
 
-    // The wire form a Storage request needs (Docs 03.0x): a name is 8 bytes, so a request shorter
-    // than one cannot be executed - and it used to be dropped here without an answer, so the
-    // caller could only run out its own timeout (the rig's size query reported exactly that,
-    // "cannot size the file (no reply (tag 0xF003))", card t_4597c319). A write is also a
-    // fragment stream, so a write that is not a fragment cannot open one. Refused once, before
-    // the switch, so every command has one answer; Format (0) carries no payload at all.
-    if ((Cid != 0 && PayloadBytes(Frame) < 8) || (Cid == 6 && !(Frame.Flags & FLAG_FRAG))) {
+    // The wire form a Storage request needs (Docs 03.0x): the payload must hold every field the
+    // command reads. Rename carries two names (16 B), Create/Resize a name plus a 4-byte size
+    // (12 B), a write fragment [frag info 4][name 8] (12 B, content may be 0), and Read/Delete
+    // one name (8 B); Format (0) carries no payload. A request shorter than its own form cannot
+    // be executed, and it used to be dropped here without an answer, so the caller could only
+    // run out its own timeout (the rig's size query reported exactly that, "cannot size the
+    // file (no reply (tag 0xF003))", card t_4597c319). One 8-byte threshold for every command is
+    // not enough either: a truncated Create/Resize/Rename then passes the gate and the handler
+    // reads size/new-name bytes from beyond the declared payload - whatever the reused RX frame
+    // still holds - and executes the request. Refused once, before the switch, in the service's
+    // one failure shape; a write that is not a fragment cannot open a stream either.
+    uint8_t Need = 8;                                // Read (5), Delete (2), and an unknown CID
+    if (Cid == 1 || Cid == 3 || Cid == 6) Need = 12; // Create, Resize, a write fragment
+    else if (Cid == 4) Need = 16;                    // Rename: old name + new name
+    if (Cid != 0 /* Format carries no payload */ &&
+        (PayloadBytes(Frame) < Need || (Cid == 6 && !(Frame.Flags & FLAG_FRAG)))) {
         RefuseStorageRequest(Frame);
         return true;
     }
@@ -406,7 +416,8 @@ inline bool StorageService::Handle(const PacketFrame &Frame)
         }
 
         case 6: { // Write per docs 03.06
-            // [frag info][name (8)][content] is guaranteed by the payload gate above (B12).
+            // [frag info 4][name (8)] is guaranteed by this command's 12 B minimum in the payload
+            // gate above; the content that follows may be empty.
             PacketFragInfo Frag = PacketGetFrag(Frame);
             uint16_t Plen = PayloadBytes(Frame);
             const uint8_t *Name = Frame.Payload + 4;
