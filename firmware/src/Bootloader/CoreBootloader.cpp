@@ -21,9 +21,10 @@
 //     reset rolls back to this partition and `ota_0` is marked ABORTED - which this app refuses
 //     to boot (BootDecision.h), i.e. it stays here with the updater on the air.
 // There is no attempt counter and no other persistent state: the decision reads only the button,
-// the image magic and otadata's rollback state for THIS boot (owner rule: "The bootloader should
-// not read any persistent flags at all."). The cost is named in BootDecision.h: a valid image
-// that crashes early can reboot-loop instead of parking here.
+// the app's own pre-reset request (an RTC-domain word, read and cleared at boot -
+// Core/Functions/BootHandoff.h), the image magic and otadata's rollback state for THIS boot (owner
+// rule: "The bootloader should not read any persistent flags at all."). The cost is named in
+// BootDecision.h: a valid image that crashes early can reboot-loop instead of parking here.
 
 #include <cstdint>
 #include <cstring>
@@ -31,6 +32,7 @@
 #include "Bootloader/BootDecision.h"
 #include "Bootloader/UpdaterAdmission.h"
 #include "Core/Devices/BootloaderIdentify.h" // the identify frame, shared with the node bootloaders
+#include "Core/Functions/BootHandoff.h"      // the app's "enter bootloader" request, RTC domain
 #include "Core/Functions/Bootloader.h"
 #include "Core/Functions/BootloaderHost.h"
 
@@ -584,11 +586,18 @@ extern "C" void app_main(void)
     ButtonHeld = true;
 #endif
 
+    // Did the app ask for this boot (its Device CID 4)? Read AND cleared here, before the decision,
+    // so the request is an observation of THIS boot and cannot be replayed by a later reset
+    // (Core/Functions/BootHandoff.h). An RTC-domain word, not a persisted flag - the owner's rule
+    // keeps NVS out of this path: a value left over from a crashed boot parked a healthy device in
+    // update mode for ever, which is the defect this replaces.
+    const bool AppRequested = BootHandoff::Take();
+
     // The decision's whole input: this boot's own observations. No counter is read or written.
-    ESP_LOGI(TAG, "decide: button=%d image=%d rolled_back=%d",
-             (int)ButtonHeld, (int)AppImage, (int)AppRolledBack);
+    ESP_LOGI(TAG, "decide: button=%d image=%d rolled_back=%d app_requested=%d",
+             (int)ButtonHeld, (int)AppImage, (int)AppRolledBack, (int)AppRequested);
     const UpdaterBoot::Action Action =
-        UpdaterBoot::Decide(UpdaterBoot::Inputs{ButtonHeld, AppImage, AppRolledBack});
+        UpdaterBoot::Decide(UpdaterBoot::Inputs{ButtonHeld, AppImage, AppRolledBack, AppRequested});
 
     if (Action == UpdaterBoot::Action::BootApp)
     {

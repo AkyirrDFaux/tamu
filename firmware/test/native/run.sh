@@ -692,7 +692,10 @@ echo
 #   - a stalled frame is dropped instead of prefixing the next one;
 #   - a failed program is not acked as written, and the refusal names the page;
 #   - Dispatch() answers all six commands, the jump after its ack;
-#   - the BLE transport keeps its unlimited window and configures no security manager.
+#   - the BLE transport keeps its unlimited window and configures no security manager;
+#   - the app's enter-bootloader request (CID 4) crosses the reset as a volatile RTC-domain word
+#     that the factory reads AND clears before deciding, published only after the partition switch
+#     (owner decision "option A"; Issues.md E93).
 # RED: the same script against `git show HEAD:firmware/src/Bootloader/*` fails 7 checks.
 echo "### source guard: the core factory image - no persistent flags, write-only-programming, six commands"
 if ! bash "$ROOT/test/native/core_bootloader_guard.sh" \
@@ -757,10 +760,11 @@ echo
 # t_79a194d5, owner rule 2026-11-21: the pairing-free BLE updater's recovery path. The factory
 # image's boot decision and the update window are pure functions, so "a bad image stays
 # recoverable" is run here as a sequence of resets rather than only being read off the source.
-# The decision takes THREE inputs - the button, the image magic and otadata's rollback state - and
-# stores nothing: the persisted attempt counter is gone (the owner's rule is "The bootloader should
-# not read any persistent flags at all."), and the test's Device struct has no stored field, so a
-# counter cannot come back without failing here.
+# The decision takes FOUR inputs - the button, the image magic, otadata's rollback state and the
+# app's own pre-reset request (the volatile RTC handoff, consumed by the factory before it decides,
+# card t_72842f84) - and stores nothing: the persisted attempt counter is gone (the owner's rule is
+# "The bootloader should not read any persistent flags at all."), and the test's Device struct has
+# no stored counter, so one cannot come back without failing here.
 echo "### native updater tests (boot decision without persistent state + the update window)"
 build_run "updaterboot" "updater_boot_test.cpp"
 echo

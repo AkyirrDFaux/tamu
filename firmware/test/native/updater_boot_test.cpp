@@ -5,8 +5,9 @@
 //
 // Both are pure functions, so the property that matters most for a BLE updater - "a bad image
 // is recoverable without a cable" - is exercised here as a sequence of resets, instead of only
-// being read off the source. The simulation below is the device: three inputs (the button, the
-// image magic, the bootloader's rollback state), the decision, and nothing else.
+// being read off the source. The simulation below is the device: four inputs (the button, the
+// image magic, the bootloader's rollback state, and the app's own pre-reset request), the
+// decision, and nothing else.
 //
 // There is deliberately NO stored attempt counter: the owner's rule is "The bootloader should not
 // read any persistent flags at all.", and a counter left over from an earlier crashed boot parked
@@ -18,7 +19,9 @@
 //   * a good app boots, on every reset, for ever (nothing is spent, so nothing can run out);
 //   * an image the ROM bootloader rolled back is refused, and stays refused across resets;
 //   * the button is an override that works regardless of the image;
-//   * a new write pass clears the rollback, so a repaired image boots again.
+//   * a new write pass clears the rollback, so a repaired image boots again;
+//   * the app's "enter bootloader" request is honoured for exactly the boot that follows it and is
+//     then gone (the RTC word is consumed, and does not survive a power loss).
 //
 // And the property that is knowingly LOST with the counter gone (stated so it is not "fixed" by
 // re-adding a flag): a valid-magic image that keeps crashing early is booted again on every reset,
@@ -31,6 +34,7 @@
 
 #include "Bootloader/BootDecision.h"
 #include "Bootloader/UpdaterAdmission.h"
+#include "Core/Functions/BootHandoff.h"
 
 #include "check.h"
 
@@ -43,13 +47,22 @@ namespace
         // The second-stage bootloader rolled the slot back (otadata says ABORTED). Cleared by a
         // new write pass, which is the only thing that makes the slot bootable again.
         bool ImageRolledBack = false;
+        // The RTC word the factory reads at boot (Core/Functions/BootHandoff.h). It is NOT a
+        // persisted flag: `Reset` consumes it exactly like the device's BootHandoff::Take does, so
+        // a request covers one boot. A cold start leaves whatever the chip happens to hold, which
+        // the tests model as 0 and as a never-written 0xFFFFFFFF.
+        uint32_t HandoffWord = 0;
     };
 
     // One reset: decide from this boot's own inputs. There is nothing to store.
     UpdaterBoot::Action Reset(Device &Dev, bool ButtonHeld)
     {
-        return UpdaterBoot::Decide(
-            UpdaterBoot::Inputs{ButtonHeld, Dev.ImagePresent, Dev.ImageRolledBack});
+        // Read AND clear, in that order - the device's Take() is one call for both, because a
+        // request that outlived its boot would park the healthy app in update mode on every reset.
+        const bool AppRequested = BootHandoff::Requested(Dev.HandoffWord);
+        Dev.HandoffWord = 0;
+        return UpdaterBoot::Decide(UpdaterBoot::Inputs{ButtonHeld, Dev.ImagePresent,
+                                                       Dev.ImageRolledBack, AppRequested});
     }
 
     // A write pass starting at offset 0 - what the updater does before programming a new image.
@@ -122,12 +135,71 @@ int main()
         CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
     }
 
-    // ---- the decision has exactly three inputs, and none of them is stored -------
-    // A compile-time guard, not a comment: a fourth field (a counter, a flag) would fail here,
-    // and so would storing and reading it back.
-    static_assert(sizeof(UpdaterBoot::Inputs) == 3,
-                  "the boot decision takes the button, the image magic and otadata's rollback "
-                  "state - nothing persisted and read back");
+    // ---- the app's own "enter bootloader" request (Device CID 4) ------------------
+    // The app publishes the request in the RTC domain, switches the boot partition to this factory
+    // image and resets. It is honoured for exactly the boot that follows: the factory consumes the
+    // word before deciding, so the next reset boots the app again even if nobody touched the
+    // updater in between.
+    {
+        Device Dev{true};
+        Dev.HandoffWord = BootHandoff::MAGIC; // what BootHandoff::Request writes
+        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
+        // ... consumed: five more resets from update mode all boot the app.
+        for (int i = 0; i < 5; i++)
+            CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
+    }
+
+    // A request is honoured regardless of the image state - it is not a repair.
+    {
+        Device Dev{false}; // nothing in ota_0
+        Dev.HandoffWord = BootHandoff::MAGIC;
+        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
+    }
+    {
+        Device Dev{true, true}; // rolled back
+        Dev.HandoffWord = BootHandoff::MAGIC;
+        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::UpdateMode);
+    }
+
+    // ... and the button is still checked first: held + request is update mode too, and it is the
+    // button that keeps it there on the NEXT reset (the request is gone by then).
+    {
+        Device Dev{true};
+        Dev.HandoffWord = BootHandoff::MAGIC;
+        CHECK_EQ(Reset(Dev, true), (int)UpdaterBoot::Action::UpdateMode);
+        CHECK_EQ(Reset(Dev, true), (int)UpdaterBoot::Action::UpdateMode);
+        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
+    }
+
+    // A power loss between the request and the factory's read loses the request: the RTC domain
+    // dies with the rail, so the boot after a brownout is a cold boot and boots the app. This is
+    // the stated weakness of the volatile handoff, pinned so it is a known limit and not a
+    // surprise. Both possible cold-start contents are covered: zeros and 0xFFFFFFFF.
+    {
+        Device Dev{true};
+        Dev.HandoffWord = 0;
+        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
+        Dev.HandoffWord = 0xFFFFFFFFu;
+        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
+        // A corrupted / other-register value is not a request either, and it is cleared on read.
+        Dev.HandoffWord = BootHandoff::MAGIC ^ 1u;
+        CHECK_EQ(Reset(Dev, false), (int)UpdaterBoot::Action::BootApp);
+        CHECK_EQ(Dev.HandoffWord, 0u);
+    }
+
+    // The magic itself: neither value a fresh RTC domain can hold may read as a request.
+    CHECK(BootHandoff::Requested(BootHandoff::MAGIC));
+    CHECK(!BootHandoff::Requested(0));
+    CHECK(!BootHandoff::Requested(0xFFFFFFFFu));
+    CHECK(BootHandoff::MAGIC != 0u && BootHandoff::MAGIC != 0xFFFFFFFFu);
+
+    // ---- the decision has exactly four inputs, and none of them is stored --------
+    // A compile-time guard, not a comment: a fifth field (a counter, a flag) would fail here. The
+    // fourth is the app's request, and it is a value this boot reads and consumes - not something
+    // the bootloader stores and reads back (the owner's rule).
+    static_assert(sizeof(UpdaterBoot::Inputs) == 4,
+                  "the boot decision takes the button, the image magic, otadata's rollback state "
+                  "and the app's consumed request - nothing persisted and read back");
     CHECK_EQ((int)UpdaterBoot::Action::UpdateMode, 0);
     CHECK_EQ((int)UpdaterBoot::Action::BootApp, 1);
 

@@ -8,11 +8,13 @@
 #include "esp_partition.h"
 #include "esp_efuse.h"
 #include "esp_efuse_table.h"
-#include "nvs.h"
 
 // Why this boot happened and what the previous one was last doing (card t_f77e3134). Included
 // before RSBus.h, whose receive recovery marks its own esp_restart in the same record.
 #include "Core/Functions/ResetTrace.h"
+// The app's "enter bootloader" request, which crosses the reset in the RTC domain (card
+// t_72842f84, Issues.md E93).
+#include "Core/Functions/BootHandoff.h"
 
 #ifdef DEVICE_HAS_BOOTLOADER_ENTRY
 // Defined below, after the link headers it needs (Core/Functions/AppInterface.h + AppUSB.h):
@@ -22,22 +24,26 @@ static void CompleteAppLinkBeforeRestart();
 extern "C" __attribute__((noreturn)) void DeviceEnterBootloaderJump(void)
 {
     // The core's bootloader is the factory partition (a separate partition), not a stub at 0x7FC.
-    // Set the "force update mode" NVS flag, then set the boot partition to factory and restart.
-    nvs_handle_t NvsHandle;
-    esp_err_t NvsOpenErr = nvs_open("updater", NVS_READWRITE, &NvsHandle);
-    ESP_LOGI("BOOTENTRY", "nvs_open=%d", (int)NvsOpenErr);
-    if (NvsOpenErr == ESP_OK) {
-        esp_err_t NvsSetErr = nvs_set_u8(NvsHandle, "force_update", 1);
-        ESP_LOGI("BOOTENTRY", "nvs_set_u8=%d", (int)NvsSetErr);
-        esp_err_t NvsCommitErr = nvs_commit(NvsHandle);
-        ESP_LOGI("BOOTENTRY", "nvs_commit=%d", (int)NvsCommitErr);
-        nvs_close(NvsHandle);
-    }
+    // Ask for it in the only way the factory image may read (BootHandoff.h): switch the boot
+    // partition to `factory`, publish the request in the RTC domain, then reset. The factory reads
+    // and clears that word before its decision, so the request covers that one boot.
+    //
+    // ORDER MATTERS: the request is published only AFTER the partition switch succeeded. If the
+    // switch fails, restarting must not leave a request behind - it would put the next boot in
+    // update mode for nothing.
     const esp_partition_t *Factory = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
+    esp_err_t SelectErr = ESP_ERR_NOT_FOUND;
     if (Factory != nullptr) {
-        esp_ota_set_boot_partition(Factory);
+        SelectErr = esp_ota_set_boot_partition(Factory);
+        if (SelectErr == ESP_OK)
+            BootHandoff::Request();
     }
+    // The console line names both halves: the partition switch (which decides whether the factory
+    // runs at all) and the handoff (which decides whether it serves an update). A reader of the
+    // previous boot's log can tell "the request was never published" from "the factory ignored it".
+    ESP_LOGI("BOOTENTRY", "factory=%d select=%d handoff=%d", Factory != nullptr ? 1 : 0,
+             (int)SelectErr, Factory != nullptr && SelectErr == ESP_OK ? 1 : 0);
     // The enter's ACK is only QUEUED by the Device service handler (SendDeviceReply ->
     // AppInterfaceService::Send -> the app TX ring, drained by the main loop's Pump()), so the
     // reset below would throw it away - measured on the rig as 0 app frames in a 1.0 s window on
@@ -558,16 +564,9 @@ extern "C"
             esp_err_t ArmErr = esp_ota_set_boot_partition(Factory);
             if (ArmErr != ESP_OK)
                 ESP_LOGE("BOOT", "factory boot re-arm failed: %d", (int)ArmErr);
-            else {
-                // Factory re-armed successfully: clear the "force update mode" flag so the
-                // bootloader boots the app next time (unless the button is physically held).
-                nvs_handle_t NvsHandle;
-                if (nvs_open("updater", NVS_READWRITE, &NvsHandle) == ESP_OK) {
-                    nvs_erase_key(NvsHandle, "force_update");
-                    nvs_commit(NvsHandle);
-                    nvs_close(NvsHandle);
-                }
-            }
+            // Nothing else is cleared here: the boot decision used to read a flag this path had to
+            // erase on every boot, and the enter-bootloader request now dies with the reset that
+            // carried it (Core/Functions/BootHandoff.h), so there is no leftover to clear.
         }
 
         // 16 KB: LoadAllBackups places a MEMORY_BACKUP_CAP-sized buffer on this stack and

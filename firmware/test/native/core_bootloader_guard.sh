@@ -20,6 +20,10 @@
 #      refusal names the PAGE with bit 0 set, as the write response's contract says.
 #   6. Dispatch() covers all six v2 commands - identify, read, erase, write, CRC, jump (the CRC
 #      branch was once missing entirely, and its opcode was 0b1100 instead of the spec's 0b1000).
+#   7. THE APP'S ENTER-BOOTLOADER REQUEST is a volatile RTC-domain handoff (owner decision
+#      "option A", 2026-11-27): the factory reads AND clears it before deciding, the app publishes
+#      it only after the boot partition switch succeeded, and nothing is stored (Issues.md E93 -
+#      the removed updater NVS flag left CID 4 a no-op against the counter-era factory image).
 #
 # Run it on the pre-fix source and it FAILS every check it names:
 #   git stash; bash test/native/core_bootloader_guard.sh; git stash pop
@@ -58,6 +62,67 @@ fi
 if ! grep -q 'bool ButtonHeld;' "$DECIDE" || ! grep -q 'bool ImagePresent;' "$DECIDE" ||
    ! grep -q 'bool ImageRolledBack;' "$DECIDE"; then
     echo "FAIL: $DECIDE lost one of the three inputs the decision is allowed (button, magic, rollback)"
+    fail=1
+fi
+
+# (7) The app's enter-bootloader request (Device CID 4) crosses the reset in the RTC domain
+# (owner decision "option A - the volatile handoff", 2026-11-27; Issues.md E93). Nothing may be
+# stored, so the handoff is a fixed RTC register both separately linked images can name, the
+# factory READS AND CLEARS it before deciding, and the app publishes it only after the boot
+# partition switch succeeded. The host test (updater_boot_test.cpp) pins the decision's half; the
+# wiring below cannot be linked on the host, so it is pinned on the source.
+MAIN=${5:-$SRC_ROOT/Devices/Tamu_v2.0A/Main.h}
+HANDOFF=$SRC_ROOT/Core/Functions/BootHandoff.h
+if [ ! -f "$HANDOFF" ]; then
+    echo "FAIL: $HANDOFF is missing - the enter-bootloader handoff has no home"
+    fail=1
+fi
+if ! grep -q 'RTC_CNTL_STORE0_REG' "$HANDOFF"; then
+    echo "FAIL: $HANDOFF: the handoff is no longer the RTC-domain register both images can name"
+    fail=1
+fi
+if ! grep -q 'bool AppRequested;' "$DECIDE"; then
+    echo "FAIL: $DECIDE: the app's request is not one of the decision's inputs"
+    fail=1
+fi
+if ! grep -qE '^[^/]*if \(In\.AppRequested\)' "$DECIDE"; then
+    echo "FAIL: $DECIDE: Decide no longer honours AppRequested"
+    fail=1
+fi
+if ! grep -qE '^[^/]*WRITE_PERI_REG\(RTC_CNTL_STORE0_REG, 0u\)' "$HANDOFF"; then
+    echo "FAIL: $HANDOFF: Take() no longer clears the request - one boot's request would replay forever"
+    fail=1
+fi
+TAKE_LINE=$(grep -n 'BootHandoff::Take()' "$CORE" | head -1 | cut -d: -f1)
+DECIDE_LINE=$(grep -n 'UpdaterBoot::Decide' "$CORE" | head -1 | cut -d: -f1)
+if [ -z "$TAKE_LINE" ]; then
+    echo "FAIL: $CORE: the boot decision no longer reads the RTC handoff (BootHandoff::Take)"
+    fail=1
+elif [ -z "$DECIDE_LINE" ] || [ "$TAKE_LINE" -ge "$DECIDE_LINE" ]; then
+    echo "FAIL: $CORE: the handoff is read after the decision (or the decision is gone), so a request would be ignored"
+    fail=1
+fi
+if ! grep -q 'Inputs{ButtonHeld, AppImage, AppRolledBack, AppRequested}' "$CORE"; then
+    echo "FAIL: $CORE: the handoff value does not reach Decide"
+    fail=1
+fi
+JUMP=$(sed -n '/extern "C" __attribute__((noreturn)) void DeviceEnterBootloaderJump/,/^}/p' "$MAIN")
+if [ -z "$JUMP" ]; then
+    echo "FAIL: $MAIN: DeviceEnterBootloaderJump was not found - this guard cannot see the enter path"
+    fail=1
+fi
+SET_LINE=$(printf '%s\n' "$JUMP" | grep -n 'esp_ota_set_boot_partition(Factory)' | head -1 | cut -d: -f1)
+REQ_LINE=$(printf '%s\n' "$JUMP" | grep -n 'BootHandoff::Request()' | head -1 | cut -d: -f1)
+if [ -z "$REQ_LINE" ]; then
+    echo "FAIL: $MAIN: the enter no longer publishes the app's request (BootHandoff::Request)"
+    fail=1
+elif [ -z "$SET_LINE" ] || [ "$REQ_LINE" -le "$SET_LINE" ]; then
+    echo "FAIL: $MAIN: the request is published before the boot partition is selected - a failed select would leave it set"
+    fail=1
+fi
+# The request is published only when the partition switch succeeded.
+if ! printf '%s\n' "$JUMP" | grep -q 'if (SelectErr == ESP_OK)'; then
+    echo "FAIL: $MAIN: the request is no longer gated on a successful boot-partition switch"
     fail=1
 fi
 
@@ -148,6 +213,6 @@ if ! grep -q 'ble_gap_adv_start(OwnAddrType, nullptr, BLE_HS_FOREVER' "$CORE"; t
 fi
 
 if [ "$fail" = 0 ]; then
-    echo "PASS: the core factory image reads no persistent flags, a write never erases, an erase always erases, a stalled frame is dropped, a failed program is not acked as written, and Dispatch covers all six commands"
+    echo "PASS: the core factory image reads no persistent flags, a write never erases, an erase always erases, a stalled frame is dropped, a failed program is not acked as written, Dispatch covers all six commands, and the app's enter request crosses the reset in the RTC domain only"
 fi
 exit "$fail"
