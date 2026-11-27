@@ -2455,6 +2455,79 @@ fi
 fail=$((fail + bg_fail))
 echo
 
+# t_390f3d07: the one-shot receive CLAIM's discipline (Core/Functions/RxClaim.h), which RSBus.h
+# owns exactly one of. The receiver is dead the moment this claim is true over a driver with
+# nothing open - RS485RxArm() short-circuits on it, no byte reaches the ring, and only a reset
+# clears it (D3). The interleaving that built that state: the driver ends the transaction INSIDE
+# the arm call, the ISR clears the claim and asks for the next arm, and the claim written after
+# the call over-wrote the clear. The test drives exactly that (plus the ordinary path, a driver
+# refusal, a late completion and a controller release) and asserts the claim is NOT left standing
+# and that the driver is asked again. RED is the same header with the pre-fix claim body:
+#   bash .pio/probe/rxclaim_red.sh
+echo "### native receive-claim tests (a completion inside the arm call cannot leave a stale claim)"
+build_run "rxclaim" "rx_claim_test.cpp"
+echo
+
+# The device half, structurally: RSBus.h must own the tested claim (no second boolean), take the
+# generation BEFORE the driver is asked and verify the claim AFTER it, and - because RxArmTask runs
+# at a higher priority and can consume the ISR's request while the arm call is in flight - the
+# race branch must re-request that arm rather than returning "armed". The watchdog stays the guard
+# under the claim for the driver's own abnormal ending, and a controller release must not leave a
+# claim behind.
+echo "### source guard: the receive claim is the tested one, and a release or a race cannot leave it standing"
+RC_HDR="$ROOT/src/Core/Functions/RxClaim.h"
+RC_RSBUS="$ROOT/src/Devices/Tamu_v2.0A/RSBus.h"
+RC_IFACE="$ROOT/src/Core/Functions/AppInterface.h"
+rc_fail=0
+
+if ! grep -q '^#include "Core/Functions/RxClaim.h"' "$RC_RSBUS" ||
+   [ "$(grep -c '^static RxReceiveClaim RxClaim;$' "$RC_RSBUS")" != 1 ]; then
+    echo "FAIL $RC_RSBUS: the receive claim must be exactly one RxReceiveClaim from Core/Functions/RxClaim.h"
+    rc_fail=1
+fi
+if grep -q 'static volatile bool RxArmed' "$RC_RSBUS"; then
+    echo "FAIL $RC_RSBUS: the claim is a bare boolean again - the clear an ISR loses inside the arm call is back"
+    rc_fail=1
+fi
+if [ "$(grep -c 'RxClaim.Completed();' "$RC_RSBUS")" != 1 ]; then
+    echo "FAIL $RC_RSBUS: the ISR must count the completion in exactly one place (RxClaim.Completed)"
+    rc_fail=1
+fi
+ARM_BODY=$(sed -n '/^static bool RS485RxArm()$/,/^}$/p' "$RC_RSBUS")
+GEN_AT=$(printf '%s\n' "$ARM_BODY" | grep -n 'const uint32_t Gen = RxClaim.Generation();' | cut -d: -f1)
+CALL_AT=$(printf '%s\n' "$ARM_BODY" | grep -n 'uhci_receive(BusUhci, RxDma' | cut -d: -f1)
+CLAIM_AT=$(printf '%s\n' "$ARM_BODY" | grep -n 'RxClaim.Claim(Gen)' | cut -d: -f1)
+if [ -z "$GEN_AT" ] || [ -z "$CALL_AT" ] || [ -z "$CLAIM_AT" ] ||
+   [ "$GEN_AT" -ge "$CALL_AT" ] || [ "$CALL_AT" -ge "$CLAIM_AT" ]; then
+    echo "FAIL $RC_RSBUS: RS485RxArm must take the generation BEFORE uhci_receive and verify the claim AFTER it"
+    rc_fail=1
+fi
+RACE_BRANCH=$(printf '%s\n' "$ARM_BODY" | grep -A 16 'Outcome::EndedInsideCall')
+if ! printf '%s\n' "$RACE_BRANCH" | grep -q 'RS485RxArmRaces = RS485RxArmRaces + 1;' ||
+   ! printf '%s\n' "$RACE_BRANCH" | grep -q 'RxNeedArm = true;' ||
+   ! printf '%s\n' "$RACE_BRANCH" | grep -q 'xTaskNotifyGive(RxArmTask);' ||
+   ! printf '%s\n' "$RACE_BRANCH" | grep -q 'return false;'; then
+    echo "FAIL $RC_RSBUS: a transaction that ended inside the arm call must report nothing held AND re-request the arm (counted)"
+    rc_fail=1
+fi
+if [ "$(grep -c 'RxClaim.Release();' "$RC_RSBUS")" != 1 ] ||
+   ! grep -q 'RxClaim.Release(); // a claim must not survive the controller it was made over' "$RC_RSBUS"; then
+    echo "FAIL $RC_RSBUS: RS485RxRecover must release the claim before it tears the controller down"
+    rc_fail=1
+fi
+if ! grep -q 'if (!RxClaim.IsArmed() || UART1.status.rxfifo_cnt == 0)' "$RC_RSBUS"; then
+    echo "FAIL $RC_RSBUS: the 20 ms watchdog must still read the claim AND the UART's own FIFO count"
+    rc_fail=1
+fi
+if ! grep -q 'rxtrans stuck=%lu restart=%lu partial=%lu races=%lu' "$RC_IFACE" ||
+   ! grep -q 'extern uint32_t RS485RxArmRaces;' "$RC_IFACE"; then
+    echo "FAIL $RC_IFACE: the BUSGATE rxtrans line must report the arm races beside stuck/restart/partial"
+    rc_fail=1
+fi
+[ $rc_fail = 0 ] && echo "PASS: one tested claim, generation before the driver and verification after it, the race re-arms, and a release clears it"
+fail=$((fail + rc_fail))
+echo
+
 # ---- the four regressions of the second-pass review (t_ab6c7bdc) ----
 #
 # Two of the four live in wiring that cannot be linked on the host - the deferred ring's origin and the

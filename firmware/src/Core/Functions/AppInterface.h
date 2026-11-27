@@ -381,10 +381,12 @@ extern uint32_t RS485TxStintWorstMs; // defined in Devices/Tamu_v2.0A/RSBus.h (l
 extern uint32_t RS485RxArmFails;
 // The receive transaction's own account (card t_bcd2d41d, defined in Devices/Tamu_v2.0A/RSBus.h
 // beside the watchdog that keeps them): recoveries of a receive the hardware abandoned, the ones
-// that failed to bring it back, and the driver events that ended without an EOF.
+// that failed to bring it back, the driver events that ended without an EOF, and (card t_390f3d07)
+// the transactions that ended inside the arm call itself.
 extern uint32_t RS485RxStuckRecovers;
 extern uint32_t RS485RxRestarts;
 extern uint32_t RS485RxPartialEvents;
+extern uint32_t RS485RxArmRaces;
 // Bench diagnostic (card t_bcee813b): prints what each DMA transaction actually carried. Empty
 // unless the core is built with -DRS485_RX_TRACE=1, so a shipped image costs nothing for it.
 extern void RS485RxTraceDump();
@@ -739,17 +741,23 @@ inline void AppBusGateDrain()
                   (unsigned long)RS485TxStintWorstMs,
                   (unsigned long)AppBusCoreRequestLost, (unsigned long)AppBusRepeatsAnswered,
                   (unsigned long)AppBusRetryTotal, (unsigned long)AppBusGateStrayTotal);
-        // The receive transaction's own account (card t_bcd2d41d):
-        //   stuck     receive transactions the hardware abandoned and the watchdog rebuilt in place
-        //             (0 on a bus that never hits it);
+        // The receive transaction's own account (card t_bcd2d41d, plus t_390f3d07):
+        //   stuck     receive transactions whose claim stood over a driver with nothing open, and
+        //             that the watchdog rebuilt in place. Since t_390f3d07 the claim can no longer
+        //             be written that way, so this should read 0 - it stays as the guard under the
+        //             claim for the driver's own abnormal ending;
         //   restart   the ones that could not be rebuilt - the driver refuses to release a
         //             controller whose receive state machine is not ENABLE - so the core restarted
         //             itself. Kept in RTC memory: the count survives the restart it paid for;
         //   partial   driver events that ended without an EOF (a descriptor that filled, or the
-        //             receive error behind the latch).
-        DeviceLog("BUSGATE", "rxtrans stuck=%lu restart=%lu partial=%lu",
+        //             receive error behind the driver case);
+        //   races     transactions that ended INSIDE the arm call, so the claim could only be one
+        //             generation stale. t_390f3d07 handles that interleaving (the claim reports
+        //             nothing held and the arm is re-requested); this count is how a rig run says
+        //             the interleaving is being exercised while `stuck=` stays 0.
+        DeviceLog("BUSGATE", "rxtrans stuck=%lu restart=%lu partial=%lu races=%lu",
                   (unsigned long)RS485RxStuckRecovers, (unsigned long)RS485RxRestarts,
-                  (unsigned long)RS485RxPartialEvents);
+                  (unsigned long)RS485RxPartialEvents, (unsigned long)RS485RxArmRaces);
         // The app's writes, named (card t_e707d153, E79). A repair hides the loss from the app, so
         // these are the only figures that say a write was lost at all - and the five causes say
         // WHICH mechanism. `writes = answered + refused + unrepaired`, `unrepaired = lost - repaired`

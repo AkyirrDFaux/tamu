@@ -5,6 +5,7 @@
 #include "esp_system.h"      // esp_restart, the last self-recovery left when the driver latches
 #include <string.h>
 #include "Core/Functions/Bus.h"
+#include "Core/Functions/RxClaim.h" // the one-shot receive claim's discipline (card t_390f3d07)
 #include "Core/Functions/Bootloader.h" // Bootloader::ClassifyEchoByte: echo vs early reply vs collision
 
 #define TXD_PIN (GPIO_NUM_21) // RS-485 transceiver TX (to DI)
@@ -80,39 +81,52 @@ uint32_t RS485RxArmFails = 0;
 static volatile bool RxNeedArm = false;   // set by the ISR, cleared by the re-arm task
 
 // ---------------------------------------------------------------------------------------------
-// The receive transaction's watchdog (card t_bcd2d41d)
+// The receive transaction's claim, its stall, and the guard under it
 //
 // The UHCI receive is a ONE-SHOT hardware transaction: it ends on the line's idle EOF, the ISR
-// copies the burst and clears RxArmed, and RS485RxTask arms the next one. The IDF driver
-// (esp_driver_uart/uhci.c, uhci_gdma_rx_callback_done) ends a transaction in two ways, and only
-// one of them gives the hardware back:
+// copies the burst, counts its completion (which is what disarms the claim) and asks RS485RxTask
+// to arm the next one. Whether the receiver is alive is therefore decided by that one claim and
+// one task - not by the UART being enabled.
 //
-//   * normal EOF   - it stops and resets the GDMA channel and sets rx_fsm = ENABLE, so the next
-//                    uhci_receive() can start;
-//   * ABNORMAL end - a receive error (a framing error the receiver refused, a FIFO overrun) is
-//                    reported as an event with `totally_received == false`; the driver hands its
-//                    descriptor on and leaves rx_fsm in RUN with the channel stopped. No further
-//                    event ever arrives, uhci_receive() refuses from then on - and this file's
-//                    RxArmed is still TRUE, so RS485RxArm()'s `if (RxArmed) return true`
-//                    short-circuits and nothing is ever armed again.
+// THE MECHANISM (card t_390f3d07, the cause D3 was a symptom of): the claim used to be a bare
+// boolean written AFTER uhci_receive() returned. The driver can end the transaction INSIDE that
+// call - a burst already on the wire whose idle EOF is serviced before the call returns - and the
+// ISR then clears the claim and asks for the next arm; the late store over-wrote that clear. From
+// then on the claim stood over a driver with nothing open: this file's RS485RxArm() short-
+// circuited on it (`if (Armed) return true`), so no arm was ever attempted (rxarmfail stayed 0),
+// no byte reached the ring, and every send failed its echo. A Transmit path that calls
+// RS485RxArm() only made it worse by believing the receiver was armed.
 //
-// That second case is a PERMANENT receive death, and it is D3: AppBusRxBytes freezes, the node
-// looks silent while it is healthy, every send fails its echo read (so sendfails rises one per
-// request), rxarmfail stays 0 because no arm is even attempted, and only a reset clears it -
-// nothing in the code path could. Measured on the rig: 3 % answer loss at app request rates, then
-// a silence that survived detaching the debugger and needed a power cycle.
+// Measured on the rig (t_bcd2d41d): the watchdog below caught the state twice in ten minutes
+// (`rxtrans stuck=2`), and each recovery released the controller with ESP_OK - which the driver
+// only does while its receive state machine is in ENABLE, i.e. with NO transaction open. So the
+// driver was idle and the CLAIM was the thing that was wrong. `rxtrans partial=0` for the whole
+// run rules out the driver's abnormal non-EOF ending, the other way a transaction can end.
 //
-// The watchdog below REMOVES the latch rather than kicking around it. It looks for the state at
-// the hardware, not at a clock: a transaction is armed AND the UART's own RX FIFO holds bytes that
-// no transaction is taking. A live transaction drains the FIFO in microseconds, so a FIFO that
-// stays occupied is the proof that the armed transaction is dead. The silence of an idle bus is
-// NOT a symptom (an armed transaction simply waits for the next burst), so a quiet line can never
-// trigger it. Recovery tears the UHCI down and starts it again - the same construction the setup
-// uses - and counts both outcomes.
-// The watchdog can be compiled OUT and the latch INJECTED, both for the bench: the control shows
-// that the injected state is a receive no code path recovers from (AppBusRxBytes frozen, every
-// send failing its echo, nothing in any counter), and the fixed build shows the same injection
-// detected and cleared (`rxtrans stuck=1`).
+// THE FIX: the claim is Core/Functions/RxClaim.h, where the host test can drive it. A completion
+// count the ISR keeps is taken BEFORE the driver is asked and the claim is written provisionally
+// and verified against it after the call, so a completion that landed inside the call clears the
+// claim instead of being over-written. RS485RxArm() then reports that it holds nothing (it does
+// not loop: a caller that is refused an arm is honest and counted, and the ISR has already asked
+// the task), and it re-requests the arm because the task may have consumed that request while the
+// call was in flight. The claim can no longer be true over an idle driver.
+//
+// THE GUARD stays: the driver has a second ending this layer cannot repair. An event with
+// `totally_received == false` is either a descriptor that filled (the transaction continues into
+// the next descriptor - nothing to do) or a receive error that leaves rx_fsm in RUN with the
+// channel stopped; the driver does not tell the two apart, and in the second case uhci_receive()
+// and uhci_del_controller() both refuse for good. None was measured here (partial=0 in every
+// acceptance run), but it cannot be ruled out from this file, so the watchdog covers it: a claim
+// that is armed AND whose UART RX FIFO holds bytes no transaction is taking for 20 ms is a receive
+// nothing is serving (a live transaction drains the FIFO in microseconds; an idle line leaves it
+// empty, so silence can never be mistaken for this state). Recovery rebuilds through the same
+// construction the setup uses and counts both outcomes - `rxtrans stuck=` for the rebuild, and for
+// the driver case, which refuses to release the controller, a counted self-restart kept in RTC
+// memory (`rxtrans restart=`). A recovery nobody can count is not a fix.
+//
+// The watchdog can still be compiled OUT and the recovery forced, both for the bench: with
+// RS485_NO_RX_WATCHDOG a stale claim is a receive no code path recovers from, and with
+// RS485_INJECT_RX_STALL the recovery action runs once at a known poll.
 #ifndef RS485_NO_RX_WATCHDOG
 #define RS485_NO_RX_WATCHDOG 0
 #endif
@@ -122,6 +136,10 @@ static volatile bool RxNeedArm = false;   // set by the ISR, cleared by the re-a
 #define RS485_RX_STUCK_US 20000        // a live transaction drains the FIFO in us, not ms
 uint32_t RS485RxStuckRecovers = 0;     // the latch was found and the receiver rebuilt WITHOUT a restart
 uint32_t RS485RxPartialEvents = 0;     // driver events that ended without an EOF
+// Times a transaction ended inside the driver call - the interleaving above - and was therefore
+// not claimed. Non-zero is the mechanism happening, not a fault: the arm re-requests the task and
+// the receiver stays alive. It is the count that says the fix is being exercised on a rig.
+uint32_t RS485RxArmRaces = 0;
 static int64_t RS485RxStuckSinceUs = 0;
 
 // How many times this core had to restart itself to get its receiver back (D3). RTC memory is not
@@ -193,10 +211,11 @@ int64_t RS485RxCloseUs = 0;
 uint32_t RS485UnarmedMaxUs = 0, RS485UnarmedLastUs = 0;
 uint32_t RS485PrefifoMax = 0, RS485PrefifoSeen = 0; // FIFO bytes found at an arm (bench only)
 #endif
-// True while a DMA transaction is armed. Cleared by the ISR when the transaction ends, set by
-// whoever successfully arms the next one. The window between the two is the only time the
-// UART FIFO (128 B) is the sole buffer, so it is kept as short as the API allows.
-static volatile bool RxArmed = false;
+// The receive's one-shot claim (Core/Functions/RxClaim.h). A transaction is armed iff this says
+// so AND the driver still holds one; the ISR is what ends it, by counting the completion. The
+// window between a completion and the next successful arm is the only time the UART FIFO (128 B)
+// is the sole buffer, so the hand-off is kept as short as the API allows.
+static RxReceiveClaim RxClaim;
 
 static uhci_controller_handle_t BusUhci = nullptr;
 static TaskHandle_t RxArmTask = nullptr;
@@ -264,7 +283,10 @@ static bool OnUhciRx(uhci_controller_handle_t, const uhci_rx_event_data_t *Event
 #endif
     }
     if (Event->flags.totally_received) {
-        RxArmed = false; // the peripheral is between transactions until the next arm succeeds
+        // The transaction ended and the burst is copied: count the completion (which is what
+        // disarms the claim - RxClaim.h) and ask for the next transaction. An arm call that this
+        // lands inside can no longer claim a receiver that has already ended.
+        RxClaim.Completed();
         RxNeedArm = true;
         BaseType_t Woke = pdFALSE;
         if (RxArmTask != nullptr)
@@ -319,16 +341,34 @@ static void RS485DrainRxFifo()
 
 static bool RS485RxArm()
 {
-    if (RxArmed)
+    if (RxClaim.IsArmed())
         return true;
     uint32_t Start = (uint32_t)esp_timer_get_time();
     for (;;)
     {
         // A byte already in the FIFO belongs to the ring, not to the transaction being started.
         RS485DrainRxFifo();
+        // The generation is taken BEFORE the driver is asked: the claim written below says "this
+        // transaction is armed for generation Gen", and if the driver ends it inside
+        // uhci_receive() the ISR has moved that count on, so the claim below does not match and
+        // reports a receiver it does not hold (RxClaim.h).
+        const uint32_t Gen = RxClaim.Generation();
         if (uhci_receive(BusUhci, RxDma, sizeof(RxDma)) == ESP_OK)
         {
-            RxArmed = true;
+            if (RxClaim.Claim(Gen) == RxReceiveClaim::Outcome::EndedInsideCall)
+            {
+                // The transaction ended before this call could claim it - the exact interleaving
+                // that used to leave the claim standing over an idle driver. Nothing is held, so
+                // say so: the caller must not believe it has a receiver. The ISR has already
+                // asked for the next transaction, but RxArmTask (a higher priority than every
+                // caller of this function) may have run inside the call and consumed that
+                // request, so it is made again here - a request nobody re-arms is the stall.
+                RS485RxArmRaces = RS485RxArmRaces + 1;
+                RxNeedArm = true;
+                if (RxArmTask != nullptr)
+                    xTaskNotifyGive(RxArmTask);
+                return false;
+            }
 #if RS485_RX_TRACE && defined(TYPE_CORE)
             if (RS485LastDeLowUs != 0)
             {
@@ -418,7 +458,7 @@ static bool RS485RxControllerStart()
 static void RS485RxRecover()
 {
     RS485RxStuckSinceUs = 0;
-    RxArmed = false;
+    RxClaim.Release(); // a claim must not survive the controller it was made over
     RxNeedArm = false;
     // The controller can only be released while the driver's own receive state machine is back in
     // ENABLE. In the latched state it is not, and del_controller says so:
@@ -460,17 +500,21 @@ static bool RS485Injected = false;
 // Looks for the latch at the hardware and clears it. Called from the receive poll (the same call
 // that reads the ring), so it costs one register read when the receiver is healthy.
 //
-// The test is deliberately a hardware fact rather than a timeout on the line: `RxArmed` is true
-// when the driver believes a transaction is open, and `UART1.status.rxfifo_cnt` is the
-// peripheral's own count of the bytes it is holding. A live transaction drains that FIFO in
-// microseconds; a dead one leaves the bytes there. An idle line is not this state - the FIFO is
-// empty and the transaction simply waits - so silence can never be mistaken for the latch.
+// The test is deliberately a hardware fact rather than a timeout on the line: `RxClaim.IsArmed()`
+// is true when this file has a transaction the driver accepted and the ISR has not ended, and
+// `UART1.status.rxfifo_cnt` is the peripheral's own count of the bytes it is holding. A live
+// transaction drains that FIFO in microseconds; a dead one leaves the bytes there. An idle line is
+// not this state - the FIFO is empty and the transaction simply waits - so silence can never be
+// mistaken for the latch. This is the guard under the claim, not the claim's replacement: the
+// interleaving that used to leave the claim standing (RxClaim.h) can no longer produce this state,
+// and what is left for the guard is the driver's abnormal non-EOF ending, which shows up in
+// `rxtrans partial=`.
 static void RS485RxWatchdog()
 {
 #if RS485_NO_RX_WATCHDOG
     return; // bench control: the latch is left in place
 #else
-    if (!RxArmed || UART1.status.rxfifo_cnt == 0)
+    if (!RxClaim.IsArmed() || UART1.status.rxfifo_cnt == 0)
     {
         RS485RxStuckSinceUs = 0;
         return;
