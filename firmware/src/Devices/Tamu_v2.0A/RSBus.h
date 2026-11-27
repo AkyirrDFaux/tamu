@@ -604,34 +604,68 @@ static void RS485AppLinkTick()
 #endif
 }
 
+// The driver's tx ring as this layer can see it: transactions submitted and not yet flushed back
+// out. The driver's own count (`uhci_transmit`'s `num_trans_inflight`) is private to uhci.c, so this
+// is the mirror: 1 in a healthy send, 2 while a descriptor an abandoned wait left is still there.
+static uint32_t RS485TxRingDepth = 0;
+static_assert(RS485_TICK_HZ == CONFIG_FREERTOS_HZ,
+              "Bus.h rounds the tx-done slice to a whole tick with RS485_TICK_HZ: pin it to the RTOS");
+
+// The TX drain's account (card t_f14c6aa5). Until this card the only trace of it was ESP_LOG lines
+// from uhci.c, which could not say WHICH of these had happened - and at 100 Hz the first two were
+// the same event, because `pdMS_TO_TICKS(2)` is zero ticks (Bus.h RS485TxDoneWaitMs):
+//   RS485TxFlushTimeouts  flush polls that answered ESP_ERR_TIMEOUT - the driver's own
+//                         `wait_all_tx_transaction_done` giving up on its completion queue. Since the
+//                         slice is a whole tick this means the DESCRIPTOR did not come back inside a
+//                         tick, not "the frame was still on the wire";
+//   RS485TxFlushDepthMax  the highest tx ring depth sampled at such a poll (1 = the frame being sent,
+//                         2+ = a descriptor an earlier abandoned wait still holds);
+//   RS485TxStalls         the CALLER gave up: neither the flush poll nor the UART's wire-empty state
+//                         settled inside RS485_TX_DONE_TIMEOUT_MS. A send that never finished - the
+//                         raw path also counts it in RS485RawTxStalls (Device.h's own line).
+// Printed on the BUSGATE totals dump (Core/Functions/AppInterface.h, `bus txdrain ...`).
+uint32_t RS485TxFlushTimeouts = 0;
+uint32_t RS485TxFlushDepthMax = 0;
+uint32_t RS485TxStalls = 0;
+
 // Waits until the LAST BIT is out of the wire. uhci_wait_all_tx_transaction_done() only means the
 // DMA has handed every byte to the UART transmit FIFO - dropping RS485_EN there truncates the
 // frame tail - so the wire-empty state is read straight out of the UART afterwards. Bounded by
 // `TimeoutMs` (card t_5eb19a27): a FIFO that never drains used to spin here forever, holding the
 // line and the main task with it. The spin ticks the app link, like every other blocking stretch
-// of a send.
+// of a send. The two phases, their counters and the ring-depth sample are Core/Functions/Bus.h
+// (RS485TxDrainWait), where the host test drives them.
 static bool RS485TxWaitWireEmpty(uint32_t TimeoutMs)
 {
-    const int64_t Deadline = esp_timer_get_time() + (int64_t)TimeoutMs * 1000;
-    // First the DMA's own completion, in RS485_TX_DONE_SLICE_MS polls so the app link is ticked
-    // between them: a busy poll here would be the send's longest unserved stretch.
-    for (;;)
+    const Rs485TxDrain Drain = RS485TxDrainWait(
+        TimeoutMs,
+        []() -> bool {
+            // RS485_TX_DONE_WAIT_MS, never the raw slice: pdMS_TO_TICKS(2) is 0 ticks at 100 Hz, and
+            // the driver then logs a "flush timeout" for a poll it was given no time for.
+            return uhci_wait_all_tx_transaction_done(BusUhci, RS485_TX_DONE_WAIT_MS) == ESP_OK;
+        },
+        []() -> bool { return UART1.status.txfifo_cnt == 0 && UART1.fsm_status.st_utx_out == 0; },
+        []() -> uint32_t { return RS485TxRingDepth; },
+        []() -> uint32_t { return (uint32_t)esp_timer_get_time(); },
+        []() { RS485AppLinkTick(); },
+        []() {
+            RS485AppLinkTick();
+            esp_rom_delay_us(10);
+        });
+
+    RS485TxFlushTimeouts = RS485TxFlushTimeouts + Drain.Timeouts;
+    if (Drain.DepthMax > RS485TxFlushDepthMax)
+        RS485TxFlushDepthMax = Drain.DepthMax;
+    if (Drain.Drained)
     {
-        if (uhci_wait_all_tx_transaction_done(BusUhci, RS485_TX_DONE_SLICE_MS) == ESP_OK)
-            break;
-        RS485AppLinkTick();
-        if (esp_timer_get_time() >= Deadline)
-            return false;
+        if (RS485TxRingDepth > 0)
+            RS485TxRingDepth -= 1; // one descriptor came back
     }
-    for (;;)
+    else
     {
-        if (UART1.status.txfifo_cnt == 0 && UART1.fsm_status.st_utx_out == 0)
-            return true;
-        if (esp_timer_get_time() >= Deadline)
-            return false;
-        RS485AppLinkTick();
-        esp_rom_delay_us(10);
+        RS485TxStalls = RS485TxStalls + 1; // the send never finished: the caller gave up
     }
+    return Drain.Drained;
 }
 
 // Drops the bus to a node's BOOTLOADER rate, or restores the app's.
@@ -649,7 +683,10 @@ static_assert(RS485SingleRate, "one rate for the whole bus: app, core and bootlo
 // RS485TxWaitWireEmpty). The buffer must stay valid until the send finished.
 static bool RS485TxSubmit(const uint8_t *Data, size_t Len)
 {
-    return uhci_transmit(BusUhci, const_cast<uint8_t *>(Data), Len) == ESP_OK;
+    if (uhci_transmit(BusUhci, const_cast<uint8_t *>(Data), Len) != ESP_OK)
+        return false;
+    RS485TxRingDepth += 1; // queued in the driver's tx ring; RS485TxWaitWireEmpty takes it back out
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -660,10 +697,10 @@ static bool RS485TxSubmit(const uint8_t *Data, size_t Len)
 // (RS485_TX_STINT_MS), echo/tx-done windows sized from the line (RS485_ECHO_TIMEOUT_MS,
 // RS485_TX_DONE_TIMEOUT_MS), and a link tick inside every wait (RS485AppLinkTick below).
 //
-// Worst case on the device: RS485_TX_STINT_MS + the last attempt's non-wait work = 373 ms. The
-// longest stretch the app link goes unserved inside that is one attempt's two echo windows plus the
-// first tx-done poll (22 ms, back to back: ticking between the echoes would put a gap inside the
-// frame).
+// Worst case on the device: RS485_TX_STINT_MS + the last attempt's non-wait work = 384 ms at
+// 460800. The longest stretch the app link goes unserved inside that is one attempt's two echo
+// windows plus the first tx-done poll (30 ms at 460800, 16 ms at 2 MBaud, back to back: ticking
+// between the echoes would put a gap inside the frame).
 // The measured maximum is on the device as RS485TxStintWorstMs (BUSGATE totals line, txstint=).
 // ---------------------------------------------------------------------------------------------
 
@@ -918,7 +955,9 @@ static bool RS485TransmitVerified(const PacketFrame &Data)
         if (!AppInterface.Connected) // diagnostics only when no app is attached to the console
         {
             ESP_LOGW("RS485", "Attempt %d failed (%s), backoff %lums", Attempt + 1,
-                     !Submitted ? "not queued" : (Collided ? "collision" : "echo incomplete"),
+                     !Submitted ? "not queued"
+                                : (!Drained ? "tx not drained"
+                                            : (Collided ? "collision" : "echo incomplete")),
                      (unsigned long)BackoffMs);
         }
         RS485BackoffSleep(BackoffMs);

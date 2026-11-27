@@ -157,14 +157,15 @@ inline uint8_t RS485BackoffMs(uint16_t Addr, uint8_t Attempt, uint32_t Rand)
 //     nothing changes at the shipping rate; at 2 MBaud they become 3 ms and 5 ms.
 //   * every wait inside the send serves the caller's link work instead of stopping it
 //     (RS485AppLinkTick on the core; the DAS has no link to serve), in slices: the silence wait
-//     yields every 1 ms, the tx-done poll is RS485_TX_DONE_SLICE_MS, the backoff sleeps in
-//     RS485_BACKOFF_SLICE_MS.
+//     yields every 1 ms, the tx-done poll is RS485_TX_DONE_WAIT_MS (one RTOS tick, see below), the
+//     backoff sleeps in RS485_BACKOFF_SLICE_MS.
 //
 // Worst case: RS485_TX_STINT_MS + the last attempt's non-wait work = 300 + (2 echo windows +
-// tx-done + the largest backoff) = 373 ms. The longest stretch the app link goes unserved is one
-// attempt's two echo windows plus the first tx-done poll (2 x RS485_ECHO_TIMEOUT_MS +
-// RS485_TX_DONE_SLICE_MS = 22 ms): the echoes are the only blocking calls left in a send, they are
-// back to back, and a tick between them would put a gap INSIDE the frame for the receiver.
+// tx-done deadline + one poll of overshoot + the largest backoff) = 384 ms at 460800, 355 ms at
+// 2 MBaud. The longest stretch the app link goes unserved is one attempt's two echo windows plus
+// the first tx-done poll (2 x RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_WAIT_MS = 30 ms at 460800,
+// 16 ms at 2 MBaud): the echoes are the only blocking calls left in a send, they are back to back,
+// and a tick between them would put a gap INSIDE the frame for the receiver.
 // test/native/tx_stint_test.cpp measures both figures off the helpers below; the device reports the
 // measured stint on the BUSGATE totals line as txstint=.
 #define RS485_TX_STINT_MS 300
@@ -188,8 +189,36 @@ inline uint8_t RS485BackoffMs(uint16_t Addr, uint8_t Attempt, uint32_t Rand)
     (((RS485_FRAME_US * 7u + 999u) / 1000u) > (2 * RS485_WINDOW_FLOOR_MS)               \
          ? ((RS485_FRAME_US * 7u + 999u) / 1000u)                                       \
          : (2 * RS485_WINDOW_FLOOR_MS))
-#define RS485_TX_DONE_SLICE_MS 2 // one poll inside the tx-done wait
+#define RS485_TX_DONE_SLICE_MS 2 // the intended poll granularity of the tx-done wait
 #define RS485_BACKOFF_SLICE_MS 5 // one sleep inside the retry backoff
+
+// The core's FreeRTOS tick rate. It is CONFIG_FREERTOS_HZ in every Tamu build (100 Hz), and
+// RSBus.h pins the two equal with a static_assert; the DAS has no scheduler and never reaches the
+// wait this sizes, so the value is only ever the core's.
+#ifndef RS485_TICK_HZ
+#define RS485_TICK_HZ 100
+#endif
+
+// A wait handed to an RTOS waits in TICKS, and round-trips a millisecond figure through
+// `pdMS_TO_TICKS` - which FLOORS. At 100 Hz, `pdMS_TO_TICKS(2)` is ZERO ticks: the "2 ms slice" the
+// tx-done wait was handed was not a wait at all, so the UHCI driver's own flush wait returned
+// ESP_ERR_TIMEOUT (and logged `uhci: ... flush timeout`) whenever the transmit completion had not
+// ALREADY landed - a poll that lost a microsecond race, printed as a driver timeout (card
+// t_f14c6aa5: the message the rig has been reading as a TX stall, 0.2-9.5 % of requests in the three
+// recorded runs, while `sendfails` stayed 0-2 and `txstint` never passed 77 ms of its 300 ms).
+// Round the slice UP to a whole tick, so a wait that answers "timed out" really waited. In the
+// healthy case this costs nothing: the completion posts from the ISR and wakes the blocked task.
+constexpr uint32_t RS485TxDoneWaitMs(uint32_t SliceMs, uint32_t TickHz)
+{
+    if (TickHz == 0)
+        return SliceMs; // no scheduler: the caller's own blocking call is the wait
+    const uint32_t MsPerTick = (1000u + TickHz - 1u) / TickHz;
+    return SliceMs < MsPerTick ? MsPerTick : SliceMs;
+}
+
+// What the device hands the tx-done wait: never less than one tick (10 ms at 100 Hz).
+#define RS485_TX_DONE_WAIT_MS RS485TxDoneWaitMs(RS485_TX_DONE_SLICE_MS, RS485_TICK_HZ)
+
 // RS485BackoffMs draws 2..33 ms (2 + the low 5 bits). Named so the stint's budget is computed from
 // the same figure the draw obeys instead of restating it in a comment.
 #define RS485_BACKOFF_MAX_MS 33
@@ -202,23 +231,24 @@ static_assert(RS485_TX_DONE_TIMEOUT_MS == (RSBUS_BAUD == 460800 ? 20 : RSBUS_BAU
               "7 frames, floored twice - reproduces the 20 ms the constant always had at 460800");
 
 // No blocking call inside a send may stop the app link for longer than the card allows (50 ms).
-static_assert(2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_SLICE_MS <= 50,
+static_assert(2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_WAIT_MS <= 50,
               "the back-to-back echo windows plus one tx-done poll are the longest unserved stretch");
 // ... and the send as a whole is the deadline plus one attempt's non-wait work. The +1 is real, not
 // slack: the last attempt starts while the spent time is still under the deadline, so it can still
 // spend its remaining clipped silence window - (start + deadline - start) is the deadline again, and
-// the least a millisecond-gridded send can spend there is the grid's own 1 ms.
+// the least a millisecond-gridded send can spend there is the grid's own 1 ms. The tx-done term is
+// its deadline PLUS one poll, because the deadline is only checked when a blocked poll returns.
 static_assert(RS485_TX_STINT_MS + 1 + 2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_TIMEOUT_MS +
-                      RS485_BACKOFF_MAX_MS <=
+                      RS485_TX_DONE_WAIT_MS + RS485_BACKOFF_MAX_MS <=
                   400,
               "the transmit stint's worst case outgrew the budget (see Issues E78/E81 neighbours)");
 // The RAW (bootloader passthrough) send is bounded by the same deadline (card t_5eb19a27, E83). Its
 // frame is shorter than a packet - the longest is a 39-byte write request = 3 chunks of 16 - so its
 // attempt spends three echo windows instead of two, and the tx-done wait is a bounded spin on the
 // UART status (RS485RawTxStalls counts one that never drains). Same ceiling, one window more:
-// 384 ms at 460800 (300 + 1 + 30 + 20 + 33), 348 ms at 2 MBaud.
+// 394 ms at 460800 (300 + 1 + 30 + 20 + 10 + 33), 358 ms at 2 MBaud - inside 400 by 6 ms.
 static_assert(RS485_TX_STINT_MS + 1 + 3 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_TIMEOUT_MS +
-                      RS485_BACKOFF_MAX_MS <=
+                      RS485_TX_DONE_WAIT_MS + RS485_BACKOFF_MAX_MS <=
                   400,
               "the raw send's stint (three echo windows) must stay inside the 400 ms budget too");
 
@@ -308,6 +338,67 @@ static void RS485SleepTicking(NowUs NowUsCb, TickFn TickCb, SleepMsFn SleepMsCb,
         SleepMsCb(LeftUs > RS485_BACKOFF_SLICE_MS * 1000
                       ? (uint32_t)RS485_BACKOFF_SLICE_MS
                       : (uint32_t)((LeftUs + 999) / 1000));
+    }
+}
+
+// One TX drain: the driver's flush wait, then the UART's own wire-empty state (the core's
+// RS485TxWaitWireEmpty, card t_f14c6aa5).
+//
+// TWO different faults live in here, and before this card the console could not tell them apart:
+//   * the FLUSH phase hands the frame's descriptor back to the driver. Its "timeout" is the DRIVER's
+//     wait on its tx transaction ring expiring - and with a slice the RTOS rounds to zero ticks that
+//     answer meant "the completion is not in the queue yet", not "the driver did not complete".
+//     Counted per poll, and the ring depth is sampled at the one that reported it;
+//   * the WIRE-EMPTY phase polls the UART itself. A timeout there is the CALLER giving up on a FIFO
+//     that stopped draining - a send that never finished, which nothing logged and (on the packet
+//     path) nothing counted.
+// Host-testable (test/native/tx_flush_test.cpp): the driver, the clock and the ring are injected, so
+// a stalled driver, a zero-tick poll and a ring that is one descriptor deep all run here.
+//   flush()       - one driver wait; true when the descriptor came back inside it.
+//   wire_empty()  - the UART's "last bit is out" read.
+//   depth()       - transactions still in the driver's tx ring.
+//   now_us()      - a microsecond clock (may wrap; only short spans are compared).
+//   tick()        - serves the caller's link after a failed flush poll.
+//   wire_tick()   - serves it inside the wire-empty spin (the device adds a 10 us pause).
+struct Rs485TxDrain
+{
+    bool Drained = false;  // every byte reached the wire inside TimeoutMs
+    uint32_t Timeouts = 0; // flush polls that answered "timed out" (one driver log line each)
+    uint32_t DepthMax = 0; // highest tx ring depth seen at such a poll
+};
+
+template <typename FlushFn, typename WireEmptyFn, typename DepthFn, typename NowUs, typename TickFn,
+          typename WireTickFn>
+static Rs485TxDrain RS485TxDrainWait(uint32_t TimeoutMs, FlushFn Flush, WireEmptyFn WireEmpty,
+                                     DepthFn Depth, NowUs NowUsCb, TickFn TickCb,
+                                     WireTickFn WireTickCb)
+{
+    Rs485TxDrain Result;
+    const uint32_t Start = NowUsCb();
+
+    for (;;)
+    {
+        if (Flush())
+            break;
+        Result.Timeouts++;
+        const uint32_t DepthNow = Depth();
+        if (DepthNow > Result.DepthMax)
+            Result.DepthMax = DepthNow;
+        TickCb();
+        if ((uint32_t)(NowUsCb() - Start) >= TimeoutMs * 1000u)
+            return Result; // the caller gave up: a send that never finished
+    }
+
+    for (;;)
+    {
+        if (WireEmpty())
+        {
+            Result.Drained = true;
+            return Result;
+        }
+        if ((uint32_t)(NowUsCb() - Start) >= TimeoutMs * 1000u)
+            return Result;
+        WireTickCb();
     }
 }
 

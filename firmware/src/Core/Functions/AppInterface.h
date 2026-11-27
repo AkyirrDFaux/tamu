@@ -374,6 +374,15 @@ extern uint32_t BusRxCrcRejects;  // defined in Core/Functions/Bus.h (the RX ass
 extern uint32_t BusRxDestroyed;   // defined in Core/Functions/Bus.h (bytes the RX path had to drop)
 extern uint32_t BusRxKept;        // defined in Core/Functions/Bus.h (bytes the keep ring accepted)
 extern uint32_t RS485TxStintWorstMs; // defined in Devices/Tamu_v2.0A/RSBus.h (longest send, ms)
+// The TX drain's own account (card t_f14c6aa5, defined in Devices/Tamu_v2.0A/RSBus.h): polls of the
+// driver's flush wait that answered "timed out" (each one is an `uhci ... flush timeout` console
+// line), the highest tx ring depth seen at one of them (1 = the frame being sent was simply still in
+// the ring; 2+ = a descriptor an earlier abandoned wait still holds), and - the other cause - the
+// sends where the CALLER gave up on the wire/FIFO. Printed together because the console line alone
+// could never say which had happened.
+extern uint32_t RS485TxFlushTimeouts;
+extern uint32_t RS485TxFlushDepthMax;
+extern uint32_t RS485TxStalls;
 // Times the DMA receive could not be re-armed for the echo (or for the reply behind it). At 2 MBaud
 // a 129-byte echo is 645 us of wire against a 128 B (640 us) FIFO, so one unarmed transaction is
 // one lost echo - this is the counter that says the receive path was ever unarmed when it must not
@@ -741,6 +750,16 @@ inline void AppBusGateDrain()
                   (unsigned long)RS485TxStintWorstMs,
                   (unsigned long)AppBusCoreRequestLost, (unsigned long)AppBusRepeatsAnswered,
                   (unsigned long)AppBusRetryTotal, (unsigned long)AppBusGateStrayTotal);
+        // The TX drain (card t_f14c6aa5), on its own line because the one above is at the format
+        // buffer's limit. flush    the driver's flush wait answered "timed out" - one console
+        // `uhci ... flush timeout` line per unit before this card, when the wait was handed zero
+        // ticks; at 100 Hz the slice is now a whole tick, so this only moves on a descriptor that
+        // really did not return inside it; depthmax the tx ring depth sampled there (1 = the frame
+        // being sent, 2+ = a descriptor an abandoned wait still holds); stalls the CALLER gave up -
+        // a send that never finished (the raw path counts it in Device.h's rawstall too).
+        DeviceLog("BUSGATE", "bus txdrain flush=%lu flushdepth=%lu stalls=%lu",
+                  (unsigned long)RS485TxFlushTimeouts, (unsigned long)RS485TxFlushDepthMax,
+                  (unsigned long)RS485TxStalls);
         // The receive transaction's own account (card t_bcd2d41d, plus t_390f3d07):
         //   stuck     receive transactions whose claim stood over a driver with nothing open, and
         //             that the watchdog rebuilt in place. Since t_390f3d07 the claim can no longer

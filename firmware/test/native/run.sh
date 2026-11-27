@@ -215,6 +215,80 @@ echo "### native transmit-stint tests (the send is bounded, and the app link is 
 build_run "txstint" "tx_stint_test.cpp"
 echo
 
+# t_f14c6aa5: the TX drain's two timeouts. The console line the rig kept reading (`uhci ...
+# flush timeout`) is the IDF driver's own wait expiring - and the core was handing that wait
+# RS485_TX_DONE_SLICE_MS through pdMS_TO_TICKS, which FLOORS: 2 ms at 100 Hz is ZERO ticks, so the
+# wait was a poll and the message meant "the completion has not landed yet". The test measures the
+# rounding both ways (old floor = 0 ticks, new = one tick), then drives the real drain
+# (Bus.h RS485TxDrainWait) over a model driver/clock/ring: a healthy frame logs nothing with the
+# new slice and one line per poll-round with the old one, a stalled driver is counted and bounded,
+# a wedged FIFO is the CALLER giving up (no flush timeout at all), the ring depth separates one
+# stall from two, a full ring refuses the submit, and the deadline survives the clock wrapping.
+# RED: .pio/probe/txflush_red.sh - the old floor expression and a drain that counts only its final
+# give-up fail these checks.
+echo "### native TX-drain tests (flush timeout vs caller gave up, ring depth, tick rounding)"
+build_run "txflush" "tx_flush_test.cpp"
+echo
+
+# The device half, structurally - the test above can only run what Bus.h holds:
+#   * the wait must be handed the TICK-ROUNDED figure, never the raw slice (that is the defect);
+#   * both phases must go through the one host-tested drain, and it must still tick the app link;
+#   * the ring mirror must move with the submit and the flush;
+#   * the three counters must be defined once and printed on the BUSGATE dump;
+#   * Bus.h's tick constant must be pinned to the kernel's, or the rounding is a guess.
+echo "### source guard: the tx-done wait is a whole tick and the drain's counters are printed"
+TX_RSBUS="$ROOT/src/Devices/Tamu_v2.0A/RSBus.h"
+TX_BUS="$ROOT/src/Core/Functions/Bus.h"
+TX_IFACE="$ROOT/src/Core/Functions/AppInterface.h"
+tx_fail=0
+TXWAIT=$(sed -n '/^static bool RS485TxWaitWireEmpty(uint32_t TimeoutMs)$/,/^}$/p' "$TX_RSBUS")
+if [ -z "$TXWAIT" ]; then
+    echo "FAIL $TX_RSBUS: RS485TxWaitWireEmpty was not found - this guard cannot see the drain"
+    tx_fail=1
+fi
+if ! printf '%s\n' "$TXWAIT" | grep -q 'RS485_TX_DONE_WAIT_MS'; then
+    echo "FAIL $TX_RSBUS: the drain must hand the driver RS485_TX_DONE_WAIT_MS (a whole tick), not the raw slice"
+    tx_fail=1
+fi
+if printf '%s\n' "$TXWAIT" | grep -q 'RS485_TX_DONE_SLICE_MS'; then
+    echo "FAIL $TX_RSBUS: the raw RS485_TX_DONE_SLICE_MS is back in the driver call - pdMS_TO_TICKS(2) is 0 ticks at 100 Hz"
+    tx_fail=1
+fi
+if ! printf '%s\n' "$TXWAIT" | grep -q 'RS485TxDrainWait(' ||
+   ! printf '%s\n' "$TXWAIT" | grep -q 'RS485AppLinkTick()'; then
+    echo "FAIL $TX_RSBUS: the drain must run through Bus.h RS485TxDrainWait and still tick the app link"
+    tx_fail=1
+fi
+if ! printf '%s\n' "$TXWAIT" | grep -q 'RS485TxFlushTimeouts = RS485TxFlushTimeouts + Drain.Timeouts;'; then
+    echo "FAIL $TX_RSBUS: the drain's flush timeouts must be accumulated from the drain's own count"
+    tx_fail=1
+fi
+for NEEDLE in 'uint32_t RS485TxFlushTimeouts = 0;' 'uint32_t RS485TxFlushDepthMax = 0;' \
+              'uint32_t RS485TxStalls = 0;' 'static_assert(RS485_TICK_HZ == CONFIG_FREERTOS_HZ,' \
+              'RS485TxRingDepth += 1;' 'RS485TxRingDepth -= 1;'; do
+    if [ "$(grep -cF "$NEEDLE" "$TX_RSBUS")" != 1 ]; then
+        echo "FAIL $TX_RSBUS: expected exactly one '$NEEDLE'"
+        tx_fail=1
+    fi
+done
+if [ "$(grep -c 'constexpr uint32_t RS485TxDoneWaitMs(' "$TX_BUS")" != 1 ] ||
+   [ "$(grep -c 'define RS485_TX_DONE_WAIT_MS RS485TxDoneWaitMs' "$TX_BUS")" != 1 ]; then
+    echo "FAIL $TX_BUS: the slice -> tick rounding and the wait it defines must exist exactly once"
+    tx_fail=1
+fi
+if ! grep -q 'bus txdrain flush=%lu flushdepth=%lu stalls=%lu' "$TX_IFACE" ||
+   ! grep -q 'extern uint32_t RS485TxFlushTimeouts;' "$TX_IFACE" ||
+   ! grep -q 'extern uint32_t RS485TxFlushDepthMax;' "$TX_IFACE" ||
+   ! grep -q 'extern uint32_t RS485TxStalls;' "$TX_IFACE"; then
+    echo "FAIL $TX_IFACE: the BUSGATE dump must print flush/flushdepth/stalls and declare all three"
+    tx_fail=1
+fi
+if [ $tx_fail = 0 ]; then
+    echo "PASS: the tx-done wait is one RTOS tick, the drain is the host-tested template, and flush/depth/stalls are on the BUSGATE dump"
+fi
+fail=$((fail + tx_fail))
+echo
+
 # t_8dead2f1: the same guard, but exercised through a RECEIVING SERVICE - the real
 # StorageService::Handle over the real StorageBlockFS on a fake 512 B NOR flash in the DAS geometry -
 # so "the request executed once" is measured on the store (the file table's append position: the

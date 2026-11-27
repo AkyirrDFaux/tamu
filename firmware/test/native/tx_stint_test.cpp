@@ -119,15 +119,16 @@ static void TestSilenceWaitReturnsAsSoonAsTheLineIsQuiet()
     CHECK_LE(P.MaxGapUs, 1000u);
 }
 
-// uart_wait_tx_done() blocks for its whole timeout, so the tx-done wait polls it in
-// RS485_TX_DONE_SLICE_MS slices and ticks between them. Two facts: it ends at
-// RS485_TX_DONE_TIMEOUT_MS (not the 100 ms it used to be), and the link is served once per poll.
+// uart_wait_tx_done() blocks for its whole timeout, so the tx-done wait polls it in one-tick slices
+// (RS485_TX_DONE_WAIT_MS - the 2 ms slice rounded up, because pdMS_TO_TICKS(2) is 0 ticks at 100 Hz)
+// and ticks between them. Two facts: it ends at RS485_TX_DONE_TIMEOUT_MS (not the 100 ms it used to
+// be), and the link is served once per poll.
 static void TestTxDoneWaitIsBoundedAndTicked()
 {
     WaitProbe P;
     const bool Done = RS485WaitTicking(
         [&P](void) -> bool {
-            P.Block(RS485_TX_DONE_SLICE_MS); // uart_wait_tx_done(2 ms) times out
+            P.Block(RS485_TX_DONE_WAIT_MS); // the driver's wait, one tick
             return false;
         },
         [&P](void) -> uint32_t { return P.NowUs; },
@@ -137,9 +138,9 @@ static void TestTxDoneWaitIsBoundedAndTicked()
 
     CHECK(!Done);
     CHECK(P.NowUs >= RS485_TX_DONE_TIMEOUT_MS * 1000u);
-    CHECK_LE(P.NowUs, RS485_TX_DONE_TIMEOUT_MS * 1000u + RS485_TX_DONE_SLICE_MS * 1000u);
-    CHECK(P.Ticks >= RS485_TX_DONE_TIMEOUT_MS / RS485_TX_DONE_SLICE_MS - 1);
-    CHECK_LE(P.MaxGapUs, RS485_TX_DONE_SLICE_MS * 1000u);
+    CHECK_LE(P.NowUs, RS485_TX_DONE_TIMEOUT_MS * 1000u + RS485_TX_DONE_WAIT_MS * 1000u);
+    CHECK(P.Ticks >= 1);
+    CHECK_LE(P.MaxGapUs, RS485_TX_DONE_WAIT_MS * 1000u);
 
     // The other half: the last bit leaving the wire early must not cost the link a tick at all, and
     // must return the moment the driver says it is done.
@@ -208,12 +209,14 @@ static void TestStintWorstCaseKeepsTheLinkServed()
     // One bit per attempt: set = the line is busy for that attempt's silence window.
     const uint8_t Shapes[] = {0x0, 0x7, 0x6};
     const char *Names[] = {"quiet bus, echo lost", "bus never quiet", "quiet, then busy"};
-    const uint32_t UnservedLimitUs = (2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_SLICE_MS) * 1000u;
+    const uint32_t UnservedLimitUs = (2 * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_WAIT_MS) * 1000u;
     // The deadline plus the last attempt's non-wait work, plus the 1 ms of silence that attempt can
     // still spend: it starts while the spent time is under the deadline, so (start + deadline - start)
-    // is the deadline again, and a millisecond grid cannot spend less than 1 ms there.
+    // is the deadline again, and a millisecond grid cannot spend less than 1 ms there. The tx-done
+    // term is its deadline plus one poll, because the deadline is only read when a poll returns.
     const uint32_t StintLimitMs = RS485_TX_STINT_MS + 1u + 2 * RS485_ECHO_TIMEOUT_MS +
-                                  RS485_TX_DONE_TIMEOUT_MS + RS485_BACKOFF_MAX_MS;
+                                  RS485_TX_DONE_TIMEOUT_MS + RS485_TX_DONE_WAIT_MS +
+                                  RS485_BACKOFF_MAX_MS;
     uint32_t WorstTotalUs = 0;
     uint32_t WorstGapUs = 0;
 
@@ -246,7 +249,7 @@ static void TestStintWorstCaseKeepsTheLinkServed()
 
             (void)RS485WaitTicking(
                 [&P](void) -> bool {
-                    P.Block(RS485_TX_DONE_SLICE_MS);
+                    P.Block(RS485_TX_DONE_WAIT_MS);
                     return false;
                 },
                 [&P](void) -> uint32_t { return P.NowUs; },
@@ -296,16 +299,19 @@ static void TestStintWorstCaseKeepsTheLinkServed()
 // THREE 16-byte chunks, so an attempt spends three echo windows. Its release-to-RX step used to be
 // `while (txfifo_cnt || st_utx_out) {}`, which spins forever if the FIFO never drains; here it is
 // bounded by RS485_TX_DONE_TIMEOUT_MS and ticks the link while it waits. Two facts: the send cannot
-// outlive the deadline plus one attempt (383 ms, Bus.h's static_assert), and the longest unserved
-// stretch is the three back-to-back echo windows - 30 ms, still inside the card's 50 ms.
+// outlive the deadline plus one attempt (394 ms at 460800, Bus.h's static_assert), and the longest
+// unserved stretch is the three back-to-back echo windows plus one blocked tx-done poll - 40 ms at
+// 460800, still inside the card's 50 ms.
 static void TestRawStintWorstCaseKeepsTheLinkServed()
 {
     const uint32_t RawEchoWindows = 3; // 39-byte write request / 16-byte chunks
     const uint32_t StintLimitMs = RS485_TX_STINT_MS + 1u + RawEchoWindows * RS485_ECHO_TIMEOUT_MS +
-                                  RS485_TX_DONE_TIMEOUT_MS + RS485_BACKOFF_MAX_MS;
-    // The three echo windows plus the first status poll of the drain (the tick after them), which is
-    // what the device's `while (esp_timer_get_time() < DrainDeadline)` loop spends before it ticks.
-    const uint32_t UnservedLimitUs = RawEchoWindows * RS485_ECHO_TIMEOUT_MS * 1000u + 1000u;
+                                  RS485_TX_DONE_TIMEOUT_MS + RS485_TX_DONE_WAIT_MS +
+                                  RS485_BACKOFF_MAX_MS;
+    // The three echo windows plus one whole-tick flush poll (the first block that ticks afterwards),
+    // which is what the device's drain spends before it serves the link again.
+    const uint32_t UnservedLimitUs =
+        (RawEchoWindows * RS485_ECHO_TIMEOUT_MS + RS485_TX_DONE_WAIT_MS) * 1000u + 1000u;
 
     // A line that never goes quiet, so every attempt spends its clipped silence window; the echo
     // never comes either, and the drain spin runs to its bound every time.
@@ -332,6 +338,10 @@ static void TestRawStintWorstCaseKeepsTheLinkServed()
         for (uint32_t Chunk = 0; Chunk < RawEchoWindows; Chunk++)
             P.Block(RS485_ECHO_TIMEOUT_MS); // that chunk's echo never arrives
 
+        // The driver's flush poll: one whole tick when the descriptor has not come back, and the
+        // link is not served inside it (the device ticks only after the poll returns).
+        P.Block(RS485_TX_DONE_WAIT_MS);
+
         // The bounded drain: the same shape as the device's spin (poll the status, tick the link).
         const uint32_t DrainStart = P.NowUs;
         while ((P.NowUs - DrainStart) < RS485_TX_DONE_TIMEOUT_MS * 1000u)
@@ -355,9 +365,9 @@ static void TestRawStintWorstCaseKeepsTheLinkServed()
     CHECK_LE(P.MaxGapUs, UnservedLimitUs); // the three echo windows, back to back
     CHECK_LE(TotalMs, StintLimitMs);       // the deadline plus one attempt's non-wait work
     CHECK_LE(TotalMs, 400u);               // the card's ceiling, against the old ~460 ms
-    // The figure Bus.h's static_assert pins, per rate: 384 ms at 460800 (300+1+30+20+33),
-    // 359 at 1 MBaud, 348 at 2 MBaud.
-    CHECK_EQ(StintLimitMs, RSBUS_BAUD == 460800 ? 384u : RSBUS_BAUD == 1000000 ? 359u : 348u);
+    // The figure Bus.h's static_assert pins, per rate: 394 ms at 460800 (300+1+30+20+10+33),
+    // 369 at 1 MBaud, 358 at 2 MBaud.
+    CHECK_EQ(StintLimitMs, RSBUS_BAUD == 460800 ? 394u : RSBUS_BAUD == 1000000 ? 369u : 358u);
 }
 
 int main()

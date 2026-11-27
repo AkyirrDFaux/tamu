@@ -2584,3 +2584,29 @@ prints one line at boot (`boot 7: int_wdt; prev sw at loop:bus, up 279340 ms`) i
 (Log Handler CID 3) and the console. Cost: +1782 B flash, +136 B RAM on `Tamu_v2_0A`; the DAS image is
 unchanged. What is still open: the D3 occurrence itself stays unnamed until the record runs on the rig
 - boot the recorded image, then re-run the load shape with the port read raw for the whole run.
+
+## E97 `uhci ... flush timeout` was a zero-tick poll, not a TX stall - the rig count is still missing (2026-11-27, card t_f14c6aa5)
+
+The line E96 quotes as a clue (`E (...) uhci: uhci_wait_all_tx_transaction_done(585): flush timeout`)
+did not mean the driver had failed to complete a transmit. The only call site on the send path is
+`RS485TxWaitWireEmpty` (`firmware/src/Devices/Tamu_v2.0A/RSBus.h`), which handed the driver
+`RS485_TX_DONE_SLICE_MS` (2 ms) - and `pdMS_TO_TICKS` FLOORS, so at `CONFIG_FREERTOS_HZ=100` the wait
+was **zero ticks**: `xQueueReceive(..., 0)`, i.e. a poll. The driver therefore logged its own timeout
+whenever the completion had not already been posted, and the frame went on to complete microseconds
+later. The recorded runs fit that and not a stall: 6, 11 and 153 lines in `loadcap_head`, `loadcap1`
+and `loadcap2` against 3760, 3158 and 1613 requests (0.16 %, 0.35 %, 9.5 %), while the same runs read
+`sendfails` 0-2 and `txstint` at most 77 ms of 300. E96's verdict table leans on that line as
+"the UHCI TX flush already fails" - it does not carry that weight any more.
+
+Fixed on the software side for card t_f14c6aa5: the slice is rounded up to one whole tick
+(`Bus.h RS485TxDoneWaitMs`, pinned to `CONFIG_FREERTOS_HZ` by a `static_assert`), the two phases of the
+drain moved into `Bus.h RS485TxDrainWait` so `test/native/tx_flush_test.cpp` drives them on the host,
+and three counters now separate the causes: `RS485TxFlushTimeouts` (driver flush polls that timed out),
+`RS485TxFlushDepthMax` (tx ring depth there) and `RS485TxStalls` (the caller gave up on a FIFO that never
+drained - the packet path had no counter for it). Printed as `bus txdrain flush= flushdepth= stalls=`
+on the BUSGATE totals dump. Cost: +398 B flash and +16 B RAM on `Tamu_v2_0A`, DAS unchanged (13808 B).
+
+Still open, and it needs the rig: whether the driver ever really misses a completion. Measure a
+10-minute run at a stated request cadence and read the `bus txdrain` line - `flush=0 stalls=0` on a
+healthy bus is the answer, `flush>0` with `flushdepth=1` is a descriptor that returned late inside a
+whole tick, and `stalls>0` is a send that never finished.
