@@ -6,7 +6,7 @@
 /// Requirements:
 /// - Node 2 (or target node) must be in bootloader mode
 /// - Core must be reachable over BLE
-/// - Run with: TAMU_BLE_DEVICE=<MAC> TAMU_DAS_IMAGE=... flutter test ...
+/// - Run with: `TAMU_BLE_DEVICE=<MAC>` `TAMU_DAS_IMAGE=<path>` flutter test ...
 ///
 /// The test uses the BLE transport to send bootloader passthrough commands
 /// (CIDs 0x20-0x25) to the core over BLE, which relays them over RSBus.
@@ -55,7 +55,9 @@ class BleBootloaderTransport implements BootloaderTransport {
     final pageSize = uint32FromBytes(reply.payload, 4);
     final nameBytes = reply.payload.sublist(8);
     var n = nameBytes.length;
-    while (n > 0 && nameBytes[n - 1] == 0) n--;
+    while (n > 0 && nameBytes[n - 1] == 0) {
+      n--;
+    }
     return BootloaderIdentity(
       appSize: appSize,
       pageSize: pageSize,
@@ -157,7 +159,7 @@ class BleBootloaderTransport implements BootloaderTransport {
     List<int> payload = const [],
     required Duration timeout,
   }) async {
-    final reply;
+    final PacketResponse reply;
     try {
       reply = await _link.requestWithFlags(
         1,
@@ -189,7 +191,6 @@ class BleBootloaderTransport implements BootloaderTransport {
       }
     }
 
-@Tags(['hil'])
 void main() {
   final env = HilEnv();
   setUpAll(env.connectAndScan);

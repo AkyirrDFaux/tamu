@@ -366,7 +366,7 @@ class LiveRouteProber {
       detail:
           'USB: ${transport.portName} answered identify as '
           '${identity.name}',
-      devices: {if (type != null) type},
+      devices: {?type},
       openTransport: () async => DirectUsbTransport(transport),
     );
   }
@@ -410,7 +410,7 @@ class LiveRouteProber {
     return RouteProbe.reached(
       UpdateRoute.ble,
       detail: 'BLE: $deviceId answered identify as ${identity.name}',
-      devices: {if (type != null) type},
+      devices: {?type},
       openTransport: () async {
         final channel = BleBootloaderTransport(deviceId: deviceId);
         try {

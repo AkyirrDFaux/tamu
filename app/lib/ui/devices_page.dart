@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import '../core/bootloader_client.dart';
 import '../core/connection.dart';
 import '../core/device_db.dart';
 import '../core/types.dart';
