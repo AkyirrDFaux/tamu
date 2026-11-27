@@ -19,13 +19,10 @@
 /// exactly the writes this file is holding.
 library;
 
-import 'package:flutter/foundation.dart';
-
 import 'register_client.dart';
 import 'types.dart';
 
 /// One field value the device has accepted into RAM and has not written to its backup.
-@immutable
 class PendingSetting {
   const PendingSetting({
     required this.deviceId,
@@ -75,16 +72,24 @@ class PendingSetting {
 /// The app's instance is a singleton because the state is the device's, not a page's: a panel
 /// marks into it, the panel is disposed, and the next visit (or the shell's watcher) reads the same
 /// entry back. A test passes [UnsavedSettings.forTest] instead, so one suite never sees another's.
-class UnsavedSettings extends ChangeNotifier {
+///
+/// The store carries its own listener surface ([addListener]/[removeListener]/[notifyListeners],
+/// the three `ChangeNotifier` calls the panels make) rather than extending `ChangeNotifier`: this
+/// file sits below `core/backup.dart`, which the pure-Dart tools (`tool/upload_setup.dart`,
+/// `tool/plan_bench.dart`) import, and a Flutter import here made `dart run` fail with
+/// `Dart library 'dart:ui' is not available on this platform`.
+class UnsavedSettings {
   UnsavedSettings._();
 
   static final UnsavedSettings instance = UnsavedSettings._();
 
-  /// A store of its own, holding nothing yet.
-  @visibleForTesting
+  /// A store of its own, holding nothing yet; tests use it so one suite never sees another's.
   factory UnsavedSettings.forTest() => UnsavedSettings._();
 
   final Map<int, Map<String, PendingSetting>> _byDevice = {};
+
+  /// Listeners told when the contents change, in the order they were added.
+  final List<void Function()> _listeners = [];
 
   /// The pending writes of [deviceId], oldest first.
   List<PendingSetting> of(int deviceId) => List.unmodifiable(
@@ -181,6 +186,24 @@ class UnsavedSettings extends ChangeNotifier {
             : setting.fieldName,
     ];
   }
+
+  /// Calls [listener] whenever the contents change, so a panel can redraw its strip.
+  ///
+  /// Same signature as `ChangeNotifier.addListener` (`VoidCallback` is `void Function()`), so the
+  /// panels and tests are unchanged.
+  void addListener(void Function() listener) => _listeners.add(listener);
+
+  /// Stops [listener] hearing changes; a listener that was never added is ignored.
+  void removeListener(void Function() listener) => _listeners.remove(listener);
+
+  /// Tells every listener the contents changed.
+  ///
+  /// Iterates a copy, so a listener may add or remove a listener while it runs.
+  void notifyListeners() {
+    for (final listener in List<void Function()>.of(_listeners)) {
+      listener();
+    }
+  }
 }
 
 /// "Display name", "Display name and Enabled", "Display name, Enabled and SSID".
@@ -238,7 +261,6 @@ enum SaveFate {
 }
 
 /// One pending write's fate, with the name the panels print for the field.
-@immutable
 class PendingResult {
   const PendingResult(this.setting, this.fate, this.label);
 
