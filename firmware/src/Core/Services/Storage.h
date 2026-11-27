@@ -121,6 +121,21 @@ inline bool StorageReadFrags(const PacketFrame &Frame, const char *Name, uint32_
     return true;
 }
 
+// A Storage request the service cannot execute must ANSWER, not fall silent: the caller can only
+// run out its own timeout against silence, and cannot tell a dead node from a refused request -
+// the rig's size query reported "cannot size the file (no reply (tag 0xF003))" for exactly this
+// (card t_4597c319). Every "cannot read this request" path in Handle() goes through here, so the
+// refusal has one shape: FLAG_FAIL, echoing the request's CMD and TRID exactly as a success reply
+// does - the same shape as every other Storage failure (an absent name, a full table), so no
+// caller learns a second failure form. Silence is still the answer when the request did not ask
+// for one (no REQACK): that is the protocol's "respond only if requested", not an error.
+inline void RefuseStorageRequest(const PacketFrame &Frame)
+{
+    DeviceLog("STORAGE", "refused an unreadable request: cid=%u payload=%u B",
+              (unsigned)GetServiceCID(Frame.Cmd), (unsigned)PayloadBytes(Frame));
+    SendResponse(Frame, nullptr, 0, FLAG_FAIL);
+}
+
 #ifdef USE_APP_INTERFACE
 inline bool StorageService::BeginRead(const PacketFrame &Frame)
 {
@@ -279,6 +294,17 @@ inline bool StorageService::Handle(const PacketFrame &Frame)
         return true;
     }
 
+    // The wire form a Storage request needs (Docs 03.0x): a name is 8 bytes, so a request shorter
+    // than one cannot be executed - and it used to be dropped here without an answer, so the
+    // caller could only run out its own timeout (the rig's size query reported exactly that,
+    // "cannot size the file (no reply (tag 0xF003))", card t_4597c319). A write is also a
+    // fragment stream, so a write that is not a fragment cannot open one. Refused once, before
+    // the switch, so every command has one answer; Format (0) carries no payload at all.
+    if ((Cid != 0 && PayloadBytes(Frame) < 8) || (Cid == 6 && !(Frame.Flags & FLAG_FRAG))) {
+        RefuseStorageRequest(Frame);
+        return true;
+    }
+
     switch (Cid) {
         case 0: { // Format per docs 03.00
             bool Ok = Storage.Format();
@@ -287,62 +313,48 @@ inline bool StorageService::Handle(const PacketFrame &Frame)
         }
 
         case 1: { // Create per docs 03.01
-            if (PayloadBytes(Frame) >= 12) {
-                const char *Name = reinterpret_cast<const char *>(Frame.Payload);
-                uint32_t Size; memcpy(&Size, Frame.Payload + 8, sizeof(Size));
-                // Docs 03.01: Size (>0). A zero-size file is pointless and rejected (B11).
-                if (Size == 0) {
-                    DeviceLog("STORAGE", "create '%.8s' rejected: zero size", Name);
-                    SendResponse(Frame, nullptr, 0, FLAG_FAIL);
-                    break;
-                }
-                bool Ok = Storage.CreateFile(Name, Size);
-                if (!Ok) DeviceLog("STORAGE", "create '%.8s' size %u failed", Name, (unsigned)Size);
-                SendResponse(Frame, nullptr, 0, (uint8_t)(Ok ? FLAG_SUCCESS : FLAG_FAIL));
-            } else {
-                DeviceLog("STORAGE", "create short Payload (%u B)", (unsigned)PayloadBytes(Frame));
+            const char *Name = reinterpret_cast<const char *>(Frame.Payload);
+            uint32_t Size; memcpy(&Size, Frame.Payload + 8, sizeof(Size));
+            // Docs 03.01: Size (>0). A zero-size file is pointless and rejected (B11).
+            if (Size == 0) {
+                DeviceLog("STORAGE", "create '%.8s' rejected: zero size", Name);
+                SendResponse(Frame, nullptr, 0, FLAG_FAIL);
+                break;
             }
+            bool Ok = Storage.CreateFile(Name, Size);
+            if (!Ok) DeviceLog("STORAGE", "create '%.8s' size %u failed", Name, (unsigned)Size);
+            SendResponse(Frame, nullptr, 0, (uint8_t)(Ok ? FLAG_SUCCESS : FLAG_FAIL));
             break;
         }
 
         case 2: { // Delete per docs 03.02
-            if (PayloadBytes(Frame) >= 8) {
-                const char *Name = reinterpret_cast<const char *>(Frame.Payload);
-                bool Ok = Storage.DeleteFile(Name);
-                SendResponse(Frame, nullptr, 0, (uint8_t)(Ok ? FLAG_SUCCESS : FLAG_FAIL));
-            }
+            const char *Name = reinterpret_cast<const char *>(Frame.Payload);
+            bool Ok = Storage.DeleteFile(Name);
+            SendResponse(Frame, nullptr, 0, (uint8_t)(Ok ? FLAG_SUCCESS : FLAG_FAIL));
             break;
         }
 
         case 3: { // Resize per docs 03.03
-            if (PayloadBytes(Frame) >= 12) {
-                const char *Name = reinterpret_cast<const char *>(Frame.Payload);
-                uint32_t NewSize; memcpy(&NewSize, Frame.Payload + 8, sizeof(NewSize));
-                // Docs 03.03: New Size (>0). A zero-size file is pointless and rejected (B11).
-                if (NewSize == 0) {
-                    DeviceLog("STORAGE", "resize '%.8s' rejected: zero size", Name);
-                    SendResponse(Frame, nullptr, 0, FLAG_FAIL);
-                    break;
-                }
-                bool Ok = Storage.ResizeFile(Name, NewSize);
-                if (!Ok) DeviceLog("STORAGE", "resize '%.8s' -> %u failed", Name, (unsigned)NewSize);
-                SendResponse(Frame, nullptr, 0, (uint8_t)(Ok ? FLAG_SUCCESS : FLAG_FAIL));
-            } else {
-                DeviceLog("STORAGE", "resize short Payload (%u B)", (unsigned)PayloadBytes(Frame));
+            const char *Name = reinterpret_cast<const char *>(Frame.Payload);
+            uint32_t NewSize; memcpy(&NewSize, Frame.Payload + 8, sizeof(NewSize));
+            // Docs 03.03: New Size (>0). A zero-size file is pointless and rejected (B11).
+            if (NewSize == 0) {
+                DeviceLog("STORAGE", "resize '%.8s' rejected: zero size", Name);
+                SendResponse(Frame, nullptr, 0, FLAG_FAIL);
+                break;
             }
+            bool Ok = Storage.ResizeFile(Name, NewSize);
+            if (!Ok) DeviceLog("STORAGE", "resize '%.8s' -> %u failed", Name, (unsigned)NewSize);
+            SendResponse(Frame, nullptr, 0, (uint8_t)(Ok ? FLAG_SUCCESS : FLAG_FAIL));
             break;
         }
 
         case 4: { // Rename per docs 03.04
-            if (PayloadBytes(Frame) >= 16) {
-                const char *OldName = reinterpret_cast<const char *>(Frame.Payload);
-                const char *NewName = reinterpret_cast<const char *>(Frame.Payload + 8);
-                bool Ok = Storage.RenameFile(OldName, NewName);
-                if (!Ok) DeviceLog("STORAGE", "rename '%.8s' -> '%.8s' failed", OldName, NewName);
-                SendResponse(Frame, nullptr, 0, (uint8_t)(Ok ? FLAG_SUCCESS : FLAG_FAIL));
-            } else {
-                DeviceLog("STORAGE", "rename short Payload (%u B)", (unsigned)PayloadBytes(Frame));
-            }
+            const char *OldName = reinterpret_cast<const char *>(Frame.Payload);
+            const char *NewName = reinterpret_cast<const char *>(Frame.Payload + 8);
+            bool Ok = Storage.RenameFile(OldName, NewName);
+            if (!Ok) DeviceLog("STORAGE", "rename '%.8s' -> '%.8s' failed", OldName, NewName);
+            SendResponse(Frame, nullptr, 0, (uint8_t)(Ok ? FLAG_SUCCESS : FLAG_FAIL));
             break;
         }
 
@@ -352,54 +364,51 @@ inline bool StorageService::Handle(const PacketFrame &Frame)
             // (StorageStreamTick), which emits a few fragments per pass and yields. Emitting the
             // first pass here as well only shortens a short read's latency - a whole file still
             // never runs inside one dispatch.
-            if (PayloadBytes(Frame) >= 8 && BeginRead(Frame))
+            if (BeginRead(Frame))
                 StreamTick();
 #else
             // No app link on this target: there is no ring to overrun, so the reply is streamed
             // onto the bus from this same dispatch, exactly as before.
-            if (PayloadBytes(Frame) >= 8) {
-                const char *Name = reinterpret_cast<const char *>(Frame.Payload);
-                uint32_t FileOffset, FileSize;
-                if (Storage.GetFileInfo(Name, &FileOffset, &FileSize)) {
-                    uint32_t TotalContent = FileSize;
-                    uint16_t ContentCap = MAX_FRAG_WORD_BYTES;
-                    uint16_t TotalFrags;
-                    if (!StorageReadFrags(Frame, Name, TotalContent, ContentCap, &TotalFrags))
-                        break;
-                    bool ReadOk = true;
-                    for (uint16_t Frag = 0; Frag < TotalFrags; Frag++) {
-                        memcpy(TxFrame.Payload + 4, Name, 8);
-                        uint32_t ContentOff = (uint32_t)Frag * ContentCap;
-                        uint16_t ContentLen = (TotalContent - ContentOff > ContentCap)
-                                                   ? ContentCap
-                                                   : (uint16_t)(TotalContent - ContentOff);
-                        // This frame is reused for every fragment, so an unchecked short read would
-                        // answer with whatever the previous fragment left in the payload - a wrong
-                        // result with no error signal. A failed read is a failure.
-                        if (ContentLen &&
-                            StorageFlash.Read(FileOffset + ContentOff, TxFrame.Payload + 12, ContentLen) != ContentLen) {
-                            DeviceLog("STORAGE", "read '%.8s' failed at offset %u", Name, (unsigned)ContentOff);
-                            ReadOk = false;
-                            break;
-                        }
-                        SendFragFragment(Frame, Frag, TotalFrags, (uint16_t)(8 + ContentLen));
+            const char *Name = reinterpret_cast<const char *>(Frame.Payload);
+            uint32_t FileOffset, FileSize;
+            if (Storage.GetFileInfo(Name, &FileOffset, &FileSize)) {
+                uint32_t TotalContent = FileSize;
+                uint16_t ContentCap = MAX_FRAG_WORD_BYTES;
+                uint16_t TotalFrags;
+                if (!StorageReadFrags(Frame, Name, TotalContent, ContentCap, &TotalFrags))
+                    break;
+                for (uint16_t Frag = 0; Frag < TotalFrags; Frag++) {
+                    memcpy(TxFrame.Payload + 4, Name, 8);
+                    uint32_t ContentOff = (uint32_t)Frag * ContentCap;
+                    uint16_t ContentLen = (TotalContent - ContentOff > ContentCap)
+                                               ? ContentCap
+                                               : (uint16_t)(TotalContent - ContentOff);
+                    // This frame is reused for every fragment, so an unchecked short read would
+                    // answer with whatever the previous fragment left in the payload - a wrong
+                    // result with no error signal. A failed read is a failure.
+                    if (ContentLen &&
+                        StorageFlash.Read(FileOffset + ContentOff, TxFrame.Payload + 12, ContentLen) != ContentLen) {
+                        DeviceLog("STORAGE", "read '%.8s' failed at offset %u", Name, (unsigned)ContentOff);
+                        SendResponse(Frame, nullptr, 0, FLAG_FAIL);
+                        return true;
                     }
-                    if (!ReadOk) SendResponse(Frame, nullptr, 0, FLAG_FAIL);
-                } else {
-                    DeviceLog("STORAGE", "read '%.8s' failed", Name);
-                    SendResponse(Frame, nullptr, 0, FLAG_FAIL);
+                    SendFragFragment(Frame, Frag, TotalFrags, (uint16_t)(8 + ContentLen));
                 }
+            } else {
+                // The name is not in the file table: answered with FLAG_FAIL and NO payload, which
+                // is how the app tells "the device holds no such file" from a failed read
+                // (app/lib/core/storage_client.dart, FileReadFault.absent).
+                DeviceLog("STORAGE", "read '%.8s' failed", Name);
+                SendResponse(Frame, nullptr, 0, FLAG_FAIL);
             }
 #endif
             break;
         }
 
         case 6: { // Write per docs 03.06
-            if (!(Frame.Flags & FLAG_FRAG)) break;
+            // [frag info][name (8)][content] is guaranteed by the payload gate above (B12).
             PacketFragInfo Frag = PacketGetFrag(Frame);
             uint16_t Plen = PayloadBytes(Frame);
-            // Docs 03.06 (B12): every fragment is [frag info][name (8)][content].
-            if (Plen < 12) break;
             const uint8_t *Name = Frame.Payload + 4;
             const uint8_t *Contents = Frame.Payload + 12;
             uint16_t ContentLen = Plen - 12;

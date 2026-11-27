@@ -300,6 +300,18 @@ echo "### native retransmission dedupe through the storage service (a repeat app
 build_run "storagerepeat" "storage_repeat_test.cpp" -DBOARD_DAS_v0_1 -DSTORAGE_FLASH_SIZE=512 -DSTORAGE_BLOCK_SIZE=64 -DMEMORY_BACKUP_CAP=128
 echo
 
+# t_4597c319: the rig's size query (Storage CID 5, the reply's fragment count/content length IS the
+# size) answered "cannot size the file (no reply (tag 0xF003))" - nothing came back, so the caller
+# could only time out. The real StorageService::Handle runs here over the real StorageBlockFS on the
+# DAS's 512 B fake flash, and pins the contract: a known file sizes (one fragment echoing CMD/TRID),
+# an UNKNOWN name answers FLAG_FAIL with no payload under the same tag (the shape the app reads as
+# "no such file"), and a request too short to carry a name is REFUSED in that same shape instead of
+# being dropped in silence. RED: before the fix the four unparsable requests answer 0 replies each
+# (8 failed checks) - that is the silence.
+echo "### native storage size-query tests (a known, an absent and an unreadable name all answer)"
+build_run "storagesize" "storage_size_query_test.cpp" -DBOARD_DAS_v0_1 -DSTORAGE_FLASH_SIZE=512 -DSTORAGE_BLOCK_SIZE=64 -DMEMORY_BACKUP_CAP=128
+echo
+
 # The dispatcher half is device-layer (it pulls every service) and cannot be linked on the host, so
 # the wiring is pinned on the source: a repeat must be ANSWERED from the record and must SKIP the
 # service switch, the outcome must be recorded where the reply is built, and no retry site may still

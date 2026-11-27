@@ -63,6 +63,12 @@ are hardware-only.
   bus work; that build is byte-identical to the same build at 9584746 apart from the version
   constant (`cmp -l`: 1 byte), so neither cost the DAS anything. Treat 12 B as the real headroom:
   the next DAS feature is a diet first.
+  Re-measured 2026-11-27 (clean build, card t_4597c319, the Storage size-query refusal): the gate at
+  the head of `StorageService::Handle` - a request shorter than a name is answered `FLAG_FAIL`
+  instead of dropped in silence - REPLACED the per-command payload checks it subsumes (and the read
+  path's `ReadOk` flag), so the image ends at `0x3DD4`, **13780 B of the 13824 B code space, 44 B
+  spare** (PIO: RAM 100.0 % 2048/2048, Flash 96.1 % 13776/14336), 32 B smaller than the 2026-11-11
+  figure above: a refusal answered once is cheaper than six scattered length checks.
   update's payload is the counter alone, with no value bytes behind it). Earlier headroom figures
   counted code only and ignored the 112 B `.data` image, so the real spare was always 112 B less than
   stated - 112 B at that measurement, **524 B since the 2026-10-27 `t_1e134fcc` diet** (image
@@ -2610,3 +2616,26 @@ Still open, and it needs the rig: whether the driver ever really misses a comple
 10-minute run at a stated request cadence and read the `bus txdrain` line - `flush=0 stalls=0` on a
 healthy bus is the answer, `flush>0` with `flushdepth=1` is a descriptor that returned late inside a
 whole tick, and `stalls>0` is a send that never finished.
+
+## E98 The rig's `0xF003` size query was an answer LOST under load, not a name the node could not size - and the service still had a silence of its own (2026-11-27, card t_4597c319)
+
+The card that recorded this ("the size query must answer") assumed a name the node cannot size gets
+no reply. Measured on the host first, with the real `StorageService::Handle` over the real
+`StorageBlockFS` on the DAS's 512 B fake flash (`firmware/test/native/storage_size_query_test.cpp`):
+an **8-byte name that is absent already answers** `FLAG_FAIL`, no payload, echoing the request's CMD
+(`0x0305`) and TRID - the shape `app/lib/core/storage_client.dart` reads as `FileReadFault.absent`.
+So on that run the node was not being asked about a missing file: `THR064` existed (the same read
+answered 82/200 times), and the reply was lost in the core's answer matching, which is what
+`STUDY-2mbaud.md` §13.7 already attributes it to (answered requests recorded as `EXPIRED` with
+`rx=122 B` and `rej=0`). Nothing on the node side to fix there.
+
+What the service DID do was fall silent on a request it could not read: a Storage payload shorter
+than a name (`PayloadBytes < 8`) was dropped with no reply, no log and no counter, for Read, Delete
+and a write fragment, and the log-only branches of Create/Resize/Rename did the same - a caller can
+only time out against silence. `StorageService::Handle` now refuses those once, before the switch,
+with the service's one failure shape (`FLAG_FAIL`, no payload, the request's CMD and TRID), and the
+per-command payload checks it subsumes came out, which is why the DAS shrank 32 B (E30).
+
+Still open, and it needs the rig: send a Storage read of a name the node does NOT carry with an
+8-byte name (`write 'THR064'` against a node without the file) and confirm the app now receives
+`FLAG_FAIL` rather than a timeout - the host test cannot see the core's matching.
