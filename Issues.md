@@ -2534,6 +2534,34 @@ bootloader-visible input that is not flash state (candidates in the card's comme
 keeping it button-entered). Verification of either half still needs the factory-partition reflash
 above and the rig.
 
+**Status (2026-12-02, card t_34c9cd5b). CLOSED on the rig: both halves measured.** Owner's factory
+authorization recorded on the card ("Feel free to do the first one"). Factory reflashed with the
+tree's `Tamu_bootloader` (`pio run -e Tamu_bootloader -t upload` -> 433424 B at `0x00010000`, 21088 B
+bootloader at `0x0`, `Hash of data verified` on every write), then `bl_cycle_core.py all 5` on the
+core: **five complete rows, all identical.** Per cycle: Device CID 4 answered (`cid 4 flags 0x0E
+len 0`, trid 0xF101) - the ack now reaches the host, 5/5; the app logs `BOOTENTRY: factory=1
+select=0 handoff=1`; the factory logs `UPDATER: decide: button=0 image=1 rolled_back=0
+app_requested=1` and enters update mode; the bootloader identify answers 6/6 (name `Tamu v2.0A`,
+app space 2633728, page 4096); the raw jump is acked `ca1b00000000bc`; the app returns with version /
+SN / id / name identical to the pre-cycle read and uptime restarted. The RTC handoff survives the
+reset on this unit (`handoff=1` and `app_requested=1` in the same boot), and the counter-era factory
+(`attempts=3`) is gone.
+
+**Correction to the measurement in this entry.** `scan_app_frames` in `bl_cycle_core.py` checked the
+link CRC over the packet alone, while the wire CRC covers Length + Payload
+(`AppUSB.h` `AppUSBSend`: `Crc8(&Frame[2], 1 + Chunk)`), so the scanner rejected **every** reply -
+a Ping's own ack `fa be 0c <12 B> bf` fails `crc8(packet)=0x5c` against the wire byte `0xbe`. The
+"0 app frames in a 1.0 s window" figure above therefore could not have shown an ack even after the
+fix; it is not evidence about the queue-and-discard bug (which is real: the pre-fix handler had no
+drain at all), only about the probe. Scanner fixed in the same file
+(`crc8(bytes([length]) + body)`) and the five rows above are the first positive measurement.
+
+Image caveat, stated so the row is not over-read: the final five-row run ran on the app image
+`2026.12.02 iter 2` (HEAD `1cd6ca7` plus another card's uncommitted `RxLatch.h`/`RSBus.h` change,
+which does not touch the boot path). The exact HEAD image (`iter 1`) produced the same five rows
+earlier the same evening, but that run's probe was the blind scanner, so its ack column is
+unverified rather than negative.
+
 ## E94 A storage pointer page holding a non-filesystem value disables the whole filesystem: no node can ever register, and the device says "Registry full" (2026-11-26, card t_cca83751)
 
 Found on the xmas rig's core (`26.11.26.21`, storage partition `0x313000`+`0xED000` per the flashed
