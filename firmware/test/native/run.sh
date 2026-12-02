@@ -43,6 +43,11 @@
 #                     breadcrumb into the Prev* fields, the recovery's own restart reads as
 #                     (sw, rx-restart) and a boot that was in its loop does not, and the printed
 #                     line fits the text ring's 88-byte slot (68 at worst)
+#   rx_latch_test.cpp the receive recovery's self-restart count (Core/Functions/RxLatch.h): a boot
+#                     whose predecessor never WROTE a count adopts 0, not the word that was in RTC
+#                     memory (the rig printed 2507158452); a real restart counts 1, then 2 across
+#                     boots, adoption does not consume the record, and a count written without its
+#                     marker is not believed
 #
 # The numeric core is built in three shapes: the core (64-bit) and the DAS (32-bit, no
 # Vector/Matrix) are the real targets; the third - 32-bit *with* Vector/Matrix - is a
@@ -2114,6 +2119,92 @@ elif [ "$RX_MARK_LINE" -ge "$RX_RESTART_LINE" ]; then
 fi
 [ $resettrace_fail = 0 ] && echo "PASS: the record is shifted first, ordered site-before-uptime, printed in the measured format, and the recovery marks itself"
 fail=$((fail + resettrace_fail))
+echo
+
+# t_0ad9537d: the receive recovery's self-restart count that the line above cites. Measured on the
+# rig (card t_58d3ed1f): `BUSGATE: rxtrans stuck=0 restart=2507158452 partial=0 races=0` on every
+# boot of an image whose only writer of the count is the self-restart path - because adoption was
+# gated on the record's Magic (RSBus.h:727) and the BOOT path wrote that Magic every boot (:728).
+# Core/Functions/RxLatch.h now owns the two operations, and a count is believed only when the marker
+# beside it says this code wrote it. rx_latch_test.cpp drives the adopted value across a sequence
+# of boots (the RTC words are the rig's own garbage) and reports 0 for the measured word.
+# RED: .pio/probe/rxlatch_red.sh - the pre-fix adopt/increment expressions fail 9 checks (the
+# measured 2507158452 among them, and an increment that continues from the uninitialised word, so a
+# real restart can be recorded as 0).
+echo "### native receive-restart-count tests (a count nobody wrote is adopted as 0, not garbage)"
+build_run "rxlatch" "rx_latch_test.cpp"
+echo
+
+# The device half, structurally - the host test can only drive the header:
+#   * the boot path adopts through RxLatchAdopt and the restart path counts through RxLatchOnRestart,
+#     once each, so neither site can grow its own arithmetic again;
+#   * no site reads the count on the Magic alone (the exact pre-fix expression);
+#   * the marker word is declared TAMU_RTC_RETAIN beside the other two and is written ONLY by the
+#     restart path (RxLatch.h) - an image that predates this rule cannot leave a believable one,
+#     which is what makes the first boot after a flash report 0;
+#   * the restart path stores count, then marker, then magic: a reset between the stores must leave
+#     the previous count, never a validated half-write.
+echo "### source guard: the restart count is adopted only when RxLatch says it was written"
+RXLATCH_H="$ROOT/src/Core/Functions/RxLatch.h"
+RXLATCH_BUS="$ROOT/src/Devices/Tamu_v2.0A/RSBus.h"
+rxlatch_fail=0
+if [ "$(grep -c 'RS485RxRestarts = RxLatchAdopt(RS485RxLatchMagic, RS485RxLatchCount, RS485RxLatchCountMagic);' "$RXLATCH_BUS")" != 1 ]; then
+    echo "FAIL $RXLATCH_BUS: the boot path must adopt through RxLatchAdopt, exactly once"
+    rxlatch_fail=1
+fi
+if [ "$(grep -c 'RxLatchOnRestart(RS485RxLatchMagic, RS485RxLatchCount, RS485RxLatchCountMagic)' "$RXLATCH_BUS")" != 1 ]; then
+    echo "FAIL $RXLATCH_BUS: the restart path must count through RxLatchOnRestart, exactly once"
+    rxlatch_fail=1
+fi
+if grep -qE 'RS485RxLatchMagic *== *(RS485_RX_LATCH_MAGIC|RXLATCH_MAGIC)' "$RXLATCH_BUS"; then
+    echo "FAIL $RXLATCH_BUS: adoption is gated on the Magic again - the boot path sets it every boot,"
+    echo "      so the count it reads is a word nothing wrote (the measured 2507158452)"
+    rxlatch_fail=1
+fi
+if [ "$(grep -c 'TAMU_RTC_RETAIN_ATTR static uint32_t RS485RxLatchCountMagic;' "$RXLATCH_BUS")" != 1 ]; then
+    echo "FAIL $RXLATCH_BUS: the count's marker must be its own retained-RTC word beside the other two"
+    rxlatch_fail=1
+fi
+if [ "$(grep -c 'RS485RxLatchCountMagic' "$RXLATCH_BUS")" != 3 ] ||
+   grep -q 'RS485RxLatchCountMagic *=' "$RXLATCH_BUS"; then
+    echo "FAIL $RXLATCH_BUS: the marker may only be declared and passed - RxLatch.h is its one writer"
+    rxlatch_fail=1
+fi
+RXLATCH_ORDER="$(awk '/^inline uint32_t RxLatchOnRestart/{f=1} f{print} f&&/^}/{exit}' "$RXLATCH_H" \
+    | grep -n 'Count = \|CountMagic = \|Magic = ' \
+    | sed 's/^[0-9]*:[[:space:]]*//' | tr '\n' '|')"
+if [ "$RXLATCH_ORDER" != "Count = RxLatchCountWritten(Magic, CountMagic) ? Count + 1 : 1;|CountMagic = RXLATCH_COUNT_MAGIC;|Magic = RXLATCH_MAGIC;|" ]; then
+    echo "FAIL $RXLATCH_H: the restart path must store the count, then the marker, then the name (got '$RXLATCH_ORDER')"
+    echo "      a reset between the stores must leave the previous count, never a validated half-write"
+    rxlatch_fail=1
+fi
+if [ "$(grep -c 'return Magic == RXLATCH_MAGIC && CountMagic == RXLATCH_COUNT_MAGIC;' "$RXLATCH_H")" != 1 ]; then
+    echo "FAIL $RXLATCH_H: one validity rule (RxLatchCountWritten) must gate both the count and the adopt"
+    rxlatch_fail=1
+fi
+[ $rxlatch_fail = 0 ] && echo "PASS: the count is adopted through the host-tested rule and only when this code wrote it, and the marker has one writer"
+fail=$((fail + rxlatch_fail))
+echo
+
+# t_a7157fbc: WHERE that record lives. Both records above used to sit in `.rtc_noinit`, which the IDF
+# linker script places at 0x50000000 - the bottom of RTC memory, and exactly where the factory image
+# LOADS its zeroed `.rtc.force_slow` (s_sleep_sub_mode_ref_cnt, 36 B) on every reset. So on a unit
+# whose otadata is blank (the ROM then defaults to the factory partition) the boot record and the
+# restart count were wiped on every boot: `RESET: boot 1` forever, `restart=` never accumulating.
+# [env:Tamu_v2_0A] pins `.rtc_noinit` at 0x50001000 and Core/Functions/RtcRetain.h owns the macro.
+#
+# The guard reads the two BUILT ELFs (python3, stdlib only) because the overlap is a property of the
+# link, not of the source: every loaded RTC section of either image is a wipe window, and the app's
+# recorded section must intersect none of them, stay NOLOAD, stay at the pinned address and stay
+# inside its 0x100 B window. It prints the four ranges it compared, so the numbers are quoted, not
+# assumed. Without a build it prints SKIP (nothing to compare) - build the envs first.
+# RED: python3 test/native/rtc_window_guard.py against the pre-fix build (.rtc_noinit at
+# 0x50000000, no pin) fails with `.rtc_noinit 0x50000000..0x5000002C overlaps a window the updater
+# loads: .rtc.force_slow 0x50000000..0x50000024`.
+echo "### guard: the retained RTC record is outside every window either image loads (both ELFs)"
+if ! python3 "$ROOT/test/native/rtc_window_guard.py"; then
+    fail=$((fail + 1))
+fi
 echo
 
 # t_1381f097: the rail flags are computed in each device's sample loop (which pulls the chip

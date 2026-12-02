@@ -1092,3 +1092,206 @@ Not established here:
 - No 256 B node block exists: the DAS store is 512 B and 128 B is its largest servable transfer.
 - Nothing here re-tests a Save All (the 120–180 ms answer class §12 keeps open), and the write-path
   `0xF003` loss is recorded, not fixed.
+
+---
+
+## 14. 2 MBaud, measured on the running image, 2026-12-02
+
+Card `t_83b36c5d`. One image set, measured once, at 2 MBaud on the rig. The section stands on its
+own numbers: there is no 460800 control run in it and no comparison column (owner, 2026-12-02:
+"don't bother with the control, just consolidate new results"). §13 keeps its own 2026-11-26
+numbers and its own date.
+
+### 14.1 The image set: all four images current, and how that was proved
+
+All four images were rebuilt clean from the tree in one pass (`pio run -e Tamu_v2_0A -e
+Tamu_bootloader -e DAS_v0_1 -e DAS_bootloader` after `-t clean`: 2293 compilation units, 4 envs
+SUCCESS), then written and read back byte for byte:
+
+| image | env | written at | size | sha256 | read-back | device stamp |
+|---|---|---|---|---|---|---|
+| core app | `Tamu_v2_0A` | 0x90000 (`ota_0`) | 741392 B | `58a45990f6902d74e43daf37c3e602feab1c35061b139b77c8a56d6e9cca1b9d` | identical (`read_flash` + `cmp`) | `0026-12-02:7` |
+| core factory | `Tamu_bootloader` | 0x10000 (factory) | 433424 B | `79bd51bc4385d1e8688aa39fb73002b731684d5f08e49b737e0bef51155a76e6` | identical (`read_flash` + `cmp`) | unversioned |
+| DAS app | `DAS_v0_1` | 0x08000800 | 13800 B, padded to 13824 | `cf53d01734f48b18932ebb0273782101009e2407d8681e62a444f030bca4f635` (padded) | identical (`minichlink -r 0x08000800 13824` + `cmp`) | `0026-12-02:5` |
+| DAS bootloader | `DAS_bootloader` | 0x08000000 | 2046 B, padded to 2048 | `6940936bcd1e45df51d208aacb5bbec614b58ec44e1aabd907d076fea6df05cf` (padded) | **already present, byte-identical** in the 16 kB dump | unversioned |
+
+Sizes against their regions (clean build output): core app flash 740702/2633728 B (28.1 %), RAM
+98356/327680 B (30.0 %); core factory 432748/512000 B (84.5 %), RAM 15972/327680 B (4.9 %); DAS app
+13796/14336 B (96.2 %), RAM 2048/2048 B (100.0 %); DAS bootloader 2044/2048 B (99.8 %), RAM
+568/2048 B (27.7 %). The bootloader needed no write: the pre-write dump's first 2048 B hash to the
+same `6940936b…`, which is the one write this card was told not to guess at.
+
+**Identity, and one stale value in the card.** `minichlink -i` reports
+`Part UUID 64-b9-ab-cd-ce-71-bd-eb`, not the card's `64-a2-ab-cd-ce-5a-bd-eb` (that string is last
+printed in this probe tree on 2026-11-14). The check was made on content instead of the string: the
+pre-write app region holds `lui a4,0x357a0 ; addi a4,a4,8` at 0x080016F8, i.e. version word
+`0x357A0008` = 26.11.26 iter 8, which is the stamp the node answered with on the bus; and the SWD
+dump's storage page carries, byte for byte, the `.TABLE` (128 B) and `.SV` (40 B) the node serves
+over the bus (`firmware/.pio/probe/s14_ident.py`). The target is the node at addr 2.
+
+The rollback image is kept: `firmware/.pio/probe/s14_das_full16k_before.bin` (16384 B, sha256
+`44b6e763f34aec945e4c42742853f5b79ff8df5c4f87821088f03c00d26b5604`). After the app write the
+bootloader region and the 512 B storage page at 0x3E00 are **byte-identical to that dump**; only
+0x08000800..0x08003E00 changed. The node's app stamp is therefore `0026-12-02:5` now, not the
+`2026.11.26 iter 8` the card recorded before it asked for every image to be current.
+
+### 14.2 The harness's own ceiling
+
+| measurement | value |
+|---|---|
+| core ping, no wire (median, n=120, two clean repeats) | **12.08 / 12.08 ms** |
+| core System field 3 `loop` (avg / max) | **11.647 / 13.000 ms** |
+| node System field 3 `loop` (avg / max) | 0.103 / 1.000 ms |
+| node ping − 2 × core ping (bus + node leg) | 24.96 − 2 × 12.08 = **0.80 ms** |
+
+Every latency below is dominated by that 11.6 ms core pass: one pass is the host↔core round trip, and
+a node request costs two of them (the request goes out in pass N, the answer is dispatched in pass
+N+1) plus the bus and the node's own service. §13's core ping was 6.91 ms; the rise is not in the
+bus - `sendfails=0`, `rxrejects=0`, `rxdestroyed=0`, `rxtrans stuck=0` in every dump of this run.
+
+### 14.3 Latency per request class (n = 120 each, single requests, clean bus)
+
+Two clean repeats. A third pass lost 1 of 120 on the 14 B read; per the rule that row is discarded,
+not reported as loss, and it is not in this table.
+
+| class | repeat | ok | min | median | p95 | max | jitter (p95−median) |
+|---|---|---|---|---|---|---|---|
+| core ping (no wire) | 1 | 120/120 | 8.37 | **12.08** | 12.39 | 12.59 | 0.31 |
+| core ping (no wire) | 2 | 120/120 | 4.08 | **12.08** | 12.51 | 13.09 | 0.43 |
+| node ping | 1 | 120/120 | 24.62 | **24.94** | 25.31 | 25.66 | 0.37 |
+| node ping | 2 | 120/120 | 24.28 | **24.96** | 25.56 | 25.70 | 0.59 |
+| node read SN (14 B) | 1 | 120/120 | 24.30 | **25.24** | 25.82 | 26.40 | 0.58 |
+| node read SN (14 B) | 2 | 120/120 | 24.37 | **25.21** | 25.79 | 26.17 | 0.57 |
+| node read RAM (8 B) | 1 | 120/120 | 24.64 | **25.17** | 25.67 | 39.16 | 0.50 |
+| node read RAM (8 B) | 2 | 120/120 | 24.01 | **25.17** | 25.61 | 26.11 | 0.44 |
+| node write, LED state (1 B, volatile) | 1 | 120/120 | 24.36 | **25.14** | 25.65 | 26.44 | 0.51 |
+| node write, LED state (1 B, volatile) | 2 | 120/120 | 23.86 | **25.15** | 25.70 | 26.20 | 0.55 |
+
+The write class is a Register Write, not a storage write: a 1-byte Bool to the node's volatile LED
+block, writing the value it already holds. It costs no flash and no file-table record, which is what
+makes it repeatable at n=120 - a storage write could not be measured at all this time (14.5).
+
+### 14.4 Sustained reads (200 transfers each, back to back, two repeats)
+
+128 B is the largest single transfer a DAS can serve (2 fragments of 64 B). 64 B is **not measurable
+on this node today** - the store note below - so the small-file row is the 40 B `.SV`, one fragment:
+
+| file | bytes | fragments | repeat | delivered / attempts | transfers/s | bytes/s | per-transfer median / p95 |
+|---|---|---|---|---|---|---|---|
+| `.TABLE` | 128 | 2 | 1 | 200/200 | 21.0 | 2687 | 48.57 / 49.90 ms |
+| `.TABLE` | 128 | 2 | 2 | 200/200 | 21.8 | 2790 | 48.51 / 55.36 ms |
+| `.SV` | 40 | 1 | 1 | 200/200 | 40.1 | 1605 | 24.81 / 25.36 ms |
+| `.SV` | 40 | 1 | 2 | 200/200 | 40.3 | 1610 | 24.79 / 25.28 ms |
+
+0 lost of 800 transfers. A 128 B transfer is two fragments and costs two request/answer pairs'
+worth of time (48.5 ms ≈ 2 × the 24.8 ms a one-fragment read costs): that is the node's per-fragment
+service, not the wire.
+
+**Why there is no 64 B row.** The node's 8-entry file table has no appendable entry: 4 live records
+(`.TABLE` 128 B at 0x180, `.SV` 40 B at 0x80, and two `.S` remnants of 40 B at 0xC0 and 0x100) and 4
+invalidated entries with `off=0x00000000`. Invalidated entries are never reused
+(`StorageBlockFS.h`: "Invalidated (0x00) holes are never reused"), the table cannot grow because the
+only free runs are two 64 B islands, so **every Create is refused**:
+
+```
+create 'THR064' size=64  -> flags=0x4E (FLAG_FAIL)
+create 'THR128' size=128 -> flags=0x4E (FLAG_FAIL)
+create 'S14A'   size=40  -> flags=0x4E (FLAG_FAIL)
+```
+
+This is the recorded defect (the `Issues.md` pass-2 entry on a DAS whose 8-record tables fill until
+the node refuses Save All), not something this image introduced: the store arrived in this state.
+
+### 14.5 Sustained writes
+
+Not run, for the reason above: the write shape needs a scratch file, and this node refuses to create
+one (three attempts, all `FLAG_FAIL`, quoted in 14.4). Nothing was written to the node's storage, so
+there are no scratch files to delete, and the 512 B storage page at 0x3E00 is byte-identical to the
+pre-work dump. §13's write figures keep their own date.
+
+### 14.6 Core-local bulk (the harness ceiling, no bus at all)
+
+The core's own file system, over the app link only:
+
+| file | bytes | repeat | delivered / attempts | transfers/s | bytes/s | per-transfer median |
+|---|---|---|---|---|---|---|
+| `.S064` | 64 | 1 | 200/200 | 69.7 | 4458 | 14.33 ms |
+| `.S064` | 64 | 2 | 200/200 | 69.6 | 4457 | 14.31 ms |
+| `.S256` | 256 | 1 | 200/200 | 53.2 | 13611 | 14.92 ms |
+| `.S256` | 256 | 2 | 200/200 | 66.2 | 16942 | 14.86 ms |
+
+Both scratch files were created for this card and **deleted afterwards** (the core's table is back to
+its 9 live records). 0 lost of 800. One transfer costs one core pass (14.3 ms median against the
+11.647 ms loop), which is why the 64 B and 256 B medians are the same and the mean difference is the
+tail.
+
+### 14.7 Subscription cadence (a real provider push, 30 s per cadence, two repeats)
+
+Same shape as §13: the core's own requester installs CID `0x0411`, TRID `0x1010`, source = the node's
+System field 3, target = a core-local dynamic field; the node pushes every period; the host reads the
+console raw and sends nothing during the window.
+
+| period | repeat | pushes seen / expected | gap-counted missed | interval min / median / p95 / max | jitter |
+|---|---|---|---|---|---|
+| 50 ms | 1 | 592 / 601 | 0 (0.0 %) | 40 / 50 / 60 / 60 ms | 10 ms |
+| 50 ms | 2 | 589 / 600 | 3 (0.5 %) | 40 / 50 / 60 / 110 ms | 10 ms |
+| 20 ms | 1 | 1479 / 1501 | 221 (13.0 %) | 0 / 20 / 30 / 30 ms | 10 ms |
+| 20 ms | 2 | 1479 / 1501 | 297 (16.7 %) | 10 / 20 / 30 / 30 ms | 10 ms |
+| 10 ms | 1 | 2942 / 3003 | 657 (18.3 %) | 0 / 10 / 20 / 30 ms | 10 ms |
+| 10 ms | 2 | 2942 / 3003 | 506 (14.7 %) | 0 / 10 / 20 / 30 ms | 10 ms |
+
+The two counters disagree by design and both are quoted: "seen" is the number of dispatch log lines
+(a lower bound - the console is lossy under a flood), and "gap-counted" is §13's rule, which charges a
+30 ms interval at a 20 ms cadence as one missing push. 97.9-98.0 % of pushes are seen at every
+cadence; the gap count is large because at 20 ms and below the core's own 11.6 ms pass dispatches
+two queued pushes in one pass (interval min = 0 ms) and the next one late. **This window cannot
+separate a lost push from a late one at 20 ms and below**, and the rate is not implicated: no
+`rxrejects`, no `rxdestroyed`, no `keep dropped`, no `sendfails` in either window.
+
+### 14.8 BUSGATE totals (the core's own counters)
+
+The counters are cumulative since boot, so both ends of the run are quoted and their difference is
+the second pass's window.
+
+```
+pass 1 end (uptime 411.9 s):
+BUSGATE: total forwards=933 replies=931 expired=2 late=0 clash=0 lost=0 deferred=7/0 noreply=0 worst=80ms
+BUSGATE: bus sendfails=0 rxrejects=0 rxdestroyed=0 rxarmfail=0 txstint=15ms corelost=0 repeats=0 retries=0 strays=13
+BUSGATE: bus txdrain flush=0 flushdepth=0 stalls=0
+BUSGATE: rxtrans stuck=0 restart=0 partial=0 races=0
+BUSGATE: keep kept=218 dropped=0 received=238153
+
+pass 2 end (uptime 611.2 s):
+BUSGATE: total forwards=1843 replies=1841 expired=2 late=0 clash=0 lost=0 deferred=15/0 noreply=0 worst=84ms
+BUSGATE: bus sendfails=0 rxrejects=0 rxdestroyed=0 rxarmfail=0 txstint=15ms corelost=0 repeats=0 retries=0 strays=22
+BUSGATE: rxtrans stuck=0 restart=0 partial=0 races=0
+BUSGATE: keep kept=520 dropped=0 received=471246
+```
+
+Pass 2's window: **forwards +910, replies +910, expired +0, deferred +8, worst 84 ms, strays +9,
+keep kept +302, received +233093**. `appwrite refused=7` in both dumps is this session's own doing -
+seven deliberately malformed LED writes (wrong value size) sent while finding a write class, all
+before the measured windows; `writes` then grows by 120 answered, 0 refused across pass 2.
+
+### 14.9 What the numbers now show
+
+On this image set the 2 MBaud exchange carries what it is given: **0 lost of 800 sustained reads and
+of 800 core-local transfers**, **1 lost of 1800 single requests** (one 14 B read, in the discarded
+third pass), `sendfails=0`, `rxrejects=0`, `rxdestroyed=0`, `rxtrans stuck=restart=0`,
+`keep dropped=0`, while **every latency figure is set by the core's own 11.6 ms pass** (a node request
+is two of them plus 0.80 ms of bus and node) and the 20 ms / 10 ms push cadences lose pushes only as
+far as that pass can no longer keep up.
+
+What moved against §13, stated plainly - different date, different images, and a different core loop,
+so not a like-for-like pair: node ping median 14.39 → 24.94 ms and core ping 6.91 → 12.08 ms; the bus
++ node leg 0.57 → 0.80 ms; core-local 64 B bulk 108 → 69.7 transfers/s; the gap-counted 10 ms
+subscription miss 0.9 % → 14.7-18.3 % with the same ~98 % of pushes seen. The latency and bulk changes
+track the core pass (6.91 → 12.08 ms median) and the subscription gap count tracks the same pass at
+20 ms and below. Nothing in this section shows the wire losing a byte.
+
+### 14.10 Rig state after the run
+
+Core in app mode at `0026-12-02:7`, answering on `/dev/ttyACM1`; node at addr 2 at `0026-12-02:5`
+(its app image is the current tree's, its bootloader still the byte-identical one found in the dump);
+all provider entries cancelled; the core's two scratch files deleted; no scratch files on the node
+(none could be created); port free, no device in bootloader mode.

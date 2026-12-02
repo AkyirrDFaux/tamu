@@ -2622,6 +2622,19 @@ prints one line at boot (`boot 7: int_wdt; prev sw at loop:bus, up 279340 ms`) i
 unchanged. What is still open: the D3 occurrence itself stays unnamed until the record runs on the rig
 - boot the recorded image, then re-run the load shape with the port read raw for the whole run.
 
+CORRECTION (2026-12-02, card t_a7157fbc): the record never reached a second boot on the rig, so this
+entry's "placed at 0x50000008 beside `RS485RxLatchCount`" was the reason and is superseded. The IDF
+linker script puts `.rtc_noinit` at 0x50000000, and the factory image the ROM boots first on this unit
+(`otadata` blank, so `boot: Defaulting to factory image`) LOADS its own zeroed `.rtc.force_slow`
+(`s_sleep_sub_mode_ref_cnt`, 36 B) over 0x50000000..0x50000024 on every reset - so `Boots` read 1 on
+every boot and `rxtrans restart=` could never accumulate. Both records now sit at 0x50001000
+(`-Wl,--section-start=.rtc_noinit=0x50001000`, `firmware/src/Core/Functions/RtcRetain.h`, checked by
+`firmware/test/native/rtc_window_guard.py` against both built ELFs); the app loads only its own
+`.rtc.force_slow` at 0x5000102C. Measured on the rig, two consecutive resets with the factory in the
+chain: `RESET: boot 2: sw; prev sw at loop:send, up 4836 ms` then `RESET: boot 3: sw; prev sw at
+loop:send, up 21118 ms`, `rxtrans ... restart=0` in both. The D3 occurrence itself is still unnamed -
+it is now answerable, because the breadcrumb survives.
+
 ## E97 `uhci ... flush timeout` was a zero-tick poll, not a TX stall - the rig count is still missing (2026-11-27, card t_f14c6aa5)
 
 The line E96 quotes as a clue (`E (...) uhci: uhci_wait_all_tx_transaction_done(585): flush timeout`)

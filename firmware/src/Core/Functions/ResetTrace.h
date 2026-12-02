@@ -38,6 +38,8 @@
 
 #include <cstdint>
 
+#include "Core/Functions/RtcRetain.h" // where the retained record lives (not .rtc_noinit)
+
 #define RESET_TRACE_MAGIC 0x52545354u // "RTST": an untouched (power-on) RTC record is invalid
 
 // esp_reset_reason_t's values. Copied as plain numbers so the host test can drive the real record
@@ -207,12 +209,15 @@ static_assert((int)ESP_RST_EFUSE == RESET_TRACE_REASON_EFUSE, "reason table: EFU
 static_assert((int)ESP_RST_PWR_GLITCH == RESET_TRACE_REASON_PWR_GLITCH, "reason table: PWR_GLITCH");
 static_assert((int)ESP_RST_CPU_LOCKUP == RESET_TRACE_REASON_CPU_LOCKUP, "reason table: CPU_LOCKUP");
 
-// The record as the dead boot left it. RTC_NOINIT: placed in `.rtc_noinit`, which the startup code
-// does not zero and no reset path clears - only a power cycle does (that is what makes `Boots` a
+// The record as the dead boot left it. TAMU_RTC_RETAIN (`Core/Functions/RtcRetain.h`): `.rtc_noinit`,
+// pinned at 0x50001000 by -Wl,--section-start in [env:Tamu_v2_0A] - moved off the START of RTC
+// memory (0x50000000), which is exactly where the factory image loads its zeroed sleep words on
+// every reset, and which wiped this record on this unit (card t_a7157fbc). No reset path clears it
+// and the startup code does not zero it - only a power cycle does (that is what makes `Boots` a
 // count since the power was applied, and why a brownout that drops the RTC rail reads as a cold
 // start). Written and read only from the core's app task / app_main: one TU (src/Main.cpp includes
 // Devices/Tamu_v2.0A/Main.h, the only includer).
-RTC_NOINIT_ATTR static ResetTraceRecord ResetTraceRtc;
+TAMU_RTC_RETAIN_ATTR static ResetTraceRecord ResetTraceRtc;
 
 // This boot's view of it. Kept in RAM as well so a read never re-reads the RTC domain and so the
 // printed line is one consistent snapshot.

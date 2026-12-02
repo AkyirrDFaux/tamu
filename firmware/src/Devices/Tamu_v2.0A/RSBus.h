@@ -5,7 +5,9 @@
 #include "esp_system.h"      // esp_restart, the last self-recovery left when the driver latches
 #include <string.h>
 #include "Core/Functions/Bus.h"
+#include "Core/Functions/RtcRetain.h" // TAMU_RTC_RETAIN_ATTR: where the retained words live
 #include "Core/Functions/ResetTrace.h" // the boot's reset record: mark this path's own esp_restart
+#include "Core/Functions/RxLatch.h" // the self-restart count's count/adopt rule (card t_0ad9537d)
 #include "Core/Functions/RxClaim.h" // the one-shot receive claim's discipline (card t_390f3d07)
 #include "Core/Functions/Bootloader.h" // Bootloader::ClassifyEchoByte: echo vs early reply vs collision
 
@@ -147,9 +149,16 @@ static int64_t RS485RxStuckSinceUs = 0;
 // cleared by esp_restart(), so the count survives the recovery and is printed by every later
 // BUSGATE dump - a recovery you cannot count is a recovery nobody will notice. Only a power cycle
 // (or a new image) clears it, which is what makes `restart=` in a dump mean what it says.
-#define RS485_RX_LATCH_MAGIC 0x52585354u
-RTC_NOINIT_ATTR static uint32_t RS485RxLatchMagic;
-RTC_NOINIT_ATTR static uint32_t RS485RxLatchCount;
+//
+// The words are in `.rtc_noinit` (TAMU_RTC_RETAIN_ATTR, Core/Functions/RtcRetain.h), pinned at
+// 0x50001000 by -Wl,--section-start in [env:Tamu_v2_0A] - moved off the START of RTC memory, where
+// the factory image loads its own zeros on every reset (card t_a7157fbc). So their value on the
+// first boot of an image is whatever the memory held - and the two operations on them are
+// Core/Functions/RxLatch.h's (card t_0ad9537d): the count is believed only when CountMagic says this
+// code wrote it, which is what stops the adopt path below reading a word nothing ever initialised.
+TAMU_RTC_RETAIN_ATTR static uint32_t RS485RxLatchMagic;
+TAMU_RTC_RETAIN_ATTR static uint32_t RS485RxLatchCount;
+TAMU_RTC_RETAIN_ATTR static uint32_t RS485RxLatchCountMagic;
 uint32_t RS485RxRestarts = 0;
 
 // ---------------------------------------------------------------------------------------------
@@ -482,9 +491,7 @@ static void RS485RxRecover()
     // receive state machine: the honest self-recovery left is a restart. It is counted in RTC
     // memory first, so every one of them is visible after the fact (card t_bcd2d41d: a stall must
     // no longer need a power cycle, and a restart nobody can count is not a fix).
-    RS485RxLatchCount = (RS485RxLatchMagic == RS485_RX_LATCH_MAGIC) ? RS485RxLatchCount + 1 : 1;
-    RS485RxLatchMagic = RS485_RX_LATCH_MAGIC;
-    RS485RxRestarts = RS485RxLatchCount;
+    RS485RxRestarts = RxLatchOnRestart(RS485RxLatchMagic, RS485RxLatchCount, RS485RxLatchCountMagic);
     // The boot record's breadcrumb (Core/Functions/ResetTrace.h): the next boot reads
     // `reason=sw` with this site, which is how a recovery restart is told apart from every other
     // way the core can come back (card t_f77e3134). The RTC counter above stays as it is - it is
@@ -723,9 +730,12 @@ void SetupRS485()
     ESP_ERROR_CHECK(uart_set_pin(UART_NUM_1, TXD_PIN, RXD_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
     // No uart_driver_install(): UHCI owns the RX stream (see the block comment above).
-    // Adopt the restart count a previous life left in RTC memory (RS485RxLatchCount above).
-    RS485RxRestarts = (RS485RxLatchMagic == RS485_RX_LATCH_MAGIC) ? RS485RxLatchCount : 0;
-    RS485RxLatchMagic = RS485_RX_LATCH_MAGIC;
+    // Adopt the restart count a previous life left in RTC memory (RS485RxLatchCount above). The
+    // count is believed only when RxLatch's marker says its own code wrote it: `Magic` alone is not
+    // validity, because the boot path sets it every boot (card t_0ad9537d - that is how a boot came
+    // to print `restart=2507158452` from a word it had never written).
+    RS485RxRestarts = RxLatchAdopt(RS485RxLatchMagic, RS485RxLatchCount, RS485RxLatchCountMagic);
+    RS485RxLatchMagic = RXLATCH_MAGIC;
 
     // The controller, its callbacks and the EOF threshold: one construction, shared with the
     // watchdog's recovery (RS485RxControllerStart below). The threshold itself is derived in
