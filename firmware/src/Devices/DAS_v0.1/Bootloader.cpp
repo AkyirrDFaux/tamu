@@ -195,9 +195,9 @@ static void SetupUart()
     // PD4 (TX enable, out push-pull), PD5 (TX, AF push-pull) and PD6 (RX, input pull-up) in ONE
     // CFGLR read-modify-write: three GpioCfg calls set three nibbles of the same register and each
     // one costs a masked 32-bit store (measured: 3 x 28 B, 86 B for the five GPIO configs in this
-    // image). The pull-up is the one bit that is not in CFGLR. The final register value is the
-    // same as the three calls left behind.
-    GPIOD->CFGLR = (GPIOD->CFGLR & ~(0xFFFu << 16)) | (0xB83u << 16); // PD6 0x8, PD5 0xB, PD4 0x3
+    // image). The pull-up is the one bit that is not in CFGLR. GpioCfg packs pin P into bits
+    // 4P..4P+3, so the field is built LSB-first: PD4 0x3 | PD5 0xB << 4 | PD6 0x8 << 8 = 0x8B3.
+    GPIOD->CFGLR = (GPIOD->CFGLR & ~(0xFFFu << 16)) | (0x8B3u << 16); // PD4 0x3, PD5 0xB, PD6 0x8
     GPIOD->BSHR = (1u << 6);  // RX pull-up
     GPIOD->BCR = (1u << 4);
 
