@@ -6,7 +6,7 @@ Writes are acknowledged: a write is answered with the offset of the last success
 
 Erasing is separate from writing: an erase request blanks a page, then writes program it. A write never erases and does not require a prior erase - an unblanked page simply receives wrong data, which verification catches.
 
-Verification is the app's job, in two measures: a CRC request over the whole app space, and a read-back of the same space.
+Verification is the app's job, in two measures: a CRC request over the image's own length, and a read-back of the same range.
 ### Bootloader Packets
 Used on both RSBus and USB. A bootloader that does not report a page size in its identify response does not conform to this document and is refused by the app rather than guessed at.
 
@@ -121,15 +121,20 @@ Write response:
 | Offset       | uint32 | Offset of the last successfully written chunk, or the page address with bit 0 set when a chunk in that page failed |
 | End Marker   | uint8  | 0xBC |
 
-CRC request. The CRC always covers the whole app space, so the frame carries no offset and no length:
+CRC request. It carries the **length** of the range it asks about, in the header's own slot: the CRC covers `[0, Length)` of the app region, so there is no offset. Both ends read bytes, so the length is not required to be aligned:
 
 | Field        | Size   | Note |
 | ------------ | ------ | ---- |
 | Start Marker | uint8  | 0xCA |
 | Padding      | 3bit   | 0    |
-| Parity       | 1bit   | Even, covers the command |
+| Parity       | 1bit   | Even, covers command and length |
 | Command      | 4bit   | 0b1000 |
+| Length       | uint32 | Bytes from the start of the app region to cover: `[0, Length)`. Zero or a length past the app space is refused, never clamped (see below). |
 | End Marker   | uint8  | 0xBC |
+
+The app asks for the **image's own length**, not the app space's. The tail past the image is therefore neither covered by the CRC nor blanked before the exchange: nothing on the device reads it, and a shrunk image can leave stale bytes there that no longer match any check. That is deliberate, and it is what removes a whole-space blank from every upload.
+
+Length outside `1 <= Length <= app size` is **refused, never clamped** - a clamped length would be a CRC that proves bytes the caller never asked about. A refusal is answered in the CRC response's value slot with the requested length and **bit 0 set** (the failure flag an erase ack and a write ack use), so the value names which length was refused: `0x00000001` for an empty range, `0x00003801` for a length one byte past the DAS's 14,336-byte app space. A length the part cannot address for another reason (a part that needs an aligned range) is refused the same way. A real CRC that happened to equal the requested length with bit 0 set reads as a refusal; the app aborts on it rather than accepting a value, so that ambiguity fails safe.
 
 CRC response:
 
@@ -139,7 +144,7 @@ CRC response:
 | Padding      | 3bit   | 0    |
 | Parity       | 1bit   | Even, covers command and CRC |
 | Command      | 4bit   | 0b1001 |
-| CRC          | uint32 | CRC-32 (poly 0xEDB88320, init 0xFFFFFFFF, final XOR), little-endian, over the whole app space |
+| CRC          | uint32 | CRC-32 (poly 0xEDB88320, init 0xFFFFFFFF, final XOR), little-endian, over `[0, Length)`, or the refused length with bit 0 set |
 | End Marker   | uint8  | 0xBC |
 
 Jump request:
@@ -170,12 +175,13 @@ Packets are sent whenever USB or RSBus is clear; all actions are blocking.
 ### Upload procedure
 1. Identify, for the app size and page size.
 2. Per page: read it, compare with the image, and erase and write only the pages that differ.
-3. Blank the pages from the end of the image to the end of the app space - the CRC covers that tail, so it must not hold an earlier image's bytes. The expected CRC is then the host's CRC of the image padded to the app size with `0xFF`.
-4. CRC verify against it.
-5. Read the whole space back and compare byte for byte.
-6. If the read-back found mismatches, correct exactly the pages they fall in (erase and write only those) and repeat 4 and 5. Up to **five** correction rounds; a sixth failure ends the upload naming the offsets that disagree.
+3. CRC verify over the image's own length - the length is sent in the CRC request, and the expected value is the host's CRC of the image with no padding.
+4. Read the same range back and compare byte for byte.
+5. If the read-back found mismatches, correct exactly the pages they fall in (erase and write only those) and repeat 3 and 4. Up to **five** correction rounds; a sixth failure ends the upload naming the offsets that disagree.
 
-Steps 4 and 5 are independent: the CRC is one exchange whose value depends on the device's own CRC code being right, the read-back does not. A disagreement between them is a finding, not something to resolve by trusting either one.
+The tail between the image's end and the app space's end is not erased and not verified. It is never executed and nothing reads it, so a shorter image may leave an earlier image's bytes past its end; only the CRC's range and the read-back's range define what "the image is there" means.
+
+Steps 3 and 4 are independent: the CRC is one exchange whose value depends on the device's own CRC code being right, the read-back does not. A disagreement between them is a finding, not something to resolve by trusting either one.
 ### Core Bootloader Passthrough Commands (002x)
 Lets the app send bootloader packets to the RSBus for all six operations. Routers treat them as a broadcast and as high-priority traffic on the same physical layer.
 
@@ -214,7 +220,7 @@ The command IDs follow the bootloader command order - identify, read, erase, wri
 | Request read           | 1  | Offset          | Offset, Payload | |
 | Erase page             | 2  | Offset          | Page            | Offset must be page-aligned |
 | Send write packet      | 3  | Offset, Payload | Offset          | Success only if the offset matches the request |
-| Request CRC            | 4  | -               | CRC             | CRC-32 over the whole app space |
+| Request CRC            | 4  | Length          | CRC             | CRC-32 over `[0, Length)` of the app region |
 | Jump to app            | 5  | -               | Offset          | The node answers, then leaves the bootloader |
 ### Returning to the bootloader from the app
 A device running an application hands itself back without a reset by calling the bootloader's published entry: the last word of the bootloader's 2 KB region holds a jump into the bootloader's frame loop, which skips the button test and the settle delay. It is triggered by the device service's own command (CID 4), addressed to that one device, and it is acknowledged before the jump so the requester is not left waiting. **CID 4 is mandatory on all devices that have a bootloader** (core and DAS nodes); the bootloader will refuse the request only on a device that genuinely lacks the bootloader entry stub.
