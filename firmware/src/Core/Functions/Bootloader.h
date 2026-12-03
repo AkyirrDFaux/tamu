@@ -454,15 +454,24 @@ namespace Bootloader
         return Crc;
     }
 
+    // The standard variant's two constants in one place: start the running value at 0xFFFFFFFF and
+    // XOR the finish with 0xFFFFFFFF. `Crc32` is these two around the step loop, and a device that
+    // digests a range in chunks - the core's `HandleCrc` reads 256 B at a time - uses the SAME pair
+    // around `Crc32Update`. That is what makes the core, the DAS and the host agree by construction
+    // rather than by a copied literal (E99: the core used init 0 / no final XOR).
+    constexpr uint32_t Crc32Start() { return 0xFFFFFFFFu; }
+    constexpr uint32_t Crc32Finish(uint32_t Crc) { return Crc ^ 0xFFFFFFFFu; }
+
     // CRC32 of a whole buffer: init 0xFFFFFFFF, final XOR 0xFFFFFFFF (zlib.crc32's value).
     inline uint32_t Crc32(const uint8_t *Data, uint32_t Len)
     {
-        uint32_t Crc = 0xFFFFFFFFu;
+        uint32_t Crc = Crc32Start();
         while (Len--) Crc = Crc32Step(Crc, *Data++);
-        return Crc ^ 0xFFFFFFFFu;
+        return Crc32Finish(Crc);
     }
 
-    // Incremental CRC32 update: same step function, no init/final xor.
+    // Incremental CRC32 update: same step function, no init/final xor - the caller brackets the
+    // whole range with Crc32Start() / Crc32Finish().
     inline uint32_t Crc32Update(uint32_t Crc, const uint8_t *Data, uint32_t Len)
     {
         while (Len--) Crc = Crc32Step(Crc, *Data++);

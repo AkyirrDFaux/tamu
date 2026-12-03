@@ -1,15 +1,15 @@
 {
   "DAS_v0_1": {
     "day": 3,
-    "hash": "3407020200f82e339ce1aba9930b6f3867ef45b379f710004cad7571ed61854d",
-    "iteration": 1,
+    "hash": "ad79a435c275986d7ea96edd46b312baeba211cf44f2c2ac8781071c585b0588",
+    "iteration": 2,
     "month": 12,
     "year": 26
   },
   "Tamu_v2_0A": {
     "day": 3,
-    "hash": "e64d6c6a22ccbca29d5431a0c50a3ad7c770adf74a34628da4015b5a124fadaf",
-    "iteration": 1,
+    "hash": "f5dd6e9884a3cf6ff0226bfd4eee6eba5e1a0bf1f641252524c209802677098b",
+    "iteration": 2,
     "month": 12,
     "year": 26
   },

@@ -607,6 +607,41 @@ int main()
         for (int i = 0; i < 64; i++) Crc = Crc32Step(Crc, Range[i]);
         CHECK_EQ(Crc ^ 0xFFFFFFFFu, Crc32(Range, 64));
         CHECK_EQ(Crc ^ 0xFFFFFFFFu, 0x100ECE8Cu);
+
+        // The two constants ARE the variant: start 0xFFFFFFFF, finish the final XOR.
+        CHECK_EQ(Crc32Start(), 0xFFFFFFFFu);
+        CHECK_EQ(Crc32Finish(0x00000000u), 0xFFFFFFFFu);
+        CHECK_EQ(Crc32Finish(0xFFFFFFFFu), 0x00000000u);
+
+        // The shape the core's HandleCrc runs (E99's fix): start, feed the range in 256-byte chunks -
+        // a partial last chunk, exactly as esp_partition_read hands it back - then finish. The same
+        // bytes through the DAS's one-byte-at-a-time loop must land on the same number, and both must
+        // equal zlib.crc32 of the range. Lengths 1000 (232 B last chunk) and 13800 (the DAS image's
+        // size, 8 B last chunk) are the two images the rig proves; 741600 is this tree's core image.
+        static uint8_t Stream[741600];
+        for (uint32_t i = 0; i < sizeof(Stream); i++) Stream[i] = (uint8_t)(i * 7u + 3u);
+        const struct
+        {
+            uint32_t Len;
+            uint32_t Expect;
+        } Cases[] = {{1000u, 0x17BC2A46u}, {13800u, 0xF1D71557u}, {741600u, 0x7C4BF286u}};
+        for (const auto &Case : Cases)
+        {
+            uint32_t Chunked = Crc32Start();
+            for (uint32_t Off = 0; Off < Case.Len; Off += 256u)
+            {
+                const uint32_t N = (Case.Len - Off < 256u) ? Case.Len - Off : 256u;
+                Chunked = Crc32Update(Chunked, Stream + Off, N);
+            }
+            Chunked = Crc32Finish(Chunked);
+            CHECK_EQ(Chunked, Case.Expect);
+
+            uint32_t Bytewise = Crc32Start();
+            for (uint32_t Off = 0; Off < Case.Len; Off++) Bytewise = Crc32Step(Bytewise, Stream[Off]);
+            Bytewise = Crc32Finish(Bytewise);
+            CHECK_EQ(Bytewise, Case.Expect);
+            CHECK_EQ(Crc32(Stream, Case.Len), Case.Expect);
+        }
     }
 
     // --- the command table the built image carries ----------------------------

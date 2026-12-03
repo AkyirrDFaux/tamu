@@ -2714,8 +2714,42 @@ code disagrees, so the client aborts and no core run can ever report a CRC match
 The DAS is unaffected (its whole-space CRC matched `zlib.crc32` byte for byte, `0x1B14998C` over the
 13800 B image, on 5/5 corpus runs).
 
-Which side moves is the manager's call: making `HandleCrc` answer `Bootloader::Crc32` (init
+Which side moves was the manager's call: making `HandleCrc` answer `Bootloader::Crc32` (init
 0xFFFFFFFF, final XOR) brings the core in line with the spec, the DAS and the client, and is a
 one-line variant change in a 2 KB-priced factory image; changing the client instead would have to
 special-case the core against the specification and would still disagree with every core `.fw.zip`
-manifest. Not changed here: this card is measurement-only.
+manifest. Not changed in that card: it was measurement-only.
+
+**Status (2026-12-03, card t_f1aed1cc). CLOSED, measured on the rig.** The core moved, not the
+client. `Bootloader.h` now carries the variant in one place - `Crc32Start()` (0xFFFFFFFF) and
+`Crc32Finish()` (final XOR) - and both `Crc32()` and the core's chunked `HandleCrc` are those two
+around the same `Crc32Step`, so the core, the DAS and the host agree by construction rather than by
+a copied literal. The range, the frame, the length rules and the ladder are untouched; the DAS
+bootloader file is untouched (its `AppDigest` already had the variant, and its image is unchanged
+apart from the version stamp).
+
+Three ends, one number, on the SAME bytes (the DAS image, 13 800 B, written to the core's `ota_0` and
+installed on the DAS):
+
+| range | core bootloader | DAS bootloader | host `zlib.crc32` |
+|---|---|---|---|
+| `len 13800` | **0x8b279448** | **0x8b279448** | **0x8b279448** |
+| `len 13000` | **0x2beb2516** | **0x2beb2516** | **0x2beb2516** |
+
+Core corpus (this tree's `Tamu_v2_0A` 741 600 B, `crc32(host)=0x630d90c3`), through
+`BootloaderClient`, all runs `outcome=CRC and read-back agree`:
+- install the previous image (714 416 B, host `0x3e6b8e85`): **26.880 s**, verified clean.
+- **install this tree's image: 26.650 s**, 175 page erases, 22 399 chunk writes, `device=0x630d90c3
+  match=true`, read-back 24 125 chunks all identical (baseline 26.575 s, which ABORTED at the CRC).
+- **no-change update: 10.091 s**, **0 erases / 0 writes**, 182/182 pages kept, `device=0x630d90c3
+  match=true`, read-back 46 350 chunks identical (baseline 9.948 s, aborted).
+- CRC-only exchange: **385.6 ms** over 741 600 B.
+- **corpus 5 x full write: 5/5 verified clean** - 26.097 / 26.019 / 26.475 / 25.897 / 26.359 s, each
+  `0x630d90c3` match, read-back 23 175 chunks identical (was 0/5, 5 aborts).
+- Refusals unchanged: `len 0` -> **0x00000001**, `len 2633729` -> **0x00283001** (raw frames
+  `ca 19 01 00 00 00 bc` / `ca 19 01 30 28 00 bc`), and the device still answers identify after each.
+  There is no third, alignment case - both ends loop over bytes.
+
+Native coverage: `test/native/bootloader_test.cpp` now pins the chunked shape against the zlib values
+of known streams (`1000` -> `0x17BC2A46`, `13800` -> `0xF1D71557`, `741600` -> `0x7C4BF286`),
+byte-at-a-time and in 256 B chunks; bootloader packet suite 806 checks, 0 failures (was 794).

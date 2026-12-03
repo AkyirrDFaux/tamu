@@ -486,7 +486,11 @@ static void HandleCrc(uint32_t Length)
     uint32_t Crc;
     if (Bootloader::CrcLengthOk(Length, AppSize))
     {
-        Crc = 0;
+        // The standard variant, in the same shape the DAS's AppDigest runs: Crc32Start(), the shared
+        // step over every byte of [0, Length), Crc32Finish(). Only the READ is chunked (256 B) because
+        // a 741 KB range does not fit a stack buffer; the bytes fed to the step are the same bytes,
+        // in the same order, so the two ends agree byte for byte by construction (E99).
+        Crc = Bootloader::Crc32Start();
         uint8_t Buf[256];
         for (uint32_t Off = 0; Off < Length; Off += sizeof(Buf))
         {
@@ -494,6 +498,7 @@ static void HandleCrc(uint32_t Length)
             esp_partition_read(App, Off, Buf, Chunk);
             Crc = Bootloader::Crc32Update(Crc, Buf, Chunk);
         }
+        Crc = Bootloader::Crc32Finish(Crc);
     }
     else
     {
