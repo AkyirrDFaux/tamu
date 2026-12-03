@@ -33,6 +33,12 @@ public:
     // returns immediately unless a request is outstanding, settles the awaited reply into a
     // Device response, or fails it on the 1 s deadline. Call next to the other service ticks.
     void PollBootloaderPassthrough();
+    // True while a flash session is live (card t_ad936ecc): the main loop holds the LED frame
+    // instead of rendering and latching it. This is also where the idle backstop is enforced -
+    // one call per pass, one bool while no session has ever run.
+    bool BootloaderSessionActive();
+    // Ends the session now (jump settled, or the core itself decides the flashing is over).
+    void EndFlashSession() { PtSession = false; }
 #endif
 
 private:
@@ -124,6 +130,29 @@ private:
     uint32_t PtDumpedAt    = 0; // UptimeMs of the last totals line
     uint16_t PtDumpedReq   = 0; // PtReqCount at that dump: nothing new, nothing printed
     uint8_t PtShortLogged  = 0; // the short-payload refusal has been logged once since boot
+
+    // ---- Flash session (card t_ad936ecc) ------------------------------------------------
+    // The span in which the app is driving a node's bootloader through this passthrough. While
+    // it is live the main loop does not render or latch the LED frame: the WS2812 output is
+    // bit-banged inside a critical section, so the frame masks interrupts for its whole length
+    // and that pass is the quantum of every ladder round trip (2 x 11.647 ms per DAS request
+    // while the wire is 0.23 ms - measured, t_76e9d2f3). Holding the frame is the only way left
+    // to shorten the pass (RMT and SPI+DMA were tried and never fit - owner, 2026-12-03).
+    //
+    // Entered when a ladder command is ANSWERED - the node's reply arrives, not when the request
+    // is sent - and refreshed by every later answered one. That distinction is deliberate: a
+    // passthrough aimed at a node that is NOT in its bootloader is met with silence and the 1 s
+    // deadline, and entering on the request would freeze the display for 30 s every time the app
+    // merely probes one. Exited by the jump's settle (ack, deadline or a send that never left -
+    // the node is done being flashed either way), by EndFlashSession(), or after
+    // KPtSessionIdleMs without an answered ladder command: the idle backstop is what keeps a
+    // client that died mid-session (app closed, USB pulled, node gone silent) from freezing the
+    // display forever. Nothing is added to the wire: no ladder command, no payload, no
+    // host-visible setting - the pause is implicit in real ladder traffic and invisible
+    // otherwise, except that the strip holds its last frame.
+    static constexpr uint32_t KPtSessionIdleMs = 30000;
+    bool PtSession        = false;
+    uint32_t PtSessionLastMs = 0; // UptimeMs of the last ANSWERED passthrough (session refresh)
 #endif
 
     // Sends a single-packet Device service reply back to the requester (src mirrored).
@@ -390,6 +419,10 @@ inline void DeviceService::HandleBootloaderPassthrough(const PacketFrame &Frame,
         PtSendFail = (uint16_t)(PtSendFail + 1);
         PtPending = false;
         BootloaderRxSink = nullptr;
+        // A jump that never left the core still ends the session: the app asked to leave the
+        // bootloader, so there is no more ladder traffic to protect the frame from. (The idle
+        // backstop would end it 30 s later; ending it here restores the display immediately.)
+        if (Cid == 0x25) EndFlashSession();
         // The frame never left the core, so no node answered and none can. The reason table has no
         // code for the core's own send refusal, so it is reported in the class the app reacts to
         // when there is no node answer (0x03) and stays countable on its own through `sendfail=` in
@@ -481,6 +514,23 @@ inline bool DeviceService::BootloaderRxFeed(uint8_t Byte)
         }
     }
     return true;
+}
+
+// Is a flash session live? The main loop asks once per pass and holds the LED frame while it is
+// (card t_ad936ecc). The idle backstop is enforced HERE, because this is the only once-per-pass
+// call: 30 s without a passthrough request means the client is gone (app closed, USB pulled, node
+// never answering), and a session nobody ends must never leave the display frozen forever. The
+// check is monotonic-arithmetic safe like the other uptime deltas in this file.
+inline bool DeviceService::BootloaderSessionActive()
+{
+    if (!PtSession)
+        return false;
+    if ((uint32_t)(DeviceStatus.UptimeMs - PtSessionLastMs) < KPtSessionIdleMs)
+        return true;
+    PtSession = false;
+    DeviceLog("BLPT", "flash session ended: idle %lu ms without a passthrough request",
+              (unsigned long)KPtSessionIdleMs);
+    return false;
 }
 
 // Main-loop tick for the passthrough: settle the outstanding request without blocking the loop.
@@ -661,6 +711,21 @@ inline void DeviceService::PollBootloaderPassthrough()
         PtPending = false;
         PtOkCount = (uint16_t)(PtOkCount + 1);
         BootloaderRxSink = nullptr;
+        // The node ANSWERED a ladder command: that is what a flash session is (card t_ad936ecc).
+        // The first answered command starts it and every later one refreshes it; the answer is
+        // also the moment the display stops being re-latched, because the pass that builds this
+        // reply already skips the frame. The jump is the exception - it ends the session below
+        // instead of starting one, so a jump at a node that is not in its bootloader cannot hold
+        // the frame for 30 s over a request nobody will answer.
+        if (PtCid != 0x25)
+        {
+            PtSession = true;
+            PtSessionLastMs = DeviceStatus.UptimeMs;
+        }
+        // The jump ends the session when it SETTLES: the node answered and leaves now, so there is
+        // nothing left to flash. The next pass renders the display again, once, with the state the
+        // blocks hold at that moment.
+        if (PtCid == 0x25) EndFlashSession();
         PacketConstruct(&TxFrame, PtSrc, PtCmd, PtTrid, Flags, Out, OutLen);
         DispatchPacket(TxFrame);
         return;
@@ -678,6 +743,9 @@ inline void DeviceService::PollBootloaderPassthrough()
         if (PtCid >= 0x20 && PtCid <= 0x25)
             PtTimeoutById[PtCid - 0x20] = (uint16_t)(PtTimeoutById[PtCid - 0x20] + 1);
         BootloaderRxSink = nullptr;
+        // A jump that timed out still ends the session: the app asked the node to leave, so the
+        // ladder is over for it even though the ack was lost.
+        if (PtCid == 0x25) EndFlashSession();
         // The deadline is its own reason: the request went out and the node never answered, which
         // the app retries differently from a refusal of its own.
         SendPassthroughFail(PtSrc, PtCmd, PtTrid, KPtReasonTimeout);

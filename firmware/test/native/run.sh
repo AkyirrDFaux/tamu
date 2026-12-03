@@ -3106,6 +3106,68 @@ fi
 fail=$((fail + reason_ok))
 echo
 
+# t_ad936ecc: a bootloader flash session HOLDS the LED frame. The WS2812 frame is bit-banged
+# inside a critical section, so that pass (2 x 11.647 ms per DAS request, wire 0.23 ms) is the
+# quantum of every ladder round trip. DeviceService cannot be linked on the host, so the contract
+# is pinned on the source:
+#   - the session is entered when a ladder command is ANSWERED (the poll's reply branch), never on
+#     the request - a probe of a node that is not in its bootloader is silence, and entering there
+#     would freeze the display for 30 s for nothing;
+#   - it is ended by the jump's settle (ack, timeout or a send that never left) and by the idle
+#     backstop - a client that dies mid-session must not freeze the display forever;
+#   - the main loop renders and latches the strip ONLY when the session is not live, and the frame
+#     rate EMA is rebaselined afterwards instead of reporting the whole session as one frame.
+echo "### source guard: a flash session holds the LED frame (no render, no latch)"
+SESSION_SRC=${SESSION_SRC:-$ROOT/src/Core/Services/Device.h}
+SESSION_MAIN=${SESSION_MAIN:-$ROOT/src/Devices/Tamu_v2.0A/Main.h}
+session_ok=0
+# (1) the idle backstop is a named 30 s constant (longer than the 1 s reply deadline it sits over).
+if ! grep -qE 'static constexpr uint32_t KPtSessionIdleMs *= *30000;' "$SESSION_SRC"; then
+    echo "FAIL $SESSION_SRC: the idle backstop must be a named 30 s constant (KPtSessionIdleMs)"
+    session_ok=1
+fi
+# (2) the session is entered in the poll's ANSWER branch, not in the request handler, and not for
+# the jump (which only ever ends it).
+POLL_LINE=$(grep -n 'inline void DeviceService::PollBootloaderPassthrough()' "$SESSION_SRC" | head -1 | cut -d: -f1)
+ENTER_LINE=$(grep -n 'PtSession = true;' "$SESSION_SRC" | head -1 | cut -d: -f1)
+if [ -z "$POLL_LINE" ] || [ -z "$ENTER_LINE" ] || [ "$ENTER_LINE" -le "$POLL_LINE" ] ||
+   [ "$(grep -c 'PtSession = true;' "$SESSION_SRC")" != 1 ] ||
+   ! grep -q 'if (PtCid != 0x25)' "$SESSION_SRC"; then
+    echo "FAIL $SESSION_SRC: the session must start on an ANSWERED ladder command (not on the request, and not on a jump)"
+    session_ok=1
+fi
+# (3) the jump ends it on every way a jump can settle: its ack, its deadline, a send that failed.
+if [ "$(grep -c 'if (PtCid == 0x25) EndFlashSession();' "$SESSION_SRC")" != 2 ] ||
+   [ "$(grep -c 'if (Cid == 0x25) EndFlashSession();' "$SESSION_SRC")" != 1 ]; then
+    echo "FAIL $SESSION_SRC: a settled jump (ack, timeout, send failure) must end the flash session"
+    session_ok=1
+fi
+# (4) the idle timeout is enforced in the once-per-pass query the main loop calls - not nowhere.
+if ! sed -n '/inline bool DeviceService::BootloaderSessionActive()/,/^}/p' "$SESSION_SRC" |
+        grep -q 'KPtSessionIdleMs'; then
+    echo "FAIL $SESSION_SRC: BootloaderSessionActive() must enforce the idle backstop"
+    session_ok=1
+fi
+# (5) the main loop holds the frame: the session is asked FIRST, and both the render and the latch
+# sit behind it. A render left above the test renders every pass and buys nothing.
+SESSION_TEST_LINE=$(grep -n 'DeviceSvc.BootloaderSessionActive()' "$SESSION_MAIN" | head -1 | cut -d: -f1)
+RENDER_LINE=$(grep -n 'Display1.Render();' "$SESSION_MAIN" | head -1 | cut -d: -f1)
+SEND_LINE=$(grep -n 'LED.SendParallel(' "$SESSION_MAIN" | head -1 | cut -d: -f1)
+if [ -z "$SESSION_TEST_LINE" ] || [ -z "$RENDER_LINE" ] || [ -z "$SEND_LINE" ] ||
+   [ "$SESSION_TEST_LINE" -ge "$RENDER_LINE" ] || [ "$RENDER_LINE" -ge "$SEND_LINE" ]; then
+    echo "FAIL $SESSION_MAIN: the main loop must ask the session first and render/latch only when it is not live"
+    session_ok=1
+fi
+# (6) after a hold the frame-rate EMA is rebaselined, not fed the whole session as one period.
+if [ "$(grep -c 'if (FrameHeld)' "$SESSION_MAIN")" != 1 ] ||
+   ! sed -n '/if (FrameHeld)/,/^            }/p' "$SESSION_MAIN" | grep -q 'LastFrameUs = 0;'; then
+    echo "FAIL $SESSION_MAIN: the first frame after a hold must rebaseline the frame-rate EMA"
+    session_ok=1
+fi
+[ $session_ok = 0 ] && echo "PASS: a passthrough flash session holds the LED frame, and a dead session times out in 30 s"
+fail=$((fail + session_ok))
+echo
+
 # Tool test: the packaging layer. tools/pack_firmware.py turns a built image plus its metadata
 # into binaries/<target>-<version>.fw.zip - the image and a manifest.json naming its address,
 # sha256, crc32 and padded length - and `--verify` re-checks a package against its own bytes. It
