@@ -19,6 +19,17 @@
 ///    then both measures run again. A clean read-back rewrites nothing. A sixth failure ends the
 ///    upload naming the offsets that disagree ([FlashFault.verifyMismatch]).
 ///
+/// ## A page is written the way the device programs it
+///
+/// The DAS page is 64 bytes and its bootloader (since `a5d4562`) programs it in ONE step when the
+/// second 32-byte chunk arrives: it holds the page-start chunk, refuses a second half it never
+/// staged, and never commits a held first half. So a page being written on that geometry sends BOTH
+/// halves, an all-0xFF one included - programming 0xFF over an erased slot is a no-op - and only a
+/// page blank in both halves is skipped, staying erased. The core's 4 KB sector programs chunk by
+/// chunk, so its blank chunks stay unsent (a 741 KB image would otherwise send every one of them).
+/// The rule is keyed on the identified page size being twice the 32-byte payload, never on a device
+/// name: what the write has to do follows from how the page is programmed. See [_rewritePage].
+///
 /// ## The tail past the image is the run's business no more
 ///
 /// The upload does NOT blank the pages between the image's end and the app space's end, and it does
@@ -54,11 +65,14 @@
 /// the run as [FlashFault.malformed] instead of hammering the same frame. `0x03` means the request
 /// went out and the node never answered: the node is not in bootloader mode or is not there, and
 /// re-sending into that is exactly the hammering the reason exists to prevent, so the run stops as
-/// [FlashFault.nodeSilent]. `0x04` is the node's own refusal (a misaligned erase, a write into a
-/// page that was not erased): it is the node's semantics and maps to [FlashFault.nodeRefused] - or
-/// to the "this page cannot be blanked" path of step 3 - never to a retry. A FAIL with no reason
-/// byte at all comes from a core older than the reason table and is named as its own fault
-/// ([FlashFault.unreportedRefusal]) rather than folded into any of the four.
+/// [FlashFault.nodeSilent]. On a staged-page device that abort is also the only correct answer this
+/// client can give: the bootloader programs a page once, so a re-sent chunk is refused, and a write
+/// ack lost on the wire can only be recovered by erasing the page and sending BOTH halves again -
+/// that retry policy is the writer redesign's, not this run's. `0x04` is the node's own refusal (a
+/// misaligned erase, a write into a page that was not erased): it is the node's semantics and maps
+/// to [FlashFault.nodeRefused] - or to the "this page cannot be blanked" path of step 3 - never to
+/// a retry. A FAIL with no reason byte at all comes from a core older than the reason table and is
+/// named as its own fault ([FlashFault.unreportedRefusal]) rather than folded into any of the four.
 ///
 /// A timeout of the APP's own request (no packet came back from the core at all) is a fifth,
 /// different silence and is retried: it says nothing about the node.
@@ -248,6 +262,10 @@ class FlashResult {
   final int chunksWritten;
 
   /// Chunks of a rewritten page that were already blank after its erase, so they were not sent.
+  ///
+  /// A page whose geometry says the DEVICE programs it whole (see [_rewritePage]) is sent whole, so
+  /// the only chunks counted here are those of a page that was blank in every chunk, and the chunks
+  /// of a 4 KB sector that the image does not need.
   final int chunksSkipped;
 
   /// Correction rounds run (0 when the first verification was clean).
@@ -1742,8 +1760,21 @@ class BootloaderClient {
 
   /// Erases the page at [page] and writes the chunks of [space] that are not already blank.
   ///
-  /// Returns how many pages it wrote (1). A chunk that wants all 0xFF is not sent: the erase left
-  /// it blank, which is exactly what the chunk would program.
+  /// Returns how many pages it wrote (1). A chunk that wants all 0xFF is normally not sent: the
+  /// erase left it blank, which is exactly what the chunk would program.
+  ///
+  /// **Unless the device programs the page whole.** A page of `2 x payloadSize` bytes (the DAS:
+  /// 64 B pages, a 32 B payload) is one the bootloader programs in a single step when its LAST
+  /// chunk arrives: it holds the page-start chunk, commits the 64-byte page with the second, and
+  /// refuses a second half whose first half it never staged - a held first half is never committed
+  /// by anything else. So for that geometry a page being written sends BOTH halves, the blank one
+  /// included; programming 0xFF over an erased slot is a no-op on the part. A page whose every
+  /// chunk is blank is skipped whole and stays erased, and the core's 4 KB sector - programmed chunk
+  /// by chunk - keeps skipping its blank chunks, which is what keeps a 741 KB image from sending
+  /// bytes the erase already left blank.
+  ///
+  /// The rule is keyed on the geometry from identify, never on a device name: what the write has to
+  /// do follows from how the page is programmed, not from which part it is.
   Future<int> _rewritePage(
     int page,
     int pageSize,
@@ -1758,24 +1789,35 @@ class BootloaderClient {
         fault: FlashFault.nodeRefused,
       );
     }
+    // Whether the device commits this page only when its last chunk arrives.
+    final programmesWhole = pageSize == 2 * Bootloader.payloadSize;
+    // The chunks this page writes, in offset order. A whole-page device is sent all of them even
+    // where the model ends first (the image's last page): the erase blanked those bytes and a 0xFF
+    // write leaves them blank. A per-chunk device stops at the model's end, because chunks past it
+    // are not the upload's - they stay as the sector holds them.
+    final offsets = <int>[];
+    for (var off = 0; off < pageSize; off += Bootloader.payloadSize) {
+      final at = page + off;
+      if (at >= space.length && !programmesWhole) break;
+      offsets.add(at);
+    }
+    final chunks = offsets.map((at) => _chunkOf(space, at)).toList();
+    // A page with nothing to program is skipped entirely: the erase already blanked it.
+    final pageBlank = chunks.every(_allErased);
     var written = 0;
     var skipped = 0;
-    // The model ends at the image's last whole chunk, and a page need not be a multiple of the
-    // chunk: the last page of a core image (a 4 KB sector) runs past the image's end, and those
-    // chunks are not the upload's - they stay as the sector holds them.
-    for (var off = 0; off < pageSize && page + off < space.length; off += Bootloader.payloadSize) {
-      final chunk = space.sublist(
-        page + off,
-        page + off + Bootloader.payloadSize,
-      );
-      if (_allErased(chunk)) {
+    for (var i = 0; i < offsets.length; i++) {
+      final chunk = chunks[i];
+      // Both halves of a whole-page device's page go out, blank or not; a per-chunk device's blank
+      // chunk does not.
+      if (pageBlank || (!programmesWhole && _allErased(chunk))) {
         skipped++;
         continue;
       }
-      final ack = await writeChunk(page + off, chunk);
+      final ack = await writeChunk(offsets[i], chunk);
       if (!ack.accepted) {
         throw FlashAborted(
-          'the node did not take the chunk at 0x${(page + off).toRadixString(16)} '
+          'the node did not take the chunk at 0x${offsets[i].toRadixString(16)} '
           '(it answered 0x${(ack.acked ?? 0).toRadixString(16)}'
           '${ack.pageFailed ? ', the page is not blank' : ''})',
           fault: FlashFault.nodeRefused,
@@ -1785,6 +1827,16 @@ class BootloaderClient {
     }
     onChunk(written, skipped);
     return 1;
+  }
+
+  /// A whole payload chunk's worth of [space] starting at [at], 0xFF past the model's end - what
+  /// the erase leaves in a page's tail when the image stops before the page does.
+  static List<int> _chunkOf(Uint8List space, int at) {
+    final out = Uint8List(Bootloader.payloadSize)
+      ..fillRange(0, Bootloader.payloadSize, 0xFF);
+    final n = math.min(Bootloader.payloadSize, space.length - at);
+    if (n > 0) out.setRange(0, n, space.sublist(at, at + n));
+    return out;
   }
 
   static bool _allErased(List<int> bytes) {

@@ -20,6 +20,17 @@ BootloaderClient _client(FakeBootloaderTransport t) => BootloaderClient(
 FakeBootloaderTransport _device() =>
     FakeBootloaderTransport(appSize: 1024, pageSize: 64);
 
+/// Four 64-byte pages of non-blank bytes, with one 32-byte half of page 0 blanked: the shape a
+/// staged-page device cannot take as a lone half, because it commits the page only when its second
+/// chunk arrives and never commits a held first half.
+Uint8List _halfBlankImage({required bool firstHalf}) {
+  final image = Uint8List.fromList(
+    List<int>.generate(256, (i) => 0xA0 | (i & 0x1F)),
+  );
+  image.fillRange(firstHalf ? 0 : 32, firstHalf ? 32 : 64, 0xFF);
+  return image;
+}
+
 void main() {
   group('a whole image into a blank device', () {
     test('identify, compare, write, blank, then both measures', () async {
@@ -292,6 +303,136 @@ void main() {
         reason: 'the sector past the image is neither erased nor verified',
       );
       expect(again.verify.crc, Bootloader.crc32(image));
+    });
+  });
+
+  group('a page the device programs whole (the DAS geometry)', () {
+    // A 64-byte page with a 32-byte payload is programmed in one step by its SECOND chunk: the
+    // bootloader holds the page-start chunk and commits the page when the second arrives, refusing
+    // a second half it never staged and never committing a held first half. So a page being
+    // written has to go out whole, and the all-0xFF half with it - programming 0xFF over an erased
+    // slot is a no-op.
+
+    test('a page whose FIRST half is blank is sent whole, in page order', () async {
+      final t = _device()..stagedPages = true;
+      final image = _halfBlankImage(firstHalf: true);
+
+      final result = await _client(t).flash(image);
+
+      expect(result.clean, isTrue, reason: 'the page programs with both halves');
+      expect(t.holds(image), isTrue);
+      expect(
+        t.writeOffsets,
+        [0x00, 0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0],
+        reason: 'the blank first half goes out with the second, every page in order',
+      );
+      expect(result.chunksWritten, 8);
+      expect(
+        result.chunksSkipped,
+        0,
+        reason: 'no half of a written page is skipped',
+      );
+    });
+
+    test('a page whose SECOND half is blank is sent whole, in page order', () async {
+      final t = _device()..stagedPages = true;
+      final image = _halfBlankImage(firstHalf: false);
+
+      final result = await _client(t).flash(image);
+
+      expect(result.clean, isTrue);
+      expect(t.holds(image), isTrue);
+      expect(
+        t.writeOffsets,
+        [0x00, 0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0],
+        reason: 'a held first half is never committed, so the page needs both',
+      );
+      expect(result.chunksWritten, 8);
+      expect(result.chunksSkipped, 0);
+    });
+
+    test('a page blank in BOTH halves is skipped whole and stays erased', () async {
+      final t = _device()..stagedPages = true;
+      // Page 1 (0x40..0x7F) is blank in the image and holds bytes on the device, so it really is
+      // rewritten: a page that already matched would be kept and never reach the write path.
+      t.space.setRange(0x40, 0x80, List<int>.filled(64, 0x11));
+      final image = Uint8List.fromList(
+        List<int>.generate(256, (i) => 0xA0 | (i & 0x1F)),
+      )..fillRange(0x40, 0x80, 0xFF);
+
+      final result = await _client(t).flash(image);
+
+      expect(result.clean, isTrue);
+      expect(t.holds(image), isTrue);
+      expect(
+        t.writeOffsets,
+        [0x00, 0x20, 0x80, 0xA0, 0xC0, 0xE0],
+        reason: 'page 0x40 is erased and neither of its chunks is sent',
+      );
+      expect(result.pagesWritten, 4);
+      expect(result.chunksSkipped, 2, reason: 'both halves of the blank page');
+      expect(t.space.sublist(0x40, 0x80), List<int>.filled(64, 0xFF));
+    });
+
+    test('an image ending mid-page still sends that page\'s second half', () async {
+      final t = _device()..stagedPages = true;
+      // 208 B is padded to 224, so page 0xC0 starts inside the model (chunk 0xC0 holds image
+      // bytes) and its second chunk (0xE0) is the model's 0xFF padding: the erase blanked it and
+      // the write leaves it blank, but the page is only programmed when that chunk arrives.
+      final image = testImage(208);
+
+      final result = await _client(t).flash(image);
+
+      expect(result.clean, isTrue);
+      expect(
+        t.writeOffsets.sublist(t.writeOffsets.length - 2),
+        [0xC0, 0xE0],
+      );
+      expect(t.space.sublist(208, 224), List<int>.filled(16, 0xFF));
+    });
+
+    test('an image with no blank half sends exactly the chunks it always did', () async {
+      // The regression guard for the change: with nothing blank the whole-page rule adds nothing,
+      // and the sequence is the image's own chunks ascending, as the per-chunk path sent them.
+      final t = _device()..stagedPages = true;
+      final image = testImage(1024);
+
+      final result = await _client(t).flash(image);
+
+      expect(result.clean, isTrue);
+      expect(
+        t.writeOffsets,
+        List<int>.generate(32, (i) => i * Bootloader.payloadSize),
+        reason: 'every chunk of every page, ascending',
+      );
+      expect(result.chunksWritten, 32);
+      expect(result.chunksSkipped, 0);
+    });
+  });
+
+  group('a core sector still programs per chunk', () {
+    test('a blank chunk inside a 4 KB sector is not sent', () async {
+      // The 4 KB sector is programmed chunk by chunk, so a chunk the erase already left blank stays
+      // unsent - sending them would inflate a 741 KB image's writes for no gain.
+      final t = FakeBootloaderTransport(
+        appSize: 8192,
+        pageSize: 4096,
+        name: 'Tamu v2.0A',
+      );
+      final image = testImage(4096);
+      image.fillRange(0x800, 0x820, 0xFF);
+
+      final result = await _client(t).flash(image);
+
+      expect(result.clean, isTrue);
+      expect(result.pagesWritten, 1);
+      expect(
+        result.chunksWritten,
+        127,
+        reason: 'the sector is 128 chunks; the blank one is not sent',
+      );
+      expect(result.chunksSkipped, 1);
+      expect(t.writeOffsets, isNot(contains(0x800)));
     });
   });
 

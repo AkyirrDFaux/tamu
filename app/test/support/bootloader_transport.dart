@@ -12,6 +12,12 @@
 /// pre-v2 identify body, and a bootloader with no CRC command. [beforeCrc] is the bench hook a
 /// corruption test needs: it runs between the CRC and the read-back, so a test can damage one word
 /// "mid-verify" the way an SWD write does.
+///
+/// Two write models, one switch apart. The default is per-chunk programming - the core's 4 KB
+/// sector, where every accepted chunk is programmed as it arrives. [stagedPages] is the staged-page
+/// bootloader the DAS runs since `a5d4562`: a page-start chunk is HELD, the whole page is programmed
+/// only when its second chunk arrives, and a second half whose first half was never staged is
+/// refused with the page named.
 library;
 
 import 'dart:typed_data';
@@ -77,6 +83,13 @@ class FakeBootloaderTransport implements BootloaderTransport {
   /// True to model a pre-v2 identify body: the page field is the first four bytes of the name.
   bool oldBootloader = false;
 
+  /// True to model the STAGED-PAGE bootloader (the DAS since `a5d4562`): a page-start chunk is held
+  /// and the 64-byte page is programmed only when its second chunk arrives. A second half with
+  /// nothing staged is refused with the page named, a held first half is committed by nothing
+  /// else, and a chunk of a page already programmed is refused - so a run that sends one half of a
+  /// page either stops as a node refusal or leaves the page unprogrammed for the read-back to find.
+  bool stagedPages = false;
+
   /// True when the node REFUSES the CRC request (it will not digest the length it was asked for).
   bool noCrc = false;
 
@@ -94,10 +107,21 @@ class FakeBootloaderTransport implements BootloaderTransport {
   int erases = 0;
   int crcs = 0;
 
+  /// The offset of every write request that reached the flash, in the order they arrived: what a
+  /// test asserting the CHUNK SEQUENCE reads.
+  final List<int> writeOffsets = [];
+
   /// Verification rounds started (one per CRC exchange).
   int rounds = 0;
 
   final Set<int> _programmed = {};
+
+  /// The pages the staged-page bootloader has already programmed: it programs a page once, so a
+  /// chunk of one of these is refused.
+  final Set<int> _programmedPages = {};
+
+  /// The page-start chunks the staged-page bootloader is holding, by page base.
+  final Map<int, List<int>> _staged = {};
 
   /// The bytes the device should hold for [image] in an app space of [appSize]: the image, 0xFF
   /// past its end, with any protected page left as it is. What a clean upload must produce.
@@ -192,6 +216,10 @@ class FakeBootloaderTransport implements BootloaderTransport {
     }
     space.fillRange(offset, offset + pageSize, 0xFF);
     _programmed.removeWhere((o) => o >= offset && o < offset + pageSize);
+    // An erase clears whatever the staged-page bootloader was holding for this page, and lets it
+    // be programmed once more.
+    _staged.remove(offset);
+    _programmedPages.remove(offset);
     return offset;
   }
 
@@ -203,6 +231,7 @@ class FakeBootloaderTransport implements BootloaderTransport {
   ) async {
     writes++;
     _gate('write 0x${offset.toRadixString(16)}');
+    writeOffsets.add(offset);
     if (rejectWriteOnce.remove(offset)) {
       throw PassthroughFailure(
         PassthroughReason.nodeRefused,
@@ -214,6 +243,7 @@ class FakeBootloaderTransport implements BootloaderTransport {
       // Accepted, acknowledged - and never programmed.
       return WriteAck(true, acked: offset);
     }
+    if (stagedPages) return _writeStagedPage(offset, data);
     if (offset % pageSize == 0 && !_blank(offset, 4)) {
       // The firmware's page-start rule: a chunk that starts a page is refused (naming the page)
       // when the page's first word is not blank, i.e. the tool wrote without erasing.
@@ -234,6 +264,50 @@ class FakeBootloaderTransport implements BootloaderTransport {
       space[offset] = space[offset] ^ 0xFF;
     }
     _programmed.add(offset);
+    return landed
+        ? WriteAck(true, acked: offset)
+        : WriteAck(false, acked: offset);
+  }
+
+  /// The staged-page bootloader's write: the page-start chunk is HELD, the whole page is programmed
+  /// when its last chunk arrives, a second half with nothing staged is refused naming the page, and
+  /// a chunk of a page already programmed is refused (a page is programmed once). The ack names the
+  /// chunk that completed the page, which is the chunk the client asked for.
+  WriteAck _writeStagedPage(int offset, List<int> data) {
+    final page = offset - offset % pageSize;
+    final last = page + pageSize - Bootloader.payloadSize;
+    if (_programmedPages.contains(page)) {
+      // The page is already programmed: a re-sent chunk is refused, naming the page.
+      return WriteAck(false, acked: page | 1);
+    }
+    if (offset == page) {
+      if (_staged.containsKey(page)) {
+        // A second page-start chunk for a page still held is not what the bootloader expects.
+        return WriteAck(false, acked: page | 1);
+      }
+      _staged[page] = List<int>.of(data);
+      return WriteAck(true, acked: offset);
+    }
+    final held = _staged.remove(page);
+    if (held == null) {
+      // A lone second half: there is no staged first half to program the page with.
+      return WriteAck(false, acked: page | 1);
+    }
+    // Both halves are here: program the erased page with them, NOR-style.
+    var landed = true;
+    for (var i = 0; i < pageSize; i++) {
+      final want = i < Bootloader.payloadSize
+          ? held[i]
+          : data[i - Bootloader.payloadSize];
+      space[page + i] &= want;
+      if (space[page + i] != want) landed = false;
+    }
+    _programmedPages.add(page);
+    // A page is programmed once here, so corruptFirstWriteOnly is implied by corruptWrite.
+    if (landed &&
+        (corruptWrite.contains(page) || corruptWrite.contains(last))) {
+      space[page] = space[page] ^ 0xFF;
+    }
     return landed
         ? WriteAck(true, acked: offset)
         : WriteAck(false, acked: offset);
