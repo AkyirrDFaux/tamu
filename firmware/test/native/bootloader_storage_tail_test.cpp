@@ -40,10 +40,21 @@ namespace
             return FirstWord(Page) == 0xFFFFFFFFu;
         }
 
-        static void ProgramWord(uint32_t Offset, uint32_t Data)
+        // The node's fast page program: 64 bytes committed in one pulse, answered with the
+        // read-back comparison (that read-back is the write ack's verification).
+        static bool ProgramPage(uint32_t Offset, const uint32_t *Data)
         {
-            for (uint32_t i = 0; i < 4; i++)
-                Bytes[Offset + i] &= (uint8_t)(Data >> (8u * i));
+            const uint32_t Page = Offset & ~(Bootloader::PAGE_SIZE - 1u);
+            bool Landed = true;
+            for (uint32_t i = 0; i < Bootloader::PAGE_SIZE / 4; i++)
+            {
+                uint32_t Word;
+                memcpy(&Word, Bytes + Page + i * 4u, sizeof(Word));
+                Word &= Data[i]; // programming only clears bits, like NOR
+                memcpy(Bytes + Page + i * 4u, &Word, sizeof(Word));
+                if (Word != Data[i]) Landed = false;
+            }
+            return Landed;
         }
 
         static uint32_t ReadWord(uint32_t Offset)
@@ -136,15 +147,19 @@ int main()
     // 2. Write at CodeSize - 32 (0x35E0) -> expect SUCCESS (last chunk of code space)
     // -------------------------------------------------------------------------
     NorFlash::Reset();
-    LastWritten = kCodeSize - PAGE_SIZE; // page start chunk already written
+    LastWritten = 0xFFFFFFFFu;
     {
         // Erase the last code page first
         const uint32_t LastCodePage = kCodeSize - PAGE_SIZE;
         CHECK_EQ(HandleErase(LastCodePage), LastCodePage);
         CHECK(NorFlash::AllErased(LastCodePage, PAGE_SIZE));
 
-        // Write the page-start chunk (already done in setup, LastWritten = LastCodePage)
-        // Now write the mid-page chunk at CodeSize - 32
+        // The page's first chunk, STAGED: the page is still blank until its second one arrives.
+        Pattern(Chunk, LastCodePage, 0x20);
+        CHECK_EQ(HandleWrite(LastCodePage, Chunk), LastCodePage);
+        CHECK(NorFlash::AllErased(LastCodePage, PAGE_SIZE));
+
+        // Now write the mid-page chunk at CodeSize - 32: the page program commits both halves.
         Pattern(Chunk, kCodeSize - PAYLOAD_SIZE, 0x20);
         const uint32_t Ack = HandleWrite(kCodeSize - PAYLOAD_SIZE, Chunk);
 

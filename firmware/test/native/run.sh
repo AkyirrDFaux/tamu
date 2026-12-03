@@ -604,10 +604,12 @@ echo
 # a NOR model - so this guard only pins that the node still runs THAT rule and that its decisions
 # keep their shape:
 #   - a write never erases (the erase is the ERASE command's), so a lost write cannot blank a page;
-#   - a PAGE-START chunk is checked against its page's first word, and a chunk inside a page is not;
+#   - a PAGE-START chunk is held (acked, not programmed) and the page is programmed once, when its
+#     second half arrives; a second half with nothing staged is refused with the page named;
+#   - the page program answers its own read-back (Flash::ProgramPage), so a page is only acked as
+#     written when all 64 bytes read back as staged;
 #   - the write is bounded at the CODE space, so a chunk in the app's storage tail is refused with
 #     its page named and touches nothing (t_71d4fe85);
-#   - every programmed word is read back before the chunk can be acked;
 #   - the response's offset comes from WriteAck, so a page failure names the PAGE;
 #   - the device's write handler goes through WriteChunk, its erase through ErasePage, and neither
 #     touches LastWritten itself.
@@ -637,14 +639,31 @@ if ! printf '%s\n' "$CHUNK_FN" | grep -q 'if ((Offset & (PAGE_SIZE - 1u)) == 0 &
     echo "FAIL $BL_HDR: a page-start chunk is not checked against its page's first word"
     chunk_fail=1
 fi
-if ! printf '%s\n' "$CHUNK_FN" | grep -q 'Flash::ReadWord(Offset + i) != Word'; then
-    echo "FAIL $BL_HDR: a programmed word is not read back - a chunk could be acked without landing"
+if ! printf '%s\n' "$CHUNK_FN" | grep -q 'const bool Landed = Flash::ProgramPage('; then
+    echo "FAIL $BL_HDR: a page is not programmed as one verified page - the ack could be sent without a read-back"
     chunk_fail=1
 fi
-LAST_REFUSE=$(printf '%s\n' "$CHUNK_FN" | grep -n 'if (!Landed) return ChunkResult::PageFailed;' | head -1 | cut -d: -f1)
-LAST_ACK=$(printf '%s\n' "$CHUNK_FN" | grep -n 'LastWritten = Offset;' | head -1 | cut -d: -f1)
-if [ -z "$LAST_REFUSE" ] || [ -z "$LAST_ACK" ] || [ "$LAST_REFUSE" -ge "$LAST_ACK" ]; then
-    echo "FAIL $BL_HDR: the refusal must come before the ack in WriteChunk"
+if ! printf '%s\n' "$CHUNK_FN" | grep -q 'return Landed ? ChunkResult::Written : ChunkResult::PageFailed;'; then
+    echo "FAIL $BL_HDR: a page program that did not verify is not refused - it could be acked as written"
+    chunk_fail=1
+fi
+# The flush rule: a PAGE-START chunk is HELD (acked, not programmed), the page program runs only
+# when its second half arrives, and that second half must join the chunk just staged. The held
+# return must come first, or a page-start chunk would be programmed when half of it is missing.
+HELD_LINE=$(printf '%s\n' "$CHUNK_FN" | grep -n 'if ((Offset & PAYLOAD_SIZE) == 0) return ChunkResult::Written;' | head -1 | cut -d: -f1)
+JOIN_LINE=$(printf '%s\n' "$CHUNK_FN" | grep -n 'if (Offset != Previous + PAYLOAD_SIZE) return ChunkResult::PageFailed;' | head -1 | cut -d: -f1)
+PROGRAM_LINE=$(printf '%s\n' "$CHUNK_FN" | grep -n 'Flash::Unlock();' | head -1 | cut -d: -f1)
+if [ -z "$HELD_LINE" ] || [ -z "$JOIN_LINE" ] || [ -z "$PROGRAM_LINE" ] ||
+   [ "$HELD_LINE" -ge "$JOIN_LINE" ] || [ "$JOIN_LINE" -ge "$PROGRAM_LINE" ]; then
+    echo "FAIL $BL_HDR: the staged page is not held -> joined -> programmed in that order (flush rule)"
+    chunk_fail=1
+fi
+if ! printf '%s\n' "$CHUNK_FN" | grep -q 'static uint32_t Page\[PAGE_SIZE / 4\];'; then
+    echo "FAIL $BL_HDR: the staging buffer is not one whole page - the page program needs all 64 B"
+    chunk_fail=1
+fi
+if ! grep -q 'if (ReadBack\[i\] != Data\[i\]) return false;' "$DAS_BL"; then
+    echo "FAIL $DAS_BL: the page program does not read the whole page back before acking it"
     chunk_fail=1
 fi
 if ! grep -q 'inline uint32_t WriteAck(' "$BL_HDR" ||
@@ -688,7 +707,7 @@ if ! grep -q 'CMD_ERASE_REQ' "$DAS_BL"; then
     echo "FAIL $DAS_BL: the node does not dispatch the erase command"
     chunk_fail=1
 fi
-[ $chunk_fail = 0 ] && echo "PASS: the erase is its own bounded command, a write only programs (a page-start chunk against its blank page, bounded at the code space), every word is read back, and only WriteChunk/WriteAck name an offset"
+[ $chunk_fail = 0 ] && echo "PASS: the erase is its own bounded command, a write only programs (a page-start chunk is held until its second half, bounded at the code space, the page program verifies the whole page), and only WriteChunk/WriteAck name an offset"
 fail=$((fail + chunk_fail))
 echo
 

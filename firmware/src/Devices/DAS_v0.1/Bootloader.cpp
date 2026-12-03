@@ -135,8 +135,10 @@ static void GpioInPU(GPIO_TypeDef *Port, uint32_t Pin)
 #define FCR_PG 0x00000001u      // program enable
 #define FCR_STRT 0x00000040u    // start
 #define FCR_LOCK 0x00000080u    // lock
-#define FCR_FLOCK 0x00008000u   // fast-program lock
+#define FCR_PAGE_PG 0x00010000u // page program (64 B, one pulse)
 #define FCR_PAGE_ER 0x00020000u // page erase
+#define FCR_BUF_LOAD 0x00040000u // page-program buffer load
+#define FCR_BUF_RST 0x00080000u  // page-program buffer reset
 #define FSR_BSY 0x00000001u     // busy
 
 // Unlocks both the standard and the fast program/erase controller.
@@ -165,16 +167,35 @@ static void FlashErasePageFast(uint32_t Addr)
     FLASH->CTLR &= ~FCR_PAGE_ER;
 }
 
-// Programs one 32-bit word with the standard two-half-word sequence (FCR_PG); the fast
-// controller (FCR_PAGE_ER) is used only by the 64-byte page erase.
-static void FlashProgramWord(uint32_t Addr, uint32_t Data)
+// Programs one whole 64-byte page with the CH32V003's fast page program and reads the page back:
+// the data is loaded into the controller's page buffer (PAGE_PG + a word write + BUF_LOAD, per
+// ch32v00x_flash.c FLASH_BufLoad) and STRT commits it in ONE pulse (tprog 2.4 ms typ) instead of 32
+// half-word programs (~77 ms). The controller is already unlocked for the session (FlashUnlock).
+static bool FlashProgramPage(uint32_t Addr, const uint32_t *Data)
 {
-    FLASH->CTLR |= FCR_PG;
-    *(volatile uint16_t *)Addr = (uint16_t)Data;
+    volatile uint32_t *Target = (volatile uint32_t *)(FLASH_CTRL_BASE + Addr);
+    // The vendor's bulk shape (ch32v00x_flash.c, FLASH_ROM_WRITE): PAGE_PG held across the whole
+    // page, the buffer RESET first, one byte-load per 32-bit word, then STRT. Measured on the part:
+    // without the buffer reset only the FIRST page after a reset took its data - every later page
+    // landed as zeros (the loads went nowhere), which is what the read-back then refused.
+    FLASH->CTLR |= FCR_PAGE_PG;
+    FLASH->CTLR |= FCR_BUF_RST;
     while (FLASH->STATR & FSR_BSY) {}
-    *(volatile uint16_t *)(Addr + 2) = (uint16_t)(Data >> 16);
+    for (uint8_t i = 0; i < Bootloader::PAGE_SIZE / 4; i++)
+    {
+        Target[i] = Data[i];
+        FLASH->CTLR |= FCR_BUF_LOAD;
+        while (FLASH->STATR & FSR_BSY) {}
+    }
+    FLASH->ADDR = (uint32_t)Target;
+    FLASH->CTLR |= FCR_STRT;
     while (FLASH->STATR & FSR_BSY) {}
-    FLASH->CTLR &= ~FCR_PG;
+    FLASH->CTLR &= ~FCR_PAGE_PG;
+
+    const volatile uint32_t *ReadBack = (const volatile uint32_t *)Addr;
+    for (uint8_t i = 0; i < Bootloader::PAGE_SIZE / 4; i++)
+        if (ReadBack[i] != Data[i]) return false;
+    return true;
 }
 
 static bool FlashErasePage(uint32_t Addr)
@@ -335,32 +356,35 @@ static void SendRaw(const uint8_t *Data, size_t Len)
 // Handlers
 // ---------------------------------------------------------------------------
 
-// Offset of the last successfully programmed chunk (0xFFFFFFFF = nothing yet). Reported back
-// on every write so the app resynchronises after a rejected chunk instead of guessing.
+// The write path's marker: the offset of the chunk that arrived last (0xFFFFFFFF = nothing yet).
+// It is not "what is in flash" any more - a PAGE-START chunk is held in the staging buffer and its
+// ack names it before the page program runs - so it does two jobs: the ack of a refused chunk keeps
+// the previous value (the app resynchronises on that), and WriteChunk reads it as `Previous` to
+// decide whether a second-half chunk really joins the chunk just staged.
 static uint32_t LastWritten = 0xFFFFFFFFu;
 
-// The register-level side of a chunk: unlock, erase the page, program one word, read a word back.
-// The erase decision and the program-and-verify rule live in Bootloader::WriteChunk (host-tested),
-// so there is one copy of each rule and this adapter only touches the flash controller.
+// The register-level side of a chunk: erase the page, program one whole page and read it back. The
+// erase decision and the page-and-verify rule live in Bootloader::WriteChunk (host-tested), so there
+// is one copy of each rule and this adapter only touches the flash controller.
 struct DasFlash
 {
     // The controller is unlocked once, when bootloader mode is entered (FlashUnlock).
     static void Unlock() {}
     static void Lock() {}
     static bool ErasePage(uint32_t Offset) { return FlashErasePage(APP_BASE + Offset); }
-    static void ProgramWord(uint32_t Offset, uint32_t Data)
+    static bool ProgramPage(uint32_t Offset, const uint32_t *Data)
     {
-        FlashProgramWord(FLASH_CTRL_BASE + APP_BASE + Offset, Data);
+        return FlashProgramPage(APP_BASE + Offset, Data);
     }
     static uint32_t ReadWord(uint32_t Offset) { return *(volatile uint32_t *)(APP_BASE + Offset); }
 };
 
 static void HandleWrite(uint32_t Offset, const uint8_t *Payload)
 {
-    // Erase positionally, program, and verify - see Bootloader::WriteChunk. `LastWritten` only
-    // moves when the bytes read back as sent, so the response's offset is the whole answer: it
-    // names the chunk when the write landed and keeps the previous offset when a refusal touched
-    // nothing.
+    // Stage, program and verify - see Bootloader::WriteChunk. The response's offset is the whole
+    // answer: it names the chunk that was staged/landed and keeps the previous offset when a refusal
+    // touched nothing. A page-start chunk's ack means "held"; its page's second chunk is the one
+    // whose ack means "the page reads back as sent".
     //
     // A page that could not be written is answered with the PAGE, flagged: the erase covers 64
     // bytes, so the tooling has to re-send the page's first chunk as well, and the page address is

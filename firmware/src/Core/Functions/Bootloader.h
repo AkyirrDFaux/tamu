@@ -291,18 +291,39 @@ namespace Bootloader
     // check is unconditional - it costs 28 B of the 2 KB region and the owner allowed it because it
     // fit (2026-11-13).
     //
-    // The ack rule IS the verification: the write response names `Offset` only when the 32 bytes
-    // read back as sent, and names the PAGE when the page could not be written. Flash programming
-    // can only clear bits, so a chunk arriving in a slot that was not blank reads back different
-    // and is refused (the response keeps the previous offset, which is how the tool tells a
-    // refusal from an ack - Docs: "Success only if the offset matches the request"). A re-sent
-    // chunk is NOT idempotent across a page start: once the page's first word holds data, the
-    // repeated PAGE-START chunk is refused by the check above, so a retry of a lost ack has to
-    // come either before the page's first chunk lands or after an erase of that page.
+    // The ack rule IS the verification: the SECOND chunk of a page names `Offset` only when all 64
+    // bytes of the page read back as staged (one page program, one read-back), and a page the
+    // program could not commit is refused as the PAGE. A refusal that touched nothing keeps the
+    // previous offset, which is how the tool tells a refusal from an ack (Docs: "Success only if
+    // the offset matches the request"). A re-sent chunk is not idempotent: a repeated PAGE-START
+    // chunk finds its page programmed, and a repeated second chunk finds no staged first half, so
+    // both are refused with the page named and the recovery is erase + both chunks.
     //
-    // `Flash` is the device's flash adapter (Unlock/Lock, ErasePage, ProgramWord, ReadWord). It is
-    // a template parameter so the host test drives THIS function against a NOR model (program only
+    // `Flash` is the device's flash adapter: Unlock/Lock around a program, ProgramPage to program a
+    // whole PAGE_SIZE page and report whether it read back as sent, ErasePage and ReadWord. It is a
+    // template parameter so the host test drives THIS function against a NOR model (program only
     // clears bits) instead of a copy of the rule.
+    //
+    // THE PAGE IS STAGED, NOT PROGRAMMED PER CHUNK (owner, 2026-12-03: "Let's enforce a (maximum)
+    // page size buffer if it increases the speed, and the end of page writes it. Since any repairs
+    // will erase the whole page, it has to be overwritten anyway."). The two 32-byte chunks of a
+    // page are copied into a PAGE_SIZE staging buffer as they arrive and the page is programmed
+    // ONCE, when its second chunk arrives - one fast page program on the DAS instead of 16
+    // half-word programs. The write command, its payload and its refusals do not change; what
+    // changes is when the flash is touched:
+    //   * a PAGE-START chunk is HELD, and its ack names it (the tool must be able to move on); the
+    //     program happens on the second chunk, and THAT ack is the verification - it names the chunk
+    //     only when all 64 bytes read back as sent;
+    //   * a chunk in the second half of a page whose first half is not staged is REFUSED with the
+    //     page named: there is nothing to program it with, and refusing is what keeps a lost
+    //     page-start an erased page instead of a half-written one;
+    //   * a page whose second chunk never arrives was never programmed, so it still reads blank and
+    //     the page-start rule catches the next writer. Nothing is ever written back partially, and
+    //     a repair is always a whole page (erase, then both chunks), so a half-buffered page is
+    //     never repaired in place;
+    //   * the page-start check below still runs before anything is staged, so the page must be
+    //     blank before the fast program - and a page that changed underneath the staging is caught
+    //     by the read-back, which refuses it instead of acknowledging it.
     constexpr uint32_t PAGE_SIZE = 64; // the CH32V003 CR_PAGE_ER erase page
 
     // What one write request did, which is what its response has to say:
@@ -337,26 +358,39 @@ namespace Bootloader
         // The erase is the ERASE command's job, not this one, so a write only ever programs. A
         // PAGE-START chunk also proves the erase happened: its page's first word must read
         // 0xFFFFFFFF, or the tool is writing into a page it never erased (a lost erase ack, an
-        // old tool), and the page is named instead. A chunk INSIDE a page is never checked - by
-        // then the page's first word is the one this upload just programmed.
+        // old tool), and the page is named instead. A chunk INSIDE a page is not content-checked -
+        // by then the page's first word is the one this upload staged - but it must belong to the
+        // staged page: a second-half chunk with no first half staged has nothing to be programmed
+        // with and is refused with the page named.
+        //
+        // The check runs before the staging below, so it is also what proves the page BLANK before
+        // the fast program that follows the second chunk.
         if ((Offset & (PAGE_SIZE - 1u)) == 0 && Flash::ReadWord(Offset) != 0xFFFFFFFFu)
             return ChunkResult::PageFailed;
 
-        // Program and read back in ONE loop: the words are compared while the chunk is still in
-        // hand, so the ack above costs no second pass over the payload.
-        bool Landed = true;
-        Flash::Unlock();
-        for (uint8_t i = 0; i < PAYLOAD_SIZE; i += 4)
-        {
-            uint32_t Word;
-            memcpy(&Word, Payload + i, sizeof(Word));
-            Flash::ProgramWord(Offset + i, Word);
-            if (Flash::ReadWord(Offset + i) != Word) Landed = false;
-        }
-        Flash::Lock();
-        if (!Landed) return ChunkResult::PageFailed;
+        // Stage the chunk in the page buffer (aligned, so the word reads in the page program are
+        // plain loads). The slot is 0 for a page-start chunk, 32 for the page's second half.
+        static uint32_t Page[PAGE_SIZE / 4];
+        uint8_t *Slot = (uint8_t *)Page + (Offset & (PAGE_SIZE - 1u));
+        for (uint8_t i = 0; i < PAYLOAD_SIZE; i++)
+            Slot[i] = Payload[i];
+
+        // The previous chunk is what says whether a second-half chunk has a first half to join: a
+        // PAGE-START chunk moves the marker to its page's base, a completed page leaves it on the
+        // page's second half, so `Previous + PAYLOAD_SIZE` names a page's second half only when the
+        // first half really is the one in the buffer.
+        const uint32_t Previous = LastWritten;
         LastWritten = Offset;
-        return ChunkResult::Written;
+        if ((Offset & PAYLOAD_SIZE) == 0) return ChunkResult::Written; // held for its page's second chunk
+        if (Offset != Previous + PAYLOAD_SIZE) return ChunkResult::PageFailed; // no staged first half
+
+        // The page is complete: program it ONCE and read it back. The read-back is the ack's
+        // verification, exactly as the per-word loop was: it names this chunk only when every byte
+        // of the page reads back as staged.
+        Flash::Unlock();
+        const bool Landed = Flash::ProgramPage(Offset - PAYLOAD_SIZE, Page);
+        Flash::Lock();
+        return Landed ? ChunkResult::Written : ChunkResult::PageFailed;
     }
 
     // The offset a write response carries for one outcome - the whole answer the tool has to read:

@@ -1,18 +1,27 @@
 // Host test for the bootloader's chunk writer and page eraser (Core/Functions/Bootloader.h,
-// protocol v2: the erase is its own command).
+// protocol v2: the erase is its own command, and a page is programmed once from a staging buffer).
 //
 // The rule the node runs is thin, and v2 split one thing in two:
 //
 //   * WriteChunk only PROGRAMS. It no longer erases anything - a page is blanked by the ERASE
-//     command (ErasePage) - so a lost write costs one re-sent write and can never leave a page
+//     command (ErasePage) - so a lost write costs one re-sent page and can never leave a page
 //     blank, which is the E85 shape the erase-in-write rule could not remove;
+//   * a page is STAGED, not programmed per chunk: the two 32-byte chunks are copied into a
+//     64-byte buffer as they arrive and the page is programmed ONCE, when its second chunk
+//     arrives (the CH32V003's fast page program: one 2.4 ms pulse instead of 16 half-word
+//     programs). A PAGE-START chunk is HELD - its ack names it so the tool can move on, but
+//     nothing is programmed yet, and a page whose second chunk never arrives stays blank;
+//   * a second-half chunk whose page-start is not the chunk just staged is REFUSED with the PAGE
+//     named: there is nothing to program it with, and refusing is what keeps a lost page-start an
+//     erased page instead of a half-written one;
 //   * the one page check that remains runs on a PAGE-START chunk only (offset % PAGE_SIZE == 0):
 //     the page's first word must read 0xFFFFFFFF, or the chunk is REFUSED with the PAGE named.
-//     It catches a tool writing into a page it never erased. A chunk INSIDE a page is never
-//     checked, because by then its page's first word is the one the upload just programmed;
-//   * the ack rule is the verification: the response names the chunk only when its 32 bytes read
-//     back as sent, names the PAGE (bit 0 set) when the page could not be written, and keeps the
-//     previous offset when nothing was touched;
+//     It catches a tool writing into a page it never erased - and it runs before anything is
+//     staged, so it is also what proves the page blank before the fast program;
+//   * the ack rule is the verification: the response names the chunk only when the whole page read
+//     back as staged (the read-back is the adapter's page program's answer), names the PAGE (bit 0
+//     set) when the page could not be written, and keeps the previous offset when nothing was
+//     touched;
 //   * the write is BOUNDED at the code space (the caller passes the region size AND the code space
 //     inside it): a chunk past the code space is refused with its PAGE named, exactly as an erase
 //     there is. The last 512 B of the app region is the app's own storage, and without this bound a
@@ -24,8 +33,8 @@
 //     with the page, with bit 0 set when the page is not blank afterwards (a failed erase, an
 //     offset past the region, or a misaligned offset, which is answered with its own value).
 //
-// The model below is NOR, like the chip: programming only clears bits, so a chunk written onto a
-// slot that was not blank reads back different. The test drives the REAL rule - WriteChunk,
+// The model below is NOR, like the chip: programming only clears bits, so a page written onto a
+// page that was not blank reads back different. The test drives the REAL rule - WriteChunk,
 // WriteAck and ErasePage are the functions the node runs; only the register access behind the
 // adapter is modelled here.
 
@@ -51,13 +60,14 @@ namespace
         static int Erases;
         static int Unlocks;
         static int Locks;
-        static bool EraseTakesEffect; // false models an erase the controller declines to perform
+        static bool EraseTakesEffect;  // false models an erase the controller declines to perform
+        static bool ProgramTakesEffect; // false models a page program that does not commit
 
         static void Reset()
         {
             memset(Bytes, 0xFF, sizeof(Bytes));
             Erases = Unlocks = Locks = 0;
-            EraseTakesEffect = true;
+            EraseTakesEffect = ProgramTakesEffect = true;
         }
 
         // The device's page erase reports the read-back of the page's first word, not its intent.
@@ -69,10 +79,23 @@ namespace
             return FirstWord(Page) == 0xFFFFFFFFu;
         }
 
-        static void ProgramWord(uint32_t Offset, uint32_t Data)
+        // The node's fast page program: the whole 64-byte page is committed in one pulse, and the
+        // adapter answers whether every word read back as staged - that read-back IS the write
+        // ack's verification. Programming only clears bits, like NOR, so a page that is not blank
+        // reads back different and the rule refuses it.
+        static bool ProgramPage(uint32_t Offset, const uint32_t *Data)
         {
-            for (uint32_t i = 0; i < 4; i++)
-                Bytes[Offset + i] &= (uint8_t)(Data >> (8u * i));
+            const uint32_t Page = Offset & ~(Bootloader::PAGE_SIZE - 1u);
+            bool Landed = true;
+            for (uint32_t i = 0; i < Bootloader::PAGE_SIZE / 4; i++)
+            {
+                uint32_t Word;
+                memcpy(&Word, Bytes + Page + i * 4u, sizeof(Word));
+                if (ProgramTakesEffect) Word &= Data[i];
+                memcpy(Bytes + Page + i * 4u, &Word, sizeof(Word));
+                if (Word != Data[i]) Landed = false;
+            }
+            return Landed;
         }
 
         static uint32_t ReadWord(uint32_t Offset)
@@ -110,6 +133,7 @@ namespace
     int NorFlash::Unlocks = 0;
     int NorFlash::Locks = 0;
     bool NorFlash::EraseTakesEffect = true;
+    bool NorFlash::ProgramTakesEffect = true;
 
     uint32_t Last = 0xFFFFFFFFu;
 
@@ -157,9 +181,17 @@ int main()
         CHECK_EQ(NorFlash::Erases, 1);
 
         Pattern(Chunk, 0, 0x10);
-        CHECK_EQ(HandleWrite(0, Chunk), 0u);     // the page-start chunk
+        CHECK_EQ(HandleWrite(0, Chunk), 0u);     // the page-start chunk: held, acked
+        // THE FLUSH RULE: the page-start chunk is staged, not programmed. Until its page's second
+        // chunk arrives the page still reads blank - so a session that stops here leaves an erased
+        // page, not a half-written one.
+        CHECK(NorFlash::AllErased(0, PAGE_SIZE));
+        CHECK_EQ(NorFlash::Unlocks, 0);          // and the flash controller was not even touched
+
         Pattern(Chunk, PAYLOAD_SIZE, 0x10);
         CHECK_EQ(HandleWrite(PAYLOAD_SIZE, Chunk), PAYLOAD_SIZE);
+        CHECK_EQ(NorFlash::Unlocks, 1);          // one page program, one unlock/lock pair
+        CHECK_EQ(NorFlash::Locks, 1);
 
         // The write path erased nothing: the only erase is the command's.
         CHECK_EQ(NorFlash::Erases, 1);
@@ -183,8 +215,8 @@ int main()
             CHECK_EQ(HandleWrite(Base + PAYLOAD_SIZE, Chunk), Base + PAYLOAD_SIZE);
         }
         CHECK_EQ(NorFlash::Erases, 2);
-        CHECK_EQ(NorFlash::Unlocks, 4); // one unlock per chunk still
-        CHECK_EQ(NorFlash::Locks, 4);
+        CHECK_EQ(NorFlash::Unlocks, 2); // one unlock per PAGE now, not per chunk
+        CHECK_EQ(NorFlash::Locks, 2);
 
         uint8_t Whole[64];
         for (uint32_t p = 0; p < 2; p++)
@@ -194,17 +226,17 @@ int main()
         }
     }
 
-    // --- 3. A lost write is re-sent as a write - nothing is erased ----------------
-    // The whole point of the split: the page was erased on purpose, so chunk 1 going missing costs
-    // one re-sent chunk. Under the erase-in-write rule the page would have been blank until a
-    // re-sent page start (E85).
+    // --- 3. A lost second chunk leaves the page BLANK, and one re-send repairs it ---
+    // The staging design is what makes this true: nothing is programmed until the page is complete,
+    // so the page the upload abandoned still reads 0xFF and its page-start is accepted again.
     NorFlash::Reset();
     Last = 0xFFFFFFFFu;
     {
         CHECK_EQ(HandleErase(0), 0u);
         Pattern(Chunk, 0, 0x30);
         CHECK_EQ(HandleWrite(0, Chunk), 0u);
-        // chunk 1 is "lost" (never sent), then re-sent
+        // the second chunk is "lost" (never sent): the page must still be blank
+        CHECK(NorFlash::AllErased(0, PAGE_SIZE));
         Pattern(Chunk, PAYLOAD_SIZE, 0x30);
         CHECK_EQ(HandleWrite(PAYLOAD_SIZE, Chunk), PAYLOAD_SIZE);
         CHECK_EQ(NorFlash::Erases, 1);
@@ -212,7 +244,6 @@ int main()
         Page(Whole, 0, 0x30);
         CHECK(NorFlash::Holds(0, Whole, sizeof(Whole)));
     }
-
     // --- 4. A page-start chunk into a page that still holds data is REFUSED -------
     // The tool skipped the erase (lost ack, or an uploader that assumes the old behaviour). The
     // chunk must not program into dirty bits, and the answer names the page so the tool erases it.
@@ -237,47 +268,60 @@ int main()
         CHECK_EQ(HandleWrite(0, Chunk), 0u);
     }
 
-    // --- 5. A chunk INSIDE a page is never checked ---------------------------------
-    // Its page's first word is whatever this upload programmed there, so a content check on it
-    // would refuse every second chunk of every page. Proof: a page whose first word is 0x00000000
-    // (not blank) still accepts a chunk in its second half.
+    // --- 5. A second-half chunk with no staged page-start is REFUSED ----------------
+    // There is nothing to program it with: the page program needs all 64 bytes. Refusing (with the
+    // page named) is what keeps a lost page-start from turning into a half-written page, and nothing
+    // is staged or programmed by the refusal.
     NorFlash::Reset();
     {
         NorFlash::FillByte(0, 0x00, PAYLOAD_SIZE); // the page's first half holds data
         Last = 0xFFFFFFFFu;
 
         Pattern(Chunk, PAYLOAD_SIZE, 0x50);
-        CHECK_EQ(HandleWrite(PAYLOAD_SIZE, Chunk), PAYLOAD_SIZE); // landed, not checked
-        CHECK(NorFlash::Holds(PAYLOAD_SIZE, Chunk, PAYLOAD_SIZE));
-        CHECK_EQ(NorFlash::Erases, 0);
+        CHECK_EQ(HandleWrite(PAYLOAD_SIZE, Chunk), 0x1u); // the PAGE, flagged
+        CHECK(NorFlash::AllErased(PAYLOAD_SIZE, PAYLOAD_SIZE));
+        CHECK_EQ(NorFlash::Unlocks, 0); // the flash controller was not touched
 
-        // The same offsets, one page start: there the check DOES run and refuses.
+        // The page-start chunk still runs its own check: this page is not blank, so it is refused.
         Pattern(Chunk, 0, 0x50);
         CHECK_EQ(HandleWrite(0, Chunk), 0x1u);
     }
 
-    // --- 6. A chunk that cannot be programmed onto what is there is refused -------
-    // No erase, no verify-by-proof: the read-back disagrees, so the ack names the page.
+    // --- 6. A page program that does not commit is REFUSED -------------------------
+    // The read-back is the ack's verification: the page program reports false when a word does not
+    // read back as staged, and the ack names the page instead of the chunk. The tool then erases and
+    // rewrites the page.
     NorFlash::Reset();
     {
-        uint8_t Old[64];
-        for (uint32_t i = 0; i < 64; i++) Old[i] = (uint8_t)(i * 3u);
-        NorFlash::Fill(0, Old, sizeof(Old));
-        Last = 0x00C0u;
+        CHECK_EQ(HandleErase(0), 0u);
+        Last = 0xFFFFFFFFu;
+        NorFlash::ProgramTakesEffect = false; // the controller declines the program
 
+        Pattern(Chunk, 0, 0x60);
+        CHECK_EQ(HandleWrite(0, Chunk), 0u); // staged (its page-start check passed: blank page)
         Pattern(Chunk, PAYLOAD_SIZE, 0x60);
         const uint32_t Ack = HandleWrite(PAYLOAD_SIZE, Chunk);
         CHECK(Ack != PAYLOAD_SIZE);
-        CHECK_EQ(Ack, 0x1u);                 // the page it could not write
+        CHECK_EQ(Ack, 0x1u); // the page it could not write
         CHECK(!NorFlash::Holds(PAYLOAD_SIZE, Chunk, PAYLOAD_SIZE));
-        CHECK_EQ(NorFlash::Erases, 0);
+        CHECK_EQ(NorFlash::Erases, 1); // the write did not erase it either
+
+        // The recovery: the page is blank (nothing landed), so erase + both chunks works.
+        NorFlash::ProgramTakesEffect = true;
+        CHECK_EQ(HandleErase(0), 0u);
+        Pattern(Chunk, 0, 0x60);
+        CHECK_EQ(HandleWrite(0, Chunk), 0u);
+        Pattern(Chunk, PAYLOAD_SIZE, 0x60);
+        CHECK_EQ(HandleWrite(PAYLOAD_SIZE, Chunk), PAYLOAD_SIZE);
+        uint8_t Whole[64];
+        Page(Whole, 0, 0x60);
+        CHECK(NorFlash::Holds(0, Whole, sizeof(Whole)));
     }
 
-    // --- 7. Retries: a mid-page chunk re-sends freely, a page start is refused -----
-    // A re-sent mid-page chunk is never checked, so it verifies and is acked. A re-sent PAGE-START
-    // chunk is NOT: its page is no longer blank (this upload programmed it), so the check refuses
-    // it and names the page - the tool's recovery is erase + both chunks, which is exactly what v2
-    // asks of an uploader and what the erase-in-write rule could not express.
+    // --- 7. Retries: a completed page refuses both of its chunks again --------------
+    // Neither a re-sent page-start (its page is no longer blank) nor a re-sent second chunk (the
+    // chunk it must join is not the one just staged) is acked: the tool's recovery is erase + both
+    // chunks, and the page survives the refusals untouched.
     NorFlash::Reset();
     Last = 0xFFFFFFFFu;
     {
@@ -286,14 +330,20 @@ int main()
         CHECK_EQ(HandleWrite(0, Chunk), 0u);
         Pattern(Chunk, PAYLOAD_SIZE, 0x70);
         CHECK_EQ(HandleWrite(PAYLOAD_SIZE, Chunk), PAYLOAD_SIZE);
-        CHECK_EQ(HandleWrite(PAYLOAD_SIZE, Chunk), PAYLOAD_SIZE); // the same chunk again: acked
-        CHECK(NorFlash::Holds(PAYLOAD_SIZE, Chunk, PAYLOAD_SIZE));
+        CHECK_EQ(HandleWrite(PAYLOAD_SIZE, Chunk), 0x1u); // re-sent second chunk: the page
+        CHECK_EQ(HandleWrite(0, Chunk), 0x1u);            // re-sent page start: the page
 
-        Pattern(Chunk, 0, 0x70);
-        CHECK_EQ(HandleWrite(0, Chunk), 0x1u); // the page is not blank any more: refused
         uint8_t Whole[64];
         Page(Whole, 0, 0x70);
-        CHECK(NorFlash::Holds(0, Whole, sizeof(Whole))); // and nothing was damaged by the refusal
+        CHECK(NorFlash::Holds(0, Whole, sizeof(Whole))); // and nothing was damaged by the refusals
+
+        // The tool's recovery, and the page is exactly the image again.
+        CHECK_EQ(HandleErase(0), 0u);
+        Pattern(Chunk, 0, 0x70);
+        CHECK_EQ(HandleWrite(0, Chunk), 0u);
+        Pattern(Chunk, PAYLOAD_SIZE, 0x70);
+        CHECK_EQ(HandleWrite(PAYLOAD_SIZE, Chunk), PAYLOAD_SIZE);
+        CHECK(NorFlash::Holds(0, Whole, sizeof(Whole)));
     }
 
     // --- 8. Misaligned and out-of-range chunks touch nothing ----------------------
@@ -460,7 +510,31 @@ int main()
         CHECK_EQ(HandleWrite(LastCodePage + PAYLOAD_SIZE, Chunk), LastCodePage + PAYLOAD_SIZE);
     }
 
-    std::printf("== bootloader write-path tests (v2: erase command + page-start check + ack rule): "
+    // --- 13. The flush rule across sessions: an abandoned page stays blank ---------
+    // A session that staged a page-start and stopped (reset, lost link) leaves the page erased: the
+    // next session's page-start is accepted because the page is still blank, so a half-buffered page
+    // can never park the recovery path. The staging buffer also does not leak across the boundary:
+    // BootloaderEntry clears LastWritten, so a stale buffer cannot be programmed into a new page.
+    NorFlash::Reset();
+    {
+        CHECK_EQ(HandleErase(0), 0u);
+        Last = 0xFFFFFFFFu;
+        Pattern(Chunk, 0, 0xA0);
+        CHECK_EQ(HandleWrite(0, Chunk), 0u);   // staged
+        CHECK(NorFlash::AllErased(0, PAGE_SIZE)); // and that is all it did
+
+        // New session (the entry clears the marker), same page.
+        Last = 0xFFFFFFFFu;
+        Pattern(Chunk, 0, 0xB0);
+        CHECK_EQ(HandleWrite(0, Chunk), 0u);      // accepted: the page is blank
+        Pattern(Chunk, PAYLOAD_SIZE, 0xB0);
+        CHECK_EQ(HandleWrite(PAYLOAD_SIZE, Chunk), PAYLOAD_SIZE);
+        uint8_t Whole[64];
+        Page(Whole, 0, 0xB0);
+        CHECK(NorFlash::Holds(0, Whole, sizeof(Whole)));
+    }
+
+    std::printf("== bootloader write-path tests (v2: erase command + staged page + flush rule): "
                 "%d checks, %d failures ==\n",
                 checks, failures);
     return failures == 0 ? 0 : 1;
