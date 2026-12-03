@@ -340,16 +340,16 @@ static void HandleWrite(uint32_t Offset, const uint8_t *Payload)
     SendRaw(Resp, sizeof(Resp));
 }
 
-// CRC32 of the WHOLE app region - there is no offset and no length: the CRC is one number that
-// describes the app space, so the tool's expected value is its own CRC of the image padded to the
-// app size with 0xFF (the upload blanks the tail so the padding is real flash content). The running
-// value is fed through one loop - a table would cost 1 KB the 2 KB image does not have.
-__attribute__((always_inline)) static inline uint32_t AppDigest()
+// CRC32 of [0, Length) of the app region. The CRC request names the length in the header's own slot
+// (owner ruling 2026-12-03: the CRC covers the IMAGE, not the app space, so the upload can skip the
+// tail erase), so there is no offset and no padding: the running value is fed through one loop over
+// exactly the bytes asked for - a table would cost 1 KB the 2 KB image does not have.
+__attribute__((always_inline)) static inline uint32_t AppDigest(uint32_t Length)
 {
     const uint8_t *Src = (const uint8_t *)APP_BASE;
 
     uint32_t Crc = 0xFFFFFFFFu;
-    for (uint32_t i = 0; i < APP_SIZE; i++)
+    for (uint32_t i = 0; i < Length; i++)
         Crc = Bootloader::Crc32Step(Crc, Src[i]);
     return Crc ^ 0xFFFFFFFFu;
 }
@@ -360,7 +360,10 @@ static void HandleRead(uint32_t Offset)
     // staging buffer is needed (it also drops the library memcpy/memset from the image).
     static uint8_t Resp[Bootloader::DATA_SIZE];
     const uint8_t *Src = (const uint8_t *)(APP_BASE + Offset);
-    bool Valid = Offset <= APP_SIZE && APP_SIZE - Offset >= Bootloader::PAYLOAD_SIZE;
+    // `Offset <= APP_SIZE - PAYLOAD_SIZE` is the wrap-safe bound in one compare: an offset past the
+    // region underflows to a huge value, which this rejects (measured: one compare, not the
+    // subtract-plus-compare pair; the same trick ErasePage uses on APP_CODE_SIZE).
+    bool Valid = Offset <= APP_SIZE - Bootloader::PAYLOAD_SIZE;
     uint8_t *Dst = Resp + Bootloader::HEADER_SIZE; // the payload slot
 
 #ifdef BL_DIGEST_READ_HOOK
@@ -371,7 +374,9 @@ static void HandleRead(uint32_t Offset)
     // frame differs.
     if (Offset == BL_DIGEST_HOOK_OFFSET)
     {
-        uint32_t Crc = AppDigest();
+        // The bench carrier has no length of its own, so it keeps the whole-region semantic the
+        // command had before the length parameter existed.
+        uint32_t Crc = AppDigest(APP_SIZE);
         for (uint8_t i = 0; i < Bootloader::PAYLOAD_SIZE; i++)
             Dst[i] = i < 4 ? (uint8_t)(Crc >> (8u * i)) : 0xFFu;
         Bootloader::EncodeReadFrame(Offset, Resp);
@@ -395,11 +400,23 @@ static void HandleIdentify()
     SendRaw(Identify.Bytes, Bootloader::IDENTIFY_RESP_SIZE);
 }
 
-static void HandleDigest()
+static void HandleDigest(uint8_t *Frame)
 {
-    static uint8_t Resp[Bootloader::DIGEST_RESP_SIZE];
-    Bootloader::EncodeDigestResponse(AppDigest(), Resp);
-    SendRaw(Resp, sizeof(Resp));
+    const uint32_t Length = Bootloader::Offset(Frame);
+    // Refuse by name, never clamp: a length of 0 (an empty range) or one past the app space answers
+    // that length with bit 0 set, the protocol's failure flag, so the sender can say which length was
+    // refused - a clamped length would be a CRC that proves the wrong bytes. Neither case reads a
+    // byte of flash. `Bootloader::CrcLengthOk` is the rule, one copy shared with the core.
+    const uint32_t Answer = Bootloader::CrcLengthOk(Length, APP_SIZE)
+                                ? AppDigest(Length)
+                                : Bootloader::CrcRefusalValue(Length);
+    // The answer is built IN PLACE in the received frame, like HandleJump's ack: both directions are
+    // header-only, so bytes 0 and 6 already hold the frame markers and only the body and the control
+    // byte change. It saves the static response buffer and its two marker stores - 8 B of a region
+    // that has none (measured).
+    memcpy(Frame + 2, &Answer, 4);
+    Bootloader::WriteControl(Frame, Bootloader::CMD_DIGEST_RESP, Bootloader::DIGEST_RESP_SIZE);
+    SendRaw(Frame, Bootloader::DIGEST_RESP_SIZE);
 }
 
 // Blanks the 64-byte page named by the offset - the erase the write path no longer performs.
@@ -417,6 +434,11 @@ static void HandleErase(uint32_t Offset)
 // Entry
 // ---------------------------------------------------------------------------
 
+// The jump to the app never returns, so the compiler must not keep a return path (or its register
+// save) for it: the app's reset vector takes the core over completely. `__builtin_unreachable()`
+// says so after the call, which is dead code either way - it was a `for (;;)` the compiler emitted
+// after a call that cannot come back, and the 2 KB region has no room for dead code (4 B).
+static void JumpToApp() __attribute__((noreturn));
 static void JumpToApp()
 {
     __disable_irq();
@@ -425,7 +447,7 @@ static void JumpToApp()
     // measured 20 B of the 2 KB region for an instruction pair that cannot run.)
     // The app's own startup sets sp/gp/mtvec; a plain jump to its reset vector is enough.
     ((void (*)(void))APP_BASE)();
-    for (;;) {} // unreachable
+    __builtin_unreachable();
 }
 
 // Answer the jump (0b1011) and then leave for the app. The ack is built IN PLACE in the frame the
@@ -473,7 +495,7 @@ static void Serve()
         // The bench build reaches the same AppDigest through the read hook below (its carrier
         // frame), so it leaves this dispatch out to stay inside the 2 KB.
         else if (Cmd == Bootloader::CMD_DIGEST_REQ)
-            HandleDigest();
+            HandleDigest(Frame);
 #endif
     }
 }
