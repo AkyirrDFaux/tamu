@@ -24,12 +24,25 @@
 // is at most 28 bytes and NUL-padded), so the version is not visible in a frame length - the
 // control byte is what tells the two apart.
 //
-// The digest request is the shortest frame there is - start | control | end, 3 bytes - because the
-// CRC always covers the WHOLE app space: there is no offset and no length to carry. Its response
-// echoes nothing either, it is start | control | crc32 | end = 7 bytes. The CRC is CRC32 of
-// [0, app size) (the app size the identify response reports).
-// Bytes past the end of the image read as their flash value (0xFF once the tail is blanked, which
-// the upload procedure does), so the value is a function of the image alone.
+// The CRC request carries the LENGTH of the range it asks about, in the header's own slot:
+// start | control | length (u32) | end = 7 bytes like every other header-only frame. The CRC is
+// CRC32 of [0, Length) of the app region, and its response is start | control | crc32 | end =
+// 7 bytes (no echo).
+//
+// The length is the IMAGE's length, not the app space's (owner ruling, 2026-12-03: "let's define
+// CRC over image length, and pass it in the CRC request command, so we can skip unnecessary
+// erases"). The tail past the image is therefore neither covered by the CRC nor blanked by the
+// upload: a shrunk image can leave stale bytes past its end, nothing reads them, and the CRC no
+// longer vouches for them - the owner's trade, taken to delete 461 tail-sector erases (17.60 s) of
+// a core install.
+//
+// A length the device cannot answer is REFUSED, never clamped (a clamped length would be a CRC
+// that proves the wrong bytes): the response carries the requested length with bit 0 set, the same
+// failure flag an erase ack and a write ack use. Two lengths are refused - 0 (an empty range, which
+// would otherwise answer the CRC of nothing) and a length past the app space. The value names which
+// request was refused, so a sender can tell them apart. A real CRC that happened to equal the
+// requested length | 1 would be read as a refusal; nothing is accepted on that path, so the
+// ambiguity fails safe (2^-32 for any given image).
 // CRC32 is the reflected 0xEDB88320 polynomial, init 0xFFFFFFFF, final XOR 0xFFFFFFFF (the
 // CRC-32/ISO-HDLC that zlib.crc32 computes).
 //
@@ -65,14 +78,15 @@ namespace Bootloader
     constexpr uint8_t CMD_ERASE_RESP    = 0x5; // 0b0101 - the page it blanked, bit 0 = failure
     constexpr uint8_t CMD_WRITE         = 0x6; // 0b0110 - write one 32-byte chunk
     constexpr uint8_t CMD_WRITE_RESP    = 0x7; // 0b0111 - the last written offset
-    // CRC32 of the WHOLE app space (no range arguments, no offset): 0b1000/0b1001 in
-    // Docs/Services/Bootloader.md, and the opcode the app's client sends (app/lib/core/
-    // bootloader.dart: cmdCrcRequest = 0x8). "digest" is the pre-v2 name for the same command, so
-    // the two names alias one opcode pair - the DAS dispatches on CMD_DIGEST_REQ and the core on
-    // CMD_CRC_REQ, and they must not be able to disagree about the byte again. 0b1100-0b1111 stay
-    // unassigned and have no frame size, so Decode can never accept one (bootloader_test.cpp).
-    constexpr uint8_t CMD_CRC_REQ       = 0x8; // 0b1000 - CRC32 of the whole app space
-    constexpr uint8_t CMD_CRC_RESP      = 0x9; // 0b1001 - the CRC32 of the whole app space
+    // CRC32 of [0, Length) of the app region - the request names Length in the header's slot
+    // (no offset: the range always starts at 0): 0b1000/0b1001 in Docs/Services/Bootloader.md, and
+    // the opcode the app's client sends (app/lib/core/bootloader.dart: cmdCrcRequest = 0x8).
+    // "digest" is the pre-v2 name for the same command, so the two names alias one opcode pair -
+    // the DAS dispatches on CMD_DIGEST_REQ and the core on CMD_CRC_REQ, and they must not be able
+    // to disagree about the byte again. 0b1100-0b1111 stay unassigned and have no frame size, so
+    // Decode can never accept one (bootloader_test.cpp).
+    constexpr uint8_t CMD_CRC_REQ       = 0x8; // 0b1000 - CRC32 of [0, Length)
+    constexpr uint8_t CMD_CRC_RESP      = 0x9; // 0b1001 - the CRC32 of [0, Length)
     constexpr uint8_t CMD_DIGEST_REQ    = CMD_CRC_REQ;  // pre-v2 name, same opcode
     constexpr uint8_t CMD_DIGEST_RESP   = CMD_CRC_RESP; // pre-v2 name, same opcode
     // 0b1010 - jump to the app: the offset is ignored. The node ANSWERS (0b1011) and then jumps
@@ -97,8 +111,10 @@ namespace Bootloader
     constexpr uint8_t HEADER_SIZE    = 6;  // start + control + offset
     constexpr uint8_t READ_REQ_SIZE  = HEADER_SIZE + 1;                    // header + end
     constexpr uint8_t DATA_SIZE      = HEADER_SIZE + PAYLOAD_SIZE + 1;     // header + payload + end
-    // Digest (CRC): the request carries nothing (start | control | end), the response the CRC (u32).
-    constexpr uint8_t DIGEST_REQ_SIZE  = 3;                          // start | control | end
+    // CRC: the request names the length of the range it asks about in the header's own slot
+    // (start | control | length | end = 7 bytes, the shape every header-only frame has); the
+    // response carries the CRC32 of [0, Length) (start | control | crc32 | end).
+    constexpr uint8_t DIGEST_REQ_SIZE  = HEADER_SIZE + 1;            // start | control | length | end
     constexpr uint8_t DIGEST_RESP_SIZE = 2 + 4 + 1;                  // start | control | crc | end
     // Erase: header-only both ways - the request names the page in the offset slot (any offset
     // inside it), the ack carries the page it blanked. One page per request, see ErasePage.
@@ -386,13 +402,50 @@ namespace Bootloader
     }
 
     // -----------------------------------------------------------------------
-    // CRC32 (the digest command)
+    // CRC over a length (the CRC command)
+    // -----------------------------------------------------------------------
+    //
+    // The request names the length of the range it asks about and nothing else: the range always
+    // starts at the app region's base, so there is no offset, and one u32 is the whole frame body.
+    // The device answers CRC32 of [0, Length), or refuses.
+    //
+    // THE REFUSAL RULE (one copy, host-tested - bootloader_test.cpp). A length is answerable only
+    // when `1 <= Length <= AppSize`; both ends are refused rather than clamped, because a clamped
+    // length is a CRC that proves bytes nobody asked about (Length 0 would answer the CRC of
+    // nothing, and a length past the region would read past the part). The refusal answer is the
+    // requested length with bit 0 set - the same flag an erase ack and a write ack use - so the
+    // value names which length was refused: 0x00000001 for an empty range, 0x3801 for 14336 B on
+    // the DAS, and so on.
+    //
+    // `Length - 1 < AppSize` is the whole test in one subtraction and one compare (unsigned):
+    // Length 0 wraps to 0xFFFFFFFF, which is never below a real app size. Neither part needs an
+    // aligned length: both loop over bytes, so the image's own length - 13812 B on the DAS, 741 KB
+    // on the core - is asked for exactly.
+    constexpr bool CrcLengthOk(uint32_t Length, uint32_t AppSize)
+    {
+        return (uint32_t)(Length - 1u) < AppSize;
+    }
+
+    // The CRC a refusal answers: the requested length, bit 0 set (the protocol's failure flag).
+    constexpr uint32_t CrcRefusalValue(uint32_t Length) { return Length | 1u; }
+
+    // Does this CRC response carry a refusal for `Length` rather than a value? A real CRC that
+    // happened to equal `Length | 1` reads as a refusal - the caller then aborts, never accepts.
+    constexpr bool CrcRefused(uint32_t Answer, uint32_t Length)
+    {
+        return Answer == CrcRefusalValue(Length);
+    }
+
+    // The range length a CRC request names (in the header's own slot).
+    inline uint32_t CrcLength(const uint8_t *Frame) { return Offset(Frame); }
+
+    // -----------------------------------------------------------------------
+    // CRC32
     // -----------------------------------------------------------------------
     //
     // One step of the reflected CRC-32/ISO-HDLC (poly 0xEDB88320), fed byte by byte. Exposed as
-    // a step so the node can run one loop over a range that runs past the end of the app region
-    // (padding with 0xFF) without a second copy of the loop - and without a 1 KB table, which
-    // the 2 KB bootloader does not have.
+    // a step so a device can run one loop over the device's own transport without a second copy -
+    // and without a 1 KB table, which the 2 KB bootloader does not have.
     constexpr uint32_t Crc32Step(uint32_t Crc, uint8_t Byte)
     {
         Crc ^= Byte;
@@ -416,21 +469,17 @@ namespace Bootloader
         return Crc;
     }
 
-    // Digest request: the shortest frame - start | control | end. The CRC covers the whole app
-    // space, so there is nothing to carry.
-    inline void EncodeDigestRequest(uint8_t *Out)
+    // CRC request: header-only, the length of the range in the header's own slot.
+    inline void EncodeDigestRequest(uint32_t Length, uint8_t *Out)
     {
-        Out[0] = START;
-        Out[DIGEST_REQ_SIZE - 1] = END;
-        WriteControl(Out, CMD_DIGEST_REQ, DIGEST_REQ_SIZE);
+        EncodeHeaderFrame(CMD_DIGEST_REQ, Length, Out);
     }
 
-    // CRC request: same 3-byte shape as digest request (no arguments, whole app space).
-    inline void EncodeCrcRequest(uint8_t *Out)
+    // CRC request, under its post-v2 name: the same 7-byte frame as EncodeDigestRequest, because
+    // the two names are one command (see CMD_CRC_REQ).
+    inline void EncodeCrcRequest(uint32_t Length, uint8_t *Out)
     {
-        Out[0] = START;
-        Out[DIGEST_REQ_SIZE - 1] = END;
-        WriteControl(Out, CMD_CRC_REQ, DIGEST_REQ_SIZE);
+        EncodeHeaderFrame(CMD_CRC_REQ, Length, Out);
     }
 
     // Erase request: header-only, naming the 64-byte page with its own base offset.
@@ -453,7 +502,8 @@ namespace Bootloader
         EncodeHeaderFrame(CMD_JUMP_RESP, 0, Out);
     }
 
-    // CRC response: same 7-byte shape as digest response, carrying the CRC32 of the whole app space.
+    // CRC response: same 7-byte shape as digest response, carrying the CRC32 of [0, Length) - or,
+    // when the request's length was refused, that length with bit 0 set (see CrcRefusalValue).
     inline void EncodeCrcResponse(uint32_t Crc, uint8_t *Out)
     {
         Out[0] = START;
@@ -499,8 +549,8 @@ namespace Bootloader
         ERASE_RESP_SIZE,    // CMD_ERASE_RESP    (0b0101) - erase response
         DATA_SIZE,          // CMD_WRITE         (0b0110) - write (32-byte chunk)
         READ_REQ_SIZE,      // CMD_WRITE_RESP    (0b0111) - write response
-        DIGEST_REQ_SIZE,    // CMD_CRC_REQ       (0b1000) - CRC of whole app space request
-        DIGEST_RESP_SIZE,   // CMD_CRC_RESP      (0b1001) - CRC of whole app space response
+        DIGEST_REQ_SIZE,    // CMD_CRC_REQ       (0b1000) - CRC of [0, Length) request
+        DIGEST_RESP_SIZE,   // CMD_CRC_RESP      (0b1001) - CRC of [0, Length) response
         READ_REQ_SIZE,      // CMD_JUMP_REQ      (0b1010) - jump to app request
         READ_REQ_SIZE,      // CMD_JUMP_RESP     (0b1011) - jump response (ack before jump)
         0,                  // 0b1100 - unassigned (Docs: 0b1100-0b1111 are unassigned)
@@ -517,7 +567,7 @@ namespace Bootloader
     // Validates a complete frame; returns the command, or INVALID when the frame is bad.
     inline uint8_t Decode(const uint8_t *Frame, uint16_t Len)
     {
-        if (Len < DIGEST_REQ_SIZE || Frame[0] != START) // 3 bytes: the shortest frame there is
+        if (Len < DIGEST_REQ_SIZE || Frame[0] != START) // 7 bytes: the shortest frame there is
             return INVALID;
         if ((Frame[1] & 0xE0u) != 0) // padding (bits 5-7) must be zero
             return INVALID;

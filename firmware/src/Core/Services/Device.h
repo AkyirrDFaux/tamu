@@ -335,9 +335,17 @@ inline void DeviceService::HandleBootloaderPassthrough(const PacketFrame &Frame,
         Len = Bootloader::DATA_SIZE;
     }
     else if (Cid == 0x24)
-    { // CRC (0b100x): the request takes NO arguments - the CRC always covers the whole app
-      // space - so it is relayed as the bootloader's 3-byte CRC request.
-        Bootloader::EncodeDigestRequest(Raw);
+    { // CRC (0b100x): Length (4) - the range [0, Length) of the app region the node covers. The
+      // length is the IMAGE's (owner ruling 2026-12-03), so the node's CRC and the tail past it are
+      // independent; the node refuses a length of 0 or one past its app space with that length and
+      // bit 0 set, which reaches the app verbatim in the CRC response.
+        if (PayloadBytes(Frame) < 4)
+        {
+            RefuseShortRequest(Frame, 4);
+            return;
+        }
+        Offset = LoadUnaligned<uint32_t>(Frame.Payload);
+        Bootloader::EncodeCrcRequest(Offset, Raw);
         Len = Bootloader::DIGEST_REQ_SIZE;
     }
     else if (Cid == 0x25)
@@ -609,11 +617,12 @@ inline void DeviceService::PollBootloaderPassthrough()
             else                  Fail = KPtReasonNodeFail;
         }
         else if (PtCid == 0x24)
-        { // CRC (0b100x): the node answers with the CRC32 of the whole app space (7-byte frame,
-          // no offset). The core forwards the four CRC bytes and owns no comparison; the app
-          // compares them against its own CRC of the image padded to the app size. A frame of any
-          // other command cannot reach here any more - the sink rejects one against this CID's
-          // response command (BootloaderRxFeed, card t_c9a37bb8) - so the value is this request's.
+        { // CRC (0b100x): the node answers with the CRC32 of [0, Length) - the length this request
+          // sent (7-byte frame, no echo). The core forwards the four bytes and owns no comparison:
+          // the app compares them against its own CRC of the image it asked about. A node that
+          // REFUSES the length answers that length with bit 0 set (Bootloader::CrcRefused), which
+          // reaches the app verbatim so it can say which length was refused - the core reads no
+          // semantics into the value and never answers SUCCESS on its behalf.
             uint32_t Crc = Bootloader::DigestCrc(PtRx);
             memcpy(Out, &Crc, 4);
             OutLen = 4;
@@ -943,7 +952,7 @@ bool DeviceService::Handle(const PacketFrame &Frame)
         case 0x21: // Bootloader passthrough: read
         case 0x22: // Bootloader passthrough: erase one page
         case 0x23: // Bootloader passthrough: write
-        case 0x24: // Bootloader passthrough: CRC of the whole app space
+        case 0x24: // Bootloader passthrough: CRC of the range the request's length names
         case 0x25: // Bootloader passthrough: jump to the app (the node acks, then leaves)
         {
             HandleBootloaderPassthrough(Frame, Cid);

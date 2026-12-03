@@ -465,10 +465,11 @@ int main()
         // CRC) and the DAS (which encodes the digest) cannot drift apart on the wire.
         uint8_t A[DIGEST_REQ_SIZE];
         uint8_t B[DIGEST_REQ_SIZE];
-        EncodeCrcRequest(A);
-        EncodeDigestRequest(B);
+        EncodeCrcRequest(13812u, A);
+        EncodeDigestRequest(13812u, B);
         CHECK(memcmp(A, B, sizeof(A)) == 0);
         CHECK_EQ(Decode(A, DIGEST_REQ_SIZE), CMD_CRC_REQ);
+        CHECK_EQ(CrcLength(A), 13812u); // the range the request asks about
 
         uint8_t C[DIGEST_RESP_SIZE];
         uint8_t D[DIGEST_RESP_SIZE];
@@ -480,25 +481,44 @@ int main()
         CHECK_EQ(DigestCrc(C), 0x12345678u);
     }
 
-    // --- digest request/response layout --------------------------------------
+    // --- CRC request/response layout -----------------------------------------
     {
-                // The CRC always covers the whole app space, so the request carries nothing: it is the
-        // shortest frame the codec has - start | control | end, 3 bytes.
+        // The request carries the LENGTH of the range it asks about in the header's own slot, so it
+        // is the 7-byte header shape every other request/ack has: start | control | length | end.
         uint8_t Req[DIGEST_REQ_SIZE];
-        EncodeDigestRequest(Req);
-        CHECK_EQ(sizeof(Req), 3);
-        CHECK_EQ(DIGEST_REQ_SIZE, 3);
+        EncodeDigestRequest(13812u, Req);
+        CHECK_EQ(sizeof(Req), 7);
+        CHECK_EQ(DIGEST_REQ_SIZE, 7);
         CHECK_EQ(Req[0], START);
-        CHECK_EQ(Req[2], END);
+        CHECK_EQ(Req[6], END);
         CHECK_EQ(Req[1] & 0x0Fu, CMD_DIGEST_REQ);
         CHECK_EQ(Req[1] & 0xE0u, 0);
-        CHECK_EQ((Req[1] >> 4) & 1u, RefParity(Req, DIGEST_REQ_SIZE)); // parity of the command alone
+        CHECK_EQ((Req[1] >> 4) & 1u, RefParity(Req, DIGEST_REQ_SIZE)); // parity covers the length
+        CHECK_EQ(Req[2], 0xF4);                                        // 13812 = 0x35F4, little-endian
+        CHECK_EQ(Req[3], 0x35);
+        CHECK_EQ(Req[4], 0x00);
+        CHECK_EQ(Req[5], 0x00);
+        CHECK_EQ(CrcLength(Req), 13812u);
         CHECK_EQ(Decode(Req, DIGEST_REQ_SIZE), CMD_DIGEST_REQ);
-        CHECK_EQ(Decode(Req, DIGEST_RESP_SIZE), INVALID); // wrong length for the command
-        CHECK_EQ(Decode(Req, READ_REQ_SIZE), INVALID);
-        CHECK_EQ(Decode(Req, 2), INVALID);                // shorter than the frame
+        // The request and the response are the SAME 7-byte shape now (the request's slot carries the
+        // length, the response's the CRC), so only the command in the control byte tells them apart -
+        // and Decode answers with that command.
+        CHECK_EQ(DIGEST_REQ_SIZE, DIGEST_RESP_SIZE);
+        CHECK_EQ(Decode(Req, READ_REQ_SIZE), CMD_DIGEST_REQ);
+        CHECK_EQ(Decode(Req, 6), INVALID); // shorter than the frame
+        CHECK_EQ(Decode(Req, 2), INVALID);
 
-        // The response is start | control | crc32 | end = 7 bytes; no offset is echoed.
+        // The length is part of the parity: flip any of its bytes and the frame is rejected.
+        uint8_t BadReq[DIGEST_REQ_SIZE];
+        for (uint16_t i = 2; i < 6; i++)
+            for (int bit = 0; bit < 8; bit++)
+            {
+                std::memcpy(BadReq, Req, DIGEST_REQ_SIZE);
+                BadReq[i] ^= (uint8_t)(1u << bit);
+                CHECK_EQ(Decode(BadReq, DIGEST_REQ_SIZE), INVALID);
+            }
+
+        // The response is start | control | crc32 | end = 7 bytes; nothing is echoed.
         uint8_t Resp[DIGEST_RESP_SIZE];
         EncodeDigestResponse(0xDEADBEEFu, Resp);
         CHECK_EQ(sizeof(Resp), 7);
@@ -511,7 +531,7 @@ int main()
         CHECK_EQ(Resp[2], 0xEF);              // u32 little-endian, right after the control byte
         CHECK_EQ(Resp[5], 0xDE);
         CHECK_EQ(Decode(Resp, DIGEST_RESP_SIZE), CMD_DIGEST_RESP);
-        CHECK_EQ(Decode(Resp, DIGEST_REQ_SIZE), INVALID);
+        CHECK_EQ(Decode(Resp, DIGEST_REQ_SIZE), CMD_DIGEST_RESP); // one size, two commands
 
         // Every single-bit flip of either frame must be rejected.
         uint8_t Bad[DIGEST_RESP_SIZE];
@@ -523,8 +543,49 @@ int main()
                 CHECK_EQ(Decode(Bad, DIGEST_RESP_SIZE), INVALID);
             }
 
+        // The DAS builds its answer IN PLACE in the received frame (it has 2 KB of flash and no
+        // room for a second buffer): the 7-byte request has the response's shape, so filling the
+        // body and rewriting the control byte must equal the encoder byte for byte. Pinned here so
+        // the two ends' answers cannot drift.
+        std::memcpy(BadReq, Req, DIGEST_REQ_SIZE);
+        const uint32_t Answer = 0xDEADBEEFu;
+        std::memcpy(BadReq + 2, &Answer, 4);
+        WriteControl(BadReq, CMD_DIGEST_RESP, DIGEST_RESP_SIZE);
+        CHECK(memcmp(BadReq, Resp, DIGEST_RESP_SIZE) == 0);
+
         PrintHex("digestreq", Req, DIGEST_REQ_SIZE);
         PrintHex("digestresp", Resp, DIGEST_RESP_SIZE);
+    }
+
+    // --- the CRC length rule: one copy, refused by name, never clamped ----------
+    // Docs/Services/Bootloader.md "CRC request": a length of 0 or one past the app space is
+    // answerable by nothing, so both devices answer the requested length with bit 0 set. The
+    // values here are the DAS's geometry (0x3800 = 14,336 B) and the core's (2.6 MB-ish, taken
+    // from the partition table at build time - only the rule matters here).
+    {
+        const uint32_t Das = 0x3800u;
+        CHECK(CrcLengthOk(1u, Das));       // the smallest answerable range
+        CHECK(CrcLengthOk(0x35F4u, Das));  // the DAS image's own length, 13,812
+        CHECK(CrcLengthOk(Das, Das));      // the whole app space is still a legal range
+        CHECK(!CrcLengthOk(0u, Das));      // an empty range: the CRC of nothing
+        CHECK(!CrcLengthOk(Das + 1u, Das));// one byte past the app space
+        CHECK(!CrcLengthOk(0xFFFFFFFFu, Das)); // a huge length cannot wrap into range
+        CHECK(!CrcLengthOk(1u, 0u));       // no region at all (a core without its partition)
+
+        // The refusal names the request it refused, so the two cases stay distinguishable.
+        CHECK_EQ(CrcRefusalValue(0u), 0x00000001u);
+        CHECK_EQ(CrcRefusalValue(Das + 1u), 0x00003801u);
+        CHECK_EQ(CrcRefusalValue(0x2001u), 0x00002001u);
+        CHECK(CrcRefused(CrcRefusalValue(0u), 0u));
+        CHECK(CrcRefused(CrcRefusalValue(Das + 1u), Das + 1u));
+        CHECK(!CrcRefused(0xDEADBEEFu, 13812u)); // a real CRC is not a refusal
+        // The one documented ambiguity, pinned so nobody "fixes" it silently: a real CRC that
+        // EQUALS the requested length | 1 reads as a refusal. The client checks refusal first, so
+        // that image would abort the run - it is never accepted on a wrong value.
+        CHECK(CrcRefused(0x000035F5u, 13812u)); // 13812 | 1 == 0x35F5
+        CHECK(!CrcRefused(0x000035F5u, 0x35F4u - 2u)); // ... and only for THAT length
+        std::printf("crc length: 1..app space answerable, 0 and past-app-space refused with the "
+                    "length | 1 (0x00000001 / 0x00003801 for the DAS)\n");
     }
 
     // --- the digest's CRC32 is the one zlib.crc32 computes ---------------------
@@ -538,8 +599,8 @@ int main()
         const uint8_t Erased[4] = {0xFF, 0xFF, 0xFF, 0xFF}; // flash's erased value
         CHECK_EQ(Crc32(Erased, 4), 0xFFFFFFFFu);
 
-        // Feeding range byte by byte through Crc32Step - what the node does, because it pads
-        // past the end of the app region one byte at a time - equals the whole-buffer form.
+        // Feeding a range byte by byte through Crc32Step - what both bootloaders do, one byte at a
+        // time over [0, Length) - equals the whole-buffer form.
         uint8_t Range[64];
         for (int i = 0; i < 64; i++) Range[i] = (uint8_t)i;
         uint32_t Crc = 0xFFFFFFFFu;
@@ -579,7 +640,7 @@ int main()
         Rows[6] = Put("write        ", DATA_SIZE);
         EncodeWriteResponse(0x1040u, Buf);
         Rows[7] = Put("write-resp   ", READ_REQ_SIZE);
-        EncodeDigestRequest(Buf);
+        EncodeDigestRequest(13812u, Buf);
         Rows[8] = Put("digest-req   ", DIGEST_REQ_SIZE);
         EncodeDigestResponse(0xDEADBEEFu, Buf);
         Rows[9] = Put("digest-resp  ", DIGEST_RESP_SIZE);

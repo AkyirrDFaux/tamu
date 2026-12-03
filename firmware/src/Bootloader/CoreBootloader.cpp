@@ -474,6 +474,37 @@ static uint16_t FrameLen = 0;
 static constexpr uint32_t FRAME_TIMEOUT_MS = 250;
 static uint32_t FrameStartMs = 0;
 
+// The CRC of [0, Length) of the app region - the request names the length in the header's own slot,
+// and the client asks for the image's own length so the tail past it is neither covered nor erased
+// (owner ruling 2026-12-03; Docs/Services/Bootloader.md, "CRC request"). A length the region cannot
+// hold is REFUSED with the length and bit 0 set, never clamped: a clamped length would be a CRC
+// that proves bytes the caller never asked about. `Bootloader::CrcLengthOk` is the rule (host-tested
+// in test/native/bootloader_test.cpp), shared with the DAS bootloader so the two cannot disagree.
+static void HandleCrc(uint32_t Length)
+{
+    const uint32_t AppSize = App != nullptr ? App->size : 0;
+    uint32_t Crc;
+    if (Bootloader::CrcLengthOk(Length, AppSize))
+    {
+        Crc = 0;
+        uint8_t Buf[256];
+        for (uint32_t Off = 0; Off < Length; Off += sizeof(Buf))
+        {
+            const uint32_t Chunk = (Length - Off < sizeof(Buf)) ? Length - Off : sizeof(Buf);
+            esp_partition_read(App, Off, Buf, Chunk);
+            Crc = Bootloader::Crc32Update(Crc, Buf, Chunk);
+        }
+    }
+    else
+    {
+        Crc = Bootloader::CrcRefusalValue(Length);
+    }
+
+    uint8_t Resp[Bootloader::DIGEST_RESP_SIZE];
+    Bootloader::EncodeCrcResponse(Crc, Resp);
+    SendFrame(Resp, sizeof(Resp));
+}
+
 static void Dispatch()
 {
     const uint8_t Cmd = (uint8_t)(FrameBuf[1] & 0x0Fu);
@@ -487,24 +518,7 @@ static void Dispatch()
     else if (Cmd == Bootloader::CMD_ERASE_REQ)
         HandleErase(Offset);
     else if (Cmd == Bootloader::CMD_CRC_REQ)
-    {
-        // CRC of the whole app space
-        uint32_t Crc = 0;
-        if (App != nullptr)
-        {
-            const uint32_t AppSize = App->size;
-            uint8_t Buf[256];
-            for (uint32_t Off = 0; Off < AppSize; Off += sizeof(Buf))
-            {
-                uint32_t Chunk = (AppSize - Off < sizeof(Buf)) ? AppSize - Off : sizeof(Buf);
-                esp_partition_read(App, Off, Buf, Chunk);
-                Crc = Bootloader::Crc32Update(Crc, Buf, Chunk);
-            }
-        }
-        uint8_t Resp[Bootloader::DIGEST_RESP_SIZE];
-        Bootloader::EncodeCrcResponse(Crc, Resp);
-        SendFrame(Resp, sizeof(Resp));
-    }
+        HandleCrc(Bootloader::CrcLength(FrameBuf));
     else if (Cmd == Bootloader::CMD_JUMP_REQ)
     {
         // The bootloader is the factory partition. To "jump to app", we need to select

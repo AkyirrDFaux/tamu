@@ -730,10 +730,12 @@ CID_SEND=$(sed -n '/inline void DeviceService::HandleBootloaderPassthrough(/,/Is
 CID_POLL=$(sed -n '/if (PtCid == 0x20)/,/PtPending = false;/p' "$DEV_H")
 cid_fail=0
 for pair in 0x20:EncodeIdentifyRequest 0x21:EncodeReadRequest 0x22:EncodeEraseRequest \
-            0x23:EncodeWrite 0x24:EncodeDigestRequest 0x25:EncodeJumpRequest; do
+            0x23:EncodeWrite 0x24:EncodeCrcRequest 0x25:EncodeJumpRequest; do
     cid=${pair%%:*}
     enc=${pair##*:}
-    if ! printf '%s\n' "$CID_SEND" | grep -A10 "Cid == $cid)" | grep -q "$enc"; then
+    # -A16: the CRC branch validates the length first, so its encoder sits further down its block
+    # than the other CIDs'. The pocket cannot reach a neighbour: each branch ends with its own `Len =`.
+    if ! printf '%s\n' "$CID_SEND" | grep -A16 "Cid == $cid)" | grep -q "$enc"; then
         echo "FAIL $DEV_H: CID $cid does not build $enc - the CID rank and the command rank disagree"
         cid_fail=1
     fi
@@ -747,7 +749,7 @@ for pair in 0x20:FLAG_SUCCESS 0x21:Payload\(PtRx\) 0x22:Ack 0x23:PtOffset 0x24:D
         cid_fail=1
     fi
 done
-if ! grep -q 'case 0x24: // Bootloader passthrough: CRC of the whole app space' "$DEV_H"; then
+if ! grep -q 'case 0x24: // Bootloader passthrough: CRC of the range' "$DEV_H"; then
     echo "FAIL $DEV_H: 0x24 is not routed as the CRC passthrough command"
     cid_fail=1
 fi

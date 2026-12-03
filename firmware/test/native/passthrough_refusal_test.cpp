@@ -217,8 +217,8 @@ static void TestBootloaderCodecForPassthrough()
     EncodeWrite(0x2000, Payload, Frame);
     CHECK_EQ(Decode(Frame, DATA_SIZE), CMD_WRITE);
 
-    // Digest request
-    EncodeDigestRequest(Frame);
+    // CRC request: the range's length in the header's own slot
+    EncodeDigestRequest(13812u, Frame);
     CHECK_EQ(Decode(Frame, DIGEST_REQ_SIZE), CMD_DIGEST_REQ);
 
     // Jump request
