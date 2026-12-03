@@ -573,6 +573,17 @@ echo "### native bootloader write-path tests (erase command + page-start check +
 build_run "blwrite" "bootloader_write_test.cpp"
 echo
 
+# t_c41c1aed: the core's write pass stages a 256-byte SPI NOR page (32-byte chunks, eight per
+# page) and programs it once - the DAS's shape one page up. The rule lives in
+# Core/Functions/PageStage.h; the test pins what makes it invisible on the wire: a complete page is
+# one program, a chunk the client skips (0xFF) is a gap the rule fills, an abandoned page is
+# programmed as far as it was filled and never padded, a dropped page is never programmed, a
+# refused program is reported with nothing left staged, and a whole 741,392-byte image lands byte
+# for byte in 2,897 programs instead of 23,169.
+echo "### native core page-staging tests (one program per 256 B page; gaps, abandonment, refusals)"
+build_run "pagestage" "page_stage_test.cpp"
+echo
+
 echo "### native bootloader storage tail boundary tests (CodeSize refusal at 0x3600)"
 build_run "blstoragetail" "bootloader_storage_tail_test.cpp"
 echo

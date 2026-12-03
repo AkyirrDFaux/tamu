@@ -35,6 +35,7 @@
 #include "Core/Functions/BootHandoff.h"      // the app's "enter bootloader" request, RTC domain
 #include "Core/Functions/Bootloader.h"
 #include "Core/Functions/BootloaderHost.h"
+#include "Core/Functions/PageStage.h"
 
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
@@ -80,6 +81,32 @@ static const esp_partition_t *App = nullptr;
 // Offset of the last successfully programmed chunk (0xFFFFFFFF = nothing yet). Reported back on
 // every write so the app resynchronises after a rejected chunk instead of guessing.
 static uint32_t LastWritten = 0xFFFFFFFFu;
+
+// ---------------------------------------------------------------------------
+// The write pass: the DAS's page staging, on an ESP page
+// ---------------------------------------------------------------------------
+// The ESP32-C3's SPI NOR programs one 256-byte page in a single operation, but a write request
+// carries 32 B (the protocol is frozen), so the page used to be programmed one chunk at a time:
+// eight flash writes where the part needs one. The chunks of a page are collected and the page is
+// programmed ONCE - the wire does not change, only what the flash sees. The rule itself is
+// PageStage::Writer (host-tested in test/native/page_stage_test.cpp); this file only provides the
+// flash adapter, because that rule is where the two targets' geometry differs from the DAS:
+//   - the DAS's page is 2 x payload, so its client sends every page whole;
+//   - the core's page is 8 x payload inside a 4 KB erase sector, and the core's client SKIPS a
+//     chunk that wants 0xFF (it is already blank after the erase, and skipping them is what keeps
+//     a 741 KB image from sending bytes the erase left blank - app/lib/core/bootloader_client.dart,
+//     `_rewritePage`). PageStage fills such a gap with 0xFF, which is what the erase left there.
+static constexpr uint32_t FLASH_PAGE = 256u; // the ESP's SPI NOR page
+
+struct EspFlash
+{
+    static bool Write(uint32_t Offset, const uint8_t *Data, uint32_t Length)
+    {
+        return App != nullptr && esp_partition_write(App, Offset, Data, Length) == ESP_OK;
+    }
+};
+
+static PageStage::Writer<EspFlash, FLASH_PAGE, Bootloader::PAYLOAD_SIZE> Staged;
 
 static uint32_t NowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -390,6 +417,11 @@ static void BleStart()
 // data, which verification catches"), so a lost write can cost one re-sent chunk but can never
 // blank a page. The tool erases the page it is about to rewrite first (app/lib/core/
 // bootloader_client.dart, _rewritePage).
+//
+// The ack names the chunk when the flash has taken it. Under staging that means "the chunk is in
+// the page buffer" for every chunk but a page's last one, whose ack means the page program ran -
+// the same meaning the DAS's held page-start has, and what the client already accepts (its geometry
+// rule keys on the page size, not on the ack's timing).
 static void HandleWrite(uint32_t Offset, const uint8_t *Payload)
 {
     // Compute the answer without early returns: every write - accepted or rejected - is
@@ -402,19 +434,31 @@ static void HandleWrite(uint32_t Offset, const uint8_t *Payload)
     {
         // A write pass starts at offset 0 (the app writes the image from the beginning, including
         // a retry after a failed verification): forget a rollback so the image about to be written
-        // is bootable again.
+        // is bootable again, and forget anything a previous pass left staged.
         ClearOtadata();
+        Staged.Drop();
     }
 
     if (Ok)
     {
-        // The ack names the chunk only when the flash took it; a failure answers with the PAGE
-        // (bit 0 set), as the write response's contract says - a chunk offset is 32-byte aligned,
-        // so bit 0 can never appear in a real offset.
+#ifdef TAMU_BENCH_PER_CHUNK_WRITE
+        // The A/B's other arm: today's per-chunk write, kept behind a build flag so both arms come
+        // from one tree. Never defined in a shipped image. Its recipe:
+        //   PLATFORMIO_BUILD_FLAGS=-DTAMU_BENCH_PER_CHUNK_WRITE pio run -e Tamu_bootloader
+        // (the staging arm is the same command without it; card t_c41c1aed measured the two).
         if (esp_partition_write(App, Offset, Payload, Bootloader::PAYLOAD_SIZE) == ESP_OK)
             LastWritten = Offset;
         else
             Ok = false;
+#else
+        // Stage the chunk; the page programs once, when it is complete (or abandoned, which the
+        // next page's first chunk does). A refusal names the page, as the write response's contract
+        // says - a chunk offset is 32-byte aligned, so bit 0 can never appear in a real offset.
+        if (Staged.Write(Offset, Payload))
+            LastWritten = Offset;
+        else
+            Ok = false;
+#endif
     }
 
     uint8_t Resp[Bootloader::READ_REQ_SIZE];
@@ -432,6 +476,14 @@ static void HandleWrite(uint32_t Offset, const uint8_t *Payload)
 // afterwards; an offset outside the slot is answered the same way.
 static void HandleErase(uint32_t Offset)
 {
+    // The page in the buffer is either inside the sector being blanked (then it is DROPPED: its
+    // bytes are what the tool wants gone, and programming them first would only be erased again) or
+    // in another sector (then it is PROGRAMMED before the buffer can be reused).
+    if ((Staged.PendingPage() & ~(SECTOR_SIZE - 1u)) == (Offset & ~(SECTOR_SIZE - 1u)))
+        Staged.Drop();
+    else
+        Staged.Flush();
+
     const bool Ok = App != nullptr && (Offset & (SECTOR_SIZE - 1u)) == 0 && Offset < App->size &&
                     esp_partition_erase_range(App, Offset, SECTOR_SIZE) == ESP_OK;
 
@@ -442,6 +494,9 @@ static void HandleErase(uint32_t Offset)
 
 static void HandleRead(uint32_t Offset)
 {
+    // A read may be the verify of the page still in the buffer: program it first, so the answer is
+    // what the flash holds rather than what the tool is about to write.
+    Staged.Flush();
     auto ReadPayload = [](uint32_t Off, uint8_t *Data) {
         // Same wrap-safe bounds check as `HandleWrite`: an out-of-range offset reads back 0xFF
         // (erased) instead of leaking stack bytes.
@@ -482,6 +537,10 @@ static uint32_t FrameStartMs = 0;
 // in test/native/bootloader_test.cpp), shared with the DAS bootloader so the two cannot disagree.
 static void HandleCrc(uint32_t Length)
 {
+    // The CRC request ends the write pass, so the page still in the buffer is part of the image the
+    // CRC has to cover: program it before anything is read.
+    Staged.Flush();
+
     const uint32_t AppSize = App != nullptr ? App->size : 0;
     uint32_t Crc;
     if (Bootloader::CrcLengthOk(Length, AppSize))
@@ -526,6 +585,10 @@ static void Dispatch()
         HandleCrc(Bootloader::CrcLength(FrameBuf));
     else if (Cmd == Bootloader::CMD_JUMP_REQ)
     {
+        // Leaving the pass with a page still staged would lose its last chunk; program it first
+        // (a jump follows a verified install, so this is normally already empty).
+        Staged.Flush();
+
         // The bootloader is the factory partition. To "jump to app", we need to select
         // the ota_0 partition and restart - the app's otadata erase will confirm it.
         uint8_t Resp[Bootloader::READ_REQ_SIZE];
