@@ -185,6 +185,38 @@ static bool FlashErasePage(uint32_t Addr)
 }
 
 // ---------------------------------------------------------------------------
+// Clock (replaces the framework's SystemInit)
+// ---------------------------------------------------------------------------
+//
+// The framework's SystemInit is 230 B of the vendor's generic bring-up: HSE start-up and fail
+// fall-back, the ADC prescaler, the HSI trim written to the value it already holds at reset, and a
+// `SystemCoreClock` variable nothing in this image reads. What this bootloader needs is 48 MHz on
+// the PLL with one flash wait state, and PD1 left as a pulled-up input (PD1 is SWIO, so the WCH-Link
+// can still reach the part after a reset).
+//
+// The framework's startup still calls `SystemInit`, so the image links with `-Wl,--wrap=SystemInit`:
+// that rewrites the startup's undefined reference to `__wrap_SystemInit` and the vendor's definition
+// loses its only reference, which lets `--gc-sections` drop it (measured: 230 B -> 0x5c).
+//
+// Every register below is at its reset value when this runs (`_start` runs straight out of reset,
+// and SystemInit is called only from there - the app's jump to BootloaderEntry does not re-run it),
+// which is what lets the sequence be this short: no clearing of HSE/PLL state that reset already
+// cleared, and no HSI trim write (reset trims HSI to 0x10, the value the vendor wrote).
+extern "C" void __wrap_SystemInit(void)
+{
+    RCC->APB2PCENR |= RCC_APB2Periph_GPIOD;
+    GPIOD->CFGLR = (GPIOD->CFGLR & ~0xF0u) | 0x80u; // PD1 input, pull-up/down
+    GPIOD->BSHR = (1u << 1);                       // ...pull-up (SWIO)
+
+    FLASH->ACTLR = FLASH_ACTLR_LATENCY_1; // one wait state at 48 MHz
+    RCC->CFGR0 = 0u;                      // SW = HSI, HPRE /1, PLL source HSI x2
+    RCC->CTLR |= RCC_PLLON;
+    while ((RCC->CTLR & RCC_PLLRDY) == 0) {}
+    RCC->CFGR0 |= RCC_SW_PLL; // and now run from it
+    while ((RCC->CFGR0 & RCC_SWS) != RCC_SWS_PLL) {}
+}
+
+// ---------------------------------------------------------------------------
 // USART1 (RS485)
 // ---------------------------------------------------------------------------
 
