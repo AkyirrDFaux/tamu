@@ -35,6 +35,9 @@ class _HeldWriteTransport implements BootloaderTransport {
   static const int pageSize = Bootloader.payloadSize;
 
   @override
+  int get wireDepth => 1;
+
+  @override
   Future<BootloaderIdentity?> identify(Duration timeout) async =>
       const BootloaderIdentity(
         appSize: appSize,

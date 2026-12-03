@@ -50,6 +50,10 @@ class FakeBootloaderTransport implements BootloaderTransport {
   /// Offsets whose next write the node refuses with its own failure frame.
   final Set<int> rejectWriteOnce = {};
 
+  /// Offsets whose EVERY write the node refuses: a page that will not take an image, whatever the
+  /// client re-sends. The page re-send is then final, which is the fail-safe path.
+  final Set<int> rejectWrites = {};
+
   /// Offsets whose next write is acknowledged and then LOST: the device accepted it and the bytes
   /// are not there, which is what the read-back exists to find.
   final Set<int> dropWriteOnce = {};
@@ -92,6 +96,21 @@ class FakeBootloaderTransport implements BootloaderTransport {
 
   /// True when the node REFUSES the CRC request (it will not digest the length it was asked for).
   bool noCrc = false;
+
+  /// The in-flight depth this wire reports. 1 is the passthrough relay (one request at a time);
+  /// 2 models a transport whose node holds two frames, so the client's window may grow.
+  int wireDepthLimit = 1;
+
+  /// How long one read takes. A non-zero delay lets two reads really overlap, which is the only
+  /// way a test can see the window work; zero keeps every existing case synchronous.
+  Duration readLatency = Duration.zero;
+
+  /// Reads the transport had in flight at once, and the most it ever saw - the window's evidence.
+  int readsInFlight = 0;
+  int maxReadsInFlight = 0;
+
+  @override
+  int get wireDepth => wireDepthLimit;
 
   /// True to model a CORE older than the failure-reason table: the CRC request comes back as a FAIL
   /// with no reason byte, which is the one CRC failure the client tolerates.
@@ -189,6 +208,12 @@ class FakeBootloaderTransport implements BootloaderTransport {
   Future<Uint8List> readChunk(int offset, Duration timeout) async {
     reads++;
     _gate('read 0x${offset.toRadixString(16)}');
+    // A read is the only request the client may keep more than one of in flight, so the fake has
+    // to be able to hold an answer long enough for a second one to arrive.
+    readsInFlight++;
+    if (readsInFlight > maxReadsInFlight) maxReadsInFlight = readsInFlight;
+    if (readLatency > Duration.zero) await Future<void>.delayed(readLatency);
+    readsInFlight--;
     final data = Uint8List.fromList(
       space.sublist(offset, offset + Bootloader.payloadSize),
     );
@@ -232,7 +257,7 @@ class FakeBootloaderTransport implements BootloaderTransport {
     writes++;
     _gate('write 0x${offset.toRadixString(16)}');
     writeOffsets.add(offset);
-    if (rejectWriteOnce.remove(offset)) {
+    if (rejectWriteOnce.remove(offset) || rejectWrites.contains(offset)) {
       throw PassthroughFailure(
         PassthroughReason.nodeRefused,
         'write 0x${offset.toRadixString(16)}',

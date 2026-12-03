@@ -151,6 +151,117 @@ void main() {
     });
   });
 
+  group('the identity CRC comes first', () {
+    test('a no-change update reads nothing, erases nothing, writes nothing', () async {
+      final t = _device();
+      final image = testImage(1024);
+      await _client(t).flash(image);
+      final reads = t.reads;
+      final writes = t.writes;
+      final erases = t.erases;
+      final crcs = t.crcs;
+
+      final again = await _client(t).flash(image);
+
+      expect(again.clean, isTrue);
+      expect(again.alreadyCurrent, isTrue);
+      expect(again.outcome, FlashVerifyOutcome.confirmed);
+      expect(again.rounds, 0, reason: 'no verification round ran');
+      expect(again.verify.readBacks, 0, reason: 'nothing was read back');
+      expect(t.reads, reads, reason: 'not one page read');
+      expect(t.writes, writes);
+      expect(t.erases, erases);
+      expect(t.crcs, crcs + 1, reason: 'the identity CRC and nothing else');
+      expect(again.stats.reads, 0);
+      expect(again.stats.crcs, 1);
+      expect(again.note, contains('already held this image'));
+    });
+
+    test('a few changed bytes rewrite their page and read back only that page', () async {
+      final t = _device();
+      final image = testImage(1024);
+      await _client(t).flash(image);
+      final changed = Uint8List.fromList(image);
+      changed[0xC4] = changed[0xC4] ^ 0xFF; // the first chunk of page 0xC0
+      final reads = t.reads;
+      final erases = t.erases;
+      final writes = t.writes;
+
+      final result = await _client(t).flash(changed);
+
+      expect(result.clean, isTrue);
+      expect(result.pagesWritten, 1);
+      expect(result.chunksWritten, 2, reason: 'the page is two chunks');
+      expect(t.erases - erases, 1, reason: 'the page holds bytes, so it is erased');
+      expect(t.writes - writes, 2);
+      expect(
+        t.reads - reads,
+        33,
+        reason: 'the diff probes 16 pages at chunk 0 (the changed page stops there), 15 continue '
+            'to chunk 1, and the read-back is the one page the run wrote - 2 chunks',
+      );
+      expect(t.holds(changed), isTrue);
+    });
+  });
+
+  group('an erase the page does not need', () {
+    test('a page that already reads blank is written without an erase', () async {
+      final t = _device();
+      final image = testImage(256);
+
+      final result = await _client(t).flash(image);
+
+      expect(result.clean, isTrue);
+      expect(t.erases, 0, reason: 'every page read blank, so no erase was needed');
+      expect(result.stats.erasesSkipped, 4);
+      expect(t.holds(image), isTrue);
+    });
+
+    test('a page that holds bytes is erased', () async {
+      final t = _device();
+      final image = testImage(256);
+      t.space.setRange(0x40, 0x80, List<int>.filled(64, 0x11));
+
+      final result = await _client(t).flash(image);
+
+      expect(result.clean, isTrue);
+      expect(t.erases, 1, reason: 'only the page that held bytes');
+      expect(result.stats.erasesSkipped, 3);
+      expect(t.holds(image), isTrue);
+    });
+  });
+
+  group('the window adapts to the wire', () {
+    test('reads are pipelined as deep as the transport says, and settle there', () async {
+      final t = _device()
+        ..wireDepthLimit = 2
+        ..readLatency = const Duration(milliseconds: 1);
+
+      final result = await _client(t).flash(testImage(1024));
+
+      expect(result.clean, isTrue);
+      expect(
+        t.maxReadsInFlight,
+        2,
+        reason: 'two reads overlapped once the window had grown',
+      );
+      expect(result.stats.window, 2);
+      expect(result.stats.windowLimit, 2);
+      expect(result.stats.retries, 0);
+    });
+
+    test('a relay that admits one request at a time stays at one', () async {
+      final t = _device()..readLatency = const Duration(milliseconds: 1);
+
+      final result = await _client(t).flash(testImage(1024));
+
+      expect(result.clean, isTrue);
+      expect(t.maxReadsInFlight, 1);
+      expect(result.stats.window, 1);
+      expect(result.stats.windowLimit, 1);
+    });
+  });
+
   group('the tail', () {
     test('a short image leaves the pages after it alone', () async {
       final t = _device();
@@ -214,7 +325,11 @@ void main() {
       // never read or erased.
       expect(t.erases, erasesBefore, reason: 'not one erase on the second run');
       expect(t.writes, writesBefore, reason: 'not one write on the second run');
-      expect(t.erases, 16, reason: 'the sixteen pages of the first upload, and no more');
+      expect(
+        t.erases,
+        0,
+        reason: 'the first upload found every page blank, so the blank check spared every erase',
+      );
     });
 
     test('no page past the image is ever erased, even a protected one', () async {
@@ -228,7 +343,12 @@ void main() {
 
       expect(result.clean, isTrue);
       expect(result.pagesProtected, 0, reason: 'nothing is protected from a blank');
-      expect(t.erases, 8, reason: 'the eight pages the image occupies, none past it');
+      expect(
+        t.erases,
+        0,
+        reason: 'the eight pages the image occupies read blank, so none of them needed an erase '
+            '- and none past it was ever asked for',
+      );
       expect(t.space.sublist(960, 1024), List<int>.filled(64, 0x5A));
       expect(result.note, isNot(contains('not blankable')));
     });
@@ -236,6 +356,10 @@ void main() {
     test('a protected page the image needs is a node refusal', () async {
       final t = _device();
       t.protectedPages.add(0);
+      // The page must be erased for the image to land, and the node will not erase it. It holds
+      // bytes, so the blank check does not spare the erase: an already-blank page would simply be
+      // written, which is correct and not a refusal.
+      t.space.setRange(0, 64, List<int>.filled(64, 0x5A));
       // A page cannot be erased, so the image cannot be written there.
       await expectLater(
         _client(t).flash(testImage(1024)),
@@ -277,7 +401,7 @@ void main() {
       expect(
         t.space.sublist(5000, 8192),
         List<int>.filled(3192, 0xFF),
-        reason: 'the sector was erased and only the image\'s chunks were written',
+        reason: 'the sector read blank, so nothing was erased and only the image\'s chunks went out',
       );
     });
 
@@ -408,6 +532,25 @@ void main() {
       expect(result.chunksWritten, 32);
       expect(result.chunksSkipped, 0);
     });
+
+    test('a refused half re-sends the PAGE: an erase and both halves again', () async {
+      // A lost ack on the DAS leaves a held first half that nothing can join, so the next chunk is
+      // refused. The recovery is the page, not the chunk: erase, then both halves.
+      final t = _device()..stagedPages = true;
+      final image = testImage(256);
+      t.rejectWriteOnce.add(0x20);
+
+      final result = await _client(t).flash(image);
+
+      expect(result.clean, isTrue);
+      expect(result.stats.writeRetries, 1);
+      expect(
+        t.writeOffsets.take(4).toList(),
+        [0x00, 0x20, 0x00, 0x20],
+        reason: 'the page went out again from its first half',
+      );
+      expect(t.holds(image), isTrue);
+    });
   });
 
   group('a core sector still programs per chunk', () {
@@ -500,7 +643,9 @@ void main() {
       final t = _device();
       var corrupted = false;
       t.beforeReadBack = (device, round) {
-        if (round != 1 || corrupted) return;
+        // Call 1 is the identity CRC; the first verification's CRC is call 2, and the hook runs
+        // between that CRC and its read-back.
+        if (round != 2 || corrupted) return;
         corrupted = true;
         // A word damaged between the CRC exchange and the read-back, the way an SWD write does.
         device.space[0x140] = 0xDE;
@@ -537,8 +682,9 @@ void main() {
               .having((a) => a.mismatches?.pages, 'pages', [0x140]),
         ),
       );
-      // Five corrections ran, i.e. six verifications, and then it stopped.
-      expect(t.rounds, 6);
+      // Five corrections ran, i.e. six verifications plus the identity CRC that opened the run,
+      // and then it stopped.
+      expect(t.rounds, 7);
     });
 
     test('a clean read-back rewrites nothing', () async {
@@ -965,6 +1111,42 @@ void main() {
         ),
       );
       expect(t.writes, 0);
+    });
+  });
+
+  group('the window controller', () {
+    test('raises one step at a time, never past the wire', () {
+      final w = CommandWindow(limit: 2, growth: 2);
+      expect(w.depth, 1);
+      w.grow();
+      expect(w.depth, 1, reason: 'one clean batch is not enough');
+      w.grow();
+      expect(w.depth, 2);
+      for (var i = 0; i < 10; i++) {
+        w.grow();
+      }
+      expect(w.depth, 2, reason: 'the wire holds two frames, not three');
+    });
+
+    test('a retry takes it back to one, and counts it', () {
+      final w = CommandWindow(limit: 2, growth: 1);
+      w.grow();
+      expect(w.depth, 2);
+      w.backOff();
+      expect(w.depth, 1);
+      expect(w.backOffs, 1);
+      w.backOff();
+      expect(w.depth, 1, reason: 'the floor is one command in flight');
+      expect(w.backOffs, 2);
+    });
+
+    test('the latency is a moving average of the samples', () {
+      final w = CommandWindow(alpha: 0.5);
+      expect(w.latency, isNull);
+      w.observe(const Duration(milliseconds: 10));
+      expect(w.latency, const Duration(milliseconds: 10));
+      w.observe(const Duration(milliseconds: 20));
+      expect(w.latency, const Duration(milliseconds: 15));
     });
   });
 }

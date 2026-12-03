@@ -171,20 +171,29 @@ final List<HilTest> bootloaderTests = <HilTest>[
             }
           },
         );
-        // flash() returns only once the two measures confirmed the whole space; a mismatch throws
-        // FlashAborted instead, which fails this test with its own sentence. The outlet is the
-        // delta pass: the device already holds this image, so every page compares equal and
-        // nothing is rewritten.
-        expect(phases, contains(FlashPhase.comparing));
-        expect(phases, contains(FlashPhase.verifying));
+        // The identity CRC comes first, and this device already holds this image - so the run ends
+        // there: no page compared, nothing erased, nothing written, nothing read back. The delta
+        // path needs an image that differs; `TAMU_FLASH_PERTURB` in hil_bootloader_upload_test.dart
+        // is the harness for it.
+        expect(phases, contains(FlashPhase.checking));
         expect(phases.last, FlashPhase.done);
         expect(
           result.pagesWritten,
           0,
           reason: 'the device already held the image it was sent',
         );
+        expect(
+          result.alreadyCurrent,
+          isTrue,
+          reason: 'the CRC over the image length answered before any page was read',
+        );
+        expect(
+          result.reads,
+          0,
+          reason: 'nothing is read when the CRC already says the image is there',
+        );
         ctx.note(
-          'the device: compared ${image.length} bytes, '
+          'the device: ${image.length} bytes identified in one CRC, '
           'verified by ${result.outcome.label} '
           'writes=${result.chunksWritten} reads=${result.reads} - ${result.note}',
         );

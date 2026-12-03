@@ -32,6 +32,11 @@ class BleBootloaderTransport implements BootloaderTransport {
 
   BleBootloaderTransport({required this.deviceId, this.connectTimeout = const Duration(seconds: 15)});
 
+  /// A BLE frame reaches the core, which relays it onto the RSBus one request at a time, so the
+  /// window can never be deeper than one here (see [BootloaderTransport.wireDepth]).
+  @override
+  int get wireDepth => 1;
+
   final _frameController = StreamController<Uint8List>.broadcast();
   late final StreamSubscription _valueSub;
   late final StreamSubscription _connSub;

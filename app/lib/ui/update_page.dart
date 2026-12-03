@@ -467,6 +467,9 @@ class _UpdatePageState extends State<UpdatePage> {
       if (id != null) setState(() => _identity = id);
       setState(() => _result = result);
       _addLog('Verified: ${result.note}.');
+      // The run's own numbers: what the window settled on and where the time went - the same line
+      // a handoff quotes, so a bench run and a real one are compared on the same words.
+      _addLog('Run: ${result.statsLine}.');
       if (result.version != null) {
         final commit = result.buildCommit;
         _addLog(
@@ -566,6 +569,7 @@ class _UpdatePageState extends State<UpdatePage> {
   }
 
   String _phaseLabel(FlashProgress p) => switch (p.phase) {
+    FlashPhase.checking => 'Checking the device (CRC)',
     FlashPhase.comparing => 'Comparing pages',
     FlashPhase.writing => 'Erasing and writing',
     FlashPhase.verifying => 'Verifying (CRC + read-back)',

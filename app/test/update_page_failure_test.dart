@@ -81,9 +81,10 @@ void main() {
   testWidgets('a refused write is named apart from a silent link', (
     tester,
   ) async {
-    // The node refuses the first chunk it is asked to program (it answers its own failure frame,
-    // the core's reason 0x04): the run stops at that write.
-    final t = _device()..rejectWriteOnce.add(0);
+    // The node refuses every attempt to program the first chunk (it answers its own failure frame,
+    // the core's reason 0x04). The run re-sends the page once - a refused chunk may be a lost ack -
+    // and that re-send is refused too, so the run stops at that page instead of skipping it.
+    final t = _device()..rejectWrites.add(0);
     await _runUpdate(tester, t);
 
     expect(

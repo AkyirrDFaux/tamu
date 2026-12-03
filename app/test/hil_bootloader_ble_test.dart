@@ -34,6 +34,10 @@ class BleBootloaderTransport implements BootloaderTransport {
 
   BleBootloaderTransport({required this.deviceId, this.coreId = 1});
 
+  /// The core relays one passthrough request at a time, so the window stays at one on this wire.
+  @override
+  int get wireDepth => 1;
+
   ConnectionManager get _link => ConnectionManager.instance;
 
   @override
