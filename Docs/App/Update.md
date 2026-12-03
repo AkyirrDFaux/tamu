@@ -2,9 +2,13 @@ Update the firmware of the connected core or of a node on its bus (Bootloader se
 ### How to update
 - Choose the target's main binary (`.bin`, `.img`).
 - Put the target in bootloader mode (hold its button while resetting/powering it on).
-- Tap Update; writes are broadcast on the core's bus and each is acknowledged (the write
-  response returns the offset of the last successfully written chunk), then the image is read
-  back and corrected until verified.
+- Tap Update. The app checks the device against the image first: a CRC over the image's own
+  length, then a read-and-compare page by page. Only the pages that differ are erased and only
+  the chunks that differ are written; the CRC runs again, the changed pages are read back and
+  corrected, up to five rounds. The tail past the image is neither covered nor erased.
+- While the core relays an update, its display holds its frame for the whole session and returns
+  to the current state when the session ends - on the jump, or after 30 s without an answered
+  bootloader command.
 - Reset/power-cycle the device to run the new firmware. A failed update is safe to retry.
 ### Sections
 - **How to update** — the steps above.

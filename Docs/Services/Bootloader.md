@@ -121,6 +121,11 @@ Write response:
 | Offset       | uint32 | Offset of the last successfully written chunk, or the page address with bit 0 set when a chunk in that page failed |
 | End Marker   | uint8  | 0xBC |
 
+#### Staged Page Writes
+The bootloader may hold a page in RAM and program it when the page's last chunk arrives: 64 B on the DAS, the 256 B program page on a core. A client cannot see this on the wire, and it changes one rule: every chunk of a page it wants written is sent, an all-`0xFF` chunk included, because a page is complete only when all of it has arrived and the DAS never programs a page whose second half was skipped.
+
+A page abandoned before its last chunk is not written past what arrived - the fill is `0xFF`, which programs nothing - so a gap is not corruption, and a page left blank is caught by the app's read-back rather than by the bootloader. Nothing else changes: the write response still returns the offset of the last successfully written chunk.
+
 CRC request. It carries the **length** of the range it asks about, in the header's own slot: the CRC covers `[0, Length)` of the app region, so there is no offset. Both ends read bytes, so the length is not required to be aligned:
 
 | Field        | Size   | Note |
