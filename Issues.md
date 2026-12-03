@@ -2693,3 +2693,29 @@ length is executed as before. The DAS image ends at `0x3DE8`, 24 B spare (E30).
 Still open, and it needs the rig: send a Storage read of a name the node does NOT carry with an
 8-byte name (`write 'THR064'` against a node without the file) and confirm the app now receives
 `FLAG_FAIL` rather than a timeout - the host test cannot see the core's matching.
+
+## E99 The core bootloader answers the raw LFSR value as its CRC, so no core install can ever match the client's CRC (2026-12-03, card t_6fb8d344)
+
+The CRC-over-image-length change (`f963dae`) is correct about the RANGE on both devices: asked for
+`[0, Length)` the core answers the digest of exactly that prefix, measured on the rig for three
+lengths - `741600` -> `0xE534DB25`, `714416` -> `0x62CEEB71`, `700000` -> `0x149EF569` - and each is
+the raw LFSR digest of that prefix, not of the app space and not of the 32-byte-padded image.
+
+The VARIANT is wrong, and it is pre-existing (`f963dae` moved the loop into `HandleCrc` but kept
+`Crc = 0; Crc32Update(...)`): the core answers **CRC-32 with init 0 and no final XOR**, while the
+spec (`Docs/Services/Bootloader.md`, CRC-32/ISO-HDLC), the DAS bootloader
+(`Bootloader::Crc32`: init 0xFFFFFFFF + final XOR), `Bootloader.crc32` in the client
+(`app/lib/core/bootloader.dart`) and the `.fw.zip` manifests (`binaries/Tamu_v2_0A-26.11.15.3.fw.zip`
+manifest `crc32` = `0x3E6B8E85`, the zlib value of its image) all use the zlib value. Consequence,
+measured: every core install over USB ends in `FlashAborted(verifyMismatch)` with
+`CRC differs, read-back matches: CRC 0xE534DB25 vs 0x4D496BB8 - MISMATCH; read-back 23175 chunks,
+all identical` - the bytes are provably there, the one measure that depends on the device's own CRC
+code disagrees, so the client aborts and no core run can ever report a CRC match or a clean corpus.
+The DAS is unaffected (its whole-space CRC matched `zlib.crc32` byte for byte, `0x1B14998C` over the
+13800 B image, on 5/5 corpus runs).
+
+Which side moves is the manager's call: making `HandleCrc` answer `Bootloader::Crc32` (init
+0xFFFFFFFF, final XOR) brings the core in line with the spec, the DAS and the client, and is a
+one-line variant change in a 2 KB-priced factory image; changing the client instead would have to
+special-case the core against the specification and would still disagree with every core `.fw.zip`
+manifest. Not changed here: this card is measurement-only.
