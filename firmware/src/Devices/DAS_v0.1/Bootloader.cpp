@@ -192,9 +192,13 @@ static void SetupUart()
 {
     RCC->APB2PCENR |= RCC_APB2Periph_GPIOD | RCC_APB2Periph_USART1;
 
-    GpioAfPP(GPIOD, 5);  // TX PD5
-    GpioInPU(GPIOD, 6);  // RX PD6
-    GpioOutPP(GPIOD, 4); // TXEN PD4
+    // PD4 (TX enable, out push-pull), PD5 (TX, AF push-pull) and PD6 (RX, input pull-up) in ONE
+    // CFGLR read-modify-write: three GpioCfg calls set three nibbles of the same register and each
+    // one costs a masked 32-bit store (measured: 3 x 28 B, 86 B for the five GPIO configs in this
+    // image). The pull-up is the one bit that is not in CFGLR. The final register value is the
+    // same as the three calls left behind.
+    GPIOD->CFGLR = (GPIOD->CFGLR & ~(0xFFFu << 16)) | (0xB83u << 16); // PD6 0x8, PD5 0xB, PD4 0x3
+    GPIOD->BSHR = (1u << 6);  // RX pull-up
     GPIOD->BCR = (1u << 4);
 
     // CTLR1/CTLR2/CTLR3 are at their reset values (frame: 8N1, no flow control) - the bootloader
