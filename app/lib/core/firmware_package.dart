@@ -14,11 +14,10 @@
 ///  * `target` is the route's target, and the image's `address` is that target's address;
 ///  * `size` is the packaged payload length;
 ///  * `crc32` is the digest over the packaged image;
-///  * `padded_size`/`crc32_padded` describe the image padded to whole 32-byte chunks with 0xFF.
-///    This is the digest of the image's own chunks, NOT the value the device's digest command
-///    answers with: that one is CRC-32 over the whole app space, so the two agree only when the
-///    padded image fills the space (true for `DAS_v0_1`, not for `Tamu_v2_0A`). The flash run
-///    therefore checks its own whole-space model, and `crc32_padded` pins the bytes here;
+///  * `padded_size`/`crc32_padded` describe the image padded to whole 32-byte chunks with 0xFF -
+///    the digest of the bytes the write path transmits. It is NOT the value the device's CRC
+///    command answers with: that one covers `[0, image length)` (the length the request carries),
+///    so it is `crc32`, and `crc32_padded` pins the image's own chunk padding here instead;
 ///  * no entry sits in the archive that the manifest does not list.
 ///
 /// CRC-32/ISO-HDLC: reflected polynomial `0xEDB88320`, init and final XOR `0xFFFFFFFF`, the same

@@ -23,10 +23,19 @@
 /// page size there is a pre-v2 one and is refused rather than guessed at - see
 /// [Bootloader.pageSizePlausible].
 ///
-/// The CRC request carries nothing (start | control | end, 3 bytes) because the CRC always covers
-/// the WHOLE app space; the response is start | control | crc32 | end = 7 bytes. CRC-32 is the
-/// reflected 0xEDB88320 polynomial, init 0xFFFFFFFF, final XOR - the value `zlib.crc32`
-/// computes (CRC-32/ISO-HDLC).
+/// The CRC request carries the LENGTH of the range it asks about in the header's own slot
+/// (start | control | length | end = 7 bytes), and the CRC covers `[0, Length)` of the app region -
+/// there is no offset, so one length is the whole body. The response is
+/// start | control | crc32 | end = 7 bytes. CRC-32 is the reflected 0xEDB88320 polynomial,
+/// init 0xFFFFFFFF, final XOR - the value `zlib.crc32` computes (CRC-32/ISO-HDLC).
+///
+/// The client asks for the IMAGE's own length, not the app space's: the tail past the image is
+/// neither covered by the CRC nor blanked before the exchange, so a shrunk image can leave stale
+/// bytes there. Nothing reads them; see [BootloaderClient] for the trade.
+///
+/// A length of 0 or one past the app space is REFUSED by the device, never clamped: the answer is
+/// the requested length with bit 0 set ([crcRefused]), the same failure flag an erase or write ack
+/// uses, so the value names which length was refused.
 ///
 /// The erase request names one page in the offset slot and must be page-aligned; any other offset
 /// is refused, never rounded. Its response carries the page it blanked, with bit 0 set when that
@@ -65,9 +74,9 @@ class Bootloader {
   static const int cmdWriteResponse =
       0x7; // 0b0111 - the last successfully written offset
   static const int cmdCrcRequest =
-      0x8; // 0b1000 - no body: the CRC covers the app space
+      0x8; // 0b1000 - body: the length of the range [0, Length)
   static const int cmdCrcResponse =
-      0x9; // 0b1001 - the CRC32 of the whole app space
+      0x9; // 0b1001 - the CRC32 of [0, Length), or the refused length | 1
   static const int cmdJumpRequest =
       0xA; // 0b1010 - jump to app, offset ignored, answered
   static const int cmdJumpResponse =
@@ -88,7 +97,7 @@ class Bootloader {
   static const int headerSize = 6; // start + control + offset
   static const int readRequestSize = 7; // header + end
   static const int dataSize = 39; // header + payload + end
-  static const int crcRequestSize = 3; // start + control + end
+  static const int crcRequestSize = readRequestSize; // start + control + length + end
   static const int crcResponseSize = 7; // start + control + crc32 + end
   static const int nameSize = 28;
 
@@ -194,16 +203,19 @@ class Bootloader {
   static Uint8List encodeEraseResponse(int offset) =>
       _headerFrame(offset, cmdEraseResponse);
 
-  /// CRC request: the shortest frame there is, because the CRC covers the whole app space.
-  static Uint8List encodeCrcRequest() {
-    final f = Uint8List(crcRequestSize);
-    f[0] = start;
-    f[crcRequestSize - 1] = end;
-    _writeControl(f, cmdCrcRequest);
-    return f;
-  }
+  /// CRC request: header-only, the length of the range `[0, length)` in the header's own slot.
+  static Uint8List encodeCrcRequest(int length) =>
+      _headerFrame(length, cmdCrcRequest);
 
-  /// CRC response: the CRC32 of the whole app space between the control byte and the end marker.
+  /// Whether a CRC answer is the device's REFUSAL of [length] rather than a value: the requested
+  /// length with bit 0 set. The client checks this before comparing, so the one ambiguity (a real
+  /// CRC equal to `length | 1`) aborts the run instead of accepting a value.
+  static bool crcRefused(int answer, int length) => answer == (length | 1);
+
+  /// The range length a CRC request names (the header's own slot).
+  static int crcLength(List<int> frame) => offset(frame);
+
+  /// CRC response: the CRC32 of `[0, length)` between the control byte and the end marker.
   static Uint8List encodeCrcResponse(int crc) {
     final f = Uint8List(crcResponseSize);
     f[0] = start;
@@ -294,16 +306,6 @@ class Bootloader {
     }
     for (var i = image.length; i < paddedLength(image.length); i++) {
       crc = _crcStep(crc, 0xFF);
-    }
-    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
-  }
-
-  /// CRC32 over [image] padded with 0xFF to [space] bytes - the value a device holding exactly
-  /// this image answers its whole-space CRC with, once the tail past the image is blank.
-  static int crc32Space(List<int> image, int space) {
-    var crc = 0xFFFFFFFF;
-    for (var i = 0; i < space; i++) {
-      crc = _crcStep(crc, i < image.length ? image[i] : 0xFF);
     }
     return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
   }

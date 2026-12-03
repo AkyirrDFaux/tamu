@@ -109,13 +109,20 @@ class BleBootloaderTransport implements BootloaderTransport {
   }
 
   @override
-  Future<int> crc(Duration timeout) async {
-    final frame = Bootloader.encodeCrcRequest();
+  Future<int> crc(int length, Duration timeout) async {
+    final frame = Bootloader.encodeCrcRequest(length);
     final reply = await _sendFrame(frame, timeout);
     if (reply == null || reply.length < Bootloader.crcResponseSize) {
       return 0;
     }
-    return Bootloader.crc(reply);
+    final answer = Bootloader.crc(reply);
+    if (Bootloader.crcRefused(answer, length)) {
+      throw PassthroughFailure(
+        PassthroughReason.nodeRefused,
+        'CRC of $length B: the device refused that length',
+      );
+    }
+    return answer;
   }
 
   @override

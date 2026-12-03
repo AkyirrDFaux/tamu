@@ -45,7 +45,7 @@ void main() {
     expect(Bootloader.readRequestSize, 7);
     expect(Bootloader.dataSize, 39);
     expect(Bootloader.identifyResponseSize, 39);
-    expect(Bootloader.crcRequestSize, 3);
+    expect(Bootloader.crcRequestSize, 7);
     expect(Bootloader.crcResponseSize, 7);
   });
 
@@ -202,12 +202,26 @@ void main() {
     expect(Bootloader.ackFailed(Bootloader.offset(failed)), isTrue);
   });
 
-  test('CRC request is three bytes: the CRC covers the whole app space', () {
-    final f = Bootloader.encodeCrcRequest();
+  test('CRC request carries the length: start | control | length | end', () {
+    final f = Bootloader.encodeCrcRequest(13812);
     expect(f.length, Bootloader.crcRequestSize);
-    expect(Bootloader.crcRequestSize, 3);
-    expect(hex(f), 'CA18BC');
+    expect(Bootloader.crcRequestSize, 7);
+    // 13812 = 0x35F4, little-endian, in the header's own slot; parity covers the command and it.
+    expect(hex(f), 'CA08F4350000BC');
     expect(Bootloader.decode(f), Bootloader.cmdCrcRequest);
+    expect(Bootloader.crcLength(f), 13812);
+
+    // The length is part of the parity: a flipped length byte does not decode.
+    for (var i = 2; i < 6; i++) {
+      final bad = List<int>.from(f)..[i] ^= 0x01;
+      expect(Bootloader.decode(bad), Bootloader.invalid, reason: 'byte $i');
+    }
+
+    // The refusal rule: 0 and past the app space are refused, never clamped, and the answer names
+    // the length that was refused.
+    expect(Bootloader.crcRefused(0x00000001, 0), isTrue);
+    expect(Bootloader.crcRefused(0x00003801, 0x3800 + 1), isTrue);
+    expect(Bootloader.crcRefused(0xDEADBEEF, 13812), isFalse);
   });
 
   test('CRC response matches the firmware KAT', () {
@@ -261,20 +275,13 @@ void main() {
       Bootloader.crc32Padded(testImage100),
       Bootloader.crc32([...testImage100, ...List.filled(28, 0xFF)]),
     );
-    // The whole-space CRC: the image, then 0xFF to the app size.
-    const space = 14336;
+    // The value the device answers for `[0, Length)`: the image's own CRC at the image's own
+    // length, and the chunk-padded CRC when the client asks for the padded length. Neither is the
+    // app-space digest the protocol used to define - the tail is not covered any more.
+    expect(Bootloader.crc32(testImage100), isNot(Bootloader.crc32Padded(testImage100)));
     expect(
-      Bootloader.crc32Space(testImage100, space),
-      Bootloader.crc32([
-        ...testImage100,
-        ...List.filled(space - testImage100.length, 0xFF),
-      ]),
-    );
-    // Padding to the app space is not padding to a chunk boundary: 13812 -> 13824 is the image's
-    // own chunk padding, 14336 is the space the device digests.
-    expect(
-      Bootloader.crc32Space(testImage100, 128),
       Bootloader.crc32Padded(testImage100),
+      Bootloader.crc32([...testImage100, ...List.filled(28, 0xFF)]),
     );
   });
 
@@ -288,7 +295,7 @@ void main() {
       Bootloader.encodeIdentifyResponse(0x3600, 64, 'DAS v0.1'.codeUnits),
       Bootloader.encodeEraseRequest(0x3400),
       Bootloader.encodeEraseResponse(0x3400),
-      Bootloader.encodeCrcRequest(),
+      Bootloader.encodeCrcRequest(13812),
       Bootloader.encodeCrcResponse(0xDEADBEEF),
       Bootloader.encodeWriteResponse(0x3400),
     ];

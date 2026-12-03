@@ -1,6 +1,6 @@
 /// Bootloader client, protocol v2 (Docs/Services/Bootloader.md, `c3aabab`).
 ///
-/// One upload is five steps, in this order, and every one of them is bounded:
+/// One upload is four steps, in this order, and every one of them is bounded:
 ///
 /// 1. **Identify** - the app size, the flash page size and the device name. A bootloader that
 ///    does not report a plausible page size is a pre-v2 bootloader, which this client refuses
@@ -9,19 +9,31 @@
 /// 2. **Compare per page** - read each page of the image in 32-byte chunks and compare. Only the
 ///    pages that differ are erased and written, which is where the reliability comes from: loss
 ///    is per transaction, so a page that already matches is one the run never has to re-send.
-/// 3. **Blank the tail** - the pages from the end of the image to the end of the app space, so
-///    the whole space is a function of the image and the CRC is predictable. A page the node
-///    REFUSES to erase is not a failure: some devices keep state at the top of the app space (the
-///    DAS keeps its 512-byte storage there and its erase command stops at the code space's end),
-///    so those bytes are read first and become part of the model both measures are compared with.
-/// 4. **Verify, two measures** - the CRC (one exchange, over the whole app space) and the full
-///    read-back. They are reported separately and neither wins a disagreement: the CRC depends on
-///    the node's own CRC code being right, the read-back does not, so "CRC matches, read-back
-///    differs" is its own named outcome ([FlashVerifyOutcome.crcAgreesReadBackDiffers]) and so is
-///    the other way round.
-/// 5. **Correct, up to five rounds** - the pages the read-back flagged are erased and rewritten,
+/// 3. **Verify, two measures** - the CRC and the read-back, both over the IMAGE's own length. The
+///    CRC request carries that length (Docs/Services/Bootloader.md "CRC request"), so the device
+///    digests `[0, image length)` and the expected value is the host's CRC of the image alone. They
+///    are reported separately and neither wins a disagreement: the CRC depends on the node's own CRC
+///    code being right, the read-back does not, so "CRC matches, read-back differs" is its own named
+///    outcome ([FlashVerifyOutcome.crcAgreesReadBackDiffers]) and so is the other way round.
+/// 4. **Correct, up to five rounds** - the pages the read-back flagged are erased and rewritten,
 ///    then both measures run again. A clean read-back rewrites nothing. A sixth failure ends the
 ///    upload naming the offsets that disagree ([FlashFault.verifyMismatch]).
+///
+/// ## The tail past the image is the run's business no more
+///
+/// The upload does NOT blank the pages between the image's end and the app space's end, and it does
+/// not verify them: the CRC's range ends where the image does, and so does the read-back. This is
+/// the owner's trade (2026-12-03), taken to delete a whole-space blank from every install - on the
+/// core that was 461 sectors, 17.60 s of pure policy, for bytes nothing ever reads. Its consequence,
+/// stated so it is not mistaken for an oversight: **a shrinking image can leave stale bytes past its
+/// own end**. Nothing executes them and nothing reads them, and the CRC no longer vouches for them -
+/// only `[0, image length)` is proven. A device that keeps state at the top of its app space (the
+/// DAS keeps its 512-byte storage there) is no longer asked to erase it, so the read-first-and-model
+/// path that existed for a refused tail page has nothing left to do.
+///
+/// The old behaviour is what the pre-2026-12-03 devices expect, so an upload needs a bootloader that
+/// takes the CRC request's length: the two ends ship together (protocol v2, spec `Docs/Services/
+/// Bootloader.md`).
 ///
 /// ## One request at a time, and why a busy answer cannot livelock
 ///
@@ -224,10 +236,12 @@ class FlashResult {
   /// Image pages erased and written - the initial delta pass plus every correction round.
   final int pagesWritten;
 
-  /// Tail pages the run blanked (already-blank pages are not counted).
+  /// Always 0: the run no longer blanks a tail. Kept so a caller that reads the count (a log line,
+  /// a page) does not have to special-case the protocol revision that removed the pass.
   final int pagesBlanked;
 
-  /// Tail pages the node refuses to erase; their bytes are part of the verified model.
+  /// Always 0, with [pagesBlanked]: nothing past the image is erased or verified any more, so no
+  /// page can be "protected" from a blank that does not happen.
   final int pagesProtected;
 
   /// 32-byte chunks written over the whole run.
@@ -279,9 +293,8 @@ class FlashResult {
   /// The counts a handoff quotes, in one line.
   String get counts =>
       '${pagesCompared - pagesKept} of $pagesCompared image page(s) rewritten, '
-      '$pagesKept kept, $pagesBlanked tail page(s) blanked, '
-      '${pagesProtected > 0 ? '$pagesProtected tail page(s) not blankable, ' : ''}'
-      '$chunksWritten chunk(s) written, $rounds verification round(s)';
+      '$pagesKept kept, $chunksWritten chunk(s) written, '
+      '$rounds verification round(s)';
 
   /// One line stating how the image was confirmed, for a log or a page.
   String get note => '${verify.note}; $counts';
@@ -307,8 +320,8 @@ class BootloaderIdentity {
     required this.name,
   });
 
-  /// Pages in the whole app space.
-  int get pages => appSize ~/ pageSize;
+  /// Pages the app space spans (rounded up: an app space need not divide evenly).
+  int get pages => (appSize + pageSize - 1) ~/ pageSize;
 
   @override
   String toString() => '$name ($appSize B app space, $pageSize B pages)';
@@ -419,8 +432,10 @@ abstract class BootloaderTransport {
   /// Writes one 32-byte chunk at [offset].
   Future<WriteAck> writeChunk(int offset, List<int> data, Duration timeout);
 
-  /// Asks for the CRC32 of the whole app space (one number, no arguments).
-  Future<int> crc(Duration timeout);
+  /// Asks for the CRC32 of `[0, length)` of the app region (the length is the request's body).
+  /// A refusal (the device will not answer that length) is thrown as a
+  /// [PassthroughFailure] with [PassthroughReason.nodeRefused], never returned as a value.
+  Future<int> crc(int length, Duration timeout);
 
   /// Asks the node to jump to its application (no arguments). The node answers with an ack
   /// and then leaves the bootloader. Returns true when the ack was received.
@@ -589,15 +604,29 @@ class PassthroughTransport implements BootloaderTransport {
   }
 
   @override
-  Future<int> crc(Duration timeout) async {
-    final reply = await _ask('CRC', coreBootCrc, timeout: timeout);
+  Future<int> crc(int length, Duration timeout) async {
+    final reply = await _ask(
+      'CRC of $length B',
+      coreBootCrc,
+      payload: uint32ToBytes(length),
+      timeout: timeout,
+    );
     if (reply.payload.length < 4) {
       throw const PassthroughFailure(
         PassthroughReason.unreported,
         'CRC: the reply carried no value',
       );
     }
-    return uint32FromBytes(reply.payload, 0);
+    final answer = uint32FromBytes(reply.payload, 0);
+    // The node answers a length it will not digest with that length | 1 (the protocol's failure
+    // flag). It is not a value: refuse it by name instead of comparing it against the image.
+    if (Bootloader.crcRefused(answer, length)) {
+      throw PassthroughFailure(
+        PassthroughReason.nodeRefused,
+        'CRC of $length B: the device refused that length',
+      );
+    }
+    return answer;
   }
 
   @override
@@ -717,18 +746,28 @@ class DirectUsbTransport implements BootloaderTransport {
   }
 
   @override
-  Future<int> crc(Duration timeout) async {
+  Future<int> crc(int length, Duration timeout) async {
     final reply = await _requestFrame(
-      Bootloader.encodeCrcRequest(),
+      Bootloader.encodeCrcRequest(length),
       command: Bootloader.cmdCrcResponse,
       size: Bootloader.crcResponseSize,
       timeout: timeout,
-      what: 'CRC',
+      what: 'CRC of $length B',
     );
     if (reply == null) {
-      throw const PassthroughFailure(PassthroughReason.nodeSilent, 'CRC');
+      throw PassthroughFailure(
+        PassthroughReason.nodeSilent,
+        'CRC of $length B',
+      );
     }
-    return Bootloader.crc(reply);
+    final answer = Bootloader.crc(reply);
+    if (Bootloader.crcRefused(answer, length)) {
+      throw PassthroughFailure(
+        PassthroughReason.nodeRefused,
+        'CRC of $length B: the device refused that length',
+      );
+    }
+    return answer;
   }
 
   @override
@@ -1180,15 +1219,18 @@ class BootloaderClient {
         return transport.writeChunk(offset, Bootloader.padPayload(data), t);
       });
 
-  /// The CRC of the whole app space.
-  Future<int> crc() => _exchange('CRC', transport.crc);
+  /// The CRC of `[0, length)` of the app region.
+  Future<int> crc(int length) => _exchange('CRC of $length B', (t) {
+    return transport.crc(length, t);
+  });
 
   /// Flashes [image] and verifies it with two measures.
   ///
   /// [maxImageSize] refuses an image the device's app space cannot hold before anything is sent;
-  /// [expectedCrc] is optional and must equal the client's own whole-space CRC (a caller that
-  /// computed it independently - the two must agree, or the value is a stale one and the run is
-  /// refused rather than compared against it). [deadline] bounds the run as a whole and
+  /// [expectedCrc] is optional and must equal the host's CRC of the image (a caller that computed
+  /// it independently - the two must agree, or the value is a stale one and the run is refused
+  /// rather than compared against it). It is the same number the device answers for `[0,
+  /// image.length)`. [deadline] bounds the run as a whole and
   /// [isCancelled] is the user's way out; both are checked between requests.
   Future<FlashResult> flash(
     Uint8List image, {
@@ -1229,16 +1271,15 @@ class BootloaderClient {
   /// is refused by name.
   ///
   /// On success the image from the manifest is flashed with the same sequence as [flash]:
-  /// identify, delta write, tail blank, two measures, up to five correction rounds.
+  /// identify, delta write, two measures, up to five correction rounds.
   ///
-  /// The run's final CRC check is its own model's: CRC-32 over the device's WHOLE app space,
-  /// which is the image followed by 0xFF to the end of that space. The manifest's
-  /// `crc32_padded` is NOT passed as `expectedCrc`: it covers only the image's own 32-byte
-  /// padded chunks, so the two values coincide only when the padded image fills the app space
-  /// exactly (true for `DAS_v0_1`, not for `Tamu_v2_0A`, whose image is ~714 KB in a ~2.6 MB
-  /// space). The manifest still pins the bytes - [verifyFirmwarePackage] checks `crc32` and
-  /// `crc32_padded` over the extracted image before anything is sent - and the run's two
-  /// measures then compare the device with the same whole-space model the device answers for.
+  /// The run's CRC covers `[0, image length)` - the image and nothing else - so the manifest's
+  /// `crc32` IS that value and is passed as the expected CRC: the digest the manifest recorded and
+  /// the digest the device answers are now the same number, and a package that disagrees with
+  /// itself is refused before anything is written. `crc32_padded` is still checked by
+  /// [verifyFirmwarePackage] (it pins the image's own 32-byte chunk padding, which the write path
+  /// sends), but the run does not compare the device against it: nothing past the image's length is
+  /// measured.
   Future<FlashResult> flashPackage(
     Uint8List packageBytes, {
     required String expectedTarget,
@@ -1254,12 +1295,13 @@ class BootloaderClient {
       name: name,
     );
 
-    // Flash the image from the package. No expectedCrc: the manifest's crc32_padded covers the
-    // image's own chunks, while the flash run's CRC is over the whole app space (see above).
+    // Flash the image from the package. The manifest's `crc32` is over exactly the bytes the run's
+    // CRC request covers, so it is handed over as the expected value (see above).
     // maxImageSize is omitted - the flash run checks against the device's app space after
     // identify.
     final result = await flash(
       package.image,
+      expectedCrc: package.crc32,
       deadline: deadline,
       isCancelled: isCancelled,
       onProgress: onProgress,
@@ -1334,7 +1376,7 @@ class BootloaderClient {
         'image is ${image.length} bytes; ${id.name} has an app space of $appSize',
       );
     }
-    // The image's own pages end at a whole page; the rest of the space is the tail.
+    // The image's own pages end at a whole page.
     final imageEnd = Bootloader.paddedLength(image.length);
     if (imageEnd > appSize) {
       throw ArgumentError(
@@ -1343,20 +1385,32 @@ class BootloaderClient {
       );
     }
 
-    // The model: what the space should hold once the upload is done. The image, erased 0xFF to
-    // the end of the space - and, for each tail page the device refuses to blank, the bytes it
-    // already holds (read before anything is written). Both measures are compared with THIS.
-    final space = Uint8List(appSize)..fillRange(0, appSize, 0xFF);
+    // The model the run writes: the image, padded with 0xFF to whole chunks (that is what a chunk
+    // write puts in the image's last, partial chunk). The tail past `imageEnd` is NOT modelled any
+    // more - nothing reads it, nothing blanks it, and the CRC does not cover it (see the library
+    // doc: a shrinking image can leave stale bytes there).
+    final space = Uint8List(imageEnd)..fillRange(0, imageEnd, 0xFF);
     space.setRange(0, image.length, image);
+
+    // The range both measures cover: the image's own length, byte for byte. Not the padded length:
+    // the chunk padding is 0xFF by construction and vouching for it would vouch for bytes the
+    // caller never supplied.
+    final covered = image.length;
 
     // 2. Compare, page by page: only the pages that differ are written at all.
     final differing = <int>[];
     var kept = 0;
-    final pages = imageEnd ~/ pageSize;
+    // The pages the image spans - a page need not divide the image's end (a 4 KB sector and a
+    // 741 KB core image), so this rounds up: `imageEnd ~/ pageSize` under-reported the core's
+    // comparison by one page.
+    final pages = (imageEnd + pageSize - 1) ~/ pageSize;
     for (var page = 0; page < imageEnd; page += pageSize) {
       checkRun('comparing');
-      final want = Uint8List.sublistView(space, page, page + pageSize);
-      final same = await _pageMatches(page, pageSize, want, () => reads++);
+      // A page can run past the image's last whole chunk (a 4 KB sector on the core, a 5 KB
+      // image): the model is clamped to what it holds, and `covered` stops the comparison first.
+      final end = math.min(page + pageSize, space.length);
+      final want = Uint8List.sublistView(space, page, end);
+      final same = await _pageMatches(page, pageSize, want, covered, () => reads++);
       if (same) {
         kept++;
       } else {
@@ -1371,7 +1425,8 @@ class BootloaderClient {
       );
     }
 
-    // 3. Write the pages that differ, and blank the tail.
+    // 3. Write the pages that differ. There is no tail pass after this: the pages past the image
+    //    are left as they are (owner's ruling, 2026-12-03 - see the library doc).
     var chunksWritten = 0;
     var chunksSkipped = 0;
     var pagesWritten = 0;
@@ -1396,50 +1451,22 @@ class BootloaderClient {
       );
     }
 
-    var pagesBlanked = 0;
-    final protectedPages = <int>{};
-    for (var page = imageEnd; page < appSize; page += pageSize) {
-      checkRun('blanking the tail');
-      // Read first: if the page is already blank there is nothing to do, and if the node will not
-      // erase it, these bytes are what the space holds and what both measures have to expect.
-      final held = await _readPage(page, pageSize, () => reads++);
-      if (_allErased(held)) continue;
-      try {
-        await erasePage(page);
-        pagesBlanked++;
-        // An erase ack means "this page is blank now", so the model's 0xFF is right.
-      } on PassthroughFailure catch (failure) {
-        if (failure.reason != PassthroughReason.nodeRefused) rethrow;
-        // The node will not blank this page (the DAS's storage region is inside its app space and
-        // its erase stops at the code space's end). Take what it holds as the model's content.
-        protectedPages.add(page);
-        space.setRange(page, page + pageSize, held);
-      }
-      onProgress?.call(
-        FlashProgress(
-          phase: FlashPhase.writing,
-          completed: pagesBlanked,
-          total: (appSize - imageEnd) ~/ pageSize,
-        ),
-      );
-    }
-
-    // The CRC the device has to answer: the model's, not the image's - the difference is any
-    // region the device refuses to blank, which the host had to read to know.
-    final expected = Bootloader.crc32(space);
+    // The CRC the device has to answer: the host's CRC of the image, over the same length the
+    // request carries. The two ends' CRC code being the same is what the exchange proves.
+    final expected = Bootloader.crc32(image);
     if (expectedCrc != null && expectedCrc != expected) {
       throw ArgumentError(
-        'the caller\'s expected CRC ${_hex32(expectedCrc)} is not this space\'s '
-        '${_hex32(expected)} - the value does not describe the image plus the '
-        '${protectedPages.length} page(s) the device will not blank',
+        'the caller\'s expected CRC ${_hex32(expectedCrc)} is not this image\'s '
+        '${_hex32(expected)} - the value does not describe the ${image.length} byte image',
       );
     }
 
-    // 4./5. Two measures, then up to five correction rounds on the pages the read-back names.
+    // 3./4. Two measures, then up to five correction rounds on the pages the read-back names.
     var rounds = 0;
     var corrections = 0;
     var verify = await _measure(
       space,
+      covered: covered,
       pageSize: pageSize,
       expected: expected,
       countRead: () => reads++,
@@ -1459,25 +1486,15 @@ class BootloaderClient {
       }
       if (rounds > correctionRounds) {
         throw FlashAborted(
-          'five correction rounds and the space still does not read back: '
+          'five correction rounds and the image still does not read back: '
           '${report.summary} (${verify.outcome.label}: ${verify.note})',
           fault: FlashFault.verifyMismatch,
           mismatches: report,
         );
       }
-      // Correct exactly the pages the read-back flagged - never one the device will not blank,
-      // which no rewrite of ours can change.
-      final targets = report.pages
-          .where((page) => !protectedPages.contains(page))
-          .toList();
-      if (targets.isEmpty) {
-        throw FlashAborted(
-          'the only differing pages are the ones the device will not blank: '
-          '${report.summary}',
-          fault: FlashFault.verifyMismatch,
-          mismatches: report,
-        );
-      }
+      // Correct exactly the pages the read-back flagged. Every page it can name is inside the
+      // image, which the device will erase and rewrite - there is no protected tail any more.
+      final targets = report.pages;
       for (var i = 0; i < targets.length; i++) {
         checkRun('correcting');
         await _rewritePage(
@@ -1502,6 +1519,7 @@ class BootloaderClient {
       }
       verify = await _measure(
         space,
+        covered: covered,
         pageSize: pageSize,
         expected: expected,
         countRead: () => reads++,
@@ -1514,8 +1532,8 @@ class BootloaderClient {
     onProgress?.call(
       FlashProgress(
         phase: FlashPhase.done,
-        completed: appSize ~/ Bootloader.payloadSize,
-        total: appSize ~/ Bootloader.payloadSize,
+        completed: imageEnd ~/ Bootloader.payloadSize,
+        total: imageEnd ~/ Bootloader.payloadSize,
       ),
     );
     return FlashResult(
@@ -1531,8 +1549,8 @@ class BootloaderClient {
       pagesCompared: pages,
       pagesKept: kept,
       pagesWritten: pagesWritten,
-      pagesBlanked: pagesBlanked,
-      pagesProtected: protectedPages.length,
+      pagesBlanked: 0,
+      pagesProtected: 0,
       chunksWritten: chunksWritten,
       chunksSkipped: chunksSkipped,
       correctionRounds: rounds - 1,
@@ -1540,10 +1558,10 @@ class BootloaderClient {
     );
   }
 
-  /// Verifies the device's space against [image] WITHOUT writing a byte.
+  /// Verifies the device's image against [image] WITHOUT writing a byte.
   ///
-  /// The tail past the image is whatever the device holds (a read-only pass cannot blank it), so
-  /// the comparison is the image plus those bytes; a clean result means the image is there.
+  /// Both measures cover `[0, image.length)` - the range the CRC request names - and nothing past
+  /// it: the tail is whatever the device holds, and this pass neither reads nor vouches for it.
   Future<FlashVerifyResult> verify(Uint8List image) async {
     final BootloaderIdentity? identity;
     try {
@@ -1567,21 +1585,14 @@ class BootloaderClient {
         'image is ${image.length} bytes; ${id.name} has an app space of ${id.appSize}',
       );
     }
-    final space = Uint8List(id.appSize)..fillRange(0, id.appSize, 0xFF);
+    final space = Uint8List(imageEnd)..fillRange(0, imageEnd, 0xFF);
     space.setRange(0, image.length, image);
     var reads = 0;
-    if (imageEnd < id.appSize) {
-      final tail = await _readPage(
-        imageEnd,
-        id.appSize - imageEnd,
-        () => reads++,
-      );
-      space.setRange(imageEnd, id.appSize, tail);
-    }
     final result = await _measure(
       space,
+      covered: image.length,
       pageSize: id.pageSize,
-      expected: Bootloader.crc32(space),
+      expected: Bootloader.crc32(image),
       countRead: () => reads++,
     );
 
@@ -1605,9 +1616,11 @@ class BootloaderClient {
 
   // --- the two measures ------------------------------------------------------
 
-  /// One verification of [space]: the CRC, then the full read-back. Read-only.
+  /// One verification of [space], of which only the first [covered] bytes count: the CRC over that
+  /// range, then the read-back of the same range. Read-only.
   Future<FlashVerifyResult> _measure(
     Uint8List space, {
+    required int covered,
     required int pageSize,
     required int expected,
     required void Function() countRead,
@@ -1615,43 +1628,38 @@ class BootloaderClient {
     void Function(FlashProgress progress)? onProgress,
   }) async {
     checkRun?.call('verifying');
-    final total = space.length ~/ Bootloader.payloadSize;
+    // The chunks the covered range spans. The last one is compared only as far as the range goes:
+    // its 0xFF padding is the write path's, not the image's, and the CRC does not cover it.
+    final total = _coveredChunks(covered);
     onProgress?.call(
       FlashProgress(phase: FlashPhase.verifying, completed: 0, total: 2),
     );
 
-    // (a) The CRC: one exchange over the whole app space. A node that refuses the request (a
-    //     bootloader without the CRC command) leaves the read-back as the only measure.
+    // (a) The CRC: one exchange over `[0, covered)`, the range the request names. A core older than
+    //     the reason table answers a FAIL with no reason byte (`unreported`), which leaves the
+    //     read-back as the only measure; every other failure - including the device REFUSING the
+    //     length - ends the run, because a refusal means the two ends disagree about the protocol.
     int? crc;
     try {
-      crc = await this.crc();
+      crc = await this.crc(covered);
     } on PassthroughFailure catch (failure) {
-      if (failure.reason != PassthroughReason.nodeRefused &&
-          failure.reason != PassthroughReason.unreported) {
-        rethrow;
-      }
+      if (failure.reason != PassthroughReason.unreported) rethrow;
     }
     onProgress?.call(
       FlashProgress(phase: FlashPhase.verifying, completed: 1, total: 2),
     );
 
-    // (b) The full read-back, whatever the CRC said: a CRC that matches while a byte differs is a
-    //     finding, not something to skip the pass over.
+    // (b) The read-back of the same range, whatever the CRC said: a CRC that matches while a byte
+    //     differs is a finding, not something to skip the pass over.
     final found = <FlashMismatch>[];
-    for (
-      var offset = 0;
-      offset < space.length;
-      offset += Bootloader.payloadSize
-    ) {
+    for (var offset = 0; offset < covered; offset += Bootloader.payloadSize) {
       checkRun?.call('verifying');
       final data = await readChunk(offset);
       countRead();
-      final byteAt = _firstDifference(
-        data,
-        space,
-        offset,
-        Bootloader.payloadSize,
-      );
+      final want = covered - offset;
+      final length =
+          want < Bootloader.payloadSize ? want : Bootloader.payloadSize;
+      final byteAt = _firstDifference(data, space, offset, length);
       if (byteAt != null) {
         found.add(
           byteAt < 0
@@ -1701,39 +1709,36 @@ class BootloaderClient {
 
   // --- page helpers ----------------------------------------------------------
 
-  /// Whether [want] (a whole page) is what the device holds. Stops at the first differing chunk:
-  /// the caller only needs to know whether the page has to be rewritten.
+  /// Whether [want] (a whole page) is what the device holds, over the first [covered] bytes of the
+  /// image only. Stops at the first differing chunk: the caller only needs to know whether the page
+  /// has to be rewritten. Bytes past [covered] are the image's last chunk's 0xFF padding: they are
+  /// left as the device holds them, so a stale pad byte does not cost a page rewrite or a false
+  /// difference.
   Future<bool> _pageMatches(
     int page,
     int pageSize,
     Uint8List want,
+    int covered,
     void Function() countRead,
   ) async {
     for (var off = 0; off < pageSize; off += Bootloader.payloadSize) {
+      final left = covered - (page + off);
+      if (left <= 0) break; // the rest of this page is past the image
+      final length =
+          left < Bootloader.payloadSize ? left : Bootloader.payloadSize;
       final data = await readChunk(page + off);
       countRead();
       if (data.length != Bootloader.payloadSize) return false;
-      for (var i = 0; i < Bootloader.payloadSize; i++) {
+      for (var i = 0; i < length; i++) {
         if (data[i] != want[off + i]) return false;
       }
     }
     return true;
   }
 
-  /// Reads [length] bytes at [page] into one buffer (the tail's model and the comparison).
-  Future<Uint8List> _readPage(
-    int page,
-    int length,
-    void Function() countRead,
-  ) async {
-    final out = Uint8List(length);
-    for (var off = 0; off < length; off += Bootloader.payloadSize) {
-      final data = await readChunk(page + off);
-      countRead();
-      out.setRange(off, off + Bootloader.payloadSize, data);
-    }
-    return out;
-  }
+  /// The number of 32-byte chunks a covered range spans.
+  static int _coveredChunks(int covered) =>
+      (covered + Bootloader.payloadSize - 1) ~/ Bootloader.payloadSize;
 
   /// Erases the page at [page] and writes the chunks of [space] that are not already blank.
   ///
@@ -1755,7 +1760,10 @@ class BootloaderClient {
     }
     var written = 0;
     var skipped = 0;
-    for (var off = 0; off < pageSize; off += Bootloader.payloadSize) {
+    // The model ends at the image's last whole chunk, and a page need not be a multiple of the
+    // chunk: the last page of a core image (a 4 KB sector) runs past the image's end, and those
+    // chunks are not the upload's - they stay as the sector holds them.
+    for (var off = 0; off < pageSize && page + off < space.length; off += Bootloader.payloadSize) {
       final chunk = space.sublist(
         page + off,
         page + off + Bootloader.payloadSize,
@@ -1786,15 +1794,19 @@ class BootloaderClient {
     return true;
   }
 
-  /// The first byte of [data] that differs from [want] at [offset], or -1 when the lengths
-  /// differ, or null when the chunk is identical.
+  /// The first byte of [data] that differs from [want] at [offset] over [length] bytes, or -1 when
+  /// the device answered fewer than [length] bytes (a short read), or null when they are identical.
+  ///
+  /// [length] is how much of the chunk belongs to the covered range: the image's last chunk is
+  /// compared as far as the image goes, so a 32-byte answer is normal there and only a shorter one
+  /// is a short read.
   static int? _firstDifference(
     List<int> data,
     List<int> want,
     int offset,
     int length,
   ) {
-    if (data.length != length || offset + length > want.length) return -1;
+    if (data.length < length || offset + length > want.length) return -1;
     for (var i = 0; i < length; i++) {
       if (data[i] != want[offset + i]) return i;
     }

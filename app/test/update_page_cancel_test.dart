@@ -67,9 +67,11 @@ class _HeldWriteTransport implements BootloaderTransport {
   }
 
   @override
-  Future<int> crc(Duration timeout) async {
-    final space = Uint8List(appSize)..fillRange(0, appSize, 0xFF);
-    flash.forEach((offset, data) => space.setRange(offset, offset + data.length, data));
+  Future<int> crc(int length, Duration timeout) async {
+    final space = Uint8List(length)..fillRange(0, length, 0xFF);
+    flash.forEach((offset, data) {
+      if (offset < length) space.setRange(offset, offset + data.length, data);
+    });
     return Bootloader.crc32(space);
   }
 

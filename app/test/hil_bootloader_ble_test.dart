@@ -129,8 +129,13 @@ class BleBootloaderTransport implements BootloaderTransport {
   }
 
   @override
-  Future<int> crc(Duration timeout) async {
-    final reply = await _ask('CRC', 0x24, timeout: timeout);
+  Future<int> crc(int length, Duration timeout) async {
+    final reply = await _ask(
+      'CRC',
+      0x24,
+      payload: uint32ToBytes(length),
+      timeout: timeout,
+    );
     if (reply.payload.length < 4) {
       throw const PassthroughFailure(
         PassthroughReason.unreported,

@@ -39,10 +39,14 @@ void main() {
       expect(result.pagesCompared, 16);
       expect(result.pagesKept, 0, reason: 'a blank device holds none of it');
       expect(result.pagesWritten, 16);
-      expect(result.pagesBlanked, 0, reason: 'the image fills the app space');
+      expect(
+        result.pagesBlanked,
+        0,
+        reason: 'the run never blanks a tail any more',
+      );
       expect(result.chunksWritten, 32);
       expect(result.rounds, 1, reason: 'a clean read-back needs no correction');
-      expect(result.verify.crc, Bootloader.crc32Space(image, 1024));
+      expect(result.verify.crc, Bootloader.crc32(image));
       expect(result.verify.expectedCrc, result.verify.crc);
       expect(t.holds(image), isTrue);
       expect(
@@ -137,7 +141,7 @@ void main() {
   });
 
   group('the tail', () {
-    test('the pages after a short image are blanked', () async {
+    test('a short image leaves the pages after it alone', () async {
       final t = _device();
       final image = testImage(512);
 
@@ -148,57 +152,74 @@ void main() {
       expect(
         result.pagesBlanked,
         0,
-        reason:
-            'the device was already blank, so nothing had to be erased - a page '
-            'that already holds 0xFF is as good as blanked',
+        reason: 'the run does not blank a tail - the pages past the image stay',
       );
       expect(
         result.verify.expectedCrc,
-        Bootloader.crc32Space(image, 1024),
-        reason: 'the image padded to the app space with 0xFF',
+        Bootloader.crc32(image),
+        reason: 'the CRC covers [0, image length), the image itself',
       );
       expect(result.verify.crc, result.verify.expectedCrc);
+      expect(
+        t.crcLengths,
+        everyElement(equals(512)),
+        reason: 'the client asks for the image\'s length, not the app space\'s',
+      );
       for (var i = 512; i < 1024; i++) {
-        expect(t.space[i], 0xFF, reason: 'tail byte $i');
+        expect(t.space[i], 0xFF, reason: 'tail byte $i - untouched, and blank already');
       }
     });
 
-    test('an earlier image in the tail is blanked, not kept', () async {
+    test('a shrinking image leaves the earlier one\'s tail stale, and both measures pass', () async {
       final t = _device();
       await _client(t).flash(testImage(1024));
-      // Now upload a shorter image: the bytes of the longer one must go.
+      // Now upload a shorter image. Its own range is what is proven; the bytes of the longer image
+      // past its end are neither erased nor verified (the owner's trade, 2026-12-03).
       final short = testImage(256);
+      final erasesBefore = t.erases;
+      final writesBefore = t.writes;
 
       final result = await _client(t).flash(short);
 
       expect(result.clean, isTrue);
-      expect(result.pagesBlanked, 12);
+      expect(result.outcome, FlashVerifyOutcome.confirmed);
+      expect(result.pagesBlanked, 0);
+      expect(
+        result.verify.expectedCrc,
+        Bootloader.crc32(short),
+        reason: 'the CRC vouches for the image, not for what sits past its end',
+      );
+      expect(t.crcLengths.last, 256);
+      // The stale bytes are still there ...
       for (var i = 256; i < 1024; i++) {
-        expect(t.space[i], 0xFF, reason: 'tail byte $i');
+        expect(
+          t.space[i],
+          i & 0xFF,
+          reason: 'tail byte $i still holds the longer image\'s byte',
+        );
       }
+      // ... and nothing the run did touches them: the shorter image is the longer one's own prefix,
+      // so not one page even had to be rewritten - zero erases, zero writes, and the stale tail was
+      // never read or erased.
+      expect(t.erases, erasesBefore, reason: 'not one erase on the second run');
+      expect(t.writes, writesBefore, reason: 'not one write on the second run');
+      expect(t.erases, 16, reason: 'the sixteen pages of the first upload, and no more');
     });
 
-    test('a page the node refuses to blank is part of the model', () async {
+    test('no page past the image is ever erased, even a protected one', () async {
       final t = _device();
       // The DAS keeps its 512-byte storage at the top of its app space and its erase stops short
-      // of it: those bytes cannot be blanked, so both measures have to expect them.
+      // of it. The run never asks it to erase anything there any more, so the refusal cannot fire.
       t.protectedPages.add(960);
       t.space.setRange(960, 1024, List<int>.filled(64, 0x5A));
 
       final result = await _client(t).flash(testImage(512));
 
       expect(result.clean, isTrue);
-      expect(result.pagesProtected, 1);
-      expect(
-        result.verify.expectedCrc,
-        Bootloader.crc32(t.expectedSpace(testImage(512))),
-        reason: 'the CRC covers what the device holds where it will not blank',
-      );
+      expect(result.pagesProtected, 0, reason: 'nothing is protected from a blank');
+      expect(t.erases, 8, reason: 'the eight pages the image occupies, none past it');
       expect(t.space.sublist(960, 1024), List<int>.filled(64, 0x5A));
-      expect(
-        result.note,
-        contains('1 tail page(s) not blankable'),
-      );
+      expect(result.note, isNot(contains('not blankable')));
     });
 
     test('a protected page the image needs is a node refusal', () async {
@@ -214,6 +235,63 @@ void main() {
         ),
       );
       expect(t.writes, 0, reason: 'nothing was programmed');
+    });
+  });
+
+  group('a core-sized page past the image', () {
+    test('a 4 KB sector larger than the image is written to its end, no further', () async {
+      // The core's erase unit is a 4 KB sector and its image does not fill one: the last page runs
+      // past the image's last whole chunk, which is exactly where the model and the read-back must
+      // stop (the pre-2026-12-03 model was app-space sized and hid this).
+      final t = FakeBootloaderTransport(
+        appSize: 8192,
+        pageSize: 4096,
+        name: 'Tamu v2.0A',
+      );
+      final image = testImage(5000); // padded to 5024, so the last sector runs 3168 B past it
+
+      final result = await _client(t).flash(image);
+
+      expect(result.clean, isTrue);
+      expect(result.outcome, FlashVerifyOutcome.confirmed);
+      expect(result.pagesCompared, 2, reason: 'two sectors hold the image');
+      expect(result.pagesWritten, 2);
+      expect(
+        result.chunksWritten,
+        157,
+        reason: '5000 B is 157 chunks; the sector\'s other 100 are not the image\'s',
+      );
+      expect(t.crcLengths.last, 5000, reason: 'the image length, not the model\'s');
+      expect(t.space.sublist(0, 5000), image, reason: 'byte for byte');
+      expect(
+        t.space.sublist(5000, 8192),
+        List<int>.filled(3192, 0xFF),
+        reason: 'the sector was erased and only the image\'s chunks were written',
+      );
+    });
+
+    test('a sector past the image stays stale and a no-change update touches nothing', () async {
+      final t = FakeBootloaderTransport(appSize: 12288, pageSize: 4096);
+      final image = testImage(5000);
+      await _client(t).flash(image);
+      // What a longer image used to hold in the third sector: stale, and never read again.
+      t.space.setRange(8192, 12288, List<int>.filled(4096, 0x5A));
+      final erases = t.erases;
+      final writes = t.writes;
+
+      final again = await _client(t).flash(image);
+
+      expect(again.clean, isTrue);
+      expect(again.pagesKept, 2);
+      expect(again.pagesWritten, 0);
+      expect(t.erases, erases, reason: 'zero erase commands on a no-change update');
+      expect(t.writes, writes, reason: 'zero writes on a no-change update');
+      expect(
+        t.space.sublist(8192, 12288),
+        List<int>.filled(4096, 0x5A),
+        reason: 'the sector past the image is neither erased nor verified',
+      );
+      expect(again.verify.crc, Bootloader.crc32(image));
     });
   });
 
@@ -237,8 +315,10 @@ void main() {
       );
     });
 
-    test('the read-back is the only measure when the node has no CRC', () async {
-      final t = _device()..noCrc = true;
+    test('the read-back is the only measure when the core reports no reason byte', () async {
+      // An old core answers a passthrough FAIL with no reason byte; that is the one CRC failure
+      // the run tolerates, and the read-back then carries the verification alone.
+      final t = _device()..crcUnreported = true;
       final result = await _client(t).flash(testImage(1024));
 
       expect(result.outcome, FlashVerifyOutcome.readBackOnly);
@@ -246,6 +326,20 @@ void main() {
       expect(result.verify.hasCrc, isFalse);
       expect(result.note, contains('CRC none'));
       expect(result.note, contains('all identical'));
+    });
+
+    test('a device that REFUSES the CRC length stops the run, by name', () async {
+      // The two ends disagreeing about the protocol is not something the read-back may paper over:
+      // the refusal is named, and the image is not reported confirmed.
+      final t = _device()..noCrc = true;
+      await expectLater(
+        _client(t).flash(testImage(1024)),
+        throwsA(
+          isA<FlashAborted>()
+              .having((a) => a.fault, 'fault', FlashFault.nodeRefused)
+              .having((a) => a.message, 'message', contains('refused')),
+        ),
+      );
     });
 
     test('a write the device took and lost is corrected once', () async {
@@ -526,7 +620,7 @@ void main() {
       expect(t.writes, 0);
     });
 
-    test('a caller CRC that is not the space\'s is refused', () async {
+    test('a caller CRC that is not the image\'s is refused', () async {
       final t = _device();
       await expectLater(
         _client(t).flash(testImage(512), expectedCrc: 0x12345678),
@@ -534,11 +628,11 @@ void main() {
       );
     });
 
-    test('the caller CRC is accepted when it is the space\'s', () async {
+    test('the caller CRC is accepted when it is the image\'s', () async {
       final t = _device();
       final result = await _client(t).flash(
         testImage(512),
-        expectedCrc: Bootloader.crc32Space(testImage(512), 1024),
+        expectedCrc: Bootloader.crc32(testImage(512)),
       );
       expect(result.clean, isTrue);
     });

@@ -77,8 +77,12 @@ class FakeBootloaderTransport implements BootloaderTransport {
   /// True to model a pre-v2 identify body: the page field is the first four bytes of the name.
   bool oldBootloader = false;
 
-  /// True when the node refuses the CRC request (a bootloader without the CRC command).
+  /// True when the node REFUSES the CRC request (it will not digest the length it was asked for).
   bool noCrc = false;
+
+  /// True to model a CORE older than the failure-reason table: the CRC request comes back as a FAIL
+  /// with no reason byte, which is the one CRC failure the client tolerates.
+  bool crcUnreported = false;
 
   /// Runs between the CRC exchange and the read-back of one verification, like an SWD write
   /// landing mid-verify. The second argument is the verification's 1-based round number.
@@ -235,11 +239,16 @@ class FakeBootloaderTransport implements BootloaderTransport {
         : WriteAck(false, acked: offset);
   }
 
+  /// The lengths the client asked the CRC for, in order: the run must ask for the image's own
+  /// length, never the app space's.
+  final List<int> crcLengths = [];
+
   @override
-  Future<int> crc(Duration timeout) async {
+  Future<int> crc(int length, Duration timeout) async {
     crcs++;
     rounds++;
     _gate('CRC');
+    crcLengths.add(length);
     if (noCrc) {
       throw const PassthroughFailure(
         PassthroughReason.nodeRefused,
@@ -247,10 +256,25 @@ class FakeBootloaderTransport implements BootloaderTransport {
         code: 0x04,
       );
     }
+    if (crcUnreported) {
+      // An old core: a FAIL with no reason byte at all.
+      throw const PassthroughFailure(
+        PassthroughReason.unreported,
+        'CRC',
+      );
+    }
     final hook = beforeReadBack;
     if (hook != null) hook(this, rounds);
-    // The node computes the CRC over its WHOLE app space, from flash, not through the read path.
-    return Bootloader.crc32(space);
+    // The device refuses a length it cannot answer, exactly as the bootloaders do (0 or past the
+    // region), with the requested length | 1 - never a clamp.
+    if (length == 0 || length > appSize) {
+      throw PassthroughFailure(
+        PassthroughReason.nodeRefused,
+        'CRC of $length B: the device refused that length',
+      );
+    }
+    // The node computes the CRC over [0, length) from flash, not through the read path.
+    return Bootloader.crc32(Uint8List.sublistView(space, 0, length));
   }
 
   @override
