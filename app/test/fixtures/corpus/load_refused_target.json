@@ -1,0 +1,37 @@
+{
+  "name": "load_refused_target",
+  "description": "If targets instruction 9 in a three-instruction body: the loader refuses TARGET with item 9.",
+  "image": [
+    "0x0008",
+    "0x0004",
+    "0x0004",
+    "0x0002",
+    "0x0000",
+    "0x0000",
+    "0x0006",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0xC100",
+    "0x0000",
+    "0x4000",
+    "0x0009",
+    "0x4600",
+    "0x0000"
+  ],
+  "cells": {
+    "0": 1
+  },
+  "stack_depth": 2,
+  "expect": {
+    "refusal": 7,
+    "item": 9,
+    "state": "LoadFailed"
+  }
+}

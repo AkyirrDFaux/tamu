@@ -1,0 +1,44 @@
+{
+  "name": "if_true",
+  "description": "If with a non-zero condition falls through and stores 42 into cell 1.",
+  "image": [
+    "0x0008",
+    "0x0004",
+    "0x0004",
+    "0x0002",
+    "0x0000",
+    "0x0000",
+    "0x000A",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0xC100",
+    "0x0000",
+    "0x4000",
+    "0x0004",
+    "0xC400",
+    "0x002A",
+    "0xC200",
+    "0x0001",
+    "0x4600",
+    "0x0000"
+  ],
+  "cells": {
+    "0": 1
+  },
+  "stack_depth": 2,
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "1": 42
+    },
+    "stack": []
+  }
+}

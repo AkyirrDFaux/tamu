@@ -567,4 +567,55 @@ extension on _ScriptEditorPageState {
       ),
     );
   }
+
+  // ---------------------------------------------------------------------------
+  // Bytecode
+  // ---------------------------------------------------------------------------
+
+  /// The instruction index the CID 3 report's counter names, when the script is in error.
+  ///
+  /// The report carries the faulting instruction's own encoding and the instruction pointer;
+  /// `0xFFFF` is "outside any instruction", which marks no row.
+  int? get _faultInstruction => _errorCode == 0 || _instructionCounter >= 0xFFFF
+      ? null
+      : _instructionCounter;
+
+  /// The stored file's raw bytecode (Docs/Services/Script.md "Instruction Encoding"): the
+  /// disassembly of the image the device holds, with the instruction a fault names marked.
+  ///
+  /// The Instructions card above is the author's view of the program; this is the bytes under
+  /// it, which is what the device runs. A file in the previous instruction format has no v3 body
+  /// and the view says so; a script that was never written has no bytes at all, and the card says
+  /// that instead of showing an empty table as if the body were empty.
+  Widget _bytecodeCard() {
+    final image = _image;
+    final faultAt = _faultInstruction;
+    return _editorCard([
+      ScriptCardHeading(
+        'Bytecode',
+        icon: Icons.memory,
+        count: image == null ? null : '${image.length} B',
+      ),
+      if (image == null)
+        Padding(
+          padding: const EdgeInsets.only(top: Spacing.sm),
+          child: Text(
+            'This script has not been written to the device yet, so there are no bytes to '
+            'decode.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        )
+      else
+        Padding(
+          padding: const EdgeInsets.only(top: Spacing.sm),
+          child: ScriptReadableView(
+            image: image,
+            faultInstruction: faultAt,
+            faultLabel: faultAt == null
+                ? null
+                : ScriptErrorCode.name(_errorCode),
+          ),
+        ),
+    ]);
+  }
 }

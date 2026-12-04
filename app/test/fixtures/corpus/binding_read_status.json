@@ -1,0 +1,102 @@
+{
+  "name": "binding_read_status",
+  "description": "A read binding copies field 0x101 into cell 0 before the dispatch; ReadField of 0x102 pushes its value and status, and a refused read of 0x103 pushes a blank plus status 6.",
+  "image": [
+    "0x0008",
+    "0x0008",
+    "0x0008",
+    "0x0002",
+    "0x0000",
+    "0x0001",
+    "0x0016",
+    "0x0000",
+    "0x0002",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0xC400",
+    "0x0000",
+    "0x8100",
+    "0x0000",
+    "0xC200",
+    "0x0001",
+    "0xC200",
+    "0x0002",
+    "0xC100",
+    "0x0000",
+    "0xC200",
+    "0x0003",
+    "0xC400",
+    "0x0000",
+    "0x8100",
+    "0x0001",
+    "0xC200",
+    "0x0004",
+    "0xC200",
+    "0x0005",
+    "0x4600",
+    "0x0000",
+    "0x0102",
+    "0x0000",
+    "0x0103",
+    "0x0000",
+    "0x0101",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0006",
+    "0x0004"
+  ],
+  "cells": {
+    "0": 0
+  },
+  "stack_depth": 2,
+  "fields": [
+    {
+      "target": 257,
+      "type": 6,
+      "size": 4,
+      "writable": false,
+      "value": [
+        458752
+      ],
+      "status": 0
+    },
+    {
+      "target": 258,
+      "type": 6,
+      "size": 4,
+      "writable": false,
+      "value": [
+        131072
+      ],
+      "status": 0
+    },
+    {
+      "target": 259,
+      "type": 6,
+      "size": 4,
+      "writable": false,
+      "value": [
+        0
+      ],
+      "status": 6
+    }
+  ],
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "1": 0,
+      "2": 131072,
+      "3": 458752,
+      "4": 6,
+      "5": 0
+    },
+    "stack": []
+  }
+}

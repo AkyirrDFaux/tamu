@@ -1,0 +1,111 @@
+/// A script image built to spec, for tests and fixtures (Docs/Services/Script.md "File Format").
+///
+/// The image is laid out from the documented layout - a 32-byte header, the library table, the
+/// function records, the instruction words, the data section, the binding records - and
+/// `script_disassembler_test.dart` pins the exact bytes of one image, so a drift in either side
+/// shows up as a byte mismatch. The firmware lane's own cases are NOT read from here or from that
+/// lane's live directory: the suite reads the app's frozen copy in `test/fixtures/corpus/`.
+///
+/// This is test support only: the app never assembles a v3 body yet (the compiler is a separate
+/// card), and the disassembler deliberately does not depend on anything in here.
+library;
+
+import 'dart:typed_data';
+
+import 'package:tamuapp/core/types.dart' show align4;
+
+/// Bytes of a v3 script header.
+const int fixtureHeaderSize = 32;
+
+/// The two instruction words of one instruction: the opcode word (the opcode byte in bits 15-8,
+/// zero in bits 7-0) and the parameter word.
+List<int> instructionWords(int opcode, [int parameter = 0]) => [
+  (opcode & 0xFF) << 8,
+  parameter & 0xFFFF,
+];
+
+/// One 4-byte function record: `entry u16 | in_count u8 | out_count u8`.
+List<int> functionRecord(int entry, int inCount, int outCount) => [
+  entry & 0xFF,
+  (entry >> 8) & 0xFF,
+  inCount & 0xFF,
+  outCount & 0xFF,
+];
+
+/// A v3 script image, laid out as the docs describe it.
+///
+/// [words] is the instruction-word part (two words per instruction, from [instructionWords]);
+/// [dataWords] the data section, one 32-bit constant each; [functions] the function records, one
+/// [functionRecord] each; [libraries] the library table, one file id each. [trailingBytes] adds
+/// bytes after the last part, the way a description block would.
+///
+/// The overrides exist to build the *broken* images the refusals are about (an odd word count, a
+/// data section the header mis-declares); a well-formed image needs none of them.
+Uint8List buildScriptImage({
+  // Properties word; bit 3 (encoding) is set by this format.
+  int properties = 0x08,
+  int cellCount = 16,
+  int localCellCount = 16,
+  int stackDepth = 8,
+  List<int> words = const [],
+  List<int> dataWords = const [],
+  List<List<int>> functions = const [],
+  List<int> libraries = const [],
+  int? wordCountOverride,
+  int? dataCountOverride,
+  int trailingBytes = 0,
+}) {
+  final libraryOffset = fixtureHeaderSize;
+  final functionOffset = libraryOffset + libraries.length * 2;
+  final codeOffset = align4(functionOffset + functions.length * 4);
+  final codeEnd = codeOffset + words.length * 2;
+  final dataOffset = align4(codeEnd);
+  final dataEnd = dataOffset + dataWords.length * 4;
+  final total = dataEnd + trailingBytes;
+
+  final image = Uint8List(total);
+  void u16(int offset, int value) {
+    image[offset] = value & 0xFF;
+    image[offset + 1] = (value >> 8) & 0xFF;
+  }
+
+  void u32(int offset, int value) {
+    image[offset] = value & 0xFF;
+    image[offset + 1] = (value >> 8) & 0xFF;
+    image[offset + 2] = (value >> 16) & 0xFF;
+    image[offset + 3] = (value >> 24) & 0xFF;
+  }
+
+  u16(0, properties);
+  u16(2, cellCount);
+  u16(4, localCellCount);
+  image[6] = stackDepth & 0xFF;
+  image[7] = functions.length & 0xFF;
+  image[8] = functions.length & 0xFF;
+  image[9] = libraries.length & 0xFF;
+  image[10] = 0; // binding records
+  image[11] = 0; // reserved
+  u32(12, wordCountOverride ?? words.length);
+  u16(16, dataCountOverride ?? dataWords.length);
+  u16(18, 0xFFFF); // ConstantFileId: this file shares no constant file
+  u32(20, trailingBytes);
+  u32(24, 0);
+  u32(28, 0);
+
+  for (var i = 0; i < libraries.length; i++) {
+    u16(libraryOffset + i * 2, libraries[i]);
+  }
+  for (var i = 0; i < functions.length; i++) {
+    final record = functions[i];
+    for (var b = 0; b < 4; b++) {
+      image[functionOffset + i * 4 + b] = b < record.length ? record[b] : 0;
+    }
+  }
+  for (var i = 0; i < words.length; i++) {
+    u16(codeOffset + i * 2, words[i]);
+  }
+  for (var i = 0; i < dataWords.length; i++) {
+    u32(dataOffset + i * 4, dataWords[i]);
+  }
+  return image;
+}

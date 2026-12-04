@@ -498,8 +498,13 @@ class _TamuPagedListState<T> extends State<TamuPagedList<T>> {
   @override
   void didUpdateWidget(TamuPagedList<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // A shorter list must not leave the view claiming rows it no longer has.
-    if (widget.items.length < _shown) _shown = _initial();
+    if (widget.items.length == oldWidget.items.length) return;
+    // A changed list must not leave the view claiming rows it no longer has,
+    // and a list that shrank and grew back (a filter round-trip) must return to
+    // the floor of `_initial()` rows instead of staying clamped to the shorter
+    // list. A user's "show more" step above that floor is left alone.
+    final floor = _initial();
+    _shown = math.max(floor, math.min(_shown, widget.items.length));
   }
 
   /// The count shown before any "show more" step.

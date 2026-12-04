@@ -2764,3 +2764,21 @@ unchanged and still correct: the slot count is a per-target build knob (`MAX_SCR
 core, 16 on the Valu) and the app still queries it, so only the rationale needs rewording - a Docs
 edit, which belongs to the parent with Akyirr's approval, not to a worker. Nothing in the file
 format, the slot numbering or any opcode changed.
+
+## E100 The app still writes the previous script file format, so nothing it stores has a v3 body (2026-12-04, card t_fd63054b)
+
+`Docs/Services/Script.md` specifies the current file: a 32-byte header (`CellCount`, `WordCount`,
+`DataCount`), a run of 4-byte instructions, and `Properties` bit 3 set by the format
+(`Script.md:234-260`). The app's codec (`app/lib/core/script_file.dart`, 24-byte header, ValueInfo
+tables, the `Type|Subtype|Value` symbol stream with `Endline` terminators) and its editor
+(`script_draft.dart`) still write the previous generation, and `firmware/src/Core/Services/` carries
+no `PushImm`/`PushConst`/`CopyFromConst` yet, so the device and the app agree with each other and
+not with the document. The consequence for the new disassembler
+(`app/lib/core/script_disassembler.dart`, card `t_fd63054b`) is exact: it decodes the documented
+format and refuses every file the app can currently produce, naming the reason ("Properties bit 3
+(encoding) is clear ... the previous instruction format"), and the editor's Bytecode card shows that
+refusal under the file's own bytes. Both sides need the same follow-up - an app-side compiler to
+the documented encoding (with the interpreter card's `firmware/test/corpus/` images as its golden
+set) - before a stored script has a body to reconstruct. The disassembler, its table and its view
+are ready and independent of that migration.
+

@@ -1,0 +1,44 @@
+{
+  "name": "copy",
+  "description": "Copy 2 moves cells 0-1 into cells 2-3 (source index deeper, destination on top).",
+  "image": [
+    "0x0008",
+    "0x0006",
+    "0x0006",
+    "0x0002",
+    "0x0000",
+    "0x0000",
+    "0x0008",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0xC400",
+    "0x0000",
+    "0xC400",
+    "0x0002",
+    "0xC500",
+    "0x0002",
+    "0x4600",
+    "0x0000"
+  ],
+  "cells": {
+    "0": 111,
+    "1": 222
+  },
+  "stack_depth": 2,
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "2": 111,
+      "3": 222
+    },
+    "stack": []
+  }
+}

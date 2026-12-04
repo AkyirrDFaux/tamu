@@ -177,6 +177,31 @@ void main() {
       await tester.pump();
       expect(find.text('t3'), findsOneWidget);
     });
+
+    testWidgets('grows back to the full list after a shrink', (tester) async {
+      // The bytecode card filters its rows by category and back to all of them;
+      // a clamp that only re-derives on shrink would leave that table showing
+      // the filtered row count under a "Showing n of m" footer.
+      final key = GlobalKey<_PagedHarnessState>();
+      await pump(tester, _PagedHarness(key: key));
+
+      // All six rows at once: pageSize 50 clears the list, so no footer.
+      expect(find.text('r0'), findsOneWidget);
+      expect(find.text('r5'), findsOneWidget);
+      expect(find.textContaining('Showing'), findsNothing);
+
+      // Filter down to one row.
+      key.currentState!.setItems(const [0]);
+      await tester.pump();
+      expect(find.text('r0'), findsOneWidget);
+      expect(find.text('r1'), findsNothing);
+
+      // Back to all six: the shown count must grow with the list again.
+      key.currentState!.setItems(const [0, 1, 2, 3, 4, 5]);
+      await tester.pump();
+      expect(find.text('r5'), findsOneWidget);
+      expect(find.textContaining('Showing'), findsNothing);
+    });
   });
 
   testWidgets('chips render their text in every tone', (tester) async {
@@ -201,4 +226,28 @@ void main() {
   test('the hex view offers the standard byte widths', () {
     expect(HexView.widths, [8, 16, 32, 64]);
   });
+}
+
+/// Rebuilds a [TamuPagedList] with a new item list, the way a filtered viewer
+/// hands a shorter or longer list to the same paged list in place.
+class _PagedHarness extends StatefulWidget {
+  const _PagedHarness({super.key});
+
+  @override
+  State<_PagedHarness> createState() => _PagedHarnessState();
+}
+
+class _PagedHarnessState extends State<_PagedHarness> {
+  List<int> _items = const [0, 1, 2, 3, 4, 5];
+
+  void setItems(List<int> items) => setState(() => _items = items);
+
+  @override
+  Widget build(BuildContext context) {
+    return TamuPagedList<int>(
+      items: _items,
+      pageSize: 50,
+      itemBuilder: (context, item, index) => ListTile(title: Text('r$item')),
+    );
+  }
 }

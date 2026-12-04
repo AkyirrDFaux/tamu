@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 
 import '../core/script_client.dart';
 import '../core/script_draft.dart';
+import '../core/script_errors.dart';
 import '../core/script_fault.dart';
 import '../core/script_file.dart';
 import '../core/script_functions.dart';
@@ -21,6 +22,7 @@ import '../core/types.dart';
 import '../core/notice.dart';
 import 'dialogs.dart';
 import 'formatters.dart';
+import 'script_readable_view.dart';
 import 'script_instruction_picker.dart';
 import 'script_symbol_picker.dart';
 import 'script_value_dialog.dart';
@@ -62,6 +64,12 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   late final StorageClient _storage = StorageClient(deviceId: widget.deviceId);
 
   ScriptDraft? _draft;
+
+  /// The stored file's bytes as the device served them (or as the last upload wrote them), which
+  /// is what the Bytecode card disassembles. Null for a script that has never been written: there
+  /// are no bytes to decode, and the card says so instead of inventing a body.
+  List<int>? _image;
+
   bool _loading = true;
   String? _loadError;
 
@@ -148,6 +156,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
             normalizeFileName(f.name).toUpperCase() == _fileName.toUpperCase(),
       );
       ScriptDraft draft;
+      List<int>? image;
       if (!present) {
         draft = ScriptDraft(functionName: widget.name);
       } else {
@@ -162,11 +171,13 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         if (mounted) {
           setState(() => _wait = WaitProgress('Decoding $_fileName'));
         }
-        draft = ScriptDraft.fromFile(ScriptFileData.parse(read.bytes!));
+        image = read.bytes;
+        draft = ScriptDraft.fromFile(ScriptFileData.parse(image!));
       }
       if (!mounted) return;
       setState(() {
         _draft = draft;
+        _image = image;
         _loading = false;
         _wait = null;
       });
@@ -278,11 +289,16 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     if (draft == null) return;
     if (!await _ensureValid(draft)) return;
     setState(() => _busy = true);
-    final ok = await _storage.writeFile(_fileName, draft.toImage());
+    final image = draft.toImage();
+    final ok = await _storage.writeFile(_fileName, image);
     if (!mounted) return;
     setState(() {
       _busy = false;
-      if (ok) _dirty = false;
+      if (ok) {
+        _dirty = false;
+        // The Bytecode card shows the file the device now holds.
+        _image = image;
+      }
     });
     showNotice(ok ? 'Uploaded $_fileName' : 'Upload failed');
     if (ok && widget.loaded && mounted) {
@@ -340,13 +356,17 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       final draft = _draft;
       if (draft == null) return;
       if (!await _ensureValid(draft)) return;
-      final written = await _storage.writeFile(_fileName, draft.toImage());
+      final image = draft.toImage();
+      final written = await _storage.writeFile(_fileName, image);
       if (!mounted) return;
       if (!written) {
         showNotice('Upload failed');
         return;
       }
-      setState(() => _dirty = false);
+      setState(() {
+        _dirty = false;
+        _image = image;
+      });
     }
     await _client.unload(_slot);
     final ok = await _client.load(widget.fileId, _slot);
@@ -484,6 +504,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         _valueSection(draft, ScriptValueCategory.constant),
         _functionsCard(draft),
         _instructionsCard(draft),
+        _bytecodeCard(),
         _validityCard(),
       ],
     );

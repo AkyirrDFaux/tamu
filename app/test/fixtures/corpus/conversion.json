@@ -1,0 +1,49 @@
+{
+  "name": "conversion",
+  "description": "IntToNumber turns the Index 5 into 5.0, NumberToInt turns it back into 5.",
+  "image": [
+    "0x0008",
+    "0x0004",
+    "0x0004",
+    "0x0001",
+    "0x0000",
+    "0x0000",
+    "0x000E",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0xC100",
+    "0x0000",
+    "0xE000",
+    "0x0000",
+    "0xC200",
+    "0x0001",
+    "0xC100",
+    "0x0001",
+    "0xE100",
+    "0x0000",
+    "0xC200",
+    "0x0002",
+    "0x4600",
+    "0x0000"
+  ],
+  "cells": {
+    "0": 5
+  },
+  "stack_depth": 1,
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "1": 327680,
+      "2": 5
+    },
+    "stack": []
+  }
+}
