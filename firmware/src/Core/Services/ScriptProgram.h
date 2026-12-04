@@ -47,15 +47,16 @@ inline void ScriptService::MaskSet(uint16_t Slot, bool On) {
 }
 
 inline LoadedScript *ScriptService::Active(uint16_t Slot) {
-    if (Slot >= MAX_SCRIPTS) return nullptr;
-    return Registry[Slot].Active ? &Registry[Slot] : nullptr;
+    LoadedScript *Script = SlotAt(Slot);
+    return (Script && Script->Active) ? Script : nullptr;
 }
 
 // A slot holds a reservation when it is active OR load-failed (the latter keeps only its slot
-// record until an explicit unload clears it - Docs/Services/Script.md "State").
+// record until an explicit unload clears it - Docs/Services/Script.md "State"). An empty slot has
+// no record at all (the registry allocates one at load), so an unallocated slot is free.
 inline bool ScriptService::Occupied(uint16_t Slot) {
-    if (Slot >= MAX_SCRIPTS) return false;
-    return ScriptSlotReserved(Registry[Slot]);
+    LoadedScript *Script = SlotAt(Slot);
+    return Script && ScriptSlotReserved(*Script);
 }
 
 inline ValueInfo *ScriptService::AllocMetas(uint8_t Count) {
@@ -109,8 +110,11 @@ inline bool ScriptService::BuildProgram(LoadedScript *Script, const uint8_t *Ins
     Script->Lines = (ScriptLineInfo *)calloc(Count, sizeof(ScriptLineInfo));
     Script->BlockMatch = (uint16_t *)malloc((size_t)Count * sizeof(uint16_t));
     Script->BlockKind = (uint8_t *)calloc(Count, 1);
-    Script->LineStamp = (uint32_t *)calloc(Count, sizeof(uint32_t));
-    if (!Script->Lines || !Script->BlockMatch || !Script->BlockKind || !Script->LineStamp) return false;
+    // One bit per line for the one-iteration-per-pass rule (ScriptPassAlreadyRan). All-zero with
+    // Pass = 0 is the correct initial state: no mark belongs to any tick yet.
+    Script->PassMarks = (uint32_t *)calloc(ScriptPassWords(Count), sizeof(uint32_t));
+    Script->Pass = 0;
+    if (!Script->Lines || !Script->BlockMatch || !Script->BlockKind || !Script->PassMarks) return false;
 
     // Second pass: fill line descriptors and match If/While blocks. Same skip helper as the first
     // pass, so a line the count pass skipped is a line this pass skips: indexes stay aligned.
@@ -185,7 +189,15 @@ inline bool ScriptService::Load(uint16_t FileId, uint16_t Slot) {
     uint32_t Got = Storage.ReadFromFile(Name, 0, Size, (char *)Buf);
     if (Got < SCRIPT_HEADER_SIZE) { free(Buf); return LoadRefused(SCRIPT_ERR_BOUNDS); }
 
-    LoadedScript *Script = &Registry[Slot];
+    LoadedScript *Script = SlotAt(Slot);
+    if (!Script) {
+        // First load into this slot: the record is allocated here rather than in .bss. calloc,
+        // because every default member initializer is zero (Active=false, State=Stopped,
+        // ErrorCode=SCRIPT_ERR_NONE, null spaces) - Release() below then re-states them.
+        Script = (LoadedScript *)calloc(1, sizeof(LoadedScript));
+        if (!Script) return LoadRefused(SCRIPT_ERR_BOUNDS);
+        Registry[Slot] = Script;
+    }
     Script->Release();
     MaskSet(Slot, false);
     Script->Slot = Slot;
@@ -518,10 +530,15 @@ inline bool ScriptService::Load(uint16_t FileId, uint16_t Slot) {
 }
 
 // Clears a slot's reservation whether it is active or load-failed (Docs/Services/Script.md: a
-// load-failed slot "keeps its reservation until an explicit unload clears it").
+// load-failed slot "keeps its reservation until an explicit unload clears it"). The slot's record
+// is freed with it, so the slot goes back to costing nothing but its pointer.
 inline void ScriptService::Unload(uint16_t Slot) {
     if (Slot >= MAX_SCRIPTS) return;
-    Registry[Slot].Release();
+    LoadedScript *Script = Registry[Slot];
+    if (!Script) return;
+    Script->Release();
+    free(Script);
+    Registry[Slot] = nullptr;
     MaskSet(Slot, false);
 }
 

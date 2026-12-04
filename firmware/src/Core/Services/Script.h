@@ -23,9 +23,9 @@
 
 #ifdef USE_SCRIPTS
 
-// The class declaration needs the script structures (LoadedScript is held by value in the
-// registry). The ScriptScalar/ExprValue value types are forward-declared below; Number.h
-// reaches the VM signatures through ScriptDefs.h.
+// The class declaration needs the script structures (the registry holds LoadedScript records, one
+// allocated per loaded slot). The ScriptScalar/ExprValue value types are forward-declared below;
+// Number.h reaches the VM signatures through ScriptDefs.h.
 #include "Core/Services/ScriptDefs.h"
 
 // Defined in the split files below; only referenced by pointer/reference in the class body.
@@ -52,8 +52,19 @@ public:
                   const uint8_t *Val, uint16_t Vlen);
 
 private:
-    // ===== Loaded-script registry (was file-scope static) =====
-    LoadedScript Registry[MAX_SCRIPTS];
+    // ===== Loaded-script registry (was a file-scope static array) =====
+    // One pointer per SLOT; the slot's LoadedScript is allocated by Load() and freed by Unload().
+    // The slot numbers and their meaning are unchanged (0..MAX_SCRIPTS-1: the Register block
+    // instance, CID 0's map order, and the "occupied slot refuses a load" rule), so this is a
+    // storage change only - a null entry means "empty slot". The static array it replaces cost
+    // MAX_SCRIPTS * sizeof(LoadedScript) of .bss (42,024 B at 256 slots) whether or not a single
+    // script was loaded; the table costs MAX_SCRIPTS pointers (1 KB) and only loaded slots cost
+    // memory. A load-failed slot keeps its record (the reservation) just as before.
+    LoadedScript *Registry[MAX_SCRIPTS] = {};
+    // The slot's record, or nullptr when the slot is empty (and for an out-of-range slot).
+    LoadedScript *SlotAt(uint16_t Slot) const {
+        return Slot < MAX_SCRIPTS ? Registry[Slot] : nullptr;
+    }
     // One bit per slot, set for every slot that may hold a loaded script (a superset of the
     // active slots, so hot loops can skip the empty registry entries).
     uint64_t ActiveMask[KScriptMaskWords];

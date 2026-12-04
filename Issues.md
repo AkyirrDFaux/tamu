@@ -2753,3 +2753,14 @@ Core corpus (this tree's `Tamu_v2_0A` 741 600 B, `crc32(host)=0x630d90c3`), thro
 Native coverage: `test/native/bootloader_test.cpp` now pins the chunked shape against the zlib values
 of known streams (`1000` -> `0x17BC2A46`, `13800` -> `0xF1D71557`, `741600` -> `0x7C4BF286`),
 byte-at-a-time and in 256 B chunks; bootloader packet suite 806 checks, 0 failures (was 794).
+
+## Docs: `Script.md:227` explains the queried slot count by a static registry (2026-12-04, card t_e1a8b109)
+
+The sentence reads "The slot count is a per-target decision, **since the registry is static**, so the
+app queries the slot count rather than assuming 256." Card `t_e1a8b109` made the registry a pointer
+table with a `LoadedScript` allocated per loaded slot (`Script.h`, `MAX_SCRIPTS` slots, 42,024 B of
+`.bss` -> 1,064 B), so the reason clause no longer describes the code. The observable contract is
+unchanged and still correct: the slot count is a per-target build knob (`MAX_SCRIPTS`, 256 on the
+core, 16 on the Valu) and the app still queries it, so only the rationale needs rewording - a Docs
+edit, which belongs to the parent with Akyirr's approval, not to a worker. Nothing in the file
+format, the slot numbering or any opcode changed.

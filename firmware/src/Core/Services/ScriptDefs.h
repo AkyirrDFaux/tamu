@@ -37,9 +37,11 @@ bool RegisterSetByBlockInfo(uint32_t Bi, const ValueInfo &Meta, const uint8_t *V
 // types"). The slot index doubles as that global Register index. The *stored file* space is
 // wider - see MAX_SCRIPT_FILES.
 //
-// RAM-sizing knob (like MAX_PROVIDER_SUBS): the registry is one LoadedScript per slot (~150 B),
-// so 256 slots cost ~38 KB. The ESP32 core can afford that; a RAM-constrained target (the
-// CH32 Valu, 20 KB) lowers it via -D MAX_SCRIPTS=N and simply cannot load the higher slots.
+// RAM-sizing knob (like MAX_PROVIDER_SUBS). It bounds the SLOT SPACE, not the RAM: the registry
+// is a pointer table and a slot's LoadedScript (~170 B) is allocated when the slot is loaded, so
+// a target that never loads a script pays only the table (MAX_SCRIPTS * sizeof(pointer) = 1 KB at
+// 256). The ESP32 core addresses all 256 slots; a RAM-constrained target (the CH32 Valu, 20 KB)
+// lowers it via -D MAX_SCRIPTS=N and simply cannot load the higher slots.
 #ifndef MAX_SCRIPTS
 #define MAX_SCRIPTS 256
 #endif
@@ -415,7 +417,10 @@ struct LoadedScript {
     uint16_t LineCount = 0;
     uint16_t *BlockMatch = nullptr; // per line: matching If/While <-> EndBlock (0xFFFF none)
     uint8_t *BlockKind = nullptr;   // 0 none, 1 If, 2 While, 3 EndBlock
-    uint32_t *LineStamp = nullptr;  // loop-detection stamp per line
+    // One-iteration-per-pass marks: LineCount bits, "this line already ran in pass `Pass`" (see
+    // ScriptPassAlreadyRan). A bit per line replaces the 4-byte stamp every line used to carry.
+    uint32_t *PassMarks = nullptr;
+    uint32_t Pass = 0; // the tick PassMarks were last cleared for
 
     // Runtime state.
     uint16_t Ic = 0; // line index
@@ -445,12 +450,13 @@ struct LoadedScript {
     void Release() {
         free(InMeta); free(OutMeta); free(VarMeta); free(ConstMeta);
         free(IoSpace); free(VarSpace); free(ConstSpace);
-        free(Instr); free(Lines); free(BlockMatch); free(BlockKind); free(LineStamp);
+        free(Instr); free(Lines); free(BlockMatch); free(BlockKind); free(PassMarks);
         free(Offsets);
         InMeta = OutMeta = VarMeta = ConstMeta = nullptr;
         IoSpace = VarSpace = ConstSpace = nullptr;
-        Instr = nullptr; Lines = nullptr; BlockMatch = nullptr; BlockKind = nullptr; LineStamp = nullptr;
+        Instr = nullptr; Lines = nullptr; BlockMatch = nullptr; BlockKind = nullptr; PassMarks = nullptr;
         Offsets = nullptr;
+        Pass = 0;
         Active = false;
         State = (uint8_t)ScriptState::Stopped;
         Properties = 0;
@@ -507,5 +513,31 @@ inline bool ScriptSlotReserved(const LoadedScript &S) {
 // slots, so hot loops can skip the empty registry entries). Rounded UP, so a MAX_SCRIPTS that is
 // not a multiple of 64 (the Valu's 16) still gets one word instead of a zero-length mask.
 static constexpr uint16_t KScriptMaskWords = (MAX_SCRIPTS + 63) / 64;
+
+// ===== One iteration per pass (ScriptRuntime.h `Run`) =====
+//
+// A line may run at most once per pass. The rule is the predicate "this line already ran in this
+// tick": PassMarks holds one bit per line and `Pass` names the tick those bits belong to, so the
+// whole word array is cleared once when the script is first scheduled in a new tick. This is the
+// identical predicate over the identical tick counter that the 4-byte-per-line stamp answered;
+// only the representation changed (one bit instead of 32, and a pass-wide clear instead of a stale
+// word per line). `Run` is the only writer.
+inline constexpr uint32_t ScriptPassWords(uint16_t Lines) { return ((uint32_t)Lines + 31u) >> 5; }
+
+// True when `Line` already ran in pass `Now` - the caller yields instead of running it twice.
+// Otherwise the line is marked as run and false is returned. A null table (a script with no
+// lines) gates nothing, exactly as the nullable per-line stamp array did.
+inline bool ScriptPassAlreadyRan(uint32_t *Marks, uint16_t Lines, uint32_t &Pass, uint32_t Now, uint16_t Line) {
+    if (!Marks || Line >= Lines) return false;
+    if (Pass != Now) { // first line of this pass: every mark still belongs to the previous one
+        memset(Marks, 0, (size_t)ScriptPassWords(Lines) * sizeof(uint32_t));
+        Pass = Now;
+    }
+    uint32_t &Word = Marks[Line >> 5];
+    const uint32_t Bit = (uint32_t)1 << (Line & 31u);
+    if (Word & Bit) return true;
+    Word |= Bit;
+    return false;
+}
 
 #endif // USE_SCRIPTS

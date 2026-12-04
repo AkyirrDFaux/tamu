@@ -19,8 +19,10 @@ inline void ScriptService::Run(LoadedScript *Script, uint32_t NowMs) {
     uint16_t Steps = 0;
     while (Steps++ < SCRIPT_INSTR_BUDGET) {
         if (Script->LineCount == 0 || Script->Ic >= Script->LineCount) { Script->State = (uint8_t)ScriptState::Finished; return; }
-        if (Script->LineStamp && Script->LineStamp[Script->Ic] == TickCount) return; // looped this tick -> yield
-        if (Script->LineStamp) Script->LineStamp[Script->Ic] = TickCount;
+        // One iteration per pass: a line already run in this tick yields the script to the next
+        // tick instead of running twice (ScriptPassAlreadyRan - the same predicate over the same
+        // TickCount as the per-line stamp this replaced).
+        if (ScriptPassAlreadyRan(Script->PassMarks, Script->LineCount, Script->Pass, TickCount, Script->Ic)) return;
         bool Yield = false;
         uint8_t Err = ExecLine(Script, NowMs, Yield);
         if (Err) {
@@ -58,8 +60,8 @@ inline void ScriptService::Tick(uint32_t NowMs) {
         while (Mask) {
             uint16_t i = (uint16_t)(Word * 64 + __builtin_ctzll(Mask));
             Mask &= Mask - 1;
-            LoadedScript *Script = &Registry[i];
-            if (!Script->Active) continue;
+            LoadedScript *Script = Registry[i];
+            if (!Script || !Script->Active) continue;
             if (Script->State == (uint8_t)ScriptState::Running) {
                 Run(Script, NowMs);
             } else if (Script->State == (uint8_t)ScriptState::Waiting) {
@@ -94,8 +96,8 @@ inline void ScriptService::HandleResponse(const PacketFrame &Frame) {
     while (Mask) {
         uint16_t i = (uint16_t)(Word * 64 + __builtin_ctzll(Mask));
         Mask &= Mask - 1;
-        LoadedScript *Script = &Registry[i];
-        if (!Script->Active || !Script->PendingForeign || Script->PendingTrid != Trid) continue;
+        LoadedScript *Script = Registry[i];
+        if (!Script || !Script->Active || !Script->PendingForeign || Script->PendingTrid != Trid) continue;
         Script->PendingForeign = false;
         if (Script->PendingRead) {
             uint16_t Pb = PayloadBytes(Frame);
@@ -163,7 +165,8 @@ inline uint16_t ScriptService::FreeSlot() {
         for (uint16_t b = 0; b < 64; b++) {
             uint16_t i = (uint16_t)(Base + b);
             if (i >= MAX_SCRIPTS) break;
-            if (ScriptSlotReserved(Registry[i])) Occupied |= (uint64_t)1 << b;
+            LoadedScript *Script = Registry[i];
+            if (Script && ScriptSlotReserved(*Script)) Occupied |= (uint64_t)1 << b;
         }
         uint16_t Bit = ScriptLowestFreeBit(Occupied);
         if (Bit < 64) {
@@ -222,7 +225,8 @@ __attribute__((noinline)) inline bool ScriptService::Handle(const PacketFrame &F
                 for (uint16_t i = 0; i < Len; i++) {
                     uint16_t Src = (uint16_t)(Off + i);
                     uint16_t Slot = (uint16_t)(Src >> 1); // one u16 file id per slot
-                    uint16_t Id = ScriptSlotReserved(Registry[Slot]) ? Registry[Slot].FileId : 0xFFFF;
+                    LoadedScript *S = Registry[Slot];
+                    uint16_t Id = (S && ScriptSlotReserved(*S)) ? S->FileId : 0xFFFF;
                     Dst[i] = (Src & 1) ? (uint8_t)(Id >> 8) : (uint8_t)(Id & 0xFF);
                 }
                 SendFragFragment(Frame, Frag, Frags, Len);
@@ -262,8 +266,8 @@ __attribute__((noinline)) inline bool ScriptService::Handle(const PacketFrame &F
             // A reservation-holding slot answers, so a load-failed slot reports its state; an
             // unused slot does not.
             uint16_t Slot = Frame.Payload[0];
-            if (Slot >= MAX_SCRIPTS || !ScriptSlotReserved(Registry[Slot])) { RespondStatus(Frame, false); return true; }
-            LoadedScript *Script = &Registry[Slot];
+            LoadedScript *Script = SlotAt(Slot); // the slot's record: absent = never loaded
+            if (!Script || !ScriptSlotReserved(*Script)) { RespondStatus(Frame, false); return true; }
             // state (u8) | depth (u8) | line (u16): 4 bytes. On an error, instruction (u32) and
             // error (u32) are appended -> 12 bytes. `line` is the instruction counter of the
             // deepest frame (where execution actually is): the live Ic normally, the captured

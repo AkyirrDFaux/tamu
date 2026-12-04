@@ -565,6 +565,50 @@ echo "### native script tests (file header + Properties + Service opcode set + P
 build_run "script" "script_test.cpp" -DUSE_SCRIPTS -DSCRIPT_HOST_TEST
 echo
 
+# t_e1a8b109: the script VM end to end on the host - eight assembled SCR_XXX programs (fall-through,
+# While, nested While, If-skip, Delay, Wait until, backward Jump, Call/Return) loaded through the
+# real Load() and driven through the real Tick()/Run() over a fixed 12-tick input sequence. It
+# asserts the two rules the memory-layout change could not touch: a loop advances exactly one
+# iteration per pass (a gate that let it iterate twice reads 4 after the first tick) and a
+# fall-through line is never skipped (the four Set lines of program 0 are all written on the first
+# pass). It also prints the full trace, which is how the before/after of the change was diffed.
+echo "### native script VM harness (real Load + Tick over eight programs)"
+build_run "script_vm" "script_vm_test.cpp" -DUSE_SCRIPTS -DSTORAGE_FLASH_SIZE=8192 -DSTORAGE_BLOCK_SIZE=256
+echo
+
+# t_e1a8b109: the script registry became a pointer table (a LoadedScript allocated per loaded
+# slot) instead of a 42,024 B .bss array, and the per-line 4-byte loop stamp became one bit per
+# line. Both are representation-only changes, so nothing else fails if a later edit re-adds a
+# by-value array or a per-line stamp - the shape is asserted here, on the source.
+echo "### script memory-layout guards (pointer registry; one bit per line, not a stamp)"
+SCRIPT_H_SRC="$ROOT/src/Core/Services/Script.h"
+SCRIPT_RT_SRC="$ROOT/src/Core/Services/ScriptRuntime.h"
+SCRIPT_DIR="$ROOT/src/Core/Services"
+layout_fail=0
+if ! grep -q 'LoadedScript \*Registry\[MAX_SCRIPTS\]' "$SCRIPT_H_SRC"; then
+    echo "FAIL $SCRIPT_H_SRC: the registry must stay a pointer table (LoadedScript *Registry[MAX_SCRIPTS])"
+    layout_fail=1
+fi
+if grep -q 'LoadedScript Registry\[' "$SCRIPT_H_SRC"; then
+    echo "FAIL $SCRIPT_H_SRC: a by-value LoadedScript array is back - every slot costs ~170 B of .bss again"
+    layout_fail=1
+fi
+if grep -rq 'LineStamp' "$SCRIPT_DIR"; then
+    echo "FAIL $SCRIPT_DIR: LineStamp is back - the per-line 4-byte loop stamp costs 4 KB at the line cap"
+    layout_fail=1
+fi
+if [ "$(grep -c 'ScriptPassAlreadyRan(Script->PassMarks' "$SCRIPT_RT_SRC")" != "1" ]; then
+    echo "FAIL $SCRIPT_RT_SRC: Run() must gate on ScriptPassAlreadyRan exactly once (one iteration per pass)"
+    layout_fail=1
+fi
+if ! grep -q 'calloc(ScriptPassWords(Count)' "$ROOT/src/Core/Services/ScriptProgram.h"; then
+    echo "FAIL $ROOT/src/Core/Services/ScriptProgram.h: the per-line marks are sized from the line count (BuildProgram)"
+    layout_fail=1
+fi
+[ $layout_fail = 0 ] && echo "PASS: the registry is a pointer table and the loop gate is one bit per line"
+fail=$((fail + layout_fail))
+echo
+
 echo "### native bootloader packet tests (v2 codec layout: 4-bit commands, erase pair, page size)"
 build_run "bootloader" "bootloader_test.cpp"
 echo

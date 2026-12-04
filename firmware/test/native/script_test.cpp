@@ -419,6 +419,102 @@ int main() {
         CHECK_EQ(ScriptGlobalCallOperand(ScriptGlobalCallOperand(3)), ScriptGlobalCallOperand(3));
     }
 
+    // --- One iteration per pass (ScriptPassAlreadyRan): the rule the per-line 4-byte stamp used to
+    //     carry, now one bit per line. Each check below names a way the representation change could
+    //     have altered behaviour, and each would fail if it did.
+    {
+        // A script shaped like the rig's: While at line 0, two body lines, End at line 3 jumping
+        // back to line 0, then two trailing lines (4, 5) after the loop.
+        enum { Lines = 6, WhileLine = 0, EndLine = 3 };
+        uint32_t Marks[ScriptPassWords(Lines)] = {0};
+        uint32_t Pass = 0;
+        const uint32_t Tick1 = 1;
+
+        // A fall-through line is NOT skipped: every line of the pass runs on its first arrival.
+        bool Skipped = false;
+        for (uint16_t Line = 0; Line < Lines; Line++)
+            if (ScriptPassAlreadyRan(Marks, Lines, Pass, Tick1, Line)) Skipped = true;
+        CHECK(!Skipped);
+
+        // A loop cannot iterate twice in one pass: the End's backward edge to the While line (and
+        // anywhere else already run) reports "already ran" instead of executing again.
+        CHECK(ScriptPassAlreadyRan(Marks, Lines, Pass, Tick1, WhileLine));
+        CHECK(ScriptPassAlreadyRan(Marks, Lines, Pass, Tick1, EndLine));
+        // ... while a line that has not run this pass still runs - the gate is per line, not a
+        // whole-script "stop" (an If that skipped lines must not block them once reached).
+        {
+            uint32_t Fresh[ScriptPassWords(Lines)] = {0};
+            uint32_t FreshPass = 0;
+            CHECK(!ScriptPassAlreadyRan(Fresh, Lines, FreshPass, Tick1, EndLine)); // only the End ran
+            CHECK(!ScriptPassAlreadyRan(Fresh, Lines, FreshPass, Tick1, Lines - 1)); // trailing line
+        }
+
+        // The next pass clears the marks, so the loop DOES advance once per tick (this is what
+        // makes a While a once-per-pass loop rather than a hang or a one-shot).
+        const uint32_t Tick2 = Tick1 + 1;
+        bool RanAgain = false;
+        for (uint16_t Line = 0; Line < Lines; Line++) {
+            if (ScriptPassAlreadyRan(Marks, Lines, Pass, Tick2, Line)) RanAgain = true;
+            // and within THIS pass the same line cannot run twice either
+            CHECK(ScriptPassAlreadyRan(Marks, Lines, Pass, Tick2, Line));
+        }
+        CHECK(!RanAgain);
+
+        // A script with no lines has no marks and gates nothing (the old null-array behaviour).
+        CHECK(!ScriptPassAlreadyRan(nullptr, 0, Pass, Tick1, 0));
+        // Out of range: no gate, no read past the table.
+        CHECK(!ScriptPassAlreadyRan(Marks, Lines, Pass, Tick2, Lines));
+    }
+
+    // --- Equivalence with the 4-byte-per-line array it replaced ---
+    // The rule is `Stamp[Ic] == Tick` (one uint32 per line, never cleared). The marks must answer
+    // that predicate identically for every (tick, line) sequence - a pass-wide clear that forgot a
+    // wrapped tick, or a bit offset error, shows up here immediately.
+    {
+        enum { Lines = 40 };
+        uint32_t Ref[Lines];
+        for (uint16_t i = 0; i < Lines; i++) Ref[i] = 0;
+        uint32_t Marks[ScriptPassWords(Lines)] = {0};
+        uint32_t Pass = 0;
+        uint32_t Tick = 1;
+        uint32_t Seed = 0x12345678u, Mismatch = 0;
+        for (uint32_t i = 0; i < 200000; i++) {
+            Seed = Seed * 1664525u + 1013904223u;
+            // skip ahead a few ticks now and then, including a wrap of the low byte
+            if ((Seed >> 27) == 0) Tick += 1u + ((Seed >> 8) & 3u);
+            const uint16_t Line = (uint16_t)((Seed >> 12) % Lines);
+            const bool RefSays = (Ref[Line] == Tick);
+            if (!RefSays) Ref[Line] = Tick;
+            const bool MarksSay = ScriptPassAlreadyRan(Marks, Lines, Pass, Tick, Line);
+            if (RefSays != MarksSay) Mismatch++;
+        }
+        CHECK_EQ(Mismatch, 0u);
+    }
+
+    // --- Per-line cost of the compiled tables (ScriptProgram.h BuildProgram) ---
+    {
+        CHECK_EQ(sizeof(ScriptLineInfo), 4); // Start u16 | DestCount u8 | OpCount u8
+        CHECK_EQ(sizeof(uint16_t), 2);       // BlockMatch entry
+        CHECK_EQ(sizeof(uint8_t), 1);        // BlockKind entry
+        CHECK_EQ(ScriptPassWords(1), 1);     // one bit per line, rounded up to a uint32 word
+        CHECK_EQ(ScriptPassWords(32), 1);
+        CHECK_EQ(ScriptPassWords(33), 2);
+        CHECK_EQ(ScriptPassWords(SCRIPT_MAX_LINES), 32);                       // 128 B at the 1024-line cap
+        CHECK_EQ(ScriptPassWords(SCRIPT_MAX_LINES) * sizeof(uint32_t), 128);
+        // before: Lines 4 + BlockMatch 2 + BlockKind 1 + LineStamp 4 = 11 B/line
+        // after:  Lines 4 + BlockMatch 2 + BlockKind 1 + 1 bit      = 7.125 B/line
+        const uint32_t Before = SCRIPT_MAX_LINES * 11;
+        const uint32_t After = SCRIPT_MAX_LINES * 7 + ScriptPassWords(SCRIPT_MAX_LINES) * 4;
+        CHECK_EQ(Before, 11264);
+        CHECK_EQ(After, 7296);
+        std::printf("   per-line tables: %u B before, %u B after (cap %d lines); "
+                    "sizeof(LoadedScript) = %u B, pointer table = %u B\n",
+                    (unsigned)Before, (unsigned)After, SCRIPT_MAX_LINES,
+                    (unsigned)sizeof(LoadedScript), (unsigned)(sizeof(LoadedScript *) * MAX_SCRIPTS));
+        // The record is a load-time allocation, so the table's .bss cost is pointers, not records.
+        CHECK(sizeof(LoadedScript *) * MAX_SCRIPTS < sizeof(LoadedScript) * MAX_SCRIPTS);
+    }
+
     std::printf("== script tests: %d checks, %d failures ==\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
