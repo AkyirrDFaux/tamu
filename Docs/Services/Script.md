@@ -117,9 +117,9 @@ An opcode number keeps its value reserved when it is retired and is never reused
 | Math | `Limit` | 0x0A00 | 0 | 3 | 1 | Clamp; the order is value, minimum, maximum with the maximum on top. | - |
 | Math | `Transform` | 0x0B00 | 0 | 6 | 6 | 2x3 matrix from rotation, offset x, offset y, scale x, scale y, skew; result row-major, first cell deepest. | `TYPE` on a result outside the Q16.16 range |
 | Math | `Add` | 0x0C00 | `Count` | `n` | 1 | Q16.16 addition of the `n` cells. | - |
-| Math | `Subtract` | 0x0D00 | 0 | 2 | 1 | Q16.16 subtraction. | - |
+| Math | `Subtract` | 0x0D00 | `Count` | `n` | 1 | Q16.16 subtraction of the `n` cells, folded left to right from the deepest, so the order matters. | - |
 | Math | `Multiply` | 0x0E00 | `Count` | `n` | 1 | Q16.16 multiplication of the `n` cells. | - |
-| Math | `Divide` | 0x0F00 | 0 | 2 | 1 | Q16.16 division. | `OPERAND` on a zero divisor |
+| Math | `Divide` | 0x0F00 | `Count` | `n` | 1 | Q16.16 division of the `n` cells, folded left to right from the deepest, so the order matters. | `OPERAND` on a zero divisor |
 | Math | `Power` | 0x1000 | 0 | 2 | 1 | Base, exponent; the exponent's integer part is at most 64. | `TYPE` on a negative base with a fractional exponent or an exponent above 64 |
 | Math | `Negate` | 0x1100 | 0 | 1 | 1 | Sign change. | - |
 | Math | `AddV` | 0x1200 | `Count` | `2n` | `n` | Element-wise Q16.16 addition of two vectors of `n` elements. | - |
@@ -178,7 +178,7 @@ An opcode number keeps its value reserved when it is retired and is never reused
 | Conversion | `ByteGet` | 0xE300 | 0 | 2 | 1 | Cell and byte index 0-3, pushes the byte as 0-255. | `OPERAND` on an index above 3 |
 | Conversion | `BytePut` | 0xE400 | 0 | 3 | 1 | Cell, byte index and byte, pushes the edited cell. | `OPERAND` on an index above 3 |
 
-`Add`, `Multiply`, `Minimum`, `Maximum`, `And` and `Or` are associative, so each takes its count from the parameter word and reduces `n` cells to one; `n` of 1 returns the top cell, and the app emits at least 2. The rest are not associative and keep the arity the table gives: `Subtract`, `Divide`, `Modulo`, `Power`, `Negate`, `Limit`, `Select`, `Transform`, the six comparisons, `Not` and every conversion. `Xor` is associative and stays binary, so the six named first are the whole n-ary set.
+An operation is n-ary when its fold is well defined and stated: it takes its count from the parameter word and reduces `n` cells to one, `n` of 1 returns the top cell, and the app emits at least 2. `Add`, `Multiply`, `Minimum`, `Maximum`, `And` and `Or` fold in any order, and `Subtract` and `Divide` fold left to right from the deepest cell, so `Subtract 4` over `a b c d` is `(((a - b) - c) - d)` and `Divide 4` likewise. `Modulo`, `Power`, `Negate`, `Limit`, `Select`, `Transform`, `Xor`, `Not`, the six comparisons and every conversion keep the arity the table gives, because a chained remainder means nothing and a chained exponent is a right fold nobody means.
 
 A comparison pushes 0 or 1 and compares the cells as signed 32-bit values; the app guarantees both sides carry the same representation, so Q16.16 and integer cells are never mixed at one site. A matrix arithmetic operation is one vector instruction per row, emitted by the app, and the app pushes 0 for `Transform` skew when the transform has none, so the arity stays six.
 
