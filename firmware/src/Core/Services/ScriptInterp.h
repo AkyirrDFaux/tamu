@@ -1,0 +1,956 @@
+#pragma once
+
+// The script interpreter (Docs/Services/Script.md "Execution Model" and "Instruction Set").
+//
+// This header executes a slot the loader (Core/Services/ScriptLoader.h) left behind: the cell
+// space, the 32-cell stack, the call stack and the RAM copy of the body. It never reads the stored
+// file and never allocates - a dispatch is a run over `ScrSlot::Words` from `ScrSlot::Ip`.
+//
+// ===== What a dispatch is (spec "One Pass") =====
+//
+// One dispatch runs instructions from the current one until the script reaches `Halt`, hits a
+// `Yield`, parks (Delay, WaitUntil, a field operation with no answer), faults, or runs past the
+// 2,048-instruction budget. The budget counter starts at 0 on every dispatch, so a loop the app
+// failed to yield faults SCRIPT_ERR_BUDGET instead of looking like smooth running.
+//
+// ===== The outside world =====
+//
+// A field operation, a `Log`, a script verb and `ReportInfo` reach the outside through `ScrWorld`,
+// which the device binds to Register, Log and the script registry and the native suite to an
+// in-RAM table. An instruction that faces the outside never faults: it pushes its outcome as a
+// status word (spec "Faults"). Only an internal failure - a stack violation, a bad target, a zero
+// divisor, a domain failure, a budget overrun - sets the fault record.
+//
+// ===== Readings =====
+//
+// Where the spec fixes a rule but not a detail, the reading is marked READING here:
+//   - `Modulo` is the signed 32-bit remainder of the two CELLS as integers (`-7 % 2` is `-1`); the
+//     device has no types, so "integer remainder" is the only reading it can implement.
+//   - An n-ary count of 0 and a vector count of 0 have no value to produce and fault OPERAND; the
+//     spec says the app emits at least 2 and bounds the vector by the stack.
+//   - `Absolute` and `Negate` on the most negative cell (INT32_MIN) have no representable result:
+//     `Absolute` faults TYPE (the Q16.16 range check the table names), `Negate` wraps.
+//   - `Add`, `Minimum` and `Maximum`, and every comparison, order cells as signed 32-bit values.
+//   - A field's cell count comes from `ScrWorld::FieldCount` (Register holds it and the load
+//     checked it). A field the world no longer knows pushes its status alone, with no blank words,
+//     because the count the instruction's static effect needs no longer exists.
+//   - A read binding whose field the world refuses leaves the bound cells as they were, so the
+//     script keeps the last value it saw rather than reading a blank. The spec fixes the blank
+//     words for a FAILED INSTRUCTION (a status word is pushed) and says nothing about a binding.
+//   - `Halt` leaves the instruction pointer at the `Halt` (the report then names the word that
+//     finished the script); `Yield` and `Delay` leave it at the next instruction.
+//   - A `WaitUntil` park is a Waiting state with the instruction pointer moved to the target; the
+//     next pass dispatches from there, which is what makes the condition code run again.
+//
+// ===== The NOT_IMPL seam =====
+// The dispatcher's default branch answers NOT_IMPL for a word the loader accepted and this build
+// does not dispatch, and UNKNOWN_OP for one the loader would have refused. Today every accepted
+// opcode is dispatched, so the native suite proves the branch two ways: it asserts that
+// ScrOpHandled() agrees with ScrOpParamKind() for all 256 bytes (so a future opcode cannot slip
+// through silently), and it builds this header once more with -DSCR_INTERP_OMIT_NOP, which
+// removes the one case and lets a real Nop reach the default - so the branch is exercised, not
+// merely present.
+
+#ifdef USE_SCRIPTS
+#ifndef SCR_INTERP_H
+#define SCR_INTERP_H
+
+#include <cstdint>
+#include <cstring>
+
+#include "Core/Services/ScriptLoader.h"
+#include "Core/Services/ScriptPow.h"
+
+// ---- Fault codes (spec "Refusal and Fault Codes", the fault table) ----------
+// The spec's names are SCRIPT_ERR_*; SCR_ERR_* keeps them clear of the previous format's
+// ScriptDefs.h. The NUMBERS are the spec's and they are what crosses the wire.
+#define SCR_ERR_NONE 0
+#define SCR_ERR_UNKNOWN_OP 1
+#define SCR_ERR_TYPE 2
+#define SCR_ERR_OPERAND 3
+#define SCR_ERR_BOUNDS 4
+#define SCR_ERR_STACK 5
+#define SCR_ERR_REGISTER 6
+#define SCR_ERR_TIMEOUT 7
+#define SCR_ERR_NOT_IMPL 8
+#define SCR_ERR_BUDGET 9
+
+// The per-dispatch instruction budget (spec "One Pass"). A dispatch executes at most this many
+// instructions; reaching for one more faults SCRIPT_ERR_BUDGET.
+#define SCR_INSTR_BUDGET 2048
+
+// The script verbs a `LoadScript`/`UnloadScript`/`Start`/`Stop`/`Pause`/`Resume` instruction
+// asks for. The status word these push is the phrase's own answer: a refusal code for a load or an
+// unload, a result code otherwise (spec "Service").
+enum ScrVerb : uint8_t {
+    ScrVerbLoad = 0,
+    ScrVerbUnload,
+    ScrVerbStart,
+    ScrVerbStop,
+    ScrVerbPause,
+    ScrVerbResume
+};
+
+// ---- What the interpreter needs from the world ------------------------------
+//
+// FieldCount: a block field's length in CELLS (Register's metadata, which the load checked), or
+//             false when the field is unknown. Device 0 is this device.
+// FieldRead:  reads `Count` cells of a field into `Cells`; the return value is the status word
+//             (0, SCR_ERR_REGISTER, SCR_ERR_TIMEOUT). A status never faults the script.
+// FieldWrite: the same, writing the cells into the field.
+// Log:        one log entry carrying a 32-bit code ("Log", a fault, `Error`'s code).
+// Verb:       a script verb; A and B are the two operand words (a file id and a slot, or a slot).
+// Info:       `ReportInfo`: logs the script's state and carries on.
+// Every hook may be null; a null one is an operation that cannot complete, which is a status and
+// never a fault.
+struct ScrWorld {
+    void *Ctx = nullptr;
+    bool (*FieldCount)(void *Ctx, uint16_t Device, uint32_t Target, uint16_t &Cells) = nullptr;
+    uint8_t (*FieldRead)(void *Ctx, uint16_t Device, uint32_t Target, uint32_t *Cells, uint16_t Count) = nullptr;
+    uint8_t (*FieldWrite)(void *Ctx, uint16_t Device, uint32_t Target, const uint32_t *Cells, uint16_t Count) = nullptr;
+    void (*Log)(void *Ctx, uint32_t Code) = nullptr;
+    uint8_t (*Verb)(void *Ctx, uint8_t Verb, uint32_t A, uint32_t B) = nullptr;
+    void (*Info)(void *Ctx, const ScrSlot &S) = nullptr;
+};
+
+// Why a dispatch ended.
+enum class ScrStop : uint8_t {
+    Skipped = 0, // the slot was not running (nothing executed, no binding refresh)
+    Halted,      // reached a Halt: the state is Finished
+    Yielded,     // a Yield gave up the rest of the pass
+    Parked,      // Delay or WaitUntil parked the slot: the state is Waiting
+    Faulted      // the fault record is set and the state is Error
+};
+
+// ---- The arithmetic the cells need -----------------------------------------
+
+// Q16.16 multiply, (a * b) >> 16. A result outside the 32-bit cell is the "Number result beyond
+// the Q16.16 range" the fault table's TYPE code names, so it faults rather than wrapping.
+inline uint32_t ScrMulQ(uint32_t A, uint32_t B, uint8_t &Err) {
+    const int64_t Product = (int64_t)(int32_t)A * (int64_t)(int32_t)B;
+    const int64_t Scaled = Product >> 16; // arithmetic shift on both toolchains: floor
+    if (Scaled > INT32_MAX || Scaled < INT32_MIN) {
+        Err = SCR_ERR_TYPE;
+        return 0;
+    }
+    return (uint32_t)(int32_t)Scaled;
+}
+
+// Q16.16 divide, (a << 16) / b: a zero divisor is OPERAND (the table's fault), a result outside
+// the cell is TYPE.
+inline uint32_t ScrDivQ(uint32_t A, uint32_t B, uint8_t &Err) {
+    const int32_t Divisor = (int32_t)B;
+    if (Divisor == 0) {
+        Err = SCR_ERR_OPERAND;
+        return 0;
+    }
+    const int64_t Quotient = ((int64_t)(int32_t)A << 16) / (int64_t)Divisor;
+    if (Quotient > INT32_MAX || Quotient < INT32_MIN) {
+        Err = SCR_ERR_TYPE;
+        return 0;
+    }
+    return (uint32_t)(int32_t)Quotient;
+}
+
+// ---- The opcode table the dispatcher covers --------------------------------
+// True for every opcode this build dispatches. The native suite asserts that this agrees exactly
+// with ScrOpParamKind() for all 256 bytes, which is what makes the dispatcher's default branch
+// mean "the loader accepted a word this build has not caught up with" (NOT_IMPL) rather than
+// "something fell through the switch". A future opcode added to ScriptFile.h without a case here
+// fails that check loudly.
+inline bool ScrOpHandled(uint8_t Op) {
+    switch (Op) {
+        case ScrOpModulo: case ScrOpMinimum: case ScrOpMaximum:
+        case ScrOpAbsolute: case ScrOpLimit: case ScrOpTransform:
+        case ScrOpAdd: case ScrOpSubtract: case ScrOpMultiply: case ScrOpDivide:
+        case ScrOpPower: case ScrOpNegate:
+        case ScrOpAddV: case ScrOpSubV: case ScrOpMulV: case ScrOpDivV:
+        case ScrOpMinV: case ScrOpMaxV:
+        case ScrOpSelect: case ScrOpAnd: case ScrOpOr: case ScrOpXor: case ScrOpNot:
+        case ScrOpEqual: case ScrOpNotEqual: case ScrOpLess: case ScrOpLessOrEqual:
+        case ScrOpGreater: case ScrOpGreaterOrEqual:
+        case ScrOpIf: case ScrOpWhile: case ScrOpJump: case ScrOpCall:
+        case ScrOpReturn: case ScrOpHalt:
+        case ScrOpDelay: case ScrOpWaitUntil: case ScrOpGetTime: case ScrOpYield:
+        case ScrOpLog: case ScrOpReadField: case ScrOpWriteField: case ScrOpNop:
+        case ScrOpReadFieldForeign: case ScrOpWriteFieldForeign:
+        case ScrOpLoadScript: case ScrOpUnloadScript:
+        case ScrOpStart: case ScrOpStop: case ScrOpPause: case ScrOpResume:
+        case ScrOpError: case ScrOpReportInfo:
+        case ScrOpDrop: case ScrOpPush: case ScrOpStore: case ScrOpPushConst:
+        case ScrOpPushImm: case ScrOpCopy: case ScrOpPushN: case ScrOpPullN:
+        case ScrOpCopyFromConst:
+        case ScrOpIntToNumber: case ScrOpNumberToInt: case ScrOpToBool:
+        case ScrOpByteGet: case ScrOpBytePut:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// ---- The fault record -------------------------------------------------------
+// A fault sets the state to Error, records the offending instruction, its code and the call depth,
+// writes one log entry and stops the slot (spec "Faults"). The state is what makes the log entry
+// once: an Error slot is never dispatched again until Start clears it.
+inline ScrStop ScrFault(ScrSlot &S, uint32_t Ip, uint8_t Code, const ScrWorld &W) {
+    S.State = (uint8_t)ScrState::Error;
+    S.FaultCode = Code;
+    S.FaultIp = (uint16_t)Ip;
+    S.FaultDepth = S.CallDepth;
+    S.Ip = (uint16_t)Ip;
+    if (W.Log) W.Log(W.Ctx, Code);
+    return ScrStop::Faulted;
+}
+
+// Start: clears the fault, the instruction pointer, the stack and the call depth (spec "Faults",
+// "Start clears the fault and restarts at instruction 0").
+inline void ScrSlotStart(ScrSlot &S) {
+    S.State = (uint8_t)ScrState::Running;
+    S.Ip = 0;
+    S.StackTop = 0;
+    S.CallDepth = 0;
+    S.FaultCode = SCR_ERR_NONE;
+    S.FaultIp = SCR_NO_INSTRUCTION;
+    S.FaultDepth = 0;
+    S.WaitKind = SCR_WAIT_NONE;
+    S.WakeMs = 0;
+}
+
+// ---- Binding refresh (spec "Binding Refresh") ------------------------------
+// A read binding copies its field into the bound cells immediately before that script's dispatch,
+// on every dispatch; a write binding copies the bound cells out immediately after. The cell range
+// is the binding's declared size, in whole cells.
+inline uint16_t ScrBindingCount(const ScrBinding &B) { return ScrCellSpan(B.Value.Size); }
+
+inline void ScrBindingsIn(ScrSlot &S, const ScrWorld &W) {
+    if (!S.Bindings || !W.FieldRead) return;
+    for (uint8_t i = 0; i < S.BindingCount; ++i) {
+        const ScrBinding &B = S.Bindings[i];
+        if (B.Kind != SCR_BINDING_KIND_READ) continue;
+        const uint16_t Count = ScrBindingCount(B);
+        if ((uint32_t)B.Cell + Count > S.CellCount) continue; // the load proved this already
+        // READING: a refused read leaves the cells as they were (see the header).
+        W.FieldRead(W.Ctx, 0, B.Target, S.Cells + B.Cell, Count);
+    }
+}
+
+inline void ScrBindingsOut(ScrSlot &S, const ScrWorld &W) {
+    if (!S.Bindings || !W.FieldWrite) return;
+    for (uint8_t i = 0; i < S.BindingCount; ++i) {
+        const ScrBinding &B = S.Bindings[i];
+        if (B.Kind != SCR_BINDING_KIND_WRITE) continue;
+        const uint16_t Count = ScrBindingCount(B);
+        if ((uint32_t)B.Cell + Count > S.CellCount) continue;
+        W.FieldWrite(W.Ctx, 0, B.Target, S.Cells + B.Cell, Count);
+    }
+}
+
+// ---- One dispatch -----------------------------------------------------------
+// Executes from S.Ip until one of the spec's five stops, with the bindings refreshed around it.
+inline ScrStop ScrDispatch(ScrSlot &S, uint32_t NowMs, const ScrWorld &W) {
+    S.Executed = 0; // "the counter resets at the start of every dispatch"
+    if (S.State != (uint8_t)ScrState::Running) return ScrStop::Skipped;
+    if (S.Words == nullptr || S.Cells == nullptr) return ScrFault(S, S.Ip, SCR_ERR_BOUNDS, W);
+
+    ScrBindingsIn(S, W);
+
+    uint32_t Ip = S.Ip;
+    uint32_t Executed = 0;
+    uint8_t Err = SCR_ERR_NONE;
+    ScrStop How = ScrStop::Yielded;
+    bool Done = false;
+
+    auto Push = [&](uint32_t V) {
+        if (Err) return;
+        if (S.StackTop >= S.StackDepth) {
+            Err = SCR_ERR_STACK; // "Every push compares the depth against StackDepth"
+            return;
+        }
+        S.Stack[S.StackTop++] = V;
+    };
+    auto Pop = [&](uint32_t &V) {
+        if (Err) return;
+        if (S.StackTop == 0) {
+            Err = SCR_ERR_STACK; // "a pop of an empty stack"
+            return;
+        }
+        V = S.Stack[--S.StackTop];
+    };
+    // A Q16.16 result that does not fit the cell is TYPE; the fold keeps the first error.
+    auto Mul = [&](uint32_t A, uint32_t B) { return ScrMulQ(A, B, Err); };
+    auto Div = [&](uint32_t A, uint32_t B) { return ScrDivQ(A, B, Err); };
+
+    while (!Done) {
+        if (Ip >= S.InstructionCount) {
+            How = ScrFault(S, Ip, SCR_ERR_BOUNDS, W);
+            break;
+        }
+        if (Executed >= SCR_INSTR_BUDGET) {
+            How = ScrFault(S, Ip, SCR_ERR_BUDGET, W);
+            break;
+        }
+        const uint16_t Opword = S.Words[2u * Ip];
+        const uint16_t Param = S.Words[2u * Ip + 1u];
+        const uint8_t Op = ScrOpcodeByte(Opword);
+        ScrParam Kind;
+        const bool Assigned = ScrOpcodeWordWellFormed(Opword) && ScrOpParamKind(Op, Kind);
+        ++Executed;
+        bool Advance = true;
+
+        if (!Assigned) {
+            // A word the loader would have refused reached execution: a retired/unassigned opcode
+            // or an opcode word with a nonzero low byte. It must never execute as its high byte.
+            Err = SCR_ERR_UNKNOWN_OP;
+        } else switch (Op) {
+            // ===== Math =====================================================
+            case ScrOpModulo: {
+                uint32_t Right = 0, Left = 0;
+                Pop(Right);
+                Pop(Left);
+                if (Err) break;
+                const int32_t Divisor = (int32_t)Right;
+                if (Divisor == 0) {
+                    Err = SCR_ERR_OPERAND; // "OPERAND on a zero modulus"
+                    break;
+                }
+                // INT32_MIN % -1 overflows on the host's idiv, so it is answered as 0 first.
+                const int32_t Value = (Divisor == -1) ? 0 : (int32_t)Left % Divisor;
+                Push((uint32_t)Value);
+                break;
+            }
+            case ScrOpMinimum:
+            case ScrOpMaximum:
+            case ScrOpAdd:
+            case ScrOpSubtract:
+            case ScrOpMultiply:
+            case ScrOpDivide:
+            case ScrOpAnd:
+            case ScrOpOr: {
+                // n-ary: the count is the parameter, the first operand is the deepest, and
+                // Subtract/Divide fold left to right from it (spec "Instruction Set").
+                const uint32_t N = Param;
+                if (N == 0) { // READING: no value to produce
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                if (S.StackTop < N) {
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                const uint16_t Base = (uint16_t)(S.StackTop - N);
+                const bool Logical = (Op == ScrOpAnd || Op == ScrOpOr);
+                uint32_t Acc = Logical ? (S.Stack[Base] != 0 ? 1u : 0u) : S.Stack[Base];
+                for (uint32_t i = 1; i < N && !Err; ++i) {
+                    const uint32_t X = S.Stack[Base + i];
+                    switch (Op) {
+                        case ScrOpAdd: Acc = (uint32_t)((int32_t)Acc + (int32_t)X); break;
+                        case ScrOpSubtract: Acc = (uint32_t)((int32_t)Acc - (int32_t)X); break;
+                        case ScrOpMultiply: Acc = Mul(Acc, X); break;
+                        case ScrOpDivide: Acc = Div(Acc, X); break;
+                        case ScrOpMinimum: if ((int32_t)X < (int32_t)Acc) Acc = X; break;
+                        case ScrOpMaximum: if ((int32_t)X > (int32_t)Acc) Acc = X; break;
+                        case ScrOpAnd: Acc = (Acc != 0 && X != 0) ? 1u : 0u; break;
+                        case ScrOpOr: Acc = (Acc != 0 || X != 0) ? 1u : 0u; break;
+                        default: break;
+                    }
+                }
+                if (!Err) {
+                    S.StackTop = Base;
+                    Push(Acc);
+                }
+                break;
+            }
+            case ScrOpAbsolute: {
+                uint32_t V = 0;
+                Pop(V);
+                if (Err) break;
+                if ((int32_t)V == INT32_MIN) { // READING: no representable magnitude
+                    Err = SCR_ERR_TYPE;
+                    break;
+                }
+                Push((uint32_t)((int32_t)V < 0 ? -(int32_t)V : (int32_t)V));
+                break;
+            }
+            case ScrOpLimit: {
+                uint32_t Max = 0, Min = 0, V = 0;
+                Pop(Max);
+                Pop(Min);
+                Pop(V);
+                if (Err) break;
+                if ((int32_t)V < (int32_t)Min) V = Min;
+                if ((int32_t)V > (int32_t)Max) V = Max;
+                Push(V);
+                break;
+            }
+            case ScrOpTransform: {
+                uint32_t V[6];
+                for (int i = 5; i >= 0; --i) Pop(V[i]); // V[0] deepest: rotation
+                if (Err) break;
+                const int64_t Rot = (int32_t)V[0], Tx = (int32_t)V[1], Ty = (int32_t)V[2];
+                const int64_t Sx = (int32_t)V[3], Sy = (int32_t)V[4], Skew = (int32_t)V[5];
+                const int64_t CosV = cos(Number::FromRaw((int32_t)Rot)).Value;
+                const int64_t SinV = sin(Number::FromRaw((int32_t)Rot)).Value;
+                int64_t K = 0;
+                if (Skew != 0) {
+                    const int64_t CosK = cos(Number::FromRaw((int32_t)Skew)).Value;
+                    if (CosK != 0) K = ((int64_t)sin(Number::FromRaw((int32_t)Skew)).Value << 16) / CosK;
+                }
+                auto Q = [](int64_t A, int64_t B) -> int64_t { return (A * B) >> 16; };
+                const int64_t M00 = Q(Sx, CosV);
+                const int64_t M01 = Q(Q(Sx, CosV), K) + Q(Sy, SinV);
+                const int64_t M10 = Q(-Sx, SinV);
+                const int64_t M11 = Q(Q(-Sx, SinV), K) + Q(Sy, CosV);
+                int64_t Cell[6];
+                Cell[0] = M00;
+                Cell[1] = M01;
+                Cell[2] = Q(M00, Tx) + Q(M01, Ty);
+                Cell[3] = M10;
+                Cell[4] = M11;
+                Cell[5] = Q(M10, Tx) + Q(M11, Ty);
+                for (int i = 0; i < 6 && !Err; ++i) {
+                    if (Cell[i] > INT32_MAX || Cell[i] < INT32_MIN) { // "TYPE on a result outside the Q16.16 range"
+                        Err = SCR_ERR_TYPE;
+                        break;
+                    }
+                    Push((uint32_t)(int32_t)Cell[i]);
+                }
+                break;
+            }
+            case ScrOpPower: {
+                uint32_t Exp = 0, BaseV = 0;
+                Pop(Exp);
+                Pop(BaseV);
+                if (Err) break;
+                Number Out;
+                // A negative base with a fractional exponent, or an exponent above 64, is the
+                // table's TYPE failure (ScriptPow.h holds the domain rule).
+                if (!ScriptPow(Number::FromRaw((int32_t)BaseV), Number::FromRaw((int32_t)Exp), Out)) {
+                    Err = SCR_ERR_TYPE;
+                    break;
+                }
+                Push((uint32_t)Out.Value);
+                break;
+            }
+            case ScrOpNegate: {
+                uint32_t V = 0;
+                Pop(V);
+                if (Err) break;
+                Push((uint32_t)(-(int32_t)V)); // READING: INT32_MIN wraps
+                break;
+            }
+            case ScrOpAddV:
+            case ScrOpSubV:
+            case ScrOpMulV:
+            case ScrOpDivV:
+            case ScrOpMinV:
+            case ScrOpMaxV: {
+                // 2n in, n out: the two operand vectors are pushed first, element 0 of each
+                // deepest; the result takes their place, element 0 deepest (spec "Instruction Set").
+                const uint32_t N = Param;
+                if (N == 0) { // READING: no element to produce
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                if (S.StackTop < 2u * N) {
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                const uint16_t Base = (uint16_t)(S.StackTop - 2u * N);
+                for (uint32_t i = 0; i < N && !Err; ++i) {
+                    const uint32_t A = S.Stack[Base + i];
+                    const uint32_t B = S.Stack[Base + N + i];
+                    uint32_t R = 0;
+                    switch (Op) {
+                        case ScrOpAddV: R = (uint32_t)((int32_t)A + (int32_t)B); break;
+                        case ScrOpSubV: R = (uint32_t)((int32_t)A - (int32_t)B); break;
+                        case ScrOpMulV: R = Mul(A, B); break;
+                        case ScrOpDivV: R = Div(A, B); break;
+                        case ScrOpMinV: R = ((int32_t)B < (int32_t)A) ? B : A; break;
+                        case ScrOpMaxV: R = ((int32_t)B > (int32_t)A) ? B : A; break;
+                        default: break;
+                    }
+                    if (!Err) S.Stack[Base + i] = R;
+                }
+                if (!Err) S.StackTop = (uint8_t)(Base + N);
+                break;
+            }
+
+            // ===== Logic ====================================================
+            case ScrOpSelect: {
+                uint32_t FalseV = 0, TrueV = 0, Cond = 0;
+                Pop(FalseV);
+                Pop(TrueV);
+                Pop(Cond);
+                if (Err) break;
+                Push(Cond != 0 ? TrueV : FalseV);
+                break;
+            }
+            case ScrOpXor: {
+                uint32_t Right = 0, Left = 0;
+                Pop(Right);
+                Pop(Left);
+                if (Err) break;
+                Push(((Left != 0) != (Right != 0)) ? 1u : 0u);
+                break;
+            }
+            case ScrOpNot: {
+                uint32_t V = 0;
+                Pop(V);
+                if (Err) break;
+                Push(V == 0 ? 1u : 0u);
+                break;
+            }
+            case ScrOpEqual:
+            case ScrOpNotEqual:
+            case ScrOpLess:
+            case ScrOpLessOrEqual:
+            case ScrOpGreater:
+            case ScrOpGreaterOrEqual: {
+                uint32_t Right = 0, Left = 0;
+                Pop(Right);
+                Pop(Left);
+                if (Err) break;
+                const int32_t A = (int32_t)Left, B = (int32_t)Right;
+                bool R = false;
+                switch (Op) {
+                    case ScrOpEqual: R = A == B; break;
+                    case ScrOpNotEqual: R = A != B; break;
+                    case ScrOpLess: R = A < B; break;
+                    case ScrOpLessOrEqual: R = A <= B; break;
+                    case ScrOpGreater: R = A > B; break;
+                    case ScrOpGreaterOrEqual: R = A >= B; break;
+                    default: break;
+                }
+                Push(R ? 1u : 0u);
+                break;
+            }
+
+            // ===== Flow =====================================================
+            case ScrOpIf:
+            case ScrOpWhile: {
+                uint32_t Cond = 0;
+                Pop(Cond);
+                if (Err) break;
+                if (Cond == 0) {
+                    if (Param >= S.InstructionCount) {
+                        Err = SCR_ERR_BOUNDS;
+                        break;
+                    }
+                    Ip = Param;
+                    Advance = false;
+                }
+                break;
+            }
+            case ScrOpJump:
+                if (Param >= S.InstructionCount) {
+                    Err = SCR_ERR_BOUNDS;
+                    break;
+                }
+                Ip = Param;
+                Advance = false;
+                break;
+            case ScrOpCall: {
+                if (Param >= S.FunctionCount || S.Functions == nullptr) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                if (S.CallDepth >= SCR_CALL_DEPTH) {
+                    Err = SCR_ERR_STACK; // "a ninth nested call faults"
+                    break;
+                }
+                const uint16_t Entry = S.Functions[Param].Entry;
+                if (Entry >= S.InstructionCount) {
+                    Err = SCR_ERR_BOUNDS;
+                    break;
+                }
+                S.CallStack[S.CallDepth++] = (uint16_t)(Ip + 1); // the return word
+                Ip = Entry;
+                Advance = false;
+                break;
+            }
+            case ScrOpReturn: {
+                if (S.CallDepth == 0) {
+                    Err = SCR_ERR_STACK; // "a pop of an empty stack"
+                    break;
+                }
+                const uint16_t Ret = S.CallStack[--S.CallDepth];
+                if (Ret >= S.InstructionCount) {
+                    Err = SCR_ERR_BOUNDS;
+                    break;
+                }
+                Ip = Ret;
+                Advance = false;
+                break;
+            }
+            case ScrOpHalt:
+                S.State = (uint8_t)ScrState::Finished;
+                How = ScrStop::Halted;
+                Advance = false; // READING: the pointer stays at the Halt
+                Done = true;
+                break;
+
+            // ===== Time =====================================================
+            case ScrOpDelay:
+                S.WakeMs = NowMs + Param;
+                S.WaitKind = SCR_WAIT_TIME;
+                S.State = (uint8_t)ScrState::Waiting;
+                How = ScrStop::Parked;
+                Done = true;
+                break;
+            case ScrOpWaitUntil: {
+                uint32_t Cond = 0;
+                Pop(Cond);
+                if (Err) break;
+                if (Cond == 0) {
+                    if (Param >= S.InstructionCount) {
+                        Err = SCR_ERR_BOUNDS;
+                        break;
+                    }
+                    Ip = Param;
+                    Advance = false;
+                    S.WaitKind = SCR_WAIT_CONDITION;
+                    S.State = (uint8_t)ScrState::Waiting;
+                    How = ScrStop::Parked;
+                    Done = true;
+                }
+                break;
+            }
+            case ScrOpGetTime:
+                Push(NowMs); // "the millisecond counter as a signed 32-bit integer"
+                break;
+            case ScrOpYield:
+                How = ScrStop::Yielded;
+                Done = true;
+                break;
+
+            // ===== Service ==================================================
+            case ScrOpLog: {
+                uint32_t Code = 0;
+                Pop(Code);
+                if (Err) break;
+                if (W.Log) W.Log(W.Ctx, Code);
+                break;
+            }
+            case ScrOpReadField: {
+                const uint32_t Target = (Param < S.DataCount && S.Data) ? S.Data[Param] : 0;
+                uint16_t Count = 0;
+                const bool Known = Param < S.DataCount && S.Data && W.FieldCount &&
+                                   W.FieldCount(W.Ctx, 0, Target, Count);
+                if (!Known) {
+                    // READING: the field is gone, so its length is. The status is still the
+                    // instruction's answer; there are no value words to push.
+                    Push(SCR_ERR_REGISTER);
+                    break;
+                }
+                if (S.StackTop < Count) { // "Pop count"
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                S.StackTop = (uint8_t)(S.StackTop - Count); // the placeholders the table pops
+                if ((uint32_t)S.StackTop + Count + 1u > S.StackDepth) {
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                uint32_t *Out = S.Stack + S.StackTop;
+                const uint8_t Status = W.FieldRead ? W.FieldRead(W.Ctx, 0, Target, Out, Count)
+                                                   : (uint8_t)SCR_ERR_REGISTER;
+                if (Status != SCR_ERR_NONE) memset(Out, 0, (size_t)Count * 4u); // blank + status
+                S.StackTop = (uint8_t)(S.StackTop + Count);
+                Push(Status);
+                break;
+            }
+            case ScrOpWriteField: {
+                const uint32_t Target = (Param < S.DataCount && S.Data) ? S.Data[Param] : 0;
+                uint16_t Count = 0;
+                const bool Known = Param < S.DataCount && S.Data && W.FieldCount &&
+                                   W.FieldCount(W.Ctx, 0, Target, Count);
+                if (!Known) {
+                    Push(SCR_ERR_REGISTER);
+                    break;
+                }
+                if (S.StackTop < Count) {
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                const uint32_t *Vals = S.Stack + (S.StackTop - Count);
+                const uint8_t Status = W.FieldWrite ? W.FieldWrite(W.Ctx, 0, Target, Vals, Count)
+                                                    : (uint8_t)SCR_ERR_REGISTER;
+                S.StackTop = (uint8_t)(S.StackTop - Count);
+                Push(Status);
+                break;
+            }
+            case ScrOpReadFieldForeign: {
+                const uint32_t Target = (Param < S.DataCount && S.Data) ? S.Data[Param] : 0;
+                uint16_t Count = 0;
+                const bool Known = Param < S.DataCount && S.Data && W.FieldCount &&
+                                   W.FieldCount(W.Ctx, 0, Target, Count);
+                if (!Known) {
+                    if (S.StackTop >= 1) --S.StackTop; // the address the instruction pops
+                    Push(SCR_ERR_REGISTER);
+                    break;
+                }
+                if (S.StackTop < (uint32_t)Count + 1u) {
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                const uint16_t Device = (uint16_t)S.Stack[S.StackTop - Count - 1u];
+                S.StackTop = (uint8_t)(S.StackTop - Count - 1u);
+                if ((uint32_t)S.StackTop + Count + 1u > S.StackDepth) {
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                uint32_t *Out = S.Stack + S.StackTop;
+                const uint8_t Status = W.FieldRead ? W.FieldRead(W.Ctx, Device, Target, Out, Count)
+                                                   : (uint8_t)SCR_ERR_REGISTER;
+                if (Status != SCR_ERR_NONE) memset(Out, 0, (size_t)Count * 4u);
+                S.StackTop = (uint8_t)(S.StackTop + Count);
+                Push(Status);
+                break;
+            }
+            case ScrOpWriteFieldForeign: {
+                const uint32_t Target = (Param < S.DataCount && S.Data) ? S.Data[Param] : 0;
+                uint16_t Count = 0;
+                const bool Known = Param < S.DataCount && S.Data && W.FieldCount &&
+                                   W.FieldCount(W.Ctx, 0, Target, Count);
+                if (!Known) {
+                    if (S.StackTop >= 1) --S.StackTop;
+                    Push(SCR_ERR_REGISTER);
+                    break;
+                }
+                if (S.StackTop < (uint32_t)Count + 1u) {
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                const uint16_t Device = (uint16_t)S.Stack[S.StackTop - Count - 1u];
+                const uint32_t *Vals = S.Stack + (S.StackTop - Count);
+                const uint8_t Status = W.FieldWrite ? W.FieldWrite(W.Ctx, Device, Target, Vals, Count)
+                                                    : (uint8_t)SCR_ERR_REGISTER;
+                S.StackTop = (uint8_t)(S.StackTop - Count - 1u);
+                Push(Status);
+                break;
+            }
+#ifndef SCR_INTERP_OMIT_NOP
+            case ScrOpNop:
+                break;
+#endif
+            case ScrOpLoadScript: {
+                uint32_t Slot = 0, FileId = 0;
+                Pop(Slot);   // "the file id is deeper, the slot on top"
+                Pop(FileId);
+                if (Err) break;
+                const uint8_t Status = W.Verb ? W.Verb(W.Ctx, (uint8_t)ScrVerbLoad, FileId, Slot)
+                                              : (uint8_t)SCR_ERR_REGISTER;
+                Push(Status);
+                break;
+            }
+            case ScrOpUnloadScript:
+            case ScrOpStart:
+            case ScrOpStop:
+            case ScrOpPause:
+            case ScrOpResume: {
+                uint32_t Slot = 0;
+                Pop(Slot);
+                if (Err) break;
+                uint8_t Verb = (uint8_t)ScrVerbUnload;
+                if (Op == ScrOpStart) Verb = (uint8_t)ScrVerbStart;
+                else if (Op == ScrOpStop) Verb = (uint8_t)ScrVerbStop;
+                else if (Op == ScrOpPause) Verb = (uint8_t)ScrVerbPause;
+                else if (Op == ScrOpResume) Verb = (uint8_t)ScrVerbResume;
+                const uint8_t Status = W.Verb ? W.Verb(W.Ctx, Verb, Slot, 0)
+                                              : (uint8_t)SCR_ERR_REGISTER;
+                Push(Status);
+                break;
+            }
+            case ScrOpError:
+                // "Writes the log entry and enters Error with the parameter as its code"; the
+                // record's code is a uint8, so the low 8 bits are what it carries.
+                How = ScrFault(S, Ip, (uint8_t)(Param & 0xFFu), W);
+                Advance = false;
+                Done = true;
+                break;
+            case ScrOpReportInfo:
+                if (W.Info) W.Info(W.Ctx, S);
+                break;
+
+            // ===== Stack ====================================================
+            case ScrOpDrop: {
+                uint32_t V = 0;
+                Pop(V);
+                break;
+            }
+            case ScrOpPush:
+                if (Param >= S.CellCount) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                Push(S.Cells[Param]);
+                break;
+            case ScrOpStore: {
+                uint32_t V = 0;
+                if (Param >= S.CellCount) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                Pop(V);
+                if (Err) break;
+                S.Cells[Param] = V;
+                break;
+            }
+            case ScrOpPushConst:
+                if (Param >= S.DataCount || S.Data == nullptr) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                Push(S.Data[Param]);
+                break;
+            case ScrOpPushImm:
+                Push((uint32_t)(int32_t)(int16_t)Param); // "sign-extended to 32 bits"
+                break;
+            case ScrOpCopy: {
+                uint32_t Dest = 0, Src = 0;
+                Pop(Dest); // "the destination index on top"
+                Pop(Src);
+                if (Err) break;
+                if ((uint64_t)Dest + Param > S.CellCount || (uint64_t)Src + Param > S.CellCount) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                memmove(S.Cells + Dest, S.Cells + Src, (size_t)Param * 4u);
+                break;
+            }
+            case ScrOpPushN: {
+                uint32_t Idx = 0;
+                Pop(Idx);
+                if (Err) break;
+                if ((uint64_t)Idx + Param > S.CellCount) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                if ((uint32_t)S.StackTop + Param > S.StackDepth) {
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                for (uint32_t i = 0; i < Param; ++i) Push(S.Cells[Idx + i]);
+                break;
+            }
+            case ScrOpPullN: {
+                if (S.StackTop < (uint32_t)Param + 1u) {
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                const uint16_t Base = (uint16_t)(S.StackTop - Param - 1u);
+                const uint32_t Idx = S.Stack[Base]; // "the index, which is the deepest word it pops"
+                if ((uint64_t)Idx + Param > S.CellCount) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                for (uint32_t i = 0; i < Param; ++i) S.Cells[Idx + i] = S.Stack[Base + 1u + i];
+                S.StackTop = Base;
+                break;
+            }
+            case ScrOpCopyFromConst: {
+                uint32_t Dest = 0, Offset = 0;
+                Pop(Dest); // "the destination index on top of the stack, the constant offset beneath"
+                Pop(Offset);
+                if (Err) break;
+                if ((uint64_t)Offset + Param > S.DataCount || (uint64_t)Dest + Param > S.CellCount ||
+                    S.Data == nullptr) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                memcpy(S.Cells + Dest, S.Data + Offset, (size_t)Param * 4u);
+                break;
+            }
+
+            // ===== Conversion ===============================================
+            case ScrOpIntToNumber: {
+                uint32_t V = 0;
+                Pop(V);
+                if (Err) break;
+                const int32_t Int = (int32_t)V;
+                if (Int > 32767 || Int < -32768) { // "TYPE on a value beyond the Q16.16 range"
+                    Err = SCR_ERR_TYPE;
+                    break;
+                }
+                Push((uint32_t)(Int << 16));
+                break;
+            }
+            case ScrOpNumberToInt: {
+                uint32_t V = 0;
+                Pop(V);
+                if (Err) break;
+                Push((uint32_t)((int32_t)V / (1 << 16))); // "rounding toward zero"
+                break;
+            }
+            case ScrOpToBool: {
+                uint32_t V = 0;
+                Pop(V);
+                if (Err) break;
+                Push(V != 0 ? 1u : 0u);
+                break;
+            }
+            case ScrOpByteGet: {
+                uint32_t ByteIdx = 0, V = 0;
+                Pop(ByteIdx);
+                Pop(V);
+                if (Err) break;
+                if (ByteIdx > 3) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                Push((V >> (8u * ByteIdx)) & 0xFFu);
+                break;
+            }
+            case ScrOpBytePut: {
+                uint32_t ByteVal = 0, ByteIdx = 0, V = 0;
+                Pop(ByteVal);
+                Pop(ByteIdx);
+                Pop(V);
+                if (Err) break;
+                if (ByteIdx > 3) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                const uint32_t Shift = 8u * ByteIdx;
+                Push((V & ~(0xFFu << Shift)) | ((ByteVal & 0xFFu) << Shift));
+                break;
+            }
+
+            default:
+                // Reached only for an opcode the loader accepts and this build does not dispatch
+                // (the gate above answers UNKNOWN_OP for a word the loader would have refused).
+                Err = SCR_ERR_NOT_IMPL;
+                break;
+        }
+
+        if (Err) {
+            How = ScrFault(S, Ip, Err, W);
+            break;
+        }
+        if (Advance) ++Ip;
+        S.Ip = (uint16_t)Ip;
+        if (Done) break;
+    }
+
+    S.Executed = (uint16_t)(Executed > 0xFFFFu ? 0xFFFFu : Executed);
+    if (How != ScrStop::Faulted) ScrBindingsOut(S, W); // "a faulted dispatch writes no outputs"
+    return How;
+}
+
+// ---- One pass over a slot (spec "One Pass" and "Waiting") ------------------
+// A Waiting slot checks what it waits on: one comparison for a Delay, and a condition park runs
+// again from its target. A slot that may run is dispatched with its bindings refreshed.
+inline ScrStop ScrTick(ScrSlot &S, uint32_t NowMs, const ScrWorld &W) {
+    if (S.State == (uint8_t)ScrState::Waiting) {
+        if (S.WaitKind == SCR_WAIT_TIME) {
+            if ((int32_t)(NowMs - S.WakeMs) < 0) return ScrStop::Skipped; // "one comparison"
+        }
+        S.WaitKind = SCR_WAIT_NONE;
+        S.State = (uint8_t)ScrState::Running;
+    }
+    if (S.State != (uint8_t)ScrState::Running) return ScrStop::Skipped;
+    return ScrDispatch(S, NowMs, W);
+}
+
+#endif // SCR_INTERP_H
+#endif // USE_SCRIPTS

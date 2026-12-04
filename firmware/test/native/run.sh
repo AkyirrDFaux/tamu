@@ -573,6 +573,22 @@ echo "### native script loader tests (new format: refusals, accepted copy, libra
 build_run "script_loader" "script_loader_test.cpp" -DUSE_SCRIPTS
 echo
 
+# t_5fa3b72f: the interpreter (Core/Services/ScriptInterp.h) over the loader's seam. Every opcode
+# the loader accepts, the n-ary folds, the six vector operations, the conversions, the stack
+# manipulation, the stack and call-stack faults, the 2,048-instruction budget, a Yield at a loop's
+# back edge (one iteration per dispatch, proven by the same loop without one faulting BUDGET),
+# bindings refreshed around a dispatch and not around a skipped one, the field instructions'
+# status words, the script verbs, and the park/wake of Delay/WaitUntil/GetTime.
+echo "### native script interpreter tests (all instructions, faults, budget, yield, bindings)"
+build_run "script_interp" "script_interp_test.cpp" -DUSE_SCRIPTS
+echo
+
+# The same file built with one opcode case removed on purpose: a Nop the loader accepts must reach
+# the dispatcher's default branch and fault NOT_IMPL rather than execute as something else.
+echo "### native script interpreter NOT_IMPL build (a Nop the switch was built without)"
+build_run "script_interp_notimpl" "script_interp_test.cpp" -DUSE_SCRIPTS -DSCR_INTERP_OMIT_NOP
+echo
+
 # t_e1a8b109: the script VM end to end on the host - eight assembled SCR_XXX programs (fall-through,
 # While, nested While, If-skip, Delay, Wait until, backward Jump, Call/Return) loaded through the
 # real Load() and driven through the real Tick()/Run() over a fixed 12-tick input sequence. It

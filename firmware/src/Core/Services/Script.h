@@ -28,8 +28,13 @@
 // format's service below still owns CID 1 and the boot load, and the app still writes that
 // format - but it must compile for the target as well as the host, so this TU carries it. The
 // next piece (the interpreter) replaces this service with it.
+//
+// The interpreter (Core/Services/ScriptInterp.h) rides here for the same reason: it must compile
+// for the target, and the service does not dispatch it yet - a slot is started, ticked and parked
+// by the piece that replaces this class, not by this one.
 #include "Core/Services/ScriptFile.h"
 #include "Core/Services/ScriptLoader.h"
+#include "Core/Services/ScriptInterp.h"
 
 // The class declaration needs the script structures (the registry holds LoadedScript records, one
 // allocated per loaded slot). The ScriptScalar/ExprValue value types are forward-declared below;

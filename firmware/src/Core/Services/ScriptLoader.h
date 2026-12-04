@@ -156,6 +156,12 @@ enum class ScrState : uint8_t {
 // instruction reports Word = 0xFFFF").
 #define SCR_NO_INSTRUCTION 0xFFFFu
 
+// What a Waiting slot is parked on (spec "Waiting"): a Delay's wake time, or a WaitUntil's
+// condition. The interpreter owns these; the loader leaves them 0.
+#define SCR_WAIT_NONE 0
+#define SCR_WAIT_TIME 1
+#define SCR_WAIT_CONDITION 2
+
 struct ScrSlot {
     // Identity.
     uint16_t Slot = 0;
@@ -194,6 +200,14 @@ struct ScrSlot {
     uint8_t StackTop = 0;
     uint8_t CallDepth = 0;
     uint16_t CallStack[SCR_CALL_DEPTH] = {};
+    // What a Waiting slot is parked on: SCR_WAIT_NONE, SCR_WAIT_TIME (Delay) or
+    // SCR_WAIT_CONDITION (WaitUntil), and a Delay's wake time.
+    uint8_t WaitKind = SCR_WAIT_NONE;
+    uint32_t WakeMs = 0;
+    // The instructions the last dispatch executed (the budget is 2,048, so a uint16 holds it).
+    // A dispatch that faults BUDGET leaves exactly SCR_INSTR_BUDGET here, which is what makes a
+    // loop the app failed to yield visible in a report.
+    uint16_t Executed = 0;
 
     // The one allocation the body lives in (null at a load-failed slot).
     void *Block = nullptr;
