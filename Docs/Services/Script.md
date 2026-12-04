@@ -299,7 +299,8 @@ A script file is a 24-byte header followed by its parts, each starting on a 4-by
 | 6 | `LibraryCount` | uint8 | Files in the library table. |
 | 7 | `BindingCount` | uint8 | Records in the binding table. |
 | 8 | `BlockCount` | uint16 | Entries in the block table. |
-| 10 | Reserved | uint16 | 0. |
+| 10 | `LocalCellCount` | uint8 | Cells of this file's own bodies. |
+| 11 | Reserved | uint8 | 0. |
 | 12 | `WordCount` | uint32 | Instruction words, this file's own. |
 | 16 | `PoolHash` | uint32 | The hash of the pool file this body was compiled against. |
 | 20 | `DescriptionLength` | uint32 | Bytes of the description block, 0 when absent. |
@@ -318,7 +319,7 @@ The instruction words are the body. A word is decoded by its class, and the opco
 
 The block table holds the word offset of every basic block, ascending, and the first entry is 0. A branch target is an entry of this table, so a target inside an instruction is impossible by construction. The pass marks of the loaded copy are one bit per entry.
 
-A library body is linked, not copied into the file. The file's own function-record part already lists the linked bodies' records after the local ones, in library order. At load the loader appends the library's instruction words after the script's own, its cells after the script's own, and its block starts after the file's own entries, so the loaded block table holds the file's `BlockCount` entries plus those of every linked body. It then rebases the appended range in full: the word base is added to every branch target, to each appended block-table entry and to each record's `entry`; the cell base is added to every cell word and to each record's `in_base` and `out_base`; the record base - the index of the library's first record in the calling file's table - is added to every `Call` and `Return` record operand. Appended words follow the local ones, so the block table stays ascending. A library that a record needs and does not find refuses the load.
+A library body is linked, not copied into the file. The file's own function-record part already lists the linked bodies' records after the local ones, in library order. At load the loader appends the library's instruction words after the script's own, its cells after the script's own, and its block starts after the file's own entries, so the loaded block table holds the file's `BlockCount` entries plus those of every linked body. The cell base of the first linked body is the header's `LocalCellCount`, and each later one is the previous library's cell base plus its `CellCount`. It then rebases the appended range in full: the word base is added to every branch target, to each appended block-table entry and to each appended record's `entry`; the cell base is added to every cell word and to each record's `in_base` and `out_base`; the record base - the index of the library's first record in the calling file's table - is added to every `Call` and `Return` record operand. Appended words follow the local ones, so the block table stays ascending. A library that a record needs and does not find refuses the load.
 #### Description Block
 | Offset | Name | Size | Note |
 | ------ | ---- | ---- | ---- |
@@ -373,8 +374,9 @@ A load checks in this order and refuses at the first failure, naming the code an
 9. Every class 3 key exists in the pool with a one-cell value.
 10. Every binding's block field exists, its type and length match the field, and a write binding names a writable field.
 11. The pool hash matches; a mismatch is logged and the load proceeds.
-12. The cells, the stack, the word copy, the block table and the records are allocated, the body is copied, the linked bodies are appended and rebased - branch targets, block-table entries, cell words, record `entry` and cell bases, and record operands - and the slot becomes Stopped or Running.
-13. A description block whose hash does not match its body is logged and the load proceeds.
+12. Every library file passes the body checks before it is appended: its words decode, every index is inside its own space, its branch targets and record entries are entries of its own block table, its class 3 keys exist in the calling file's pool with a one-cell value, and its cells fit below the calling file's `CellCount`. An unassigned class or opcode refuses with `SCRIPT_REFUSE_ENCODING`, an index outside its space with `SCRIPT_REFUSE_OPERAND`, a branch target or record entry that is not a block start with `SCRIPT_REFUSE_TARGET`, an absent key with `SCRIPT_REFUSE_POOL_KEY`, a key whose value is not one cell with `SCRIPT_REFUSE_POOL_TYPE`, and a cell range that does not fit below `CellCount` with `SCRIPT_REFUSE_STACK`.
+13. The cells, the stack, the word copy, the block table and the records are allocated, the body is copied, the linked bodies are appended and rebased - branch targets, block-table entries, cell words, record `entry` and cell bases, and record operands - and the slot becomes Stopped or Running.
+14. A description block whose hash does not match its body is logged and the load proceeds.
 ### Binding Record
 A binding record is 12 bytes.
 
