@@ -314,6 +314,7 @@ A script file is a 24-byte header followed by its parts, each starting on a 4-by
 | Reserved (bit 4) | Not used by a script file. |
 | Slot (bits 8-15) | The uint8 slot a load-on-boot script loads into. |
 
+The header's cell counts relate as `CellCount` = `LocalCellCount` + the sum of the `CellCount` of every file in the library table; a `LocalCellCount` above `CellCount` is refused.
 #### Body
 The instruction words are the body. A word is decoded by its class, and the opcode word carries its own category and number, so no end-of-line word exists: the opcode's arity is the length of an instruction.
 
@@ -367,16 +368,17 @@ A load checks in this order and refuses at the first failure, naming the code an
 2. The header is complete and the parts its counts imply are inside the file.
 3. Properties bit 3 is set: a previous-format file is refused rather than decoded.
 4. The named slot is free.
-5. `CellCount` and `StackDepth` fit this target: a `StackDepth` outside 1-16 or a `CellCount` above the cell space refuses with `SCRIPT_REFUSE_STACK`.
+5. `CellCount` and `StackDepth` fit this target, and `LocalCellCount` fits inside `CellCount`: a `StackDepth` outside 1-16, a `CellCount` above the cell space or a `LocalCellCount` above `CellCount` refuses with `SCRIPT_REFUSE_STACK`.
 6. Every library file in the table is present.
 7. `LocalFunctionCount` is at most `FunctionCount`, every record's entry is a block start, and every branch target is a block-table entry.
 8. Every word decodes: its class is assigned, its opcode is assigned, and every index is inside its space.
 9. Every class 3 key exists in the pool with a one-cell value.
 10. Every binding's block field exists, its type and length match the field, and a write binding names a writable field.
 11. The pool hash matches; a mismatch is logged and the load proceeds.
-12. Every library file passes the body checks before it is appended: its words decode, every index is inside its own space, its branch targets and record entries are entries of its own block table, its class 3 keys exist in the calling file's pool with a one-cell value, and its cells fit below the calling file's `CellCount`. An unassigned class or opcode refuses with `SCRIPT_REFUSE_ENCODING`, an index outside its space with `SCRIPT_REFUSE_OPERAND`, a branch target or record entry that is not a block start with `SCRIPT_REFUSE_TARGET`, an absent key with `SCRIPT_REFUSE_POOL_KEY`, a key whose value is not one cell with `SCRIPT_REFUSE_POOL_TYPE`, and a cell range that does not fit below `CellCount` with `SCRIPT_REFUSE_STACK`.
-13. The cells, the stack, the word copy, the block table and the records are allocated, the body is copied, the linked bodies are appended and rebased - branch targets, block-table entries, cell words, record `entry` and cell bases, and record operands - and the slot becomes Stopped or Running.
-14. A description block whose hash does not match its body is logged and the load proceeds.
+12. Every library file's header is complete, the parts its counts imply are inside the file, and its `StackDepth` and cells fit this target: a short header or a declared part outside the file refuses with `SCRIPT_REFUSE_HEADER`, and a `StackDepth` outside 1-16 or a cell range that does not fit below the calling file's `CellCount` with `SCRIPT_REFUSE_STACK`.
+13. Every library file passes the body checks before it is appended: its words decode, every index is inside its own space, its branch targets and record entries are entries of its own block table, and its class 3 keys exist in the calling file's pool with a one-cell value. An unassigned class or opcode refuses with `SCRIPT_REFUSE_ENCODING`, an index outside its space with `SCRIPT_REFUSE_OPERAND`, a branch target or record entry that is not a block start with `SCRIPT_REFUSE_TARGET`, an absent key with `SCRIPT_REFUSE_POOL_KEY`, and a key whose value is not one cell with `SCRIPT_REFUSE_POOL_TYPE`.
+14. The cells, the stack, the word copy, the block table and the records are allocated, the body is copied, the linked bodies are appended and rebased - branch targets, block-table entries, cell words, record `entry` and cell bases, and record operands - and the slot becomes Stopped or Running.
+15. A description block whose hash does not match its body is logged and the load proceeds.
 ### Binding Record
 A binding record is 12 bytes.
 
