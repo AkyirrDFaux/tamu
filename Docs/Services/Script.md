@@ -98,7 +98,7 @@ A parameter carries no type tag: the opcode fixes its space and its width. The s
 - A constant is a data-word offset in the data section. One data word is 4 bytes and holds one constant or one cell of a wide literal.
 - A literal is the parameter word, sign-extended into the 32-bit cell; a value outside -32,768 to 32,767 is a constant in the data section.
 - A transfer count is the parameter word, up to 65,535 cells; the instruction's stack effect fixes how many it moves.
-- An operand count is the parameter word, 1-255: `n` cells for an associative scalar operation and `2n` for a vector operation, whose stack effects the instruction table carries.
+- An operand count is the parameter word, which allows up to 65,535; the stack bounds it far below that, since a vector operation needs `2n` cells of the 32-cell stack. It is `n` cells for a scalar operation whose fold is well defined and stated - `Subtract` and `Divide` fold left to right from the deepest cell - and `2n` for a vector operation, whose stack effects the instruction table carries.
 
 A field operation's cell count is the field's own length, which [[Services/Register|Register]] holds and the load checks, so the number is not in the instruction and the effect at every site is static.
 ### Instruction Set
