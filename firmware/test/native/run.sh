@@ -565,6 +565,14 @@ echo "### native script tests (file header + Properties + Service opcode set + P
 build_run "script" "script_test.cpp" -DUSE_SCRIPTS -DSCRIPT_HOST_TEST
 echo
 
+# t_67e8945c: the new script format's loader (Core/Services/ScriptLoader.h + ScriptFile.h). Every
+# refusal of Docs/Services/Script.md's load order, with its code and item; the accept path's body,
+# data and record copies; a previous-format file refused instead of decoded; a linked library body
+# appended and rebased. Every file is assembled in RAM, so there is no flash and no rig in it.
+echo "### native script loader tests (new format: refusals, accepted copy, library relink)"
+build_run "script_loader" "script_loader_test.cpp" -DUSE_SCRIPTS
+echo
+
 # t_e1a8b109: the script VM end to end on the host - eight assembled SCR_XXX programs (fall-through,
 # While, nested While, If-skip, Delay, Wait until, backward Jump, Call/Return) loaded through the
 # real Load() and driven through the real Tick()/Run() over a fixed 12-tick input sequence. It

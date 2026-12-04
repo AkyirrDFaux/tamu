@@ -1,0 +1,444 @@
+#pragma once
+
+// The script file format, SCR_XXX (Docs/Services/Script.md "File Format").
+//
+// This header owns every offset, size and code the specification gives for the file, so the
+// loader (Core/Services/ScriptLoader.h) and, next, the interpreter cannot disagree about the
+// layout. It is device-free on purpose - no flash, no Register, no Log - so the native suite
+// (test/native/script_loader_test.cpp) exercises the same code the core runs.
+//
+// The spec's names are `SCRIPT_REFUSE_*` / `SCRIPT_WARN_*`; here they are `SCR_REFUSE_*` /
+// `SCR_WARN_*` because `SCRIPT_*` belongs to the previous format's ScriptDefs.h until that
+// service is deleted. The NUMBERS are the spec's, and they are what crosses the wire.
+//
+// ===== Readings =====
+// Where the spec fixes a rule but not a detail, the reading this file implements is marked
+// READING and stated once, here, at the point it matters. Everything else is the spec verbatim.
+//
+// ===== File layout (spec "Script File") =====
+//
+//   32 B header | library table | function records | instruction words | data | bindings | desc
+//
+// Sizes: the library table is 2 B per file id, a function record 4 B, an instruction word 2 B
+// (two per instruction), a data word 4 B, a binding record 12 B. A part starts on a 4-byte
+// boundary; when a part would end on a 2-byte boundary one 0xFFFF padding halfword follows it.
+// The code starts at 32 + the library table + the function records, rounded up to 4 B, and the
+// data section starts at the code's end (2 x WordCount bytes later), rounded up the same way.
+
+#ifdef USE_SCRIPTS // the previous service's gate; the loader rides with it
+#ifndef SCR_FORMAT_H
+#define SCR_FORMAT_H
+
+#include <cstdint>
+#include <cstring>
+
+#include "Core/Functions/Bootloader.h" // CRC32 (the same helper the image CRC uses)
+#include "Core/Functions/MemoryTypes.h" // ValueInfo
+
+// ---- Sizes (spec "File Format") --------------------------------------------
+#define SCR_HEADER_SIZE 32
+#define SCR_LIBRARY_ENTRY_SIZE 2
+#define SCR_FUNCTION_SIZE 4
+#define SCR_WORD_SIZE 2
+#define SCR_DATA_WORD_SIZE 4
+#define SCR_BINDING_SIZE 12
+#define SCR_DESCRIPTION_HASH_SIZE 4
+
+// The stack is a constant of 32 cells, 128 B per loaded script (spec "Stack").
+#define SCR_STACK_CELLS 32
+// The call stack holds 8 return words; a ninth nested call faults (spec "Stack").
+#define SCR_CALL_DEPTH 8
+
+// A file id is 0x000-0xFFF, and slots are 0..MAX_SCRIPTS-1 (spec "Management Commands").
+#define SCR_MAX_FILES 4096
+#ifndef MAX_SCRIPTS
+#define MAX_SCRIPTS 256
+#endif
+#define SCR_MAX_SLOTS MAX_SCRIPTS
+
+// This target's cell budget: the largest CellCount a load may declare (spec load order step 5,
+// "CellCount is above this target's cell budget"). It is a per-target number the spec does not
+// give, so it is a build knob here, not a format rule - 4,096 cells is 16 KB for one script's
+// cell space, well inside the core's heap and far above any script the rig runs.
+#ifndef SCR_CELL_BUDGET
+#define SCR_CELL_BUDGET 4096
+#endif
+
+// A branch target and a function entry are u16 instruction indices, the instruction-word part
+// holds at most 65,535 instructions, and a constant is a u16 data-word offset - so the LOADED
+// body (every linked library appended) must fit those two spaces as well as each file does.
+#define SCR_MAX_INSTRUCTIONS 65535u
+#define SCR_MAX_DATA_WORDS 65535u
+// An instruction is two words, so a WordCount that is odd or above 2 x 65,535 is refused.
+#define SCR_MAX_WORDS 131070u
+
+// The distance in bytes between the end of one part and the start of the next part, whose
+// start is always 4-byte aligned.
+#define SCR_PART_ALIGN 4
+inline uint32_t ScrAlign(uint32_t Bytes) { return (Bytes + (SCR_PART_ALIGN - 1u)) & ~(uint32_t)(SCR_PART_ALIGN - 1u); }
+inline uint64_t ScrAlign64(uint64_t Bytes) { return (Bytes + (SCR_PART_ALIGN - 1u)) & ~(uint64_t)(SCR_PART_ALIGN - 1u); }
+
+// ---- Properties (spec "Header", the flag table) -----------------------------
+#define SCR_PROP_LOAD_ON_BOOT (1u << 0)
+#define SCR_PROP_RUN_ON_LOAD (1u << 1)
+#define SCR_PROP_FUNCTION_LIBRARY (1u << 2)
+// Bit 3 is set by this format; a file without it is the previous instruction format, which is
+// refused rather than decoded (spec "Header" and load order step 3).
+#define SCR_PROP_ENCODING (1u << 3)
+#define SCR_PROP_SLOT_SHIFT 8
+#define SCR_PROP_SLOT_MASK 0xFFu
+
+inline bool ScrPropEncoding(uint16_t Properties) { return (Properties & SCR_PROP_ENCODING) != 0; }
+inline bool ScrPropRunOnLoad(uint16_t Properties) { return (Properties & SCR_PROP_RUN_ON_LOAD) != 0; }
+inline bool ScrPropLibrary(uint16_t Properties) { return (Properties & SCR_PROP_FUNCTION_LIBRARY) != 0; }
+inline uint8_t ScrPropSlot(uint16_t Properties) { return (uint8_t)((Properties >> SCR_PROP_SLOT_SHIFT) & SCR_PROP_SLOT_MASK); }
+
+// ---- Refusal and warning codes (spec "Refusal and Fault Codes") -------------
+// A refusal is the load result: 0 means the script loaded, anything else names the kind, and the
+// result also carries the offending item as a uint16.
+#define SCR_REFUSE_NONE 0
+#define SCR_REFUSE_ID 1
+#define SCR_REFUSE_HEADER 2
+#define SCR_REFUSE_ENCODING 3
+#define SCR_REFUSE_OCCUPIED 4
+#define SCR_REFUSE_STACK 5
+#define SCR_REFUSE_LIBRARY 6
+#define SCR_REFUSE_TARGET 7
+#define SCR_REFUSE_OPERAND 8
+#define SCR_REFUSE_CONSTANT 9
+#define SCR_REFUSE_CONSTANT_HASH 10
+// 11 is reserved: no load produces it.
+#define SCR_REFUSE_BINDING 12
+#define SCR_REFUSE_BINDING_TYPE 13
+#define SCR_REFUSE_MEMORY 14
+
+// Logged at load, and the load proceeds (spec "Refusal and Fault Codes", warning table).
+#define SCR_WARN_BODY_CHANGED 0x81
+
+// The item a refusal carries. One uint16 crosses the wire, so the loader fills it with the
+// offending thing, by these rules (the spec says "the offending item" without fixing a field):
+//   ID 1                 the file id
+//   HEADER 2             the file id whose header or part table failed (the main file, or the
+//                        library file that failed at load-order step 12)
+//   ENCODING 3           the word index of the offending instruction; for a file-level failure
+//                        (properties bit 3 clear) the file id, and for a WordCount that cannot
+//                        be a whole number of instructions its instruction count
+//   OCCUPIED 4           the slot
+//   STACK 5              the value that failed (StackDepth, CellCount, LocalCellCount, or a
+//                        library's StackDepth), or the binding cell index in a range refusal
+//   LIBRARY 6            the absent library file id
+//   TARGET 7             the branch target or record entry
+//   OPERAND 8            the cell index, constant offset, record index or slot
+//   CONSTANT 9/10        the constant file id
+//   BINDING 12/13        the binding record index
+//   MEMORY 14            the bytes the load asked for, saturated to 0xFFFF
+// The rule above is why the record layout below carries these codes and no message: the app
+// resolves the item against its own copy of the file.
+
+// ---- The header (spec "Header") ---------------------------------------------
+//
+//   offset size field
+//   0      2    Properties
+//   2      2    CellCount
+//   4      2    LocalCellCount
+//   6      1    StackDepth            1-32
+//   7      1    FunctionCount
+//   8      1    LocalFunctionCount
+//   9      1    LibraryCount
+//   10     1    BindingCount
+//   11     1    Reserved              0
+//   12     4    WordCount             instruction WORDS (two per instruction)
+//   16     2    DataCount
+//   18     2    ConstantFileId        0xFFFF when the script shares no constant file
+//   20     4    DescriptionLength     0 when the description block is absent
+//   24     4    ConstantHash          0 when ConstantFileId is 0xFFFF
+//   28     4    Reserved              0
+struct ScrHeader {
+    uint16_t Properties;
+    uint16_t CellCount;
+    uint16_t LocalCellCount;
+    uint8_t StackDepth;
+    uint8_t FunctionCount;
+    uint8_t LocalFunctionCount;
+    uint8_t LibraryCount;
+    uint8_t BindingCount;
+    uint8_t Reserved;
+    uint32_t WordCount;
+    uint16_t DataCount;
+    uint16_t ConstantFileId;
+    uint32_t DescriptionLength;
+    uint32_t ConstantHash;
+    uint32_t Reserved32;
+};
+
+inline uint16_t ScrRd16(const uint8_t *P) { return (uint16_t)(P[0] | ((uint16_t)P[1] << 8)); }
+inline uint32_t ScrRd32(const uint8_t *P) {
+    return (uint32_t)P[0] | ((uint32_t)P[1] << 8) | ((uint32_t)P[2] << 16) | ((uint32_t)P[3] << 24);
+}
+
+// Reads the 32-byte header. `P` must point at at least SCR_HEADER_SIZE bytes; the caller checks
+// the file's length first (load order step 2), so this never has to.
+inline ScrHeader ScrReadHeader(const uint8_t *P) {
+    ScrHeader H;
+    H.Properties = ScrRd16(P + 0);
+    H.CellCount = ScrRd16(P + 2);
+    H.LocalCellCount = ScrRd16(P + 4);
+    H.StackDepth = P[6];
+    H.FunctionCount = P[7];
+    H.LocalFunctionCount = P[8];
+    H.LibraryCount = P[9];
+    H.BindingCount = P[10];
+    H.Reserved = P[11];
+    H.WordCount = ScrRd32(P + 12);
+    H.DataCount = ScrRd16(P + 16);
+    H.ConstantFileId = ScrRd16(P + 18);
+    H.DescriptionLength = ScrRd32(P + 20);
+    H.ConstantHash = ScrRd32(P + 24);
+    H.Reserved32 = ScrRd32(P + 28);
+    return H;
+}
+
+// Instruction count of a body: the instruction words hold two 2-byte words per instruction.
+inline uint32_t ScrInstrCount(uint32_t WordCount) { return WordCount / 2u; }
+
+// ---- The parts (spec "Script File") -----------------------------------------
+struct ScrParts {
+    uint32_t LibraryOffset;
+    uint32_t FunctionOffset;
+    uint32_t CodeOffset;
+    uint32_t DataOffset;
+    uint32_t BindingOffset;
+    uint32_t DescriptionOffset;
+    uint32_t End; // one past the last part; anything beyond it is not part of the file
+};
+
+// The offsets the spec computes. A header whose counts imply a part past 4 GB cannot describe a
+// file, so the arithmetic saturates at 0xFFFFFFFF and the "parts inside the file" check then
+// refuses it - no 32-bit multiplication here can wrap into a small, plausible offset.
+inline ScrParts ScrLayout(const ScrHeader &H) {
+    const uint64_t Header = SCR_HEADER_SIZE;
+    const uint64_t LibraryOffset = Header;
+    const uint64_t FunctionOffset = LibraryOffset + (uint64_t)H.LibraryCount * SCR_LIBRARY_ENTRY_SIZE;
+    const uint64_t CodeOffset = ScrAlign64(FunctionOffset + (uint64_t)H.FunctionCount * SCR_FUNCTION_SIZE);
+    const uint64_t DataOffset = ScrAlign64(CodeOffset + (uint64_t)H.WordCount * SCR_WORD_SIZE);
+    const uint64_t BindingOffset = DataOffset + (uint64_t)H.DataCount * SCR_DATA_WORD_SIZE;
+    const uint64_t DescriptionOffset = BindingOffset + (uint64_t)H.BindingCount * SCR_BINDING_SIZE;
+    const uint64_t End = DescriptionOffset + (uint64_t)H.DescriptionLength;
+
+    ScrParts P;
+    P.LibraryOffset = (uint32_t)LibraryOffset;
+    P.FunctionOffset = (uint32_t)(FunctionOffset > 0xFFFFFFFFu ? 0xFFFFFFFFu : FunctionOffset);
+    P.CodeOffset = (uint32_t)CodeOffset;
+    P.DataOffset = (uint32_t)(DataOffset > 0xFFFFFFFFu ? 0xFFFFFFFFu : DataOffset);
+    P.BindingOffset = (uint32_t)(BindingOffset > 0xFFFFFFFFu ? 0xFFFFFFFFu : BindingOffset);
+    P.DescriptionOffset = (uint32_t)(DescriptionOffset > 0xFFFFFFFFu ? 0xFFFFFFFFu : DescriptionOffset);
+    P.End = (uint32_t)(End > 0xFFFFFFFFu ? 0xFFFFFFFFu : End);
+    return P;
+}
+
+// ---- Function record (spec "Function Records") -----------------------------
+// entry: the instruction index of the body's first instruction, in its owner's array.
+struct ScrFunction {
+    uint16_t Entry;
+    uint8_t InCount;  // words the caller pushes before the call
+    uint8_t OutCount; // words the callee leaves on the stack
+};
+static_assert(sizeof(ScrFunction) == SCR_FUNCTION_SIZE, "a function record is 4 bytes");
+
+inline ScrFunction ScrReadFunction(const uint8_t *P) {
+    ScrFunction F;
+    F.Entry = ScrRd16(P + 0);
+    F.InCount = P[2];
+    F.OutCount = P[3];
+    return F;
+}
+
+// ---- Binding record (spec "Binding Record") --------------------------------
+// A binding is 12 bytes: its fields take 11 and one byte is reserved, so the ValueInfo word stays
+// 4-byte aligned in a sequentially read table. The Value is the declared compile-time view - the
+// loader compares its type and size with the field's own metadata, once.
+#define SCR_BINDING_KIND_READ 0
+#define SCR_BINDING_KIND_WRITE 1
+
+struct ScrBinding {
+    uint32_t Target; // the field's BlockInfo: type 10bit, instance 6bit, field u8, key u8
+    uint16_t Cell;   // the first cell of the range
+    uint8_t Kind;    // 0 reads the field into the cells, 1 writes the cells into the field
+    uint8_t Reserved;
+    ValueInfo Value; // the declared type, size and flags
+};
+static_assert(sizeof(ScrBinding) == SCR_BINDING_SIZE, "a binding record is 12 bytes");
+
+inline ScrBinding ScrReadBinding(const uint8_t *P) {
+    ScrBinding B;
+    B.Target = ScrRd32(P + 0);
+    B.Cell = ScrRd16(P + 4);
+    B.Kind = P[6];
+    B.Reserved = P[7];
+    B.Value.Type = ScrRd16(P + 8);
+    B.Value.Size = P[10];
+    B.Value.Flags = P[11];
+    return B;
+}
+
+// The cells a field of `Size` bytes occupies: cells are 4 bytes, a container has no padding
+// between elements, and a Char holds one byte in the low 8 bits of its own cell (spec "Cell
+// Space"). Used only to prove a binding's range fits the cell space.
+inline uint16_t ScrCellSpan(uint32_t Size) { return (uint16_t)((Size + 3u) / 4u); }
+
+// ---- Description block (spec "Description Block") --------------------------
+// Offset 0 is the body hash: uint32 over the file's bytes from offset 0 through the last binding
+// record, i.e. over [0, BindingOffset + BindingCount x 12). The payload is app-only and opaque
+// to the device.
+//
+// The hash algorithm is OPEN in the spec. This build uses CRC-32/ISO-HDLC - reflected poly
+// 0xEDB88320, init 0xFFFFFFFF, final xor 0xFFFFFFFF, which is zlib.crc32's value and the
+// firmware's existing CRC (Core/Functions/Bootloader.h, the image CRC). The app must use the
+// same: one algorithm for the description hash and the constant-file hash, so a mismatch means
+// bytes changed, not that two implementations disagree.
+
+// ---- Instructions (spec "Instruction Set") ---------------------------------
+// An opcode is one byte in bits 15-8 of the opcode word; bits 7-0 are 0. The category is in bits
+// 7-5 and the instruction number in bits 4-0, so the byte is category << 5 | number. A retired
+// or unassigned opcode is refused at load and never executed.
+//
+// The values below are the spec's "Opcode word" column with the low byte dropped (0x0500 -> 5).
+enum ScrOp : uint8_t {
+    ScrOpModulo = 0x05, ScrOpMinimum = 0x06, ScrOpMaximum = 0x07,
+    ScrOpAbsolute = 0x09, ScrOpLimit = 0x0A, ScrOpTransform = 0x0B,
+    ScrOpAdd = 0x0C, ScrOpSubtract = 0x0D, ScrOpMultiply = 0x0E, ScrOpDivide = 0x0F,
+    ScrOpPower = 0x10, ScrOpNegate = 0x11,
+    ScrOpAddV = 0x12, ScrOpSubV = 0x13, ScrOpMulV = 0x14, ScrOpDivV = 0x15,
+    ScrOpMinV = 0x16, ScrOpMaxV = 0x17,
+
+    ScrOpSelect = 0x2C, ScrOpAnd = 0x2D, ScrOpOr = 0x2E, ScrOpXor = 0x2F, ScrOpNot = 0x30,
+    ScrOpEqual = 0x31, ScrOpNotEqual = 0x32, ScrOpLess = 0x33, ScrOpLessOrEqual = 0x34,
+    ScrOpGreater = 0x35, ScrOpGreaterOrEqual = 0x36,
+
+    ScrOpIf = 0x40, ScrOpWhile = 0x41, ScrOpJump = 0x43, ScrOpCall = 0x44,
+    ScrOpReturn = 0x45, ScrOpHalt = 0x46,
+
+    ScrOpDelay = 0x60, ScrOpWaitUntil = 0x61, ScrOpGetTime = 0x62, ScrOpYield = 0x63,
+
+    ScrOpLog = 0x80, ScrOpReadField = 0x81, ScrOpWriteField = 0x82, ScrOpNop = 0x84,
+    ScrOpReadFieldForeign = 0x85, ScrOpWriteFieldForeign = 0x86,
+    ScrOpLoadScript = 0x87, ScrOpUnloadScript = 0x88,
+    ScrOpStart = 0x89, ScrOpStop = 0x8A, ScrOpPause = 0x8B, ScrOpResume = 0x8C,
+    ScrOpError = 0x8D, ScrOpReportInfo = 0x8E,
+
+    ScrOpDrop = 0xC0, ScrOpPush = 0xC1, ScrOpStore = 0xC2, ScrOpPushConst = 0xC3,
+    ScrOpPushImm = 0xC4, ScrOpCopy = 0xC5, ScrOpPushN = 0xC6, ScrOpPullN = 0xC7,
+    ScrOpCopyFromConst = 0xC8,
+
+    ScrOpIntToNumber = 0xE0, ScrOpNumberToInt = 0xE1, ScrOpToBool = 0xE2,
+    ScrOpByteGet = 0xE3, ScrOpBytePut = 0xE4
+};
+
+// What a parameter word MEANS ("the opcode fixes its space and its width", spec "Instruction
+// Format"). The kind decides the load check and the relocation: a branch target is an
+// instruction index, a cell index is a cell in the body's own space, a constant offset is a
+// data-word offset in the body's own data section, and a record index is a function record.
+//
+// A Count and a Literal carry no space to check: the count is bounded by the stack, and the
+// literal is the parameter word sign-extended into a 32-bit cell, so both are in range by
+// construction. A cell index and a constant offset that the SCRIPT forms on the stack (the
+// source and destination of a Copy, the index of a PushN or PullN, the constant offset under a
+// CopyFromConst) are not parameters and are not rebased (spec "Body").
+enum ScrParam : uint8_t {
+    ScrParamNone = 0,
+    ScrParamCount,
+    ScrParamLiteral,
+    ScrParamBranch,
+    ScrParamCell,
+    ScrParamConst,
+    ScrParamRecord
+};
+
+// The parameter kind of an assigned opcode, or false when the opcode byte is retired, reserved
+// or unassigned - which is a load refusal (SCR_REFUSE_ENCODING) and never an execution.
+inline bool ScrOpParamKind(uint8_t Op, ScrParam &Kind) {
+    switch (Op) {
+        case ScrOpModulo: Kind = ScrParamNone; return true;
+        case ScrOpMinimum: Kind = ScrParamCount; return true;
+        case ScrOpMaximum: Kind = ScrParamCount; return true;
+        case ScrOpAbsolute: Kind = ScrParamNone; return true;
+        case ScrOpLimit: Kind = ScrParamNone; return true;
+        case ScrOpTransform: Kind = ScrParamNone; return true;
+        case ScrOpAdd: Kind = ScrParamCount; return true;
+        case ScrOpSubtract: Kind = ScrParamCount; return true;
+        case ScrOpMultiply: Kind = ScrParamCount; return true;
+        case ScrOpDivide: Kind = ScrParamCount; return true;
+        case ScrOpPower: Kind = ScrParamNone; return true;
+        case ScrOpNegate: Kind = ScrParamNone; return true;
+        case ScrOpAddV: Kind = ScrParamCount; return true;
+        case ScrOpSubV: Kind = ScrParamCount; return true;
+        case ScrOpMulV: Kind = ScrParamCount; return true;
+        case ScrOpDivV: Kind = ScrParamCount; return true;
+        case ScrOpMinV: Kind = ScrParamCount; return true;
+        case ScrOpMaxV: Kind = ScrParamCount; return true;
+
+        case ScrOpSelect: Kind = ScrParamNone; return true;
+        case ScrOpAnd: Kind = ScrParamCount; return true;
+        case ScrOpOr: Kind = ScrParamCount; return true;
+        case ScrOpXor: Kind = ScrParamNone; return true;
+        case ScrOpNot: Kind = ScrParamNone; return true;
+        case ScrOpEqual: Kind = ScrParamNone; return true;
+        case ScrOpNotEqual: Kind = ScrParamNone; return true;
+        case ScrOpLess: Kind = ScrParamNone; return true;
+        case ScrOpLessOrEqual: Kind = ScrParamNone; return true;
+        case ScrOpGreater: Kind = ScrParamNone; return true;
+        case ScrOpGreaterOrEqual: Kind = ScrParamNone; return true;
+
+        case ScrOpIf: Kind = ScrParamBranch; return true;
+        case ScrOpWhile: Kind = ScrParamBranch; return true;
+        case ScrOpJump: Kind = ScrParamBranch; return true;
+        case ScrOpCall: Kind = ScrParamRecord; return true;
+        case ScrOpReturn: Kind = ScrParamRecord; return true;
+        case ScrOpHalt: Kind = ScrParamNone; return true;
+
+        case ScrOpDelay: Kind = ScrParamLiteral; return true;
+        case ScrOpWaitUntil: Kind = ScrParamBranch; return true;
+        case ScrOpGetTime: Kind = ScrParamNone; return true;
+        case ScrOpYield: Kind = ScrParamNone; return true;
+
+        case ScrOpLog: Kind = ScrParamNone; return true;
+        case ScrOpReadField: Kind = ScrParamConst; return true;
+        case ScrOpWriteField: Kind = ScrParamConst; return true;
+        case ScrOpNop: Kind = ScrParamNone; return true;
+        case ScrOpReadFieldForeign: Kind = ScrParamConst; return true;
+        case ScrOpWriteFieldForeign: Kind = ScrParamConst; return true;
+        case ScrOpLoadScript: Kind = ScrParamNone; return true;
+        case ScrOpUnloadScript: Kind = ScrParamNone; return true;
+        case ScrOpStart: Kind = ScrParamNone; return true;
+        case ScrOpStop: Kind = ScrParamNone; return true;
+        case ScrOpPause: Kind = ScrParamNone; return true;
+        case ScrOpResume: Kind = ScrParamNone; return true;
+        case ScrOpError: Kind = ScrParamLiteral; return true;
+        case ScrOpReportInfo: Kind = ScrParamNone; return true;
+
+        case ScrOpDrop: Kind = ScrParamNone; return true;
+        case ScrOpPush: Kind = ScrParamCell; return true;
+        case ScrOpStore: Kind = ScrParamCell; return true;
+        case ScrOpPushConst: Kind = ScrParamConst; return true;
+        case ScrOpPushImm: Kind = ScrParamLiteral; return true;
+        case ScrOpCopy: Kind = ScrParamCount; return true;
+        case ScrOpPushN: Kind = ScrParamCount; return true;
+        case ScrOpPullN: Kind = ScrParamCount; return true;
+        case ScrOpCopyFromConst: Kind = ScrParamCount; return true;
+
+        case ScrOpIntToNumber: Kind = ScrParamNone; return true;
+        case ScrOpNumberToInt: Kind = ScrParamNone; return true;
+        case ScrOpToBool: Kind = ScrParamNone; return true;
+        case ScrOpByteGet: Kind = ScrParamNone; return true;
+        case ScrOpBytePut: Kind = ScrParamNone; return true;
+
+        default: return false; // retired (0x00-0x04, 0x08, 0x20-0x2B, 0x42, 0x83, 0xA0-0xBF) or unassigned
+    }
+}
+
+// The opcode byte of an opcode word, and whether that word is well formed: bits 7-0 must be 0.
+inline uint8_t ScrOpcodeByte(uint16_t OpcodeWord) { return (uint8_t)(OpcodeWord >> 8); }
+inline bool ScrOpcodeWordWellFormed(uint16_t OpcodeWord) { return (OpcodeWord & 0x00FFu) == 0; }
+
+#endif // SCR_FORMAT_H
+#endif // USE_SCRIPTS

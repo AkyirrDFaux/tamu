@@ -1,0 +1,716 @@
+#pragma once
+
+#ifdef USE_SCRIPTS
+#ifndef SCR_LOADER_H
+#define SCR_LOADER_H
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+#include "Core/Services/ScriptFile.h"
+
+// The script loader (Docs/Services/Script.md "Load Order").
+//
+// A load reads one SCR_XXX file through a byte source, checks it in the spec's order, allocates
+// the slot the caller names, copies the body into RAM and links every library body behind this
+// file's own. It executes nothing: the interpreter (the next piece) starts at
+// `ScrSlotOpcode`/`ScrSlotParam` over the copy this file leaves behind.
+//
+// The checks are the spec's numbered list, in its order, first failure wins. Each one returns a
+// refusal code and the offending item; the item rules are in ScriptFile.h. Nothing is allocated
+// before step 14, so a refused load cannot leak, and a slot that was named but refused keeps a
+// record carrying the refusal only ("Load-failed" state, no cells, no stack, no words) - which is
+// what Management CID 3 reports: Error = the refusal code, Word = the item.
+//
+// The byte source is an interface, not Storage: the device binds it to the file reader, the
+// native suite to an in-RAM table, and neither the checks nor the linker below know the
+// difference. `ScrIo.Store` additionally proves a binding against the Register's metadata, which
+// is the one check that needs the device.
+
+// ---- What the loader needs from the world -----------------------------------
+//
+// Size:    false when there is no such file (the spec's "absent"); a present file reports its
+//          byte length even when that is shorter than a header.
+// Read:    exactly Len bytes at Offset, false on a short read or a backend error.
+// Resolve: a binding's BlockInfo against the Register: true when the field exists, with its
+//          metadata and whether it can be written. Null means "bindings cannot be verified", and
+//          a file with BindingCount above 0 is then refused with SCR_REFUSE_BINDING.
+// Warn:    the one load-time warning (SCR_WARN_BODY_CHANGED). Null logs nothing.
+// Alloc:   null uses malloc/free; the native suite substitutes a failing allocator to reach
+//          SCR_REFUSE_MEMORY.
+struct ScrIo {
+    void *Ctx = nullptr;
+    bool (*Size)(void *Ctx, uint16_t FileId, uint32_t &Bytes) = nullptr;
+    bool (*Read)(void *Ctx, uint16_t FileId, uint32_t Offset, void *Dst, uint32_t Len) = nullptr;
+    bool (*ResolveBinding)(void *Ctx, uint32_t Target, ValueInfo &Meta, bool &Writable) = nullptr;
+    void (*Warn)(void *Ctx, uint8_t Code, uint16_t Item) = nullptr;
+    void *(*Alloc)(void *Ctx, uint32_t Bytes) = nullptr;
+    void (*Free)(void *Ctx, void *Ptr) = nullptr;
+};
+
+inline void *ScrMemAlloc(const ScrIo &Io, uint32_t Bytes) {
+    if (Io.Alloc) return Io.Alloc(Io.Ctx, Bytes);
+    return std::malloc((size_t)Bytes);
+}
+inline void ScrMemFree(const ScrIo &Io, void *Ptr) {
+    if (!Ptr) return;
+    if (Io.Free) Io.Free(Io.Ctx, Ptr);
+    else std::free(Ptr);
+}
+
+// ---- A cached sequential reader --------------------------------------------
+// Every check below walks a file's parts in order, so a small cache turns "one read per word"
+// into "one read per 64 bytes" without the loader ever holding a whole file. Bulk copies (the
+// body, the data section) go straight to the source.
+#define SCR_READ_CACHE 64
+#define SCR_HASH_CHUNK 64
+
+struct ScrReader {
+    const ScrIo *Io = nullptr;
+    uint16_t FileId = 0;
+    uint32_t Bytes = 0;
+    uint32_t CacheOffset = 0;
+    uint32_t CacheLen = 0;
+    uint8_t Cache[SCR_READ_CACHE];
+
+    bool U8(uint32_t Offset, uint8_t &V) {
+        if (!At(Offset, 1)) return false;
+        V = Cache[Offset - CacheOffset];
+        return true;
+    }
+    bool U16(uint32_t Offset, uint16_t &V) {
+        if (!At(Offset, 2)) return false;
+        V = ScrRd16(Cache + (Offset - CacheOffset));
+        return true;
+    }
+    bool U32(uint32_t Offset, uint32_t &V) {
+        if (!At(Offset, 4)) return false;
+        V = ScrRd32(Cache + (Offset - CacheOffset));
+        return true;
+    }
+    // A bulk read straight from the source: the body, the data section, a whole record table.
+    bool Copy(uint32_t Offset, void *Dst, uint32_t Len) {
+        if (Len == 0) return true;
+        if (Offset >= Bytes || Len > Bytes - Offset) return false;
+        return Io->Read(Io->Ctx, FileId, Offset, Dst, Len);
+    }
+
+private:
+    bool At(uint32_t Offset, uint32_t Len) {
+        if (CacheLen && Offset >= CacheOffset && Offset < CacheOffset + CacheLen &&
+            Len <= CacheOffset + CacheLen - Offset)
+            return true;
+        if (Offset >= Bytes) return false;
+        uint32_t Chunk = Bytes - Offset;
+        if (Chunk > SCR_READ_CACHE) Chunk = SCR_READ_CACHE;
+        if (Chunk < Len) return false;
+        if (!Io->Read(Io->Ctx, FileId, Offset, Cache, Chunk)) {
+            CacheLen = 0;
+            return false;
+        }
+        CacheOffset = Offset;
+        CacheLen = Chunk;
+        return true;
+    }
+};
+
+// CRC-32/ISO-HDLC over Len bytes of a file, streamed - the algorithm ScriptFile.h names for both
+// the description block's body hash and a constant file's hash.
+inline bool ScrHashFile(const ScrIo &Io, uint16_t FileId, uint32_t Len, uint32_t &Hash) {
+    uint8_t Buf[SCR_HASH_CHUNK];
+    uint32_t Crc = Bootloader::Crc32Start();
+    for (uint32_t Off = 0; Off < Len;) {
+        uint32_t N = Len - Off;
+        if (N > SCR_HASH_CHUNK) N = SCR_HASH_CHUNK;
+        if (!Io.Read(Io.Ctx, FileId, Off, Buf, N)) return false;
+        Crc = Bootloader::Crc32Update(Crc, Buf, N);
+        Off += N;
+    }
+    Hash = Bootloader::Crc32Finish(Crc);
+    return true;
+}
+
+// ---- A loaded slot (spec "Loaded Script") ----------------------------------
+//
+// The cell space, the 32-cell stack, the fault record and the RAM copy of the body: this file's
+// instructions, data words, function records and binding records, plus those of every linked
+// body. Allocated once, here, and never resized or shared - rewriting the stored file under a
+// running script cannot reach any of it.
+//
+// The interpreter enters at `Words[2 * Ip]` (opcode) and `Words[2 * Ip + 1]` (parameter), with
+// `Ip` an instruction index into the loaded body - see ScrSlotOpcode/ScrSlotParam below.
+enum class ScrState : uint8_t {
+    Stopped = 0,
+    Running = 1,
+    Paused = 2,
+    Waiting = 3,
+    Finished = 4,
+    Error = 5,
+    ReservedNotReady = 6,
+    LoadFailed = 7
+};
+
+// No fault: the record's instruction word (spec "Report Record": "a fault outside any
+// instruction reports Word = 0xFFFF").
+#define SCR_NO_INSTRUCTION 0xFFFFu
+
+struct ScrSlot {
+    // Identity.
+    uint16_t Slot = 0;
+    uint16_t FileId = 0;
+    uint8_t State = (uint8_t)ScrState::Stopped;
+    uint16_t Properties = 0;
+
+    // Sizes: this file's own bodies plus every linked body.
+    uint16_t CellCount = 0;
+    uint16_t LocalCellCount = 0;
+    uint8_t StackDepth = 0;
+    uint8_t FunctionCount = 0;
+    uint8_t LocalFunctionCount = 0;
+    uint8_t LibraryCount = 0;
+    uint8_t BindingCount = 0;
+    uint32_t DataCount = 0;        // data words, own + linked
+    uint32_t InstructionCount = 0; // instructions, own + linked
+    uint32_t WordCount = 0;        // 2 x InstructionCount
+
+    // The body copy. Null at a load-failed slot.
+    uint32_t *Cells = nullptr;      // CellCount cells
+    uint32_t *Stack = nullptr;      // SCR_STACK_CELLS cells
+    uint16_t *Words = nullptr;      // WordCount words: opcode, parameter, per instruction
+    uint32_t *Data = nullptr;       // DataCount data words
+    ScrFunction *Functions = nullptr; // FunctionCount records, linked entries rebased
+    ScrBinding *Bindings = nullptr;   // BindingCount records
+
+    // The fault record. At a load-failed slot FaultCode is the refusal code and FaultIp its item
+    // (spec "Report Record": Error and Word).
+    uint32_t FaultCode = SCR_REFUSE_NONE;
+    uint16_t FaultIp = SCR_NO_INSTRUCTION;
+    uint8_t FaultDepth = 0;
+
+    // The execution cursor, owned by the interpreter.
+    uint16_t Ip = 0;
+    uint8_t StackTop = 0;
+    uint8_t CallDepth = 0;
+    uint16_t CallStack[SCR_CALL_DEPTH] = {};
+
+    // The one allocation the body lives in (null at a load-failed slot).
+    void *Block = nullptr;
+};
+
+// The opcode byte and the parameter word of instruction `Ip` in the loaded copy.
+inline uint8_t ScrSlotOpcode(const ScrSlot &S, uint32_t Ip) { return ScrOpcodeByte(S.Words[2u * Ip]); }
+inline uint16_t ScrSlotParam(const ScrSlot &S, uint32_t Ip) { return S.Words[2u * Ip + 1u]; }
+
+// The loaded-script registry: one pointer per SLOT and nothing else, so an empty device pays
+// SCR_MAX_SLOTS pointers (1 KB at 256) rather than a record per slot; a slot's record is
+// allocated when it is loaded and freed when it is unloaded. A slot that was refused keeps its
+// record (state LoadFailed) until an explicit unload clears it, exactly as the state table says.
+struct ScrSlotTable {
+    ScrSlot *Entry[SCR_MAX_SLOTS] = {};
+};
+
+// ---- The load result (spec "Management Commands", CID 1) --------------------
+struct ScrResult {
+    uint8_t Code = SCR_REFUSE_NONE; // 0 loaded, otherwise SCR_REFUSE_*
+    uint16_t Item = 0;              // the offending item, by the rules in ScriptFile.h
+    ScrSlot *Slot = nullptr;        // the record the load created (loaded or load-failed)
+};
+
+// ---- Body checks ------------------------------------------------------------
+// One pass over a body's instruction words, shared by step 8/9/10 of the load order for this
+// file and by step 13 for each library: a body is always checked against its OWN spaces (its own
+// cell count, its own data count, its own record table, its own instruction count), and the
+// linkage below is what adds the bases.
+struct ScrBodyError {
+    bool Ok = true;
+    uint8_t Code = SCR_REFUSE_NONE;
+    uint16_t Item = 0;
+};
+
+inline ScrBodyError ScrBodyOk() { return ScrBodyError(); }
+inline ScrBodyError ScrBodyFail(uint8_t Code, uint16_t Item) {
+    ScrBodyError E;
+    E.Ok = false;
+    E.Code = Code;
+    E.Item = Item;
+    return E;
+}
+
+// Branch targets and record entries (load order step 8, and the same for a library at step 13).
+// `RecordOffset`/`RecordCount` name the records that address THIS body's instructions.
+inline ScrBodyError ScrCheckTargets(ScrReader &R, uint32_t CodeOffset, uint32_t InstrCount,
+                                    uint32_t RecordOffset, uint8_t RecordCount, uint16_t FileId) {
+    for (uint8_t i = 0; i < RecordCount; ++i) {
+        uint16_t Entry = 0;
+        if (!R.U16(RecordOffset + (uint32_t)i * SCR_FUNCTION_SIZE, Entry))
+            return ScrBodyFail(SCR_REFUSE_HEADER, FileId);
+        if (Entry >= InstrCount) return ScrBodyFail(SCR_REFUSE_TARGET, Entry);
+    }
+    for (uint32_t i = 0; i < InstrCount; ++i) {
+        uint16_t OpWord = 0, Param = 0;
+        if (!R.U16(CodeOffset + i * 4u, OpWord) || !R.U16(CodeOffset + i * 4u + 2u, Param))
+            return ScrBodyFail(SCR_REFUSE_HEADER, FileId);
+        if (!ScrOpcodeWordWellFormed(OpWord)) continue; // an unassigned word is step 9's failure
+        ScrParam Kind;
+        if (!ScrOpParamKind(ScrOpcodeByte(OpWord), Kind) || Kind != ScrParamBranch) continue;
+        if (Param >= InstrCount) return ScrBodyFail(SCR_REFUSE_TARGET, Param);
+    }
+    return ScrBodyOk();
+}
+
+// Every instruction decodes (step 9): the opcode word is well formed, the opcode is assigned,
+// and a cell index or function-record index lies inside this body's space. A constant offset is
+// step 10's check, and a branch target was step 8's.
+inline ScrBodyError ScrCheckDecode(ScrReader &R, uint32_t CodeOffset, uint32_t InstrCount,
+                                   uint16_t CellCount, uint16_t RecordCount, uint16_t FileId) {
+    for (uint32_t i = 0; i < InstrCount; ++i) {
+        uint16_t OpWord = 0, Param = 0;
+        if (!R.U16(CodeOffset + i * 4u, OpWord) || !R.U16(CodeOffset + i * 4u + 2u, Param))
+            return ScrBodyFail(SCR_REFUSE_HEADER, FileId);
+        // The item of an encoding refusal is the offending WORD index, which is why the item is
+        // 2 x the instruction index: two 2-byte words per instruction.
+        if (!ScrOpcodeWordWellFormed(OpWord)) return ScrBodyFail(SCR_REFUSE_ENCODING, (uint16_t)(2u * i));
+        ScrParam Kind;
+        if (!ScrOpParamKind(ScrOpcodeByte(OpWord), Kind))
+            return ScrBodyFail(SCR_REFUSE_ENCODING, (uint16_t)(2u * i));
+        if (Kind == ScrParamCell && Param >= CellCount) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
+        if (Kind == ScrParamRecord && Param >= RecordCount) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
+    }
+    return ScrBodyOk();
+}
+
+// Every constant offset is below DataCount (step 10). The instructions whose parameter is a
+// constant offset are PushConst and the four field operations; CopyFromConst's offset is formed
+// on the stack and is checked at run time (spec "Body").
+inline ScrBodyError ScrCheckConsts(ScrReader &R, uint32_t CodeOffset, uint32_t InstrCount,
+                                   uint16_t DataCount, uint16_t FileId) {
+    for (uint32_t i = 0; i < InstrCount; ++i) {
+        uint16_t OpWord = 0, Param = 0;
+        if (!R.U16(CodeOffset + i * 4u, OpWord) || !R.U16(CodeOffset + i * 4u + 2u, Param))
+            return ScrBodyFail(SCR_REFUSE_HEADER, FileId);
+        ScrParam Kind;
+        if (!ScrOpParamKind(ScrOpcodeByte(OpWord), Kind)) continue; // step 9 already refused it
+        if (Kind == ScrParamConst && Param >= DataCount) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
+    }
+    return ScrBodyOk();
+}
+
+// ---- The library link (spec "Body", "A library body is linked, not copied") --
+// Every reference a parameter carries is rebased on the appended range: a branch target and a
+// record's `entry` by the instruction base, a cell index by the cell base, a constant offset by
+// the data base, and a Call/Return record operand by the record base. An address the body forms
+// on the stack (Copy, PushN, PullN, CopyFromConst) is a cell value, not a parameter, and is not
+// rebased - the app writes those against the whole loaded cell space.
+inline void ScrRelocate(uint16_t *Words, uint32_t FirstInstr, uint32_t Count, uint16_t InstrBase,
+                        uint16_t DataBase, uint16_t CellBase, uint16_t RecordBase) {
+    for (uint32_t i = 0; i < Count; ++i) {
+        const uint32_t Word = 2u * (FirstInstr + i);
+        ScrParam Kind;
+        if (!ScrOpParamKind(ScrOpcodeByte(Words[Word]), Kind)) continue; // refused at load
+        uint16_t &Param = Words[Word + 1u];
+        switch (Kind) {
+            case ScrParamBranch: Param = (uint16_t)(Param + InstrBase); break;
+            case ScrParamCell: Param = (uint16_t)(Param + CellBase); break;
+            case ScrParamConst: Param = (uint16_t)(Param + DataBase); break;
+            case ScrParamRecord: Param = (uint16_t)(Param + RecordBase); break;
+            default: break; // a count or a literal moves unchanged
+        }
+    }
+}
+
+// ---- The load ---------------------------------------------------------------
+// Create the record a refusal leaves behind: the slot's entry, state LoadFailed, the refusal in
+// its fault record. Null when the record itself cannot be allocated - the refusal is still
+// returned, it is just not stored.
+inline ScrSlot *ScrSlotRecordNew(const ScrIo &Io) {
+    ScrSlot *S = (ScrSlot *)ScrMemAlloc(Io, sizeof(ScrSlot));
+    if (S) *S = ScrSlot();
+    return S;
+}
+
+inline ScrResult ScrRefused(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, uint16_t Slot,
+                            uint8_t Code, uint16_t Item) {
+    ScrResult R;
+    R.Code = Code;
+    R.Item = Item;
+    if (Slot < SCR_MAX_SLOTS && Slots.Entry[Slot] == nullptr) {
+        ScrSlot *S = ScrSlotRecordNew(Io);
+        if (S) {
+            S->Slot = Slot;
+            S->FileId = FileId;
+            S->State = (uint8_t)ScrState::LoadFailed;
+            S->FaultCode = Code;
+            S->FaultIp = Item;
+            Slots.Entry[Slot] = S;
+            R.Slot = S;
+        }
+    }
+    return R;
+}
+
+inline void ScrSlotBodyFree(const ScrIo &Io, ScrSlot &S) {
+    ScrMemFree(Io, S.Block);
+    S.Block = nullptr;
+    S.Cells = nullptr;
+    S.Stack = nullptr;
+    S.Words = nullptr;
+    S.Data = nullptr;
+    S.Functions = nullptr;
+    S.Bindings = nullptr;
+}
+
+// A present file's header and part table, or false when it is absent, too short for a header, or
+// declares a part outside itself. Used for a library at steps 12 and 13, where all three are the
+// same refusal (SCR_REFUSE_HEADER).
+inline bool ScrReadFileHeader(const ScrIo &Io, uint16_t FileId, ScrHeader &H, ScrParts &P, uint32_t &Bytes) {
+    if (!Io.Size(Io.Ctx, FileId, Bytes) || Bytes < SCR_HEADER_SIZE) return false;
+    uint8_t Buf[SCR_HEADER_SIZE];
+    if (!Io.Read(Io.Ctx, FileId, 0, Buf, SCR_HEADER_SIZE)) return false;
+    H = ScrReadHeader(Buf);
+    P = ScrLayout(H);
+    return P.End <= Bytes;
+}
+
+inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, uint16_t Slot) {
+    auto Refuse = [&](uint8_t Code, uint16_t Item) {
+        return ScrRefused(Io, Slots, FileId, Slot, Code, Item);
+    };
+
+    // 1. The file id is inside the file table and the file is present.
+    uint32_t FileBytes = 0;
+    if (FileId >= SCR_MAX_FILES || !Io.Size || !Io.Read || !Io.Size(Io.Ctx, FileId, FileBytes))
+        return Refuse(SCR_REFUSE_ID, FileId);
+
+    // 2. The header is complete and the parts its counts imply are inside the file.
+    if (FileBytes < SCR_HEADER_SIZE) return Refuse(SCR_REFUSE_HEADER, FileId);
+    uint8_t HeaderBytes[SCR_HEADER_SIZE];
+    if (!Io.Read(Io.Ctx, FileId, 0, HeaderBytes, SCR_HEADER_SIZE)) return Refuse(SCR_REFUSE_HEADER, FileId);
+    const ScrHeader H = ScrReadHeader(HeaderBytes);
+    const ScrParts P = ScrLayout(H);
+    if (P.End > FileBytes) return Refuse(SCR_REFUSE_HEADER, FileId);
+    // READING: the header's two Reserved fields carry 0 (spec "Header"). A file that disagrees
+    // with its own table is inconsistent, and consistency is what this step refuses.
+    if (H.Reserved != 0 || H.Reserved32 != 0) return Refuse(SCR_REFUSE_HEADER, FileId);
+    // READING: the description block starts with its 4-byte hash, so a length of 1-3 cannot be a
+    // description block ("Absent when the length is 0", spec "Script File").
+    if (H.DescriptionLength != 0 && H.DescriptionLength < SCR_DESCRIPTION_HASH_SIZE)
+        return Refuse(SCR_REFUSE_HEADER, FileId);
+
+    // 3. Properties bit 3 is set: a previous-format file is refused rather than decoded.
+    if (!ScrPropEncoding(H.Properties)) return Refuse(SCR_REFUSE_ENCODING, FileId);
+
+    // 4. The named slot is free. A slot outside the slot space is an argument outside its space
+    //    (CID 1's own refusal, SCR_REFUSE_OPERAND), and it does not create a slot record.
+    if (Slot >= SCR_MAX_SLOTS) return Refuse(SCR_REFUSE_OPERAND, Slot);
+    if (Slots.Entry[Slot] != nullptr) {
+        ScrResult R;
+        R.Code = SCR_REFUSE_OCCUPIED;
+        R.Item = Slot;
+        return R; // the occupant is not disturbed
+    }
+
+    // 5. CellCount and StackDepth fit this target, and LocalCellCount fits inside CellCount.
+    if (H.StackDepth < 1 || H.StackDepth > SCR_STACK_CELLS) return Refuse(SCR_REFUSE_STACK, H.StackDepth);
+    if (H.CellCount > SCR_CELL_BUDGET) return Refuse(SCR_REFUSE_STACK, H.CellCount);
+    if (H.LocalCellCount > H.CellCount) return Refuse(SCR_REFUSE_STACK, H.LocalCellCount);
+
+    ScrReader R;
+    R.Io = &Io;
+    R.FileId = FileId;
+    R.Bytes = FileBytes;
+
+    // 6. Every library file in the table is present.
+    for (uint8_t i = 0; i < H.LibraryCount; ++i) {
+        uint16_t LibId = 0;
+        if (!R.U16(P.LibraryOffset + (uint32_t)i * SCR_LIBRARY_ENTRY_SIZE, LibId))
+            return Refuse(SCR_REFUSE_HEADER, FileId);
+        uint32_t LibBytes = 0;
+        if (!Io.Size(Io.Ctx, LibId, LibBytes)) return Refuse(SCR_REFUSE_LIBRARY, LibId);
+    }
+
+    // 7. The constant file is present and hashes to ConstantHash. 0xFFFF shares none.
+    if (H.ConstantFileId != 0xFFFF) {
+        uint32_t ConstBytes = 0;
+        if (!Io.Size(Io.Ctx, H.ConstantFileId, ConstBytes)) return Refuse(SCR_REFUSE_CONSTANT, H.ConstantFileId);
+        uint32_t Hash = 0;
+        if (!ScrHashFile(Io, H.ConstantFileId, ConstBytes, Hash)) return Refuse(SCR_REFUSE_CONSTANT, H.ConstantFileId);
+        if (Hash != H.ConstantHash) return Refuse(SCR_REFUSE_CONSTANT_HASH, H.ConstantFileId);
+    }
+
+    // 8. LocalFunctionCount is at most FunctionCount, and every local record's entry and every
+    //    branch target lies inside this file's instruction-word part. The records that address a
+    //    LINKED body are checked against that body at step 13, which is why only the local ones
+    //    are examined here - their entries index the library's array, not this one.
+    const uint32_t InstrCount = ScrInstrCount(H.WordCount);
+    if (H.LocalFunctionCount > H.FunctionCount) return Refuse(SCR_REFUSE_HEADER, FileId);
+    ScrBodyError E = ScrCheckTargets(R, P.CodeOffset, InstrCount, P.FunctionOffset, H.LocalFunctionCount, FileId);
+    if (!E.Ok) return Refuse(E.Code, E.Item);
+
+    // 9. Every instruction decodes: its opcode is assigned and its parameter lies inside its
+    //    space. Counts first - an odd WordCount is half an instruction and above 131,070 it is
+    //    more than 65,535 instructions.
+    if ((H.WordCount & 1u) != 0 || H.WordCount > SCR_MAX_WORDS)
+        return Refuse(SCR_REFUSE_ENCODING, (uint16_t)InstrCount);
+    E = ScrCheckDecode(R, P.CodeOffset, InstrCount, H.LocalCellCount, H.FunctionCount, FileId);
+    if (!E.Ok) return Refuse(E.Code, E.Item);
+
+    // 10. Every constant offset is below DataCount.
+    E = ScrCheckConsts(R, P.CodeOffset, InstrCount, H.DataCount, FileId);
+    if (!E.Ok) return Refuse(E.Code, E.Item);
+
+    // 11. Every binding's block field exists, its type and size match the field, and a write
+    //     binding names a writable field.
+    for (uint8_t i = 0; i < H.BindingCount; ++i) {
+        uint8_t Buf[SCR_BINDING_SIZE];
+        if (!R.Copy(P.BindingOffset + (uint32_t)i * SCR_BINDING_SIZE, Buf, SCR_BINDING_SIZE))
+            return Refuse(SCR_REFUSE_HEADER, FileId);
+        const ScrBinding B = ScrReadBinding(Buf);
+        // READING: a kind above 1 is neither a read nor a write binding ("0 reads ... 1 writes").
+        if (B.Kind > SCR_BINDING_KIND_WRITE) return Refuse(SCR_REFUSE_BINDING, i);
+        // "the size is the length of the range, at least 1" (spec "Binding Record").
+        if (B.Value.Size == 0) return Refuse(SCR_REFUSE_BINDING_TYPE, i);
+        ValueInfo Meta;
+        bool Writable = false;
+        if (!Io.ResolveBinding || !Io.ResolveBinding(Io.Ctx, B.Target, Meta, Writable))
+            return Refuse(SCR_REFUSE_BINDING, i);
+        if (Meta.Type != B.Value.Type || Meta.Size != B.Value.Size)
+            return Refuse(SCR_REFUSE_BINDING_TYPE, i);
+        if (B.Kind == SCR_BINDING_KIND_WRITE && !Writable) return Refuse(SCR_REFUSE_BINDING, i);
+        // READING: the bound range is whole cells inside the loaded cell space.
+        if ((uint32_t)B.Cell + ScrCellSpan(B.Value.Size) > H.CellCount)
+            return Refuse(SCR_REFUSE_OPERAND, B.Cell);
+    }
+
+    // 12. Every library's header is complete, its parts are inside it, its own StackDepth does
+    //     not exceed the calling file's, and its cells fit.
+    //
+    //     The header's relation - CellCount = LocalCellCount + the sum of the libraries'
+    //     CellCounts - is checked here, at the end, because that is where the sum exists.
+    //     READING: it is an equality, and so is FunctionCount = LocalFunctionCount + the sum of
+    //     the libraries' FunctionCounts, because the record base of each linked body is the index
+    //     of its first record in this file's table: a table that does not cover them cannot be
+    //     relinked. Libraries do not link further libraries (READING: one level of linking), and
+    //     every record in a library addresses that library (LocalFunctionCount == FunctionCount).
+    uint32_t CellSum = H.LocalCellCount;
+    uint32_t DataSum = H.DataCount;
+    uint32_t WordSum = H.WordCount;
+    uint32_t RecordSum = H.LocalFunctionCount;
+    for (uint8_t i = 0; i < H.LibraryCount; ++i) {
+        uint16_t LibId = 0;
+        if (!R.U16(P.LibraryOffset + (uint32_t)i * SCR_LIBRARY_ENTRY_SIZE, LibId))
+            return Refuse(SCR_REFUSE_HEADER, FileId);
+        ScrHeader LH;
+        ScrParts LP;
+        uint32_t LibBytes = 0;
+        if (!ScrReadFileHeader(Io, LibId, LH, LP, LibBytes)) return Refuse(SCR_REFUSE_HEADER, LibId);
+        if (!ScrPropEncoding(LH.Properties)) return Refuse(SCR_REFUSE_ENCODING, LibId);
+        if (LH.StackDepth < 1 || LH.StackDepth > H.StackDepth) return Refuse(SCR_REFUSE_STACK, LH.StackDepth);
+        if (LH.LocalCellCount > LH.CellCount) return Refuse(SCR_REFUSE_STACK, LH.LocalCellCount);
+        if (LH.LocalFunctionCount != LH.FunctionCount) return Refuse(SCR_REFUSE_HEADER, LibId);
+        if (LH.LibraryCount != 0) return Refuse(SCR_REFUSE_HEADER, LibId);
+        // READING: a linked body carries no binding records. A binding mirrors a block field into
+        // cells, which is a script's I/O and not a function's, and the header has no
+        // LocalBindingCount - so this file's binding table is the whole table, and a library that
+        // declares bindings would have them dropped rather than linked. Refused, not ignored.
+        if (LH.BindingCount != 0) return Refuse(SCR_REFUSE_HEADER, LibId);
+        // The library's own counts must be whole and inside their own spaces before it is
+        // appended: an odd WordCount is not a whole number of instructions ("Every library file
+        // passes the body checks before it is appended", step 13).
+        if ((LH.WordCount & 1u) != 0 || LH.WordCount > SCR_MAX_WORDS) return Refuse(SCR_REFUSE_ENCODING, LibId);
+        CellSum += LH.CellCount;
+        DataSum += LH.DataCount;
+        WordSum += LH.WordCount;
+        RecordSum += LH.FunctionCount;
+        if (CellSum > H.CellCount) return Refuse(SCR_REFUSE_STACK, H.CellCount);
+    }
+    if (CellSum != H.CellCount) return Refuse(SCR_REFUSE_STACK, H.CellCount);
+    if (RecordSum != H.FunctionCount) return Refuse(SCR_REFUSE_HEADER, FileId);
+
+    // 13. Every library passes the body checks before it is appended, against its own spaces.
+    for (uint8_t i = 0; i < H.LibraryCount; ++i) {
+        uint16_t LibId = 0;
+        if (!R.U16(P.LibraryOffset + (uint32_t)i * SCR_LIBRARY_ENTRY_SIZE, LibId))
+            return Refuse(SCR_REFUSE_HEADER, FileId);
+        ScrHeader LH;
+        ScrParts LP;
+        uint32_t LibBytes = 0;
+        if (!ScrReadFileHeader(Io, LibId, LH, LP, LibBytes)) return Refuse(SCR_REFUSE_HEADER, LibId);
+        ScrReader LR;
+        LR.Io = &Io;
+        LR.FileId = LibId;
+        LR.Bytes = LibBytes;
+        const uint32_t LibInstrCount = ScrInstrCount(LH.WordCount);
+        E = ScrCheckTargets(LR, LP.CodeOffset, LibInstrCount, LP.FunctionOffset, LH.FunctionCount, LibId);
+        if (!E.Ok) return Refuse(E.Code, E.Item);
+        E = ScrCheckDecode(LR, LP.CodeOffset, LibInstrCount, LH.LocalCellCount, LH.FunctionCount, LibId);
+        if (!E.Ok) return Refuse(E.Code, E.Item);
+        E = ScrCheckConsts(LR, LP.CodeOffset, LibInstrCount, LH.DataCount, LibId);
+        if (!E.Ok) return Refuse(E.Code, E.Item);
+    }
+
+    // 14. The cells, the stack, the word copy, the data copy and the records are allocated, the
+    //     body is copied, the linked bodies are appended and rebased.
+    //
+    //     The appended bodies share this file's address spaces, and a branch target, a cell
+    //     index and a constant offset are all u16 - so the COMBINED body must fit what one body
+    //     fits. A file and its libraries that together exceed those spaces cannot be represented
+    //     in the loaded copy and are refused as unallocatable.
+    const uint32_t LoadedInstr = WordSum / 2u;
+    if (LoadedInstr > SCR_MAX_INSTRUCTIONS || DataSum > SCR_MAX_DATA_WORDS)
+        return Refuse(SCR_REFUSE_MEMORY, 0xFFFF);
+
+    const uint32_t CellBytes = (uint32_t)H.CellCount * 4u;
+    const uint32_t StackBytes = (uint32_t)SCR_STACK_CELLS * 4u;
+    const uint32_t WordBytes = WordSum * SCR_WORD_SIZE;
+    const uint32_t DataBytes = DataSum * SCR_DATA_WORD_SIZE;
+    const uint32_t FuncBytes = (uint32_t)H.FunctionCount * SCR_FUNCTION_SIZE;
+    const uint32_t BindBytes = (uint32_t)H.BindingCount * SCR_BINDING_SIZE;
+    const uint32_t TotalBytes = CellBytes + StackBytes + WordBytes + DataBytes + FuncBytes + BindBytes;
+
+    void *Block = ScrMemAlloc(Io, TotalBytes);
+    if (!Block) return Refuse(SCR_REFUSE_MEMORY, TotalBytes > 0xFFFFu ? 0xFFFFu : (uint16_t)TotalBytes);
+    ScrSlot *S = ScrSlotRecordNew(Io);
+    if (!S) {
+        ScrMemFree(Io, Block);
+        return Refuse(SCR_REFUSE_MEMORY, TotalBytes > 0xFFFFu ? 0xFFFFu : (uint16_t)TotalBytes);
+    }
+
+    uint8_t *Cursor = (uint8_t *)Block;
+    S->Cells = (uint32_t *)Cursor;
+    Cursor += CellBytes;
+    S->Stack = (uint32_t *)Cursor;
+    Cursor += StackBytes;
+    S->Words = (uint16_t *)Cursor;
+    Cursor += WordBytes;
+    S->Data = (uint32_t *)Cursor;
+    Cursor += DataBytes;
+    S->Functions = (ScrFunction *)Cursor;
+    Cursor += FuncBytes;
+    S->Bindings = (ScrBinding *)Cursor;
+    S->Block = Block;
+
+    S->Slot = Slot;
+    S->FileId = FileId;
+    S->Properties = H.Properties;
+    S->CellCount = H.CellCount;
+    S->LocalCellCount = H.LocalCellCount;
+    S->StackDepth = H.StackDepth;
+    S->FunctionCount = H.FunctionCount;
+    S->LocalFunctionCount = H.LocalFunctionCount;
+    S->LibraryCount = H.LibraryCount;
+    S->BindingCount = H.BindingCount;
+    S->DataCount = DataSum;
+    S->InstructionCount = LoadedInstr;
+    S->WordCount = WordSum;
+    S->FaultCode = SCR_REFUSE_NONE;
+    S->FaultIp = SCR_NO_INSTRUCTION;
+    S->FaultDepth = 0;
+
+    memset(S->Cells, 0, CellBytes);
+    memset(S->Stack, 0, StackBytes);
+
+    bool Copied = R.Copy(P.CodeOffset, S->Words, H.WordCount * SCR_WORD_SIZE) &&
+                  R.Copy(P.FunctionOffset, S->Functions, (uint32_t)H.FunctionCount * SCR_FUNCTION_SIZE) &&
+                  R.Copy(P.DataOffset, S->Data, (uint32_t)H.DataCount * SCR_DATA_WORD_SIZE) &&
+                  R.Copy(P.BindingOffset, S->Bindings, (uint32_t)H.BindingCount * SCR_BINDING_SIZE);
+
+    uint32_t WordBase = H.WordCount;
+    uint32_t InstrBase = InstrCount;
+    uint32_t DataBase = H.DataCount;
+    uint32_t CellBase = H.LocalCellCount;
+    uint8_t RecordBase = H.LocalFunctionCount;
+
+    for (uint8_t i = 0; Copied && i < H.LibraryCount; ++i) {
+        uint16_t LibId = 0;
+        ScrHeader LH;
+        ScrParts LP;
+        uint32_t LibBytes = 0;
+        if (!R.U16(P.LibraryOffset + (uint32_t)i * SCR_LIBRARY_ENTRY_SIZE, LibId) ||
+            !ScrReadFileHeader(Io, LibId, LH, LP, LibBytes)) {
+            Copied = false;
+            break;
+        }
+        const uint32_t LibInstr = ScrInstrCount(LH.WordCount);
+        // The library's own file, for its code and its data.
+        ScrReader LR;
+        LR.Io = &Io;
+        LR.FileId = LibId;
+        LR.Bytes = LibBytes;
+        // The library's code, behind this file's own.
+        Copied = LR.Copy(LP.CodeOffset, (uint8_t *)S->Words + (size_t)WordBase * SCR_WORD_SIZE,
+                         LH.WordCount * SCR_WORD_SIZE);
+        if (!Copied) break;
+        // Rebase the appended range: branch targets, cell indices, constant offsets and record
+        // operands. The appended record entries are rebased just below.
+        ScrRelocate(S->Words, InstrBase, LibInstr, (uint16_t)InstrBase, (uint16_t)DataBase,
+                    (uint16_t)CellBase, (uint16_t)RecordBase);
+        // Its data, behind this file's own.
+        Copied = LR.Copy(LP.DataOffset, (uint8_t *)S->Data + (size_t)DataBase * SCR_DATA_WORD_SIZE,
+                         LH.DataCount * SCR_DATA_WORD_SIZE);
+        if (!Copied) break;
+        // The records that address this body: their `entry` is an index into ITS instruction
+        // array, so it moves by the instruction base. They already sit in this file's table,
+        // after the local ones, in library order (spec "Body").
+        for (uint8_t r = 0; r < LH.FunctionCount; ++r) {
+            S->Functions[RecordBase + r].Entry = (uint16_t)(S->Functions[RecordBase + r].Entry + InstrBase);
+        }
+        WordBase += LH.WordCount;
+        InstrBase += LibInstr;
+        DataBase += LH.DataCount;
+        CellBase += LH.CellCount;
+        RecordBase = (uint8_t)(RecordBase + LH.FunctionCount);
+    }
+
+    if (!Copied) {
+        ScrSlotBodyFree(Io, *S);
+        *S = ScrSlot();
+        S->Slot = Slot;
+        S->FileId = FileId;
+        S->State = (uint8_t)ScrState::LoadFailed;
+        S->FaultCode = SCR_REFUSE_HEADER;
+        S->FaultIp = FileId;
+        Slots.Entry[Slot] = S;
+        ScrResult R2;
+        R2.Code = SCR_REFUSE_HEADER;
+        R2.Item = FileId;
+        R2.Slot = S;
+        return R2;
+    }
+
+    // The slot becomes Stopped, or Running when the file asks to run on load.
+    S->State = (uint8_t)(ScrPropRunOnLoad(H.Properties) ? ScrState::Running : ScrState::Stopped);
+    Slots.Entry[Slot] = S;
+
+    // 15. A description block whose hash does not match the file is logged and the load
+    //     proceeds. The hash covers [0, the last binding record) - the header, the code and the
+    //     data section behind it (spec "Description Block").
+    if (H.DescriptionLength != 0) {
+        uint32_t Stored = 0;
+        uint32_t Hash = 0;
+        if (R.U32(P.DescriptionOffset, Stored) &&
+            ScrHashFile(Io, FileId, P.DescriptionOffset, Hash) && Hash != Stored && Io.Warn) {
+            Io.Warn(Io.Ctx, SCR_WARN_BODY_CHANGED, FileId);
+        }
+    }
+
+    ScrResult Result;
+    Result.Code = SCR_REFUSE_NONE;
+    Result.Item = 0;
+    Result.Slot = S;
+    return Result;
+}
+
+// Unload: free the body and the slot record, leaving the slot empty. A load-failed slot has no
+// body, so this is the only way its reservation leaves (spec "States").
+inline void ScrUnload(const ScrIo &Io, ScrSlotTable &Slots, uint16_t Slot) {
+    if (Slot >= SCR_MAX_SLOTS || Slots.Entry[Slot] == nullptr) return;
+    ScrSlot *S = Slots.Entry[Slot];
+    ScrSlotBodyFree(Io, *S);
+    ScrMemFree(Io, S);
+    Slots.Entry[Slot] = nullptr;
+}
+
+#endif // SCR_LOADER_H
+#endif // USE_SCRIPTS

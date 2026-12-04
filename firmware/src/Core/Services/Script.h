@@ -23,6 +23,14 @@
 
 #ifdef USE_SCRIPTS
 
+// The new file format's types (Core/Services/ScriptFile.h) and its loader
+// (Core/Services/ScriptLoader.h). The loader is not on the device path yet - the previous
+// format's service below still owns CID 1 and the boot load, and the app still writes that
+// format - but it must compile for the target as well as the host, so this TU carries it. The
+// next piece (the interpreter) replaces this service with it.
+#include "Core/Services/ScriptFile.h"
+#include "Core/Services/ScriptLoader.h"
+
 // The class declaration needs the script structures (the registry holds LoadedScript records, one
 // allocated per loaded slot). The ScriptScalar/ExprValue value types are forward-declared below;
 // Number.h reaches the VM signatures through ScriptDefs.h.
