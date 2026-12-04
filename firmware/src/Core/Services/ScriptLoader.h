@@ -179,12 +179,11 @@ struct ScrSlot {
     uint8_t BindingCount = 0;
     uint32_t DataCount = 0;        // data words, own + linked
     uint32_t InstructionCount = 0; // instructions, own + linked
-    uint32_t WordCount = 0;        // 2 x InstructionCount
 
     // The body copy. Null at a load-failed slot.
     uint32_t *Cells = nullptr;      // CellCount cells
     uint32_t *Stack = nullptr;      // SCR_STACK_CELLS cells
-    uint16_t *Words = nullptr;      // WordCount words: opcode, parameter, per instruction
+    uint16_t *Words = nullptr;      // 2 x InstructionCount words: opcode, parameter, per instruction
     uint32_t *Data = nullptr;       // DataCount data words
     ScrFunction *Functions = nullptr; // FunctionCount records, linked entries rebased
     ScrBinding *Bindings = nullptr;   // BindingCount records
@@ -283,12 +282,12 @@ inline ScrBodyError ScrCheckDecode(ScrReader &R, uint32_t CodeOffset, uint32_t I
         uint16_t OpWord = 0, Param = 0;
         if (!R.U16(CodeOffset + i * 4u, OpWord) || !R.U16(CodeOffset + i * 4u + 2u, Param))
             return ScrBodyFail(SCR_REFUSE_HEADER, FileId);
-        // The item of an encoding refusal is the offending WORD index, which is why the item is
-        // 2 x the instruction index: two 2-byte words per instruction.
-        if (!ScrOpcodeWordWellFormed(OpWord)) return ScrBodyFail(SCR_REFUSE_ENCODING, (uint16_t)(2u * i));
+        // The item of an encoding refusal is the offending instruction's index in its own body
+        // (spec "Refusal and Fault Codes", the item table's row 3).
+        if (!ScrOpcodeWordWellFormed(OpWord)) return ScrBodyFail(SCR_REFUSE_ENCODING, (uint16_t)i);
         ScrParam Kind;
         if (!ScrOpParamKind(ScrOpcodeByte(OpWord), Kind))
-            return ScrBodyFail(SCR_REFUSE_ENCODING, (uint16_t)(2u * i));
+            return ScrBodyFail(SCR_REFUSE_ENCODING, (uint16_t)i);
         if (Kind == ScrParamCell && Param >= CellCount) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
         if (Kind == ScrParamRecord && Param >= RecordCount) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
     }
@@ -404,9 +403,9 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     const ScrHeader H = ScrReadHeader(HeaderBytes);
     const ScrParts P = ScrLayout(H);
     if (P.End > FileBytes) return Refuse(SCR_REFUSE_HEADER, FileId);
-    // READING: the header's two Reserved fields carry 0 (spec "Header"). A file that disagrees
+    // READING: the header's three Reserved fields carry 0 (spec "Header"). A file that disagrees
     // with its own table is inconsistent, and consistency is what this step refuses.
-    if (H.Reserved != 0 || H.Reserved32 != 0) return Refuse(SCR_REFUSE_HEADER, FileId);
+    if (H.Reserved != 0 || H.Reserved16 != 0 || H.Reserved32 != 0) return Refuse(SCR_REFUSE_HEADER, FileId);
     // READING: the description block starts with its 4-byte hash, so a length of 1-3 cannot be a
     // description block ("Absent when the length is 0", spec "Script File").
     if (H.DescriptionLength != 0 && H.DescriptionLength < SCR_DESCRIPTION_HASH_SIZE)
@@ -457,16 +456,14 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     //    branch target lies inside this file's instruction-word part. The records that address a
     //    LINKED body are checked against that body at step 13, which is why only the local ones
     //    are examined here - their entries index the library's array, not this one.
-    const uint32_t InstrCount = ScrInstrCount(H.WordCount);
+    const uint32_t InstrCount = H.InstructionCount;
     if (H.LocalFunctionCount > H.FunctionCount) return Refuse(SCR_REFUSE_HEADER, FileId);
     ScrBodyError E = ScrCheckTargets(R, P.CodeOffset, InstrCount, P.FunctionOffset, H.LocalFunctionCount, FileId);
     if (!E.Ok) return Refuse(E.Code, E.Item);
 
     // 9. Every instruction decodes: its opcode is assigned and its parameter lies inside its
-    //    space. Counts first - an odd WordCount is half an instruction and above 131,070 it is
-    //    more than 65,535 instructions.
-    if ((H.WordCount & 1u) != 0 || H.WordCount > SCR_MAX_WORDS)
-        return Refuse(SCR_REFUSE_ENCODING, (uint16_t)InstrCount);
+    //    space. The count itself needs no check: it is a uint16, so it is a whole number of
+    //    instructions and at most 65,535 by the width of the field.
     E = ScrCheckDecode(R, P.CodeOffset, InstrCount, H.LocalCellCount, H.FunctionCount, FileId);
     if (!E.Ok) return Refuse(E.Code, E.Item);
 
@@ -509,7 +506,7 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     //     every record in a library addresses that library (LocalFunctionCount == FunctionCount).
     uint32_t CellSum = H.LocalCellCount;
     uint32_t DataSum = H.DataCount;
-    uint32_t WordSum = H.WordCount;
+    uint32_t InstrSum = H.InstructionCount;
     uint32_t RecordSum = H.LocalFunctionCount;
     for (uint8_t i = 0; i < H.LibraryCount; ++i) {
         uint16_t LibId = 0;
@@ -529,13 +526,9 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
         // LocalBindingCount - so this file's binding table is the whole table, and a library that
         // declares bindings would have them dropped rather than linked. Refused, not ignored.
         if (LH.BindingCount != 0) return Refuse(SCR_REFUSE_HEADER, LibId);
-        // The library's own counts must be whole and inside their own spaces before it is
-        // appended: an odd WordCount is not a whole number of instructions ("Every library file
-        // passes the body checks before it is appended", step 13).
-        if ((LH.WordCount & 1u) != 0 || LH.WordCount > SCR_MAX_WORDS) return Refuse(SCR_REFUSE_ENCODING, LibId);
         CellSum += LH.CellCount;
         DataSum += LH.DataCount;
-        WordSum += LH.WordCount;
+        InstrSum += LH.InstructionCount;
         RecordSum += LH.FunctionCount;
         if (CellSum > H.CellCount) return Refuse(SCR_REFUSE_STACK, H.CellCount);
     }
@@ -555,7 +548,7 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
         LR.Io = &Io;
         LR.FileId = LibId;
         LR.Bytes = LibBytes;
-        const uint32_t LibInstrCount = ScrInstrCount(LH.WordCount);
+        const uint32_t LibInstrCount = LH.InstructionCount;
         E = ScrCheckTargets(LR, LP.CodeOffset, LibInstrCount, LP.FunctionOffset, LH.FunctionCount, LibId);
         if (!E.Ok) return Refuse(E.Code, E.Item);
         E = ScrCheckDecode(LR, LP.CodeOffset, LibInstrCount, LH.LocalCellCount, LH.FunctionCount, LibId);
@@ -571,17 +564,17 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     //     index and a constant offset are all u16 - so the COMBINED body must fit what one body
     //     fits. A file and its libraries that together exceed those spaces cannot be represented
     //     in the loaded copy and are refused as unallocatable.
-    const uint32_t LoadedInstr = WordSum / 2u;
+    const uint32_t LoadedInstr = InstrSum;
     if (LoadedInstr > SCR_MAX_INSTRUCTIONS || DataSum > SCR_MAX_DATA_WORDS)
         return Refuse(SCR_REFUSE_MEMORY, 0xFFFF);
 
     const uint32_t CellBytes = (uint32_t)H.CellCount * 4u;
     const uint32_t StackBytes = (uint32_t)SCR_STACK_CELLS * 4u;
-    const uint32_t WordBytes = WordSum * SCR_WORD_SIZE;
+    const uint32_t CodeBytes = InstrSum * SCR_INSTRUCTION_SIZE;
     const uint32_t DataBytes = DataSum * SCR_DATA_WORD_SIZE;
     const uint32_t FuncBytes = (uint32_t)H.FunctionCount * SCR_FUNCTION_SIZE;
     const uint32_t BindBytes = (uint32_t)H.BindingCount * SCR_BINDING_SIZE;
-    const uint32_t TotalBytes = CellBytes + StackBytes + WordBytes + DataBytes + FuncBytes + BindBytes;
+    const uint32_t TotalBytes = CellBytes + StackBytes + CodeBytes + DataBytes + FuncBytes + BindBytes;
 
     void *Block = ScrMemAlloc(Io, TotalBytes);
     if (!Block) return Refuse(SCR_REFUSE_MEMORY, TotalBytes > 0xFFFFu ? 0xFFFFu : (uint16_t)TotalBytes);
@@ -597,7 +590,7 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     S->Stack = (uint32_t *)Cursor;
     Cursor += StackBytes;
     S->Words = (uint16_t *)Cursor;
-    Cursor += WordBytes;
+    Cursor += CodeBytes;
     S->Data = (uint32_t *)Cursor;
     Cursor += DataBytes;
     S->Functions = (ScrFunction *)Cursor;
@@ -617,7 +610,6 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     S->BindingCount = H.BindingCount;
     S->DataCount = DataSum;
     S->InstructionCount = LoadedInstr;
-    S->WordCount = WordSum;
     S->FaultCode = SCR_REFUSE_NONE;
     S->FaultIp = SCR_NO_INSTRUCTION;
     S->FaultDepth = 0;
@@ -625,12 +617,11 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     memset(S->Cells, 0, CellBytes);
     memset(S->Stack, 0, StackBytes);
 
-    bool Copied = R.Copy(P.CodeOffset, S->Words, H.WordCount * SCR_WORD_SIZE) &&
+    bool Copied = R.Copy(P.CodeOffset, S->Words, H.InstructionCount * SCR_INSTRUCTION_SIZE) &&
                   R.Copy(P.FunctionOffset, S->Functions, (uint32_t)H.FunctionCount * SCR_FUNCTION_SIZE) &&
                   R.Copy(P.DataOffset, S->Data, (uint32_t)H.DataCount * SCR_DATA_WORD_SIZE) &&
                   R.Copy(P.BindingOffset, S->Bindings, (uint32_t)H.BindingCount * SCR_BINDING_SIZE);
 
-    uint32_t WordBase = H.WordCount;
     uint32_t InstrBase = InstrCount;
     uint32_t DataBase = H.DataCount;
     uint32_t CellBase = H.LocalCellCount;
@@ -646,15 +637,16 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
             Copied = false;
             break;
         }
-        const uint32_t LibInstr = ScrInstrCount(LH.WordCount);
+        const uint32_t LibInstr = LH.InstructionCount;
         // The library's own file, for its code and its data.
         ScrReader LR;
         LR.Io = &Io;
         LR.FileId = LibId;
         LR.Bytes = LibBytes;
-        // The library's code, behind this file's own.
-        Copied = LR.Copy(LP.CodeOffset, (uint8_t *)S->Words + (size_t)WordBase * SCR_WORD_SIZE,
-                         LH.WordCount * SCR_WORD_SIZE);
+        // The library's code, behind this file's own. `InstrBase` is the instruction offset the
+        // appended body starts at, and an instruction is 4 B in the copy as it is in the file.
+        Copied = LR.Copy(LP.CodeOffset, (uint8_t *)S->Words + (size_t)InstrBase * SCR_INSTRUCTION_SIZE,
+                         LH.InstructionCount * SCR_INSTRUCTION_SIZE);
         if (!Copied) break;
         // Rebase the appended range: branch targets, cell indices, constant offsets and record
         // operands. The appended record entries are rebased just below.
@@ -670,7 +662,6 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
         for (uint8_t r = 0; r < LH.FunctionCount; ++r) {
             S->Functions[RecordBase + r].Entry = (uint16_t)(S->Functions[RecordBase + r].Entry + InstrBase);
         }
-        WordBase += LH.WordCount;
         InstrBase += LibInstr;
         DataBase += LH.DataCount;
         CellBase += LH.CellCount;

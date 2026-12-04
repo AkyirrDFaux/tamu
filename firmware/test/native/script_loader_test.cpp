@@ -31,9 +31,10 @@
 
 // ---- The builder ------------------------------------------------------------
 // An Image is a file in the spec's layout: header fields as given, every part written from the
-// vectors, each part 4-byte aligned with the 0xFFFF padding halfword where one is needed. The
-// counts in the header are DERIVED from the vectors unless `GivenCounts` says otherwise, so a
-// test only has to describe the inconsistency it cares about.
+// vectors, and the one 2-byte round-up the spec allows (before the code, when an odd
+// LibraryCount leaves the function records at 2 mod 4). The counts in the header are DERIVED
+// from the vectors unless `GivenCounts` says otherwise, so a test only has to describe the
+// inconsistency it cares about.
 struct Image {
     uint16_t Properties = SCR_PROP_ENCODING;
     uint16_t CellCount = 8;
@@ -42,10 +43,11 @@ struct Image {
     uint16_t ConstantFileId = 0xFFFF;
     uint32_t ConstantHash = 0;
     uint8_t Reserved = 0;
+    uint16_t Reserved16 = 0;
     uint32_t Reserved32 = 0;
 
     bool GivenCounts = false;
-    uint32_t WordCount = 0;
+    uint16_t InstructionCount = 0;
     uint16_t DataCount = 0;
     uint8_t FunctionCount = 0;
     uint8_t LocalFunctionCount = 0;
@@ -63,7 +65,7 @@ struct Image {
     std::vector<uint8_t> Payload;
 
     void Derive() {
-        WordCount = (uint32_t)Words.size();
+        InstructionCount = (uint16_t)(Words.size() / 2u);
         DataCount = (uint16_t)Data.size();
         FunctionCount = (uint8_t)Functions.size();
         LocalFunctionCount = FunctionCount;
@@ -92,7 +94,8 @@ static std::vector<uint8_t> Build(Image I) {
     B.push_back(I.LibraryCount);
     B.push_back((uint8_t)I.Bindings.size());
     B.push_back(I.Reserved);
-    Put32(B, I.WordCount);
+    Put16(B, I.InstructionCount);
+    Put16(B, I.Reserved16);
     Put16(B, I.DataCount);
     Put16(B, I.ConstantFileId);
     Put32(B, I.DescriptionLength);
@@ -104,9 +107,11 @@ static std::vector<uint8_t> Build(Image I) {
         B.push_back(F.InCount);
         B.push_back(F.OutCount);
     }
-    while (B.size() % SCR_PART_ALIGN) Put16(B, 0xFFFF);
+    // The ONE 2-byte round-up the spec allows: with an odd LibraryCount the function records end
+    // at 2 mod 4, so the code starts one halfword later. Nothing follows the code that would need
+    // aligning - an instruction, a data word and a record are all 4 bytes.
+    while (B.size() % SCR_PART_ALIGN) Put16(B, 0x0000);
     for (uint16_t W : I.Words) Put16(B, W);
-    while (B.size() % SCR_PART_ALIGN) Put16(B, 0xFFFF);
     for (uint32_t D : I.Data) Put32(B, D);
     for (const ScrBinding &R : I.Bindings) {
         Put32(B, R.Target);
@@ -264,10 +269,29 @@ static void TestRefuseHeader() {
     CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
     CHECK_EQ(R.Item, 0x013);
 
+    // The uint16 Reserved at offset 14 is a reserved field of the same kind.
+    Image Oz = Base();
+    Oz.Reserved16 = 1;
+    S.Add(0x015, Build(Oz));
+    R = ScrLoad(Io, T, 0x015, 4);
+    CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
+    CHECK_EQ(R.Item, 0x015);
+
+    // An InstructionCount whose code part runs past the end of the file: four instructions
+    // declared over a body of three, so the data section (and therefore End) lies outside it.
+    Image Long = Base();
+    Long.GivenCounts = true;
+    Long.InstructionCount = 8;
+    Long.DataCount = (uint16_t)Long.Data.size();
+    S.Add(0x016, Build(Long));
+    R = ScrLoad(Io, T, 0x016, 5);
+    CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
+    CHECK_EQ(R.Item, 0x016);
+
     // A description length of 1-3 cannot hold the 4-byte hash.
     Image D = Base();
     D.GivenCounts = true;
-    D.WordCount = (uint32_t)D.Words.size();
+    D.InstructionCount = (uint16_t)(D.Words.size() / 2u);
     D.DataCount = (uint16_t)D.Data.size();
     D.DescriptionLength = 3;
     S.Add(0x014, Build(D));
@@ -290,7 +314,7 @@ static void TestRefuseEncoding() {
     CHECK_EQ(R.Code, SCR_REFUSE_ENCODING);
     CHECK_EQ(R.Item, 0x020);
 
-    // A retired opcode (Math 0x02, the previous Subtract) at word index 0.
+    // A retired opcode (Math 0x02, the previous Subtract) at instruction 0.
     Image I = Base();
     I.Words[0] = 0x0200;
     S.Add(0x021, Build(I));
@@ -298,29 +322,31 @@ static void TestRefuseEncoding() {
     CHECK_EQ(R.Code, SCR_REFUSE_ENCODING);
     CHECK_EQ(R.Item, 0);
 
-    // An unassigned category (Compose 0xA0) at word index 4.
+    // An unassigned category (Compose 0xA0) at instruction 2: the item is the instruction
+    // index, not the index of its opcode word within the code part.
     Image C = Base();
     C.Words[4] = 0xA000;
     S.Add(0x022, Build(C));
     R = ScrLoad(Io, T, 0x022, 2);
     CHECK_EQ(R.Code, SCR_REFUSE_ENCODING);
-    CHECK_EQ(R.Item, 4);
+    CHECK_EQ(R.Item, 2);
 
-    // An opcode word with a non-zero low byte is not an opcode word.
+    // An opcode word with a non-zero low byte is not an opcode word: instruction 1's opcode.
     Image W = Base();
     W.Words[2] = 0xC1FF;
     S.Add(0x023, Build(W));
     R = ScrLoad(Io, T, 0x023, 3);
     CHECK_EQ(R.Code, SCR_REFUSE_ENCODING);
-    CHECK_EQ(R.Item, 2);
+    CHECK_EQ(R.Item, 1);
 
-    // An odd WordCount is half an instruction.
-    Image O = Base();
-    O.Words.push_back(0x4600);
-    S.Add(0x024, Build(O));
+    // An instruction in the middle of the body: the item names it by its instruction index, so
+    // instruction 3 of a four-instruction body reports 3 and not the word pair's offset.
+    Image M = Base();
+    M.Words[6] = 0xA100; // Compose 0xA1, unassigned
+    S.Add(0x024, Build(M));
     R = ScrLoad(Io, T, 0x024, 4);
     CHECK_EQ(R.Code, SCR_REFUSE_ENCODING);
-    CHECK_EQ(R.Item, 4); // its instruction count
+    CHECK_EQ(R.Item, 3);
 }
 
 static void TestRefuseOccupied() {
@@ -391,7 +417,7 @@ static void TestRefuseLibraryAbsent() {
     I.LocalFunctionCount = 0;
     I.LibraryCount = 1;
     I.GivenCounts = true;
-    I.WordCount = (uint32_t)I.Words.size();
+    I.InstructionCount = (uint16_t)(I.Words.size() / 2u);
     I.DataCount = (uint16_t)I.Data.size();
     S.Add(0x040, Build(I));
     ScrResult R = ScrLoad(Io, T, 0x040, 0);
@@ -634,7 +660,6 @@ static void TestAccept() {
     CHECK_EQ(L.CellCount, 8);
     CHECK_EQ(L.StackDepth, 8);
     CHECK_EQ(L.InstructionCount, 4);
-    CHECK_EQ(L.WordCount, 8);
     CHECK_EQ(L.DataCount, 2);
     CHECK_EQ(L.FunctionCount, 0);
     CHECK_EQ(L.BindingCount, 0);
@@ -729,7 +754,7 @@ static void TestLibraryLink() {
     Main.Libraries = {0x020};
     Main.Functions = {{0, 0, 1}, {0, 0, 1}};
     Main.GivenCounts = true;
-    Main.WordCount = 6;
+    Main.InstructionCount = 3;
     Main.DataCount = 1;
     Main.FunctionCount = 2;
     Main.LocalFunctionCount = 1;
@@ -747,7 +772,6 @@ static void TestLibraryLink() {
 
     ScrSlot &L = *R.Slot;
     CHECK_EQ(L.InstructionCount, 7);
-    CHECK_EQ(L.WordCount, 14);
     CHECK_EQ(L.CellCount, 8);
     CHECK_EQ(L.LocalCellCount, 4);
     CHECK_EQ(L.DataCount, 2);
@@ -791,7 +815,7 @@ static void TestLibraryBodyRefused() {
     Main.StackDepth = 6;
     Main.Libraries = {0x021};
     Main.GivenCounts = true;
-    Main.WordCount = 2;
+    Main.InstructionCount = 1;
     Main.DataCount = 0;
     Main.FunctionCount = 0;
     Main.LocalFunctionCount = 0;
@@ -805,8 +829,8 @@ static void TestLibraryBodyRefused() {
     CHECK_EQ(R.Code, SCR_REFUSE_OPERAND);
     CHECK_EQ(R.Item, 9);
 
-    // A retired opcode in the library is an encoding refusal at the word index of that
-    // instruction's opcode word - instruction 1, so word 2.
+    // A retired opcode in the library is an encoding refusal whose item is the instruction index
+    // inside that library's own body - instruction 1.
     Image Bad;
     Bad.CellCount = 4;
     Bad.LocalCellCount = 4;
@@ -818,7 +842,7 @@ static void TestLibraryBodyRefused() {
     S.Add(0x012, Build(M2));
     R = ScrLoad(Io, T, 0x012, 1);
     CHECK_EQ(R.Code, SCR_REFUSE_ENCODING);
-    CHECK_EQ(R.Item, 2);
+    CHECK_EQ(R.Item, 1);
 
     // A library whose StackDepth exceeds the caller's is refused as a stack failure.
     Image Deep;
@@ -889,7 +913,7 @@ int main() {
         ScrHeader H{};
         H.LibraryCount = 1;     // odd, so the record table starts at 34 (2 mod 4)
         H.FunctionCount = 2;
-        H.WordCount = 8;        // even: the code ends 4-byte aligned
+        H.InstructionCount = 4; // four 4-byte instructions: the code ends 4-byte aligned
         H.DataCount = 3;
         H.BindingCount = 1;
         H.DescriptionLength = 7;

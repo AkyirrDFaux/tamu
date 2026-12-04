@@ -17,13 +17,16 @@
 //
 // ===== File layout (spec "Script File") =====
 //
-//   32 B header | library table | function records | instruction words | data | bindings | desc
+//   32 B header | library table | function records | code | data | bindings | desc
 //
-// Sizes: the library table is 2 B per file id, a function record 4 B, an instruction word 2 B
-// (two per instruction), a data word 4 B, a binding record 12 B. A part starts on a 4-byte
-// boundary; when a part would end on a 2-byte boundary one 0xFFFF padding halfword follows it.
-// The code starts at 32 + the library table + the function records, rounded up to 4 B, and the
-// data section starts at the code's end (2 x WordCount bytes later), rounded up the same way.
+// Sizes: the library table is 2 B per file id, a function record 4 B, an instruction 4 B (an
+// opcode word and a parameter word), a data word 4 B, a binding record 12 B. The header, the
+// library table and the function records run together with no padding between them, so an odd
+// LibraryCount puts the function records at 2 mod 4 and the ONE 2-byte round-up lands once,
+// before the code. Every part behind the code is a whole number of 4-byte units, so nothing
+// follows one of them that needs aligning; the code starts at 32 + the library table + the
+// function records rounded up to 4 B, and the data section starts 4 x InstructionCount bytes
+// after the code's start.
 
 #ifdef USE_SCRIPTS // the previous service's gate; the loader rides with it
 #ifndef SCR_FORMAT_H
@@ -39,7 +42,9 @@
 #define SCR_HEADER_SIZE 32
 #define SCR_LIBRARY_ENTRY_SIZE 2
 #define SCR_FUNCTION_SIZE 4
-#define SCR_WORD_SIZE 2
+// One instruction is an opcode word and a parameter word, 2 B each and 4 B together: the file
+// sizes the code part as InstructionCount x 4 B, and the RAM copy holds the same two words.
+#define SCR_INSTRUCTION_SIZE 4
 #define SCR_DATA_WORD_SIZE 4
 #define SCR_BINDING_SIZE 12
 #define SCR_DESCRIPTION_HASH_SIZE 4
@@ -64,13 +69,12 @@
 #define SCR_CELL_BUDGET 4096
 #endif
 
-// A branch target and a function entry are u16 instruction indices, the instruction-word part
-// holds at most 65,535 instructions, and a constant is a u16 data-word offset - so the LOADED
-// body (every linked library appended) must fit those two spaces as well as each file does.
+// A branch target and a function entry are u16 instruction indices, the loaded body holds at
+// most 65,535 instructions, and a constant is a u16 data-word offset - so the LOADED body
+// (every linked library appended) must fit those two spaces as well as each file does. A file's
+// own InstructionCount is a u16 too, so it cannot exceed 65,535 on its own.
 #define SCR_MAX_INSTRUCTIONS 65535u
 #define SCR_MAX_DATA_WORDS 65535u
-// An instruction is two words, so a WordCount that is odd or above 2 x 65,535 is refused.
-#define SCR_MAX_WORDS 131070u
 
 // The distance in bytes between the end of one part and the start of the next part, whose
 // start is always 4-byte aligned.
@@ -120,9 +124,9 @@ inline uint8_t ScrPropSlot(uint16_t Properties) { return (uint8_t)((Properties >
 //   ID 1                 the file id
 //   HEADER 2             the file id whose header or part table failed (the main file, or the
 //                        library file that failed at load-order step 12)
-//   ENCODING 3           the word index of the offending instruction; for a file-level failure
-//                        (properties bit 3 clear) the file id, and for a WordCount that cannot
-//                        be a whole number of instructions its instruction count
+//   ENCODING 3           the instruction index of the offending instruction; for a file-level
+//                        failure (properties bit 3 clear) the file id of the file the failure
+//                        belongs to: the one being loaded, or a library it links
 //   OCCUPIED 4           the slot
 //   STACK 5              the value that failed (StackDepth, CellCount, LocalCellCount, or a
 //                        library's StackDepth), or the binding cell index in a range refusal
@@ -147,8 +151,9 @@ inline uint8_t ScrPropSlot(uint16_t Properties) { return (uint8_t)((Properties >
 //   9      1    LibraryCount
 //   10     1    BindingCount
 //   11     1    Reserved              0
-//   12     4    WordCount             instruction WORDS (two per instruction)
-//   16     2    DataCount
+//   12     2    InstructionCount      this file's own instructions, 4 B each, at most 65,535
+//   14     2    Reserved              0
+//   16     2    DataCount             data words, 4 B each
 //   18     2    ConstantFileId        0xFFFF when the script shares no constant file
 //   20     4    DescriptionLength     0 when the description block is absent
 //   24     4    ConstantHash          0 when ConstantFileId is 0xFFFF
@@ -163,7 +168,8 @@ struct ScrHeader {
     uint8_t LibraryCount;
     uint8_t BindingCount;
     uint8_t Reserved;
-    uint32_t WordCount;
+    uint16_t InstructionCount;
+    uint16_t Reserved16;
     uint16_t DataCount;
     uint16_t ConstantFileId;
     uint32_t DescriptionLength;
@@ -189,7 +195,8 @@ inline ScrHeader ScrReadHeader(const uint8_t *P) {
     H.LibraryCount = P[9];
     H.BindingCount = P[10];
     H.Reserved = P[11];
-    H.WordCount = ScrRd32(P + 12);
+    H.InstructionCount = ScrRd16(P + 12);
+    H.Reserved16 = ScrRd16(P + 14);
     H.DataCount = ScrRd16(P + 16);
     H.ConstantFileId = ScrRd16(P + 18);
     H.DescriptionLength = ScrRd32(P + 20);
@@ -198,8 +205,8 @@ inline ScrHeader ScrReadHeader(const uint8_t *P) {
     return H;
 }
 
-// Instruction count of a body: the instruction words hold two 2-byte words per instruction.
-inline uint32_t ScrInstrCount(uint32_t WordCount) { return WordCount / 2u; }
+// The instruction count of a body is the header's own `InstructionCount`: the file counts
+// 4-byte instructions, not 16-bit words, so there is no unit to convert.
 
 // ---- The parts (spec "Script File") -----------------------------------------
 struct ScrParts {
@@ -220,7 +227,9 @@ inline ScrParts ScrLayout(const ScrHeader &H) {
     const uint64_t LibraryOffset = Header;
     const uint64_t FunctionOffset = LibraryOffset + (uint64_t)H.LibraryCount * SCR_LIBRARY_ENTRY_SIZE;
     const uint64_t CodeOffset = ScrAlign64(FunctionOffset + (uint64_t)H.FunctionCount * SCR_FUNCTION_SIZE);
-    const uint64_t DataOffset = ScrAlign64(CodeOffset + (uint64_t)H.WordCount * SCR_WORD_SIZE);
+    // Every part behind the code is a whole number of 4-byte units, so the data section needs no
+    // alignment of its own: it starts exactly InstructionCount x 4 B after the code's start.
+    const uint64_t DataOffset = CodeOffset + (uint64_t)H.InstructionCount * SCR_INSTRUCTION_SIZE;
     const uint64_t BindingOffset = DataOffset + (uint64_t)H.DataCount * SCR_DATA_WORD_SIZE;
     const uint64_t DescriptionOffset = BindingOffset + (uint64_t)H.BindingCount * SCR_BINDING_SIZE;
     const uint64_t End = DescriptionOffset + (uint64_t)H.DescriptionLength;

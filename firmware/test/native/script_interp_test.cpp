@@ -62,7 +62,9 @@ static std::vector<uint8_t> BuildFile(const Image &I) {
     B.push_back(0);                            // LibraryCount
     B.push_back((uint8_t)I.Bindings.size());
     B.push_back(0); // Reserved
-    Put32(B, (uint32_t)I.Words.size());
+    // The header counts 4-byte instructions, then two reserved bytes (offset 14).
+    Put16(B, (uint16_t)(I.Words.size() / 2u));
+    Put16(B, 0); // Reserved16
     Put16(B, (uint16_t)I.Data.size());
     Put16(B, 0xFFFF); // ConstantFileId: shares none
     Put32(B, 0);      // DescriptionLength
@@ -73,9 +75,10 @@ static std::vector<uint8_t> BuildFile(const Image &I) {
         B.push_back(F.InCount);
         B.push_back(F.OutCount);
     }
-    while (B.size() % SCR_PART_ALIGN) Put16(B, 0xFFFF);
+    // The one 2-byte round-up the spec allows, before the code; every part behind the code is a
+    // whole number of 4-byte units, so nothing after it needs aligning.
+    while (B.size() % SCR_PART_ALIGN) Put16(B, 0x0000);
     for (uint16_t W : I.Words) Put16(B, W);
-    while (B.size() % SCR_PART_ALIGN) Put16(B, 0xFFFF);
     for (uint32_t D : I.Data) Put32(B, D);
     for (const ScrBinding &R : I.Bindings) {
         Put32(B, R.Target);
