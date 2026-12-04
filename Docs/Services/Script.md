@@ -61,11 +61,11 @@ A loaded slot holds the cell space, the stack, the block table's pass marks and 
 | ---- | ---- | ---- |
 | Cell space | `CellCount` x 4 B | Cells of the script and of every body it links. |
 | Stack | 16 x 4 B | Fixed size, `StackDepth` cells in use at most. |
-| Instruction words | `WordCount` x 2 B | The decoded stream the VM executes. |
-| Block table | `BlockCount` x 2 B | Word offsets, ascending. |
+| Instruction words | (`WordCount` + linked) x 2 B | The decoded stream the VM executes: this file's words plus every linked body's. |
+| Block table | (`BlockCount` + linked) x 2 B | Word offsets, ascending: the file's `BlockCount` entries plus one per linked block. |
 | Function records | `FunctionCount` x 6 B | Entry word offsets and cell ranges. |
 | Binding records | `BindingCount` x 12 B | Field, cell range and kind. |
-| Pass marks | (`BlockCount` + 7) / 8 B | One bit per block, 1 while the block ran this pass. |
+| Pass marks | (blocks + 7) / 8 B | One bit per block, 1 while the block ran this pass; blocks is the loaded block-table count. |
 | Fault record | 6 B | Word offset `uint16`, code `uint8`, depth `uint8`, reserved `uint16`. |
 
 The body is copied into RAM at load and the VM executes that copy. Rewriting the stored file under a running script cannot reach it.
@@ -204,7 +204,7 @@ A comparison pushes 0 or 1 and compares the cells as signed 32-bit values; the a
 
 `Call` fills its input range from the top down: the last argument, the top of the stack, lands in `in_base + in_count - 1` and the first in `in_base`. `Return` pushes `out_base` first, so the first declared result is the deeper one.
 
-An `If` block needs no terminator, because its target is the word after the block. A `While` block ends with a `Jump` back to the `While` word, which the app emits.
+An `If` block needs no terminator, because its target is the word after the block. A `While` body ends with a `Jump` to the first word of the loop header block, which is the condition code: that code runs again and pushes a condition for the `While` word that follows it, so every iteration pops a condition of its own.
 #### Time
 | Mnemonic | Opcode | Operands | Pop | Push | Note | Fault |
 | -------- | ------ | -------- | --- | ---- | ---- | ----- |
@@ -212,7 +212,7 @@ An `If` block needs no terminator, because its target is the word after the bloc
 | `WaitUntil` | 0x01 | Target | 1 | 0 | Parks the script on a zero condition with the word pointer at the target; a non-zero condition falls through. | `BOUNDS` on a target outside the word array |
 | `GetTime` | 0x02 | - | 0 | 1 | Pushes the millisecond counter as a signed 32-bit integer. | - |
 
-`GetTime` pushes a plain integer. The app converts it where a `Number` is expected, and refuses the conversion where the count would exceed a Q16.16 integer part of 32,767 s.
+`GetTime` pushes a plain integer. The app converts it where a `Number` is expected, and refuses the conversion where the count would exceed a Q16.16 integer part of 32,767 s. `Delay`'s span is one operand word, 0-65,535 ms.
 #### Service
 | Mnemonic | Opcode | Operands | Pop | Push | Note | Fault |
 | -------- | ------ | -------- | --- | ---- | ---- | ----- |
@@ -234,6 +234,8 @@ An `If` block needs no terminator, because its target is the word after the bloc
 A field operation pushes the values it fetched and then its status, so the status is the first word an author reads and the values survive beneath it. An operation with no value of its own - a write, a script verb - pushes the status alone.
 
 A field operation that cannot complete pushes its full effect: the status word carries `SCRIPT_ERR_TIMEOUT` or `SCRIPT_ERR_REGISTER` and the value words carry the field's previous content or a blank. A script verb that fails pushes its refusal code as the status word (see Refusal and Fault Codes).
+
+`Error`'s operand is one word and its low 8 bits are the fault code, because the fault record's code is a `uint8`.
 #### Stack
 | Mnemonic | Opcode | Operands | Pop | Push | Note | Fault |
 | -------- | ------ | -------- | --- | ---- | ---- | ----- |
@@ -266,7 +268,7 @@ Every other conversion is statically decidable and is lowered to nothing by the 
 `Set` is not an instruction in this model. An assignment is a push word and a store word, and an expression is its pushes and its operators in postfix order.
 #### Emitted by the App
 These instructions are produced by the app rather than written by an author.
-- Every branch target, every `Jump` back to a `While`, and the whole block table.
+- Every branch target, every `Jump` that closes a `While` body, and the whole block table.
 - The pushes of a call's arguments and the record index of `Call` and `Return`, plus `Halt` at the end of the main body and `Return` at the end of every function body.
 - `Drop` for a status the author ignores.
 - A conversion word where the written representation differs from the stored one, which is `IntToNumber`, `NumberToInt`, `ToBool`, `ByteGet` or `BytePut` and nothing else.
@@ -316,7 +318,7 @@ The instruction words are the body. A word is decoded by its class, and the opco
 
 The block table holds the word offset of every basic block, ascending, and the first entry is 0. A branch target is an entry of this table, so a target inside an instruction is impossible by construction. The pass marks of the loaded copy are one bit per entry.
 
-A library body is linked, not copied into the file. At load the loader appends the library's words after the script's own, appends its cells after the script's own, and adds the word base to every branch target and the cell base to every cell word inside the copied range. A library that a record needs and does not find refuses the load.
+A library body is linked, not copied into the file. The file's own function-record part already lists the linked bodies' records after the local ones, in library order. At load the loader appends the library's instruction words after the script's own, its cells after the script's own, and its block starts after the file's own entries, so the loaded block table holds the file's `BlockCount` entries plus those of every linked body. It then rebases the appended range in full: the word base is added to every branch target, to each appended block-table entry and to each record's `entry`; the cell base is added to every cell word and to each record's `in_base` and `out_base`; the record base - the index of the library's first record in the calling file's table - is added to every `Call` and `Return` record operand. Appended words follow the local ones, so the block table stays ascending. A library that a record needs and does not find refuses the load.
 #### Description Block
 | Offset | Name | Size | Note |
 | ------ | ---- | ---- | ---- |
@@ -337,8 +339,9 @@ A constant file is `CON_XXX`, a sibling of the script file, of device scope and 
 | 8 | Hash | uint32 | Over the entry table and the value blob. |
 | 12 | Reserved | uint32 | 0. |
 | 16 | `ValueInfo[EntryCount]` | 4 B each | Type `uint16`, size `uint8`, flags 8bit. |
-| 16 + 4 x `EntryCount` | `Keys[EntryCount]` | uint16 each | The app-assigned key of each entry. One `0xFFFF` pad word follows an odd count. |
-| 16 + 6 x `EntryCount` + 2 | Values | `ValueBytes` | 4-byte-strided, in entry order. |
+| 16 + 4 x `EntryCount` | `Keys[EntryCount]` | uint16 each | The app-assigned key of each entry. |
+| 16 + 6 x `EntryCount` | Padding | 2 B, only when `EntryCount` is odd | `0xFFFF`. |
+| 16 + 6 x `EntryCount`, + 2 when `EntryCount` is odd | Values | `ValueBytes` | 4-byte-strided, in entry order. |
 
 An entry holds one cell, so its `ValueInfo` size is 4 and its value is the 32-bit word at the entry's offset. A literal wider than a cell is interned as one entry per cell, in cell order.
 
@@ -363,14 +366,14 @@ A load checks in this order and refuses at the first failure, naming the code an
 2. The header is complete and the parts its counts imply are inside the file.
 3. Properties bit 3 is set: a previous-format file is refused rather than decoded.
 4. The named slot is free.
-5. `CellCount` and `StackDepth` fit this target.
+5. `CellCount` and `StackDepth` fit this target: a `StackDepth` outside 1-16 or a `CellCount` above the cell space refuses with `SCRIPT_REFUSE_STACK`.
 6. Every library file in the table is present.
 7. `LocalFunctionCount` is at most `FunctionCount`, every record's entry is a block start, and every branch target is a block-table entry.
 8. Every word decodes: its class is assigned, its opcode is assigned, and every index is inside its space.
 9. Every class 3 key exists in the pool with a one-cell value.
 10. Every binding's block field exists, its type and length match the field, and a write binding names a writable field.
 11. The pool hash matches; a mismatch is logged and the load proceeds.
-12. The cells, the stack, the word copy, the block table and the records are allocated, the body is copied, the linked bodies are appended and rebased, and the slot becomes Stopped or Running.
+12. The cells, the stack, the word copy, the block table and the records are allocated, the body is copied, the linked bodies are appended and rebased - branch targets, block-table entries, cell words, record `entry` and cell bases, and record operands - and the slot becomes Stopped or Running.
 13. A description block whose hash does not match its body is logged and the load proceeds.
 ### Binding Record
 A binding record is 12 bytes.
