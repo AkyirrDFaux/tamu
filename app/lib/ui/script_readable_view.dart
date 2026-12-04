@@ -11,6 +11,11 @@
 /// line above it. The rule is structural - a row is used when its own minimum width fits the
 /// width it is given - and `360x640` / `800x360` are the measurements that check it, not the
 /// decision.
+///
+/// **The editor follows both ways.** [activeInstruction] is the editor's cursor, so the line it
+/// is inside is marked `here` as the cursor moves; a tapped line reports itself through
+/// [onLineTap] so the editor can move its cursor back onto it. Only a source-mapped view is
+/// tappable: `named` and `rawOnly` carry no source line, so there is nothing to land on.
 library;
 
 import 'package:flutter/material.dart';
@@ -46,6 +51,7 @@ class ScriptReadableView extends StatefulWidget {
     this.faultInstruction,
     this.faultLabel,
     this.activeInstruction,
+    this.onLineTap,
     this.layout,
   });
 
@@ -63,6 +69,13 @@ class ScriptReadableView extends StatefulWidget {
 
   /// The instruction the editor is on, so the reader can follow it here.
   final int? activeInstruction;
+
+  /// Called with the line a reader tapped, so the editor can move its cursor onto it.
+  ///
+  /// Reached only from a [ScriptReadableMode.sourceMapped] view: without a source line there is
+  /// nothing to land on, so the `named` and `rawOnly` lines stay inert even when this is set.
+  /// Null (the default) leaves every line untappable.
+  final ValueChanged<ScriptReadableLine>? onLineTap;
 
   /// Force one layout; null picks it from the width the view is given.
   final ScriptReadableLayout? layout;
@@ -247,30 +260,55 @@ class _ScriptReadableViewState extends State<ScriptReadableView> {
       pageSize: ScriptReadableView.pageSize,
       initialCount: ScriptReadableView.pageSize,
       items: lines,
-      itemBuilder: (context, line, _) => Container(
-        key: ValueKey('readable-line-${line.firstInstruction}'),
-        padding: Insets.row,
-        decoration: const BoxDecoration(
-          border: Border(bottom: BorderSide(color: kLine)),
-        ),
-        child: layout == ScriptReadableLayout.wide
-            ? Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _gutter(line),
-                  const SizedBox(width: Spacing.sm),
-                  Expanded(child: _statement(context, readable, line)),
-                ],
-              )
-            : Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _gutter(line),
-                  const SizedBox(height: Spacing.xs),
-                  _statement(context, readable, line),
-                ],
-              ),
+      itemBuilder: (context, line, _) =>
+          _row(context, readable, line, layout, _followable(readable)),
+    );
+  }
+
+  /// True when a tapped line can move the editor's cursor: only a source-mapped view has a
+  /// source line to land on, and only when the caller attached a cursor to follow.
+  bool _followable(ScriptReadable readable) =>
+      widget.onLineTap != null &&
+      readable.mode == ScriptReadableMode.sourceMapped;
+
+  /// One reconstructed line: its gutter and statement, wrapped in a tap target when the view is
+  /// source-mapped and the caller takes the tap - otherwise the lines are read-only.
+  Widget _row(
+    BuildContext context,
+    ScriptReadable readable,
+    ScriptReadableLine line,
+    ScriptReadableLayout layout,
+    bool followable,
+  ) {
+    final row = Container(
+      key: ValueKey('readable-line-${line.firstInstruction}'),
+      padding: Insets.row,
+      decoration: const BoxDecoration(
+        border: Border(bottom: BorderSide(color: kLine)),
       ),
+      child: layout == ScriptReadableLayout.wide
+          ? Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _gutter(line),
+                const SizedBox(width: Spacing.sm),
+                Expanded(child: _statement(context, readable, line)),
+              ],
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _gutter(line),
+                const SizedBox(height: Spacing.xs),
+                _statement(context, readable, line),
+              ],
+            ),
+    );
+    if (!followable) return row;
+    return InkWell(
+      key: ValueKey('readable-follow-${line.firstInstruction}'),
+      onTap: () => widget.onLineTap!(line),
+      child: row,
     );
   }
 

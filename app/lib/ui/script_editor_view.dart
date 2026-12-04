@@ -614,8 +614,30 @@ extension on _ScriptEditorPageState {
             faultLabel: faultAt == null
                 ? null
                 : ScriptErrorCode.name(_errorCode),
+            // The cursor the controls card prints is this page's cursor: the instruction the
+            // device is on. Feeding it in marks the reconstructed line the reader is inside.
+            // A script that is not loaded has no cursor on the device, so there is nothing to
+            // mark and no line to follow back - the view stays read-only.
+            activeInstruction: widget.loaded ? _instructionCounter : null,
+            onLineTap: widget.loaded ? _followReadableLine : null,
           ),
         ),
     ]);
+  }
+
+  /// Moves the editor's cursor onto the line a reader tapped in the readable view.
+  ///
+  /// The cursor is the device's instruction counter (CID 6, the same command the Move-to-line
+  /// dialog uses), so following a line is a command, not an edit: no byte of the file changes
+  /// and no new read is added - the page then refreshes the state it already refreshes.
+  ///
+  /// The line's first instruction is where the source line's statement starts, so that is where
+  /// the cursor lands; the `here` mark then covers the whole tapped span.
+  Future<void> _followReadableLine(ScriptReadableLine line) async {
+    final ok = await _client.moveToInstruction(_slot, line.firstInstruction);
+    if (!mounted) return;
+    final source = line.sourceLine == null ? '' : ' (L${line.sourceLine})';
+    showNotice(ok ? 'Moved to #${line.firstInstruction}$source' : 'Move failed');
+    await _refresh();
   }
 }
