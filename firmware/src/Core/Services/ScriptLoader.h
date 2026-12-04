@@ -516,6 +516,13 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
         ScrParts LP;
         uint32_t LibBytes = 0;
         if (!ScrReadFileHeader(Io, LibId, LH, LP, LibBytes)) return Refuse(SCR_REFUSE_HEADER, LibId);
+        // READING: a library's header is a header, so the same two rules step 2 applies to this
+        // file apply to it (spec "Header": a header whose Reserved is not 0, or whose
+        // DescriptionLength is 1-3, is refused with SCRIPT_REFUSE_HEADER). Its file id is the item,
+        // as it is for every other refusal raised while reading that library's header.
+        if (LH.Reserved != 0 || LH.Reserved16 != 0 || LH.Reserved32 != 0) return Refuse(SCR_REFUSE_HEADER, LibId);
+        if (LH.DescriptionLength != 0 && LH.DescriptionLength < SCR_DESCRIPTION_HASH_SIZE)
+            return Refuse(SCR_REFUSE_HEADER, LibId);
         if (!ScrPropEncoding(LH.Properties)) return Refuse(SCR_REFUSE_ENCODING, LibId);
         if (LH.StackDepth < 1 || LH.StackDepth > H.StackDepth) return Refuse(SCR_REFUSE_STACK, LH.StackDepth);
         if (LH.LocalCellCount > LH.CellCount) return Refuse(SCR_REFUSE_STACK, LH.LocalCellCount);

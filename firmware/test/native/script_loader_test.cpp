@@ -631,8 +631,8 @@ static void TestRefuseMemory() {
     S.FailAlloc = true;
     ScrResult R = ScrLoad(Io, T, 0x010, 0);
     CHECK_EQ(R.Code, SCR_REFUSE_MEMORY);
-    // The bytes a base file needs: 8 cells + 32 stack cells + 8 words + 2 data words.
-    CHECK_EQ(R.Item, 8 * 4 + SCR_STACK_CELLS * 4 + 8 * 2 + 2 * 4);
+    // The bytes a base file needs: 8 cells + 32 stack cells + 4 instructions + 2 data words.
+    CHECK_EQ(R.Item, 8 * 4 + SCR_STACK_CELLS * 4 + 4 * SCR_INSTRUCTION_SIZE + 2 * 4);
     // The body block is asked for first and fails; the refusal's own record is the second ask,
     // and it fails too, so the slot stays empty.
     CHECK_EQ(S.Allocs, 2);
@@ -896,6 +896,62 @@ static void TestLibraryBodyRefused() {
     CHECK_EQ(R.Item, 0x025);
 }
 
+// A library's own header is a header, so step 12 holds it to the reserved-field and
+// description-length rules step 2 applies to the main file, and the item is the library's file
+// id - as it is for every other refusal raised while that library's header is read. Two of the
+// four conditions prove the path: the uint16 Reserved, and a description length below the hash.
+static void TestLibraryHeaderRefused() {
+    Store S;
+    ScrIo Io = MakeIo(S);
+    ScrSlotTable T = Fresh();
+
+    Image Main;
+    Main.CellCount = 8; // 4 of its own + 4 of the library's
+    Main.LocalCellCount = 4;
+    Main.StackDepth = 6;
+    Main.Libraries = {0x026};
+    Main.GivenCounts = true;
+    Main.InstructionCount = 1;
+    Main.DataCount = 0;
+    Main.FunctionCount = 0;
+    Main.LocalFunctionCount = 0;
+    Main.LibraryCount = 1;
+    Main.Words = {0x4600, 0};
+    S.Add(0x016, Build(Main));
+
+    // A library that is otherwise whole, with a non-zero Reserved at offset 14.
+    Image Lib;
+    Lib.CellCount = 4;
+    Lib.LocalCellCount = 4;
+    Lib.StackDepth = 3;
+    Lib.Reserved16 = 1;
+    Lib.Words = {0x4600, 0};
+    S.Add(0x026, Build(Lib));
+    ScrResult R = ScrLoad(Io, T, 0x016, 0);
+    CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
+    CHECK_EQ(R.Item, 0x026);
+
+    // A DescriptionLength of 2 with its bytes present, so nothing is missing from the file and
+    // only the length itself is wrong: 1-3 cannot hold the description block's 4-byte hash.
+    Image Short;
+    Short.CellCount = 4;
+    Short.LocalCellCount = 4;
+    Short.StackDepth = 3;
+    Short.Words = {0x4600, 0};
+    Short.GivenCounts = true;
+    Short.InstructionCount = 1;
+    Short.DataCount = 0;
+    Short.HasDescription = true; // Build writes the 4 hash bytes; the header still says 2
+    Short.DescriptionLength = 2;
+    S.Add(0x027, Build(Short));
+    Image M2 = Main;
+    M2.Libraries = {0x027};
+    S.Add(0x017, Build(M2));
+    R = ScrLoad(Io, T, 0x017, 1);
+    CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
+    CHECK_EQ(R.Item, 0x027);
+}
+
 // ---- Structure guards -------------------------------------------------------
 int main() {
     // The two hashes are CRC-32/ISO-HDLC. This is the variant's standard check value, so the app
@@ -943,6 +999,7 @@ int main() {
     TestDescription();
     TestLibraryLink();
     TestLibraryBodyRefused();
+    TestLibraryHeaderRefused();
 
     if (failures) {
         std::printf("FAILED %d of %d checks\n", failures, checks);
