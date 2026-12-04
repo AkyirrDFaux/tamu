@@ -218,37 +218,38 @@ These instructions are produced by the app rather than written by an author.
 - The `PushImm` of a zero for `Transform` when the transform has no skew, and the data section: one data word per constant, one data word per cell of a wide literal, and the offset each `PushConst` and `CopyFromConst` carries.
 ### File Format
 #### Script File
-A script file is a 32-byte header followed by its parts in the order below. The header, the library table and the function records run together with no padding between them, so an odd `LibraryCount` puts the function records at 2 mod 4; the padding lands once, before the code. Every part from the code on starts on a 4-byte boundary, and the code is followed by one `0xFFFF` padding halfword when its end is not 4-byte aligned.
+A script file is a 32-byte header followed by its parts in the order below. The header, the library table and the function records run together with no padding between them, so an odd `LibraryCount` puts the function records at 2 mod 4; the padding lands once, before the code. Instructions, data words and function records are 4 bytes and a binding record is 12 bytes, so every part behind the code is a whole number of 4-byte units and no further padding falls between them. The description block alone is arbitrary bytes, and it is last, so nothing follows it that needs aligning.
 
 | Part | Size | Note |
 | ---- | ---- | ---- |
 | Header | 32 B | Below. |
 | Library table | `LibraryCount` x 2 B | File ids, in link order. |
 | Function records | `FunctionCount` x 4 B | Local bodies first, then the linked ones in library order. |
-| Instruction words | `WordCount` x 2 B | The code: this file's opcode and parameter words. |
+| Code | `InstructionCount` x 4 B | The code: this file's instructions, an opcode word and a parameter word each. |
 | Data section | `DataCount` x 4 B | The constants, one data word each. |
 | Binding records | `BindingCount` x 12 B | Binding Record below. |
 | Description block | `DescriptionLength` B | Absent when the length is 0. |
 
-The code comes first and the data section directly behind it. The code starts at 32 plus the library table and the function records, rounded up to a 4-byte boundary; the data section starts at the code's end, `2 x WordCount` bytes later, plus the padding halfword when that end is not 4-byte aligned. A constant's offset counts data words from the first data word, so the first constant is offset 0 and the last is `DataCount` - 1. A branch target and a function entry index instructions from the first instruction in the same way.
+The code comes first and the data section directly behind it. The code starts at 32 plus the library table and the function records, rounded up to a 4-byte boundary; the data section starts at the code's end, `4 x InstructionCount` bytes later. A constant's offset counts data words from the first data word, so the first constant is offset 0 and the last is `DataCount` - 1. A branch target and a function entry index instructions from the first instruction in the same way.
 #### Header
-| Offset | Name | Size | Note |
-| ------ | ---- | ---- | ---- |
-| 0 | Properties | uint16 | Below. |
-| 2 | `CellCount` | uint16 | Cells of the loaded cell space, this file's own bodies and every linked body. |
-| 4 | `LocalCellCount` | uint16 | Cells of this file's own bodies. |
-| 6 | `StackDepth` | uint8 | Cells the app proved across the whole call graph, 1-32. |
-| 7 | `FunctionCount` | uint8 | Records in the table. |
-| 8 | `LocalFunctionCount` | uint8 | Records that address this file's own instructions. |
-| 9 | `LibraryCount` | uint8 | Files in the library table. |
-| 10 | `BindingCount` | uint8 | Records in the binding table. |
-| 11 | Reserved | uint8 | 0. |
-| 12 | `WordCount` | uint32 | Instruction words, 2 B each and two per instruction, this file's own. |
-| 16 | `DataCount` | uint16 | Data words in the data section. |
-| 18 | `ConstantFileId` | uint16 | The device-scope constant file the script shares, `0xFFFF` when it shares none. |
-| 20 | `DescriptionLength` | uint32 | Bytes of the description block, 0 when absent. |
-| 24 | `ConstantHash` | uint32 | Hash of the constant file `ConstantFileId` names, 0 when that id is `0xFFFF`. |
-| 28 | Reserved | uint32 | 0. |
+| Offset | Name                 | Size   | Note                                                                            |
+| ------ | -------------------- | ------ | ------------------------------------------------------------------------------- |
+| 0      | Properties           | uint16 | Below.                                                                          |
+| 2      | `CellCount`          | uint16 | Cells of the loaded cell space, this file's own bodies and every linked body.   |
+| 4      | `LocalCellCount`     | uint16 | Cells of this file's own bodies.                                                |
+| 6      | `StackDepth`         | uint8  | Cells the app proved across the whole call graph, 1-32.                         |
+| 7      | `FunctionCount`      | uint8  | Records in the table.                                                           |
+| 8      | `LocalFunctionCount` | uint8  | Records that address this file's own instructions.                              |
+| 9      | `LibraryCount`       | uint8  | Files in the library table.                                                     |
+| 10     | `BindingCount`       | uint8  | Records in the binding table.                                                   |
+| 11     | Reserved             | uint8  | 0.                                                                              |
+| 12     | `InstructionCount`   | uint16 | This file's own instructions, 4 B each, at most 65,535.                         |
+| 14     | Reserved             | uint16 | 0.                                                                              |
+| 16     | `DataCount`          | uint16 | Data words in the data section, 4 B each.                                       |
+| 18     | `ConstantFileId`     | uint16 | The device-scope constant file the script shares, `0xFFFF` when it shares none. |
+| 20     | `DescriptionLength`  | uint32 | Bytes of the description block, 0 when absent.                                  |
+| 24     | `ConstantHash`       | uint32 | Hash of the constant file `ConstantFileId` names, 0 when that id is `0xFFFF`.   |
+| 28     | Reserved             | uint32 | 0.                                                                              |
 
 | Flag | Description |
 | ---- | ----------- |
@@ -263,7 +264,7 @@ The header's two count relations are equalities: `CellCount` = `LocalCellCount` 
 
 A header whose `Reserved` field is not 0, or whose `DescriptionLength` is 1-3 - too short for the description block's 4-byte hash - is inconsistent and refused with `SCRIPT_REFUSE_HEADER`.
 #### Body
-The instruction words are the body, and the data section behind them is read from the same file. An instruction is decoded by the opcode in the high byte of its first word, and its second word is the parameter, so the body decodes from its first word alone.
+The instructions are the body, and the data section behind them is read from the same file. An instruction is decoded by the opcode in the high byte of its first word, and its second word is the parameter, so the body decodes from its first word alone.
 
 A branch target and a function entry are instruction indices, and every instruction is two words, so a target inside an instruction is impossible by arithmetic. The loader checks that a target lies inside the instruction-word part and nothing more.
 
@@ -295,7 +296,7 @@ A load checks in this order and refuses at the first failure, naming the code an
 6. Every library file in the table is present.
 7. The constant file `ConstantFileId` names is present and its bytes hash to `ConstantHash`: an absent file refuses with `SCRIPT_REFUSE_CONSTANT`, a mismatch with `SCRIPT_REFUSE_CONSTANT_HASH`, and an id of `0xFFFF` skips the check.
 8. `LocalFunctionCount` is at most `FunctionCount`, and every record's entry and every branch target lies inside the instruction-word part.
-9. Every instruction decodes: its opcode is assigned and its parameter lies inside its space; an instruction count above 65,535 is refused, and so is a `WordCount` that is odd or above 131,070.
+9. Every instruction decodes: its opcode is assigned and its parameter lies inside its space.
 10. Every constant offset is below `DataCount`.
 11. Every binding's block field exists, its type and size match the field, and a write binding names a writable field.
 12. Every library file's header is complete, the parts its counts imply are inside the file, its own `StackDepth` does not exceed the calling file's `StackDepth`, its counts close this file's counts exactly, and its cells fit: a short header, a declared part outside the file or a record count that leaves records outside the table refuses with `SCRIPT_REFUSE_HEADER`, a `StackDepth` outside 1-32 or one above the calling file's, or a cell sum that does not equal `CellCount`, with `SCRIPT_REFUSE_STACK`.
@@ -315,7 +316,7 @@ A binding record is 12 bytes: its fields take 11 and one byte is reserved, so th
 
 The declared type and size are the compile-time view; the device compares them with the field's own metadata at load and never again. Every binding in a file resolves, or the load fails by item: the refusal names the binding's index and the code (`SCRIPT_REFUSE_BINDING`, `SCRIPT_REFUSE_BINDING_TYPE`). Every other binding rule is the app's: several scripts may read one field, no binding conflict is a device refusal, and a write binding to a read-only field is the one exception, because the write cannot succeed. A binding names a `BlockInfo`; there is no name binding and no file versioning. A script that binds no field still runs, and its values are reachable through the management CIDs.
 ### Refusal and Fault Codes
-A failure names its kind. A refusal is a load result of `uint8` where 0 is a loaded script, and its record carries the offending item as a `uint16`. Every refusal except `SCRIPT_REFUSE_OCCUPIED` and a slot at or above `MAX_SCRIPTS` leaves the slot's `LoadFailed` record holding the code and the item, so the app reads the refusal back through CID 3; those two create no record and leave any occupant untouched.
+A failure names its kind. A refusal is a load result of `uint8` where 0 is a loaded script, and its record carries the offending item as a `uint16`. Every refusal leaves the slot's `LoadFailed` record when the slot is empty, so the app reads the refusal back through CID 3; an occupied slot keeps its occupant and its record, and a slot at or above `MAX_SCRIPTS` has no record to leave.
 #### Refusals
 | Code | Name | Fires when |
 | ---- | ---- | ---------- |
@@ -341,7 +342,7 @@ The item that travels with a refusal is the offending thing rather than a messag
 | Code | Item |
 | ---- | ---- |
 | 1, 2 | The file id whose header or part table failed. |
-| 3 | The word index of the offending instruction, the instruction count when `WordCount` is not a whole number of instructions, or the file id when properties bit 3 is clear. |
+| 3 | The instruction index of the offending instruction, or the file id of the file the failure belongs to when properties bit 3 is clear: the file being loaded, or a library it links. |
 | 4 | The slot. |
 | 5 | The value that failed: `StackDepth`, `CellCount`, `LocalCellCount` or a library's `StackDepth`. |
 | 6 | The absent library's file id. |
