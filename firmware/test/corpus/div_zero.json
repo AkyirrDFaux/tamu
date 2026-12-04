@@ -1,0 +1,46 @@
+{
+  "name": "div_zero",
+  "description": "Divide 2 with a zero divisor faults OPERAND at instruction 2 and leaves the cells alone.",
+  "image": [
+    "0x0008",
+    "0x0004",
+    "0x0004",
+    "0x0002",
+    "0x0000",
+    "0x0000",
+    "0x0008",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0xC100",
+    "0x0000",
+    "0xC100",
+    "0x0001",
+    "0x0F00",
+    "0x0002",
+    "0x4600",
+    "0x0000"
+  ],
+  "cells": {
+    "0": 458752,
+    "1": 0
+  },
+  "stack_depth": 2,
+  "expect": {
+    "state": "Error",
+    "fault": 3,
+    "fault_ip": 2,
+    "cells": {
+      "2": 0
+    },
+    "log": [
+      3
+    ]
+  }
+}

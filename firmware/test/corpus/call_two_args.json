@@ -1,0 +1,51 @@
+{
+  "name": "call_two_args",
+  "description": "Call 0 pushes two arguments; the callee at instruction 5 adds them and Returns one result.",
+  "image": [
+    "0x0008",
+    "0x0006",
+    "0x0006",
+    "0x0102",
+    "0x0001",
+    "0x0000",
+    "0x000E",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0005",
+    "0x0102",
+    "0xC100",
+    "0x0000",
+    "0xC100",
+    "0x0001",
+    "0x4400",
+    "0x0000",
+    "0xC200",
+    "0x0002",
+    "0x4600",
+    "0x0000",
+    "0x0C00",
+    "0x0002",
+    "0x4500",
+    "0x0000"
+  ],
+  "cells": {
+    "0": 98304,
+    "1": 262144
+  },
+  "stack_depth": 2,
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "2": 360448
+    },
+    "stack": []
+  }
+}

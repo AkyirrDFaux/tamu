@@ -1,0 +1,58 @@
+{
+  "name": "loop_yield",
+  "description": "A counted loop with Yield at its back edge advances one iteration per dispatch; after three dispatches cell 0 reads 3 and the slot is still Running (the exit has not run).",
+  "image": [
+    "0x0008",
+    "0x0004",
+    "0x0004",
+    "0x0002",
+    "0x0000",
+    "0x0000",
+    "0x0016",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0xC100",
+    "0x0000",
+    "0xC100",
+    "0x0001",
+    "0x3300",
+    "0x0000",
+    "0x4100",
+    "0x000A",
+    "0xC100",
+    "0x0000",
+    "0xC400",
+    "0x0001",
+    "0x0C00",
+    "0x0002",
+    "0xC200",
+    "0x0000",
+    "0x6300",
+    "0x0000",
+    "0x4300",
+    "0x0000",
+    "0x4600",
+    "0x0000"
+  ],
+  "cells": {
+    "0": 0,
+    "1": 3
+  },
+  "stack_depth": 2,
+  "ticks": 3,
+  "expect": {
+    "state": "Running",
+    "fault": 0,
+    "cells": {
+      "0": 3
+    },
+    "stack": []
+  }
+}

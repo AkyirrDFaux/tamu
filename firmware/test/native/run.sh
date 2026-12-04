@@ -589,6 +589,13 @@ echo "### native script interpreter NOT_IMPL build (a Nop the switch was built w
 build_run "script_interp_notimpl" "script_interp_test.cpp" -DUSE_SCRIPTS -DSCR_INTERP_OMIT_NOP
 echo
 
+# t_5fa3b72f: the golden corpus (firmware/test/corpus/) - hand-assembled SCR_XXX images with their
+# starting cells, fields and expected final cells/stack/state/log. This is the harness the app's
+# Dart test reads too; test/corpus/README.md states the schema.
+echo "### native script golden corpus (11 images through the real loader and interpreter)"
+build_run "script_corpus" "script_corpus_test.cpp" -DUSE_SCRIPTS
+echo
+
 # t_e1a8b109: the script VM end to end on the host - eight assembled SCR_XXX programs (fall-through,
 # While, nested While, If-skip, Delay, Wait until, backward Jump, Call/Return) loaded through the
 # real Load() and driven through the real Tick()/Run() over a fixed 12-tick input sequence. It
