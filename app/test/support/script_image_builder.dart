@@ -12,6 +12,8 @@ library;
 
 import 'dart:typed_data';
 
+import 'package:tamuapp/core/bootloader.dart' show Bootloader;
+import 'package:tamuapp/core/script_description.dart';
 import 'package:tamuapp/core/types.dart' show align4;
 
 /// Bytes of a v3 script header.
@@ -36,8 +38,10 @@ List<int> functionRecord(int entry, int inCount, int outCount) => [
 ///
 /// [words] is the instruction-word part (two words per instruction, from [instructionWords]);
 /// [dataWords] the data section, one 32-bit constant each; [functions] the function records, one
-/// [functionRecord] each; [libraries] the library table, one file id each. [trailingBytes] adds
-/// bytes after the last part, the way a description block would.
+/// [functionRecord] each; [libraries] the library table, one file id each. [names] writes a
+/// description block carrying those entries, with the block's own `BodyHash` computed over the
+/// bytes before it - [bodyHashOverride] builds the mismatched block a stale copy has.
+/// [trailingBytes] adds bytes after the last part, unhashed, the way a foreign writer might.
 ///
 /// The overrides exist to build the *broken* images the refusals are about (an odd word count, a
 /// data section the header mis-declares); a well-formed image needs none of them.
@@ -51,17 +55,24 @@ Uint8List buildScriptImage({
   List<int> dataWords = const [],
   List<List<int>> functions = const [],
   List<int> libraries = const [],
+  List<ScriptDescriptionEntry> names = const [],
+  int? bodyHashOverride,
   int? wordCountOverride,
   int? dataCountOverride,
   int trailingBytes = 0,
 }) {
+  final payload = names.isEmpty
+      ? const <int>[]
+      : ScriptDescription.encodePayload(names);
+  final descriptionLength = payload.isEmpty ? trailingBytes : 4 + payload.length;
+
   final libraryOffset = fixtureHeaderSize;
   final functionOffset = libraryOffset + libraries.length * 2;
   final codeOffset = align4(functionOffset + functions.length * 4);
   final codeEnd = codeOffset + words.length * 2;
   final dataOffset = align4(codeEnd);
   final dataEnd = dataOffset + dataWords.length * 4;
-  final total = dataEnd + trailingBytes;
+  final total = dataEnd + descriptionLength;
 
   final image = Uint8List(total);
   void u16(int offset, int value) {
@@ -88,7 +99,7 @@ Uint8List buildScriptImage({
   u32(12, wordCountOverride ?? words.length);
   u16(16, dataCountOverride ?? dataWords.length);
   u16(18, 0xFFFF); // ConstantFileId: this file shares no constant file
-  u32(20, trailingBytes);
+  u32(20, descriptionLength);
   u32(24, 0);
   u32(28, 0);
 
@@ -106,6 +117,12 @@ Uint8List buildScriptImage({
   }
   for (var i = 0; i < dataWords.length; i++) {
     u32(dataOffset + i * 4, dataWords[i]);
+  }
+  if (payload.isNotEmpty) {
+    // The block's hash covers the file through its last binding record, which is where the
+    // block starts (`Script.md:278`).
+    u32(dataEnd, bodyHashOverride ?? Bootloader.crc32(image.sublist(0, dataEnd)));
+    image.setRange(dataEnd + 4, dataEnd + 4 + payload.length, payload);
   }
   return image;
 }
