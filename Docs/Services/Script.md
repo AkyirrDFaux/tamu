@@ -33,6 +33,8 @@ The dictionary and device types of [[Data Formats]] are not cell types and do no
 #### Stack
 The stack is `SCRIPT_STACK_CELLS` cells of 4 bytes: a constant of 32 cells, 128 B per loaded script. The file declares `StackDepth` in its header, the maximum depth the app proved, and a file that declares 0 or more than 32 cells is refused at load. Only the loaded file's `StackDepth` is authoritative: the app proves the combined depth across the whole call graph, libraries included, and writes that one number here. A library's own `StackDepth` is checked only to confirm it does not exceed the calling file's, and it never adds to it. Every push compares the depth against `StackDepth`.
 
+A vector operation holds both its operands and its result on this stack, so it needs `2n` cells plus its own temporaries, and the app splits a vector wider than the stack allows into runs: a bare vector addition reaches about `n` = 15 before the temporaries run out. The size is the named constant `SCRIPT_STACK_CELLS`, 32 cells; a per-script size is a change to that one constant.
+
 Every instruction has one fixed stack effect, so the depth at a given instruction is one number for every path that reaches it. The app proves that depth at every instruction before the file is written and places the maximum in the header; the device only compares each push against it. The stack carries one instruction's work: operands, partial results and the results a callee leaves. The return word of a call lives on the call stack, which holds 8, and a ninth nested call faults.
 #### Function Records
 A function record is 4 bytes.
@@ -45,7 +47,7 @@ A function record is 4 bytes.
 
 The record carries no argument or result address: with a stack, the arguments are where the calling convention puts them. Arguments are pushed left to right before the call, results are left on the stack left to right, and the callee pops its arguments in push order. A call site therefore pops `in_count` words and pushes `out_count`, both fixed by the record it names, and no record exists for a body the script cannot call.
 #### Loaded Script
-A loaded slot holds the cell space, the `SCRIPT_STACK_CELLS` cells of the stack, the fault record and a copy of the body: this file's instructions, data words, function records and binding records, sized as in the file, plus those of every linked body. It is allocated once at load and never resized or aliased.
+A loaded slot holds the cell space, the `SCRIPT_STACK_CELLS` cells of the stack, the fault record and a copy of the body: this file's instructions, data words, function records and binding records, sized as in the file, plus those of every linked body. It is allocated once at load and never resized or shared.
 
 The body is copied into RAM at load and the VM executes that copy. Rewriting the stored file under a running script cannot reach it.
 ### Execution Model
@@ -96,10 +98,11 @@ A parameter carries no type tag: the opcode fixes its space and its width. The s
 - A constant is a data-word offset in the data section. One data word is 4 bytes and holds one constant or one cell of a wide literal.
 - A literal is the parameter word, sign-extended into the 32-bit cell; a value outside -32,768 to 32,767 is a constant in the data section.
 - A transfer count is the parameter word, up to 65,535 cells; the instruction's stack effect fixes how many it moves.
+- An operand count is the parameter word, 1-255: `n` cells for an associative scalar operation and `2n` for a vector operation, whose stack effects the instruction table carries.
 
 A field operation's cell count is the field's own length, which [[Services/Register|Register]] holds and the load checks, so the number is not in the instruction and the effect at every site is static.
 ### Instruction Set
-An opcode is one byte, held in bits 15-8 of the opcode word: the category in bits 7-5 and the instruction number in bits 4-0, so the byte is `category << 5 | number`. A binary operation takes its left operand from the deeper cell and its right operand from the top of the stack.
+An opcode is one byte, held in bits 15-8 of the opcode word: the category in bits 7-5 and the instruction number in bits 4-0, so the byte is `category << 5 | number`. A binary operation takes its left operand from the deeper cell and its right operand from the top of the stack; an operation that takes a count pops its operands in the same order, the first operand deepest.
 
 The categories are Math 0, Logic 1, Flow 2, Time 3, Service 4, Compose 5, Stack 6 and Conversion 7. Math holds arithmetic and the trigonometry opcode, Logic booleans and comparison, Flow branches and halting, Time parking and the clock, Service field access and script verbs, Stack the stack manipulation opcodes, and Conversion the representation changes the writer's type forces; Compose is retired with the container symbols.
 
@@ -108,26 +111,26 @@ An opcode number keeps its value reserved when it is retired and is never reused
 | Category | Mnemonic | Opcode word | Parameter | Pop | Push | Note | Fault |
 | -------- | -------- | ----------- | --------- | --- | ---- | ---- | ----- |
 | Math | `Modulo` | 0x0500 | 0 | 2 | 1 | Integer remainder, the left operand the dividend. | `OPERAND` on a zero modulus |
-| Math | `Minimum` | 0x0600 | 0 | 2 | 1 | The smaller of the two cells. | - |
-| Math | `Maximum` | 0x0700 | 0 | 2 | 1 | The larger of the two cells. | - |
+| Math | `Minimum` | 0x0600 | `Count` | `n` | 1 | The smallest of the `n` cells. | - |
+| Math | `Maximum` | 0x0700 | `Count` | `n` | 1 | The largest of the `n` cells. | - |
 | Math | `Absolute` | 0x0900 | 0 | 1 | 1 | The magnitude of a Q16.16 value. | - |
 | Math | `Limit` | 0x0A00 | 0 | 3 | 1 | Clamp; the order is value, minimum, maximum with the maximum on top. | - |
 | Math | `Transform` | 0x0B00 | 0 | 6 | 6 | 2x3 matrix from rotation, offset x, offset y, scale x, scale y, skew; result row-major, first cell deepest. | `TYPE` on a result outside the Q16.16 range |
-| Math | `Add` | 0x0C00 | 0 | 2 | 1 | Q16.16 addition. | - |
+| Math | `Add` | 0x0C00 | `Count` | `n` | 1 | Q16.16 addition of the `n` cells. | - |
 | Math | `Subtract` | 0x0D00 | 0 | 2 | 1 | Q16.16 subtraction. | - |
-| Math | `Multiply` | 0x0E00 | 0 | 2 | 1 | Q16.16 multiplication. | - |
+| Math | `Multiply` | 0x0E00 | `Count` | `n` | 1 | Q16.16 multiplication of the `n` cells. | - |
 | Math | `Divide` | 0x0F00 | 0 | 2 | 1 | Q16.16 division. | `OPERAND` on a zero divisor |
 | Math | `Power` | 0x1000 | 0 | 2 | 1 | Base, exponent; the exponent's integer part is at most 64. | `TYPE` on a negative base with a fractional exponent or an exponent above 64 |
 | Math | `Negate` | 0x1100 | 0 | 1 | 1 | Sign change. | - |
-| Math | `AddV` | 0x1200 | `Count` | 3 | 0 | Element-wise Q16.16 addition of two vectors. | - |
-| Math | `SubV` | 0x1300 | `Count` | 3 | 0 | Element-wise Q16.16 subtraction. | - |
-| Math | `MulV` | 0x1400 | `Count` | 3 | 0 | Element-wise Q16.16 multiplication. | - |
-| Math | `DivV` | 0x1500 | `Count` | 3 | 0 | Element-wise Q16.16 division. | `OPERAND` on a zero divisor element |
-| Math | `MinV` | 0x1600 | `Count` | 3 | 0 | The smaller of each pair of elements. | - |
-| Math | `MaxV` | 0x1700 | `Count` | 3 | 0 | The larger of each pair of elements. | - |
+| Math | `AddV` | 0x1200 | `Count` | `2n` | `n` | Element-wise Q16.16 addition of two vectors of `n` elements. | - |
+| Math | `SubV` | 0x1300 | `Count` | `2n` | `n` | Element-wise Q16.16 subtraction. | - |
+| Math | `MulV` | 0x1400 | `Count` | `2n` | `n` | Element-wise Q16.16 multiplication. | - |
+| Math | `DivV` | 0x1500 | `Count` | `2n` | `n` | Element-wise Q16.16 division. | `OPERAND` on a zero divisor element |
+| Math | `MinV` | 0x1600 | `Count` | `2n` | `n` | The smaller of each pair of elements. | - |
+| Math | `MaxV` | 0x1700 | `Count` | `2n` | `n` | The larger of each pair of elements. | - |
 | Logic | `Select` | 0x2C00 | 0 | 3 | 1 | Condition, value for true, value for false with the last on top. | - |
-| Logic | `And` | 0x2D00 | 0 | 2 | 1 | Boolean and of two 0 or 1 cells. | - |
-| Logic | `Or` | 0x2E00 | 0 | 2 | 1 | Boolean or. | - |
+| Logic | `And` | 0x2D00 | `Count` | `n` | 1 | Boolean and of the `n` 0 or 1 cells. | - |
+| Logic | `Or` | 0x2E00 | `Count` | `n` | 1 | Boolean or of the `n` 0 or 1 cells. | - |
 | Logic | `Xor` | 0x2F00 | 0 | 2 | 1 | Boolean exclusive or. | - |
 | Logic | `Not` | 0x3000 | 0 | 1 | 1 | 1 for a zero cell, 0 otherwise. | - |
 | Logic | `Equal` | 0x3100 | 0 | 2 | 1 | 1 when the cells are equal. | - |
@@ -175,9 +178,11 @@ An opcode number keeps its value reserved when it is retired and is never reused
 | Conversion | `ByteGet` | 0xE300 | 0 | 2 | 1 | Cell and byte index 0-3, pushes the byte as 0-255. | `OPERAND` on an index above 3 |
 | Conversion | `BytePut` | 0xE400 | 0 | 3 | 1 | Cell, byte index and byte, pushes the edited cell. | `OPERAND` on an index above 3 |
 
+`Add`, `Multiply`, `Minimum`, `Maximum`, `And` and `Or` are associative, so each takes its count from the parameter word and reduces `n` cells to one; `n` of 1 returns the top cell, and the app emits at least 2. The rest are not associative and keep the arity the table gives: `Subtract`, `Divide`, `Modulo`, `Power`, `Negate`, `Limit`, `Select`, `Transform`, the six comparisons, `Not` and every conversion. `Xor` is associative and stays binary, so the six named first are the whole n-ary set.
+
 A comparison pushes 0 or 1 and compares the cells as signed 32-bit values; the app guarantees both sides carry the same representation, so Q16.16 and integer cells are never mixed at one site. A matrix arithmetic operation is one vector instruction per row, emitted by the app, and the app pushes 0 for `Transform` skew when the transform has none, so the arity stays six.
 
-A vector instruction takes its element count in the parameter word and three cell indices from the stack - the destination on top, `b` beneath it and `a` deepest, so the script pushes `a`, then `b`, then the destination - and works element-wise into the destination, so the destination may alias either source because element `i` is read before it is written. `AddV`, `SubV`, `MulV`, `DivV`, `MinV` and `MaxV` are the whole vector set: `And`, `Or`, `Xor`, `Not`, the comparisons and `ToBool` stay scalar, so no vector logical operation exists.
+A vector instruction takes its element count in the parameter word and both operand vectors from the stack: the two vectors are pushed first, element 0 of each deepest, and the operation pops `2n` cells and pushes the `n` cells of the result in element order, element 0 deepest. A vector operation addresses nothing, and its result arrives on the stack where its operands were. `AddV`, `SubV`, `MulV`, `DivV`, `MinV` and `MaxV` are the whole vector set: `And`, `Or`, `Xor`, `Not`, the comparisons and `ToBool` stay scalar, so no vector logical operation exists.
 
 A basic block is a run of instructions with one entry and one exit: a branch target starts one, and a jump, a return or a branch ends one. An `If` needs no terminator, because its target is the instruction after the region it guards. A `While` body ends with a `Jump` to the first instruction of the loop header, which is the condition code: that code runs again and pushes a condition for the `While` instruction that follows it, so every iteration pops a condition of its own.
 
@@ -206,10 +211,10 @@ Every other conversion is statically decidable and is lowered to nothing by the 
 #### Emitted by the App
 These instructions are produced by the app rather than written by an author.
 - A `Yield` at every loop back edge, which reproduces one iteration per pass, and a `Yield` wherever an author asks for one.
-- Every branch target, every `Jump` that closes a `While` body, the cell indices a `Copy` or a vector instruction reads from the stack, the arguments a call site pushes, and the record index of `Call` and `Return`, plus `Halt` at the end of the main body and `Return` at the end of every function body.
+- Every branch target, every `Jump` that closes a `While` body, the cell indices a `Copy` reads from the stack, the arguments a call site pushes, and the record index of `Call` and `Return`, plus `Halt` at the end of the main body and `Return` at the end of every function body.
 - `Drop` for a status the author ignores, and a conversion word where the written representation differs from the stored one, which is `IntToNumber`, `NumberToInt`, `ToBool`, `ByteGet` or `BytePut` and nothing else.
 - Container element access as cell arithmetic: an element read is a `Push` of the cell at the container's index plus the element offset, and a container store is one `Store` per cell in descending cell order or one `Copy` of a cell range. No `Compose` or `Extract` word exists.
-- An authored n-ary `Minimum`, `Maximum`, `And` or `Or` fold as a chain of binary instructions, and an element-wise container operation as one vector instruction of the container's element count.
+- An authored n-ary `Minimum`, `Maximum`, `And` or `Or` is one instruction whose parameter is its operand count, and an element-wise container operation is one vector instruction of the container's element count, whose two operand vectors the app pushes before it and whose result it stores.
 - The `PushImm` of a zero for `Transform` when the transform has no skew, and the data section: one data word per constant, one data word per cell of a wide literal, and the offset each `PushConst` and `CopyFromConst` carries.
 ### File Format
 #### Script File
@@ -260,7 +265,7 @@ The instruction words are the body, and the data section behind them is read fro
 
 A branch target and a function entry are instruction indices, and every instruction is two words, so a target inside an instruction is impossible by arithmetic. The loader checks that a target lies inside the instruction-word part and nothing more.
 
-A library body is linked, not copied into the file. The file's own function-record part already lists the linked bodies' records after the local ones, in library order. At load the loader appends the library's instructions after the script's own, its data after the script's own data, and its cells after the script's own. The cell base of the first linked body is the header's `LocalCellCount`, and each later one is the previous library's cell base plus its `CellCount`; the data base of the first linked body is the file's `DataCount`, and each later one is the previous library's data base plus its `DataCount`. It then rebases the appended range in full: the instruction-word base is added to every branch target and to each appended record's `entry`; the data base is added to every constant offset a parameter carries; the cell base is added to every cell index a parameter carries, that is to every `Push` and `Store`; the record base - the index of the library's first record in the calling file's table - is added to every `Call` and `Return` record operand. An address the script forms on the stack - the source and destination of a `Copy`, the three cells of a vector instruction, the index of a `PushN` or `PullN` - is a cell value rather than a parameter, so the loader does not rebase it and the app writes it against the whole loaded cell space. A library that a record needs and does not find refuses the load.
+A library body is linked, not copied into the file. The file's own function-record part already lists the linked bodies' records after the local ones, in library order. At load the loader appends the library's instructions after the script's own, its data after the script's own data, and its cells after the script's own. The cell base of the first linked body is the header's `LocalCellCount`, and each later one is the previous library's cell base plus its `CellCount`; the data base of the first linked body is the file's `DataCount`, and each later one is the previous library's data base plus its `DataCount`. It then rebases the appended range in full: the instruction-word base is added to every branch target and to each appended record's `entry`; the data base is added to every constant offset a parameter carries; the cell base is added to every cell index a parameter carries, that is to every `Push` and `Store`; the record base - the index of the library's first record in the calling file's table - is added to every `Call` and `Return` record operand. An address the script forms on the stack - the source and destination of a `Copy`, the index of a `PushN` or `PullN` - is a cell value rather than a parameter, so the loader does not rebase it and the app writes it against the whole loaded cell space. A library that a record needs and does not find refuses the load.
 #### Description Block
 | Offset | Name | Size | Note |
 | ------ | ---- | ---- | ---- |
