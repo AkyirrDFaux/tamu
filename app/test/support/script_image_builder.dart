@@ -6,8 +6,11 @@
 /// shows up as a byte mismatch. The firmware lane's own cases are NOT read from here or from that
 /// lane's live directory: the suite reads the app's frozen copy in `test/fixtures/corpus/`.
 ///
-/// This is test support only: the app never assembles a v3 body yet (the compiler is a separate
-/// card), and the disassembler deliberately does not depend on anything in here.
+/// This is test support only: `lib/core/script_emitter.dart` is the app's real writer, and this
+/// builder stays as the independent second writer the disassembler's byte-pinned image is laid
+/// out with - `test/script_emitter_test.dart` emits the same program through the emitter and
+/// compares the two, so a drift on either side shows up. The disassembler deliberately does not
+/// depend on anything in here.
 library;
 
 import 'dart:typed_data';
