@@ -11,7 +11,7 @@ A script is a cell space, a stack, a set of bindings, a body and a data section.
 The Scripts range is retired, and the addresses it held are absorbed into the dynamic range.
 ### Memory Layout
 #### Cell Space
-The cell space is `CellCount` cells of 4 bytes, little endian, indexed from 0 and 4-byte aligned by construction. A cell holds one scalar or one cell of a flattened container: a container occupies adjacent cells from its declared index, with no padding between elements. `CellCount` is a `uint16` and covers the cells of the script's own bodies and of every linked body; the loader checks it against the target's cell budget and the app checks that total at compile time.
+The cell space is `CellCount` cells of 4 bytes, little endian, indexed from 0 and 4-byte aligned by construction. A cell holds one scalar or one cell of a flattened container: a container occupies adjacent cells from its declared index, with no padding between elements. `CellCount` is a `uint16` and covers the cells of the script's own bodies and of every linked body; the loader checks it against the target's cell budget `SCR_CELL_BUDGET`, 4096 cells, and the app checks that total at compile time. The budget is a chosen limit, not a figure the format derives.
 
 | Type | Cells | Note |
 | ---- | ----- | ---- |
@@ -47,7 +47,7 @@ A function record is 4 bytes.
 
 The record carries no argument or result address: with a stack, the arguments are where the calling convention puts them. Arguments are pushed left to right before the call, results are left on the stack left to right, and the callee pops its arguments in push order. A call site therefore pops `in_count` words and pushes `out_count`, both fixed by the record it names, and no record exists for a body the script cannot call.
 #### Loaded Script
-A loaded slot holds the cell space, the `SCRIPT_STACK_CELLS` cells of the stack, the fault record and a copy of the body: this file's instructions, data words, function records and binding records, sized as in the file, plus those of every linked body. It is allocated once at load and never resized or shared.
+A loaded slot holds the cell space, the `SCRIPT_STACK_CELLS` cells of the stack, the fault record and a copy of the body: this file's instructions, data words, function records and binding records, sized as in the file, plus those of every linked body. It is allocated once at load, as one block, and never resized or shared; a failed allocation is refused with `SCRIPT_REFUSE_MEMORY` and the byte count it asked for as its item. The appended bodies share this file's address spaces and each of those is 16 bits, so a file and its libraries above 65,535 instructions or 65,535 data words in total cannot be represented and are refused with `SCRIPT_REFUSE_MEMORY` and item `0xFFFF`.
 
 The body is copied into RAM at load and the VM executes that copy. Rewriting the stored file under a running script cannot reach it.
 ### Execution Model
@@ -218,7 +218,7 @@ These instructions are produced by the app rather than written by an author.
 - The `PushImm` of a zero for `Transform` when the transform has no skew, and the data section: one data word per constant, one data word per cell of a wide literal, and the offset each `PushConst` and `CopyFromConst` carries.
 ### File Format
 #### Script File
-A script file is a 32-byte header followed by its parts, each starting on a 4-byte boundary. A part that would end on a 2-byte boundary is followed by one `0xFFFF` padding halfword.
+A script file is a 32-byte header followed by its parts in the order below. The header, the library table and the function records run together with no padding between them, so an odd `LibraryCount` puts the function records at 2 mod 4; the padding lands once, before the code. Every part from the code on starts on a 4-byte boundary, and the code is followed by one `0xFFFF` padding halfword when its end is not 4-byte aligned.
 
 | Part | Size | Note |
 | ---- | ---- | ---- |
@@ -259,20 +259,28 @@ The code comes first and the data section directly behind it. The code starts at
 | Reserved (bit 4) | Not used by a script file. |
 | Slot (bits 8-15) | The uint8 slot a load-on-boot script loads into. |
 
-The header's cell counts relate as `CellCount` = `LocalCellCount` + the sum of the `CellCount` of every file in the library table; a `LocalCellCount` above `CellCount` is refused.
+The header's two count relations are equalities: `CellCount` = `LocalCellCount` + the sum of the `CellCount` of every file in the library table, and `FunctionCount` = `LocalFunctionCount` + the sum of the `FunctionCount` of every file in it. A broken cell relation, or a `LocalCellCount` above `CellCount`, is refused with `SCRIPT_REFUSE_STACK` and the value that failed; a broken function relation is refused with `SCRIPT_REFUSE_HEADER` and the file id. A record's `entry` indexes its own body's instruction array, so the loader checks a local record's `entry` against this file's array and a library's against that library's array.
+
+A header whose `Reserved` field is not 0, or whose `DescriptionLength` is 1-3 - too short for the description block's 4-byte hash - is inconsistent and refused with `SCRIPT_REFUSE_HEADER`.
 #### Body
 The instruction words are the body, and the data section behind them is read from the same file. An instruction is decoded by the opcode in the high byte of its first word, and its second word is the parameter, so the body decodes from its first word alone.
 
 A branch target and a function entry are instruction indices, and every instruction is two words, so a target inside an instruction is impossible by arithmetic. The loader checks that a target lies inside the instruction-word part and nothing more.
 
-A library body is linked, not copied into the file. The file's own function-record part already lists the linked bodies' records after the local ones, in library order. At load the loader appends the library's instructions after the script's own, its data after the script's own data, and its cells after the script's own. The cell base of the first linked body is the header's `LocalCellCount`, and each later one is the previous library's cell base plus its `CellCount`; the data base of the first linked body is the file's `DataCount`, and each later one is the previous library's data base plus its `DataCount`. It then rebases the appended range in full: the instruction-word base is added to every branch target and to each appended record's `entry`; the data base is added to every constant offset a parameter carries; the cell base is added to every cell index a parameter carries, that is to every `Push` and `Store`; the record base - the index of the library's first record in the calling file's table - is added to every `Call` and `Return` record operand. An address the script forms on the stack - the source and destination of a `Copy`, the index of a `PushN` or `PullN` - is a cell value rather than a parameter, so the loader does not rebase it and the app writes it against the whole loaded cell space. A library that a record needs and does not find refuses the load.
+A body's addresses are checked against its own counts: this file's cell indices against `LocalCellCount` and its constant offsets against `DataCount`, a library's against that library's own `CellCount` and `DataCount`. A binding's range is checked against `CellCount`, because a binding mirrors a field into the whole loaded cell space and may name a linked body's cells.
+
+A library body is linked, not copied into the file. The file's own function-record part already lists the linked bodies' records after the local ones, in library order. At load the loader appends the library's instructions after the script's own, its data after the script's own data, and its cells after the script's own. The cell base of the first linked body is the header's `LocalCellCount`, and each later one is the previous library's cell base plus its `CellCount`; the data base of the first linked body is the file's `DataCount`, and each later one is the previous library's data base plus its `DataCount`. It then rebases the appended range in full: the instruction-word base is added to every branch target and to each appended record's `entry`; the data base is added to every constant offset a parameter carries; the cell base is added to every cell index a parameter carries, that is to every `Push` and `Store`; the record base - the index of the library's first record in the calling file's table - is added to every `Call` and `Return` record operand. An address the script forms on the stack - the source and destination of a `Copy`, the index of a `PushN` or `PullN`, the constant offset of a `CopyFromConst` - is a cell or data value rather than a parameter, so the loader neither rebases nor range-checks it and the app writes it against the whole loaded cell space; its range is a runtime `OPERAND` fault, and only a constant offset a parameter carries, in `PushConst` and the four field operations, is checked at load. A library that a record needs and does not find refuses the load.
+
+Linking is one level deep, a chosen limit rather than one the format derives: a library that names a library of its own, whose records address another body rather than its own (`LocalFunctionCount` not `FunctionCount`), or that declares binding records is refused with `SCRIPT_REFUSE_HEADER` and that library's file id. A binding is a script's own block I/O and the header has one `BindingCount` with no local counterpart, so a library's bindings could only be dropped.
 #### Description Block
 | Offset | Name | Size | Note |
 | ------ | ---- | ---- | ---- |
 | 0 | Body hash | uint32 | Over the file's bytes from offset 0 through the last binding record. |
 | 4 | Payload | `DescriptionLength` - 4 | App-only; the device treats it as opaque bytes. |
 
-The description block is optional. Its hash covers the header, the code and the data section behind it, so a body edited outside the app no longer matches the metadata the app holds, and the load logs that mismatch. **OPEN** - the hash algorithm and the payload's fields are undecided. The payload carries the names, types, prose, input UI specifications and struct view of the script ([[App/Service Views/Script|the app]]); none of it reaches the device's execution.
+The description block is optional. Its hash covers the file's bytes from offset 0 through the last binding record, so a body edited outside the app no longer matches the metadata the app holds, and the load logs that mismatch.
+
+The hash is CRC-32 in the ISO-HDLC form the image CRC uses: reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF` and the register inverted at the end, so `CRC32("123456789")` is `0xCBF43926`. `ConstantHash` in the header is the same function over the whole `CON_XXX` file. **OPEN** - the payload's fields are undecided. The payload carries the names, types, prose, input UI specifications and struct view of the script ([[App/Service Views/Script|the app]]); none of it reaches the device's execution.
 #### Data Section
 The data section holds this file's own constants, one data word each and in no fixed order. A literal wider than a cell occupies consecutive data words in cell order, so a `Name` occupies four data words and a `Matrix` one data word per element in row-major order. A constant is read by its data-word offset from the first data word: `PushConst` pushes one data word, and `CopyFromConst` copies a run of them into cells. A constant is written once by the app, at compile time, and the file's bytes are its only copy; the loaded slot carries its own copy of the data section beside the code that reads it.
 
@@ -282,7 +290,7 @@ A load checks in this order and refuses at the first failure, naming the code an
 1. The file id is inside the file table and the file is present.
 2. The header is complete and the parts its counts imply are inside the file.
 3. Properties bit 3 is set: a previous-format file is refused rather than decoded.
-4. The named slot is free.
+4. The named slot is below `MAX_SCRIPTS` and free: a slot at or above `MAX_SCRIPTS` refuses with `SCRIPT_REFUSE_OPERAND` and the slot as its item, and an occupied slot with `SCRIPT_REFUSE_OCCUPIED`, the item the slot, leaving the occupant untouched and creating no record.
 5. `CellCount` and `StackDepth` fit this target, and `LocalCellCount` fits inside `CellCount`: a `StackDepth` outside 1-32, a `CellCount` above this target's cell budget or a `LocalCellCount` above `CellCount` refuses with `SCRIPT_REFUSE_STACK`.
 6. Every library file in the table is present.
 7. The constant file `ConstantFileId` names is present and its bytes hash to `ConstantHash`: an absent file refuses with `SCRIPT_REFUSE_CONSTANT`, a mismatch with `SCRIPT_REFUSE_CONSTANT_HASH`, and an id of `0xFFFF` skips the check.
@@ -290,9 +298,9 @@ A load checks in this order and refuses at the first failure, naming the code an
 9. Every instruction decodes: its opcode is assigned and its parameter lies inside its space; an instruction count above 65,535 is refused, and so is a `WordCount` that is odd or above 131,070.
 10. Every constant offset is below `DataCount`.
 11. Every binding's block field exists, its type and size match the field, and a write binding names a writable field.
-12. Every library file's header is complete, the parts its counts imply are inside the file, its own `StackDepth` does not exceed the calling file's `StackDepth`, and its cells fit: a short header or a declared part outside the file refuses with `SCRIPT_REFUSE_HEADER`, a `StackDepth` outside 1-32 or above the calling file's, or a cell range that does not fit below the calling file's `CellCount`, with `SCRIPT_REFUSE_STACK`.
+12. Every library file's header is complete, the parts its counts imply are inside the file, its own `StackDepth` does not exceed the calling file's `StackDepth`, its counts close this file's counts exactly, and its cells fit: a short header, a declared part outside the file or a record count that leaves records outside the table refuses with `SCRIPT_REFUSE_HEADER`, a `StackDepth` outside 1-32 or one above the calling file's, or a cell sum that does not equal `CellCount`, with `SCRIPT_REFUSE_STACK`.
 13. Every library file passes the body checks before it is appended: its words decode, every index is inside its own space, its branch targets and record entries lie inside its own instruction-word part, and every constant offset is inside its own data section. An unassigned opcode refuses with `SCRIPT_REFUSE_ENCODING`, an index or constant offset outside its space with `SCRIPT_REFUSE_OPERAND`, and a branch target or record entry outside its instruction-word part with `SCRIPT_REFUSE_TARGET`.
-14. The cells, the stack, the word copy, the data copy and the records are allocated, the body is copied, the linked bodies are appended and rebased - branch targets, cell indices, constant offsets, record `entry` and record operands - and the slot becomes Stopped or Running.
+14. The cells, the stack, the word copy, the data copy and the records are allocated in one block, the body is copied, the linked bodies are appended and rebased - branch targets, cell indices, constant offsets, record `entry` and record operands - and the slot becomes Stopped or Running.
 15. A description block whose hash does not match the file is logged and the load proceeds.
 ### Binding Record
 A binding record is 12 bytes: its fields take 11 and one byte is reserved, so the `ValueInfo` word stays 4-byte aligned in a table read sequentially.
@@ -307,7 +315,7 @@ A binding record is 12 bytes: its fields take 11 and one byte is reserved, so th
 
 The declared type and size are the compile-time view; the device compares them with the field's own metadata at load and never again. Every binding in a file resolves, or the load fails by item: the refusal names the binding's index and the code (`SCRIPT_REFUSE_BINDING`, `SCRIPT_REFUSE_BINDING_TYPE`). Every other binding rule is the app's: several scripts may read one field, no binding conflict is a device refusal, and a write binding to a read-only field is the one exception, because the write cannot succeed. A binding names a `BlockInfo`; there is no name binding and no file versioning. A script that binds no field still runs, and its values are reachable through the management CIDs.
 ### Refusal and Fault Codes
-A failure names its kind. A refusal is a load result of `uint8` where 0 is a loaded script, and its record carries the offending item as a `uint16`.
+A failure names its kind. A refusal is a load result of `uint8` where 0 is a loaded script, and its record carries the offending item as a `uint16`. Every refusal except `SCRIPT_REFUSE_OCCUPIED` and a slot at or above `MAX_SCRIPTS` leaves the slot's `LoadFailed` record holding the code and the item, so the app reads the refusal back through CID 3; those two create no record and leave any occupant untouched.
 #### Refusals
 | Code | Name | Fires when |
 | ---- | ---- | ---------- |
@@ -327,6 +335,21 @@ A failure names its kind. A refusal is a load result of `uint8` where 0 is a loa
 | 13 | `SCRIPT_REFUSE_BINDING_TYPE` | A binding's declared type or size does not match its field. |
 | 14 | `SCRIPT_REFUSE_MEMORY` | A loaded part cannot be allocated. |
 | 15-255 | Reserved | Not used by this format; no load produces it. |
+
+The item that travels with a refusal is the offending thing rather than a message, so the app resolves it against its own copy of the file.
+
+| Code | Item |
+| ---- | ---- |
+| 1, 2 | The file id whose header or part table failed. |
+| 3 | The word index of the offending instruction, the instruction count when `WordCount` is not a whole number of instructions, or the file id when properties bit 3 is clear. |
+| 4 | The slot. |
+| 5 | The value that failed: `StackDepth`, `CellCount`, `LocalCellCount` or a library's `StackDepth`. |
+| 6 | The absent library's file id. |
+| 7 | The branch target or record `entry`. |
+| 8 | The cell index, constant offset, record index or slot. |
+| 9, 10 | The constant file id. |
+| 12, 13 | The binding record index. |
+| 14 | The bytes the load asked for, `0xFFFF` above 65,535. |
 
 | Code | Name | Note |
 | ---- | ---- | ---- |
