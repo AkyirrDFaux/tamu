@@ -24,14 +24,14 @@
 #ifdef USE_SCRIPTS
 
 // The new file format's types (Core/Services/ScriptFile.h) and its loader
-// (Core/Services/ScriptLoader.h). The loader is not on the device path yet - the previous
-// format's service below still owns CID 1 and the boot load, and the app still writes that
-// format - but it must compile for the target as well as the host, so this TU carries it. The
-// next piece (the interpreter) replaces this service with it.
+// (Core/Services/ScriptLoader.h). The management CIDs, the pass and the boot load are now the
+// loader's and the interpreter's (Core/Services/ScriptManage.h, bound to the device in
+// ScriptDevice.h); what is left in this class is the previous format's engine, which nothing loads
+// and nothing ticks any more and which is reached only by the retired Scripts register range
+// (RegisterDispatch/Read/Write/Enumerate). It is kept until that range and this class go together.
 //
 // The interpreter (Core/Services/ScriptInterp.h) rides here for the same reason: it must compile
-// for the target, and the service does not dispatch it yet - a slot is started, ticked and parked
-// by the piece that replaces this class, not by this one.
+// for the target from either entry point.
 #include "Core/Services/ScriptFile.h"
 #include "Core/Services/ScriptLoader.h"
 #include "Core/Services/ScriptInterp.h"
@@ -49,11 +49,10 @@ struct ExprParser;
 class ScriptService
 {
 public:
-    bool Handle(const PacketFrame &Frame); // management CID dispatch; true if consumed
-
     // Called directly across the tree: the Dispatcher (HandleResponse), the device main loops
     // (Tick, BootLoad) and the Register service (Active, KeyCount, GetIoPointer, GetEntry,
-    // SetEntry).
+    // SetEntry). The management CIDs are NOT here: they belong to the new service
+    // (Core/Services/ScriptManage.h), which the Dispatcher routes to.
     void HandleResponse(const PacketFrame &Frame);
     void Tick(uint32_t NowMs);
     void BootLoad();

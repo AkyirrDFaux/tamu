@@ -115,6 +115,10 @@ const size_t StaticBlockNum = sizeof(StaticBlockRegistry) / sizeof(StaticBlockDe
 // restored LED state after boot.
 #define LEDBUTTON_REG_INDEX 0
 
+// The script service's device half. Pulled after the static block registry: Register.h names it, and
+// its field hooks resolve a script binding's BlockInfo through it.
+#include "Core/Services/ScriptDevice.h"
+
 // Device implementations (drive the actual pins); included after the block instances.
 #include "PWM.h"
 #include "Button.h"
@@ -194,7 +198,7 @@ int main(void)
 
         ButtonsUpdate();
         LEDButtonUpdate();
-        Script.Tick(DeviceStatus.UptimeMs); // run loaded script programs (Docs/Services/Script.md)
+        ScriptMgmt.Tick(DeviceStatus.UptimeMs); // one dispatch per active slot (Docs/Services/Script.md)
 
         uint32_t NowMs = Now();
 

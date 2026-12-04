@@ -589,6 +589,53 @@ echo "### native script interpreter NOT_IMPL build (a Nop the switch was built w
 build_run "script_interp_notimpl" "script_interp_test.cpp" -DUSE_SCRIPTS -DSCR_INTERP_OMIT_NOP
 echo
 
+# t_c40baf3d: the script service's management CIDs (Core/Services/ScriptManage.h) over the new
+# loader and interpreter: CID 0's slot map, 1's load with its refusal code and item, 2's unload,
+# 3's 8-byte report record (and its refusal form at a load-failed slot), 4's start/stop/pause/resume
+# with start clearing the fault/pointer/stack/call depth, 5's cells + operation stack + call stack
+# with their depths, 6's instruction index, and 7's cell range (one frame and streamed, refused past
+# CellCount) - plus the pass (one dispatch per slot, slot order) and the verbs (a script's
+# LoadScript/UnloadScript reaching the same registry the CIDs do). Every reply's bytes are printed.
+echo "### native script management-CID tests (CIDs 0-7 over the real loader and VM)"
+build_run "script_mgmt" "script_mgmt_test.cpp" -DUSE_SCRIPTS
+echo
+
+# t_c40baf3d: the device half. The manager is host-tested above; these pin that the DEVICE actually
+# serves the CIDs from it (a green manager test with the old service still on the wire would prove
+# nothing), that the pass and the boot load are the new ones, and that the report record is one
+# 8-byte frame.
+echo "### source guard: the management CIDs are served by the new manager (dispatch, pass, boot)"
+MGMT_FAIL=0
+MGMT_H="$ROOT/src/Core/Services/ScriptManage.h"
+MGMT_DEV="$ROOT/src/Core/Services/ScriptDevice.h"
+MGMT_DISP="$ROOT/src/Core/Functions/Dispatcher.h"
+MGMT_MAIN="$ROOT/src/Devices/Tamu_v2.0A/Main.h"
+if ! grep -q 'ScriptMgmt.Handle(Frame);' "$MGMT_DISP"; then
+    echo "FAIL $MGMT_DISP: the Script service case no longer routes to ScriptMgmt.Handle"
+    MGMT_FAIL=1
+fi
+if grep -q 'Script.Handle(Frame);' "$MGMT_DISP"; then
+    echo "FAIL $MGMT_DISP: the previous format's service is answering management CIDs again"
+    MGMT_FAIL=1
+fi
+if ! grep -q 'ScriptMgmt.BootLoad();' "$MGMT_MAIN" || ! grep -q 'ScriptMgmt.Tick(' "$MGMT_MAIN"; then
+    echo "FAIL $MGMT_MAIN: the boot load and the pass must be the new manager's"
+    MGMT_FAIL=1
+fi
+if [ "$(grep -c 'define SCR_REPORT_SIZE 8' "$MGMT_H")" != 1 ]; then
+    echo "FAIL $MGMT_H: the report record must be one 8-byte frame"
+    MGMT_FAIL=1
+fi
+if ! grep -q 'Mgr.Handle(Cid, Payload, Len, Frag, Frags)' "$MGMT_DEV" ||
+   ! grep -q 'SendFragFragment(Frame, F, OutFrags, N);' "$MGMT_DEV" ||
+   ! grep -q 'SendResponse(Frame, Reply, Total);' "$MGMT_DEV"; then
+    echo "FAIL $MGMT_DEV: the device must stream CID 0/5 and frame every other reply from the manager's bytes"
+    MGMT_FAIL=1
+fi
+[ $MGMT_FAIL = 0 ] && echo "PASS: CIDs 0-7 are served by the new manager, and its pass and boot load are the device's"
+fail=$((fail + MGMT_FAIL))
+echo
+
 # t_5fa3b72f: the golden corpus (firmware/test/corpus/) - hand-assembled SCR_XXX images with their
 # starting cells, fields and expected final cells/stack/state/log. This is the harness the app's
 # Dart test reads too; test/corpus/README.md states the schema.

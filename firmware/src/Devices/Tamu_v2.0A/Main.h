@@ -192,6 +192,11 @@ const size_t StaticBlockNum = sizeof(StaticBlockRegistry) / sizeof(StaticBlockDe
 // Subscriptions.h includes Register.h, whose split files name the board's StaticPer above.
 #include "Core/Services/Subscriptions.h"
 
+// The script service's device half (Core/Services/ScriptDevice.h): the management CIDs, the pass and
+// the boot load all run on the new loader and VM. Pulled after Register.h, which its field hooks
+// resolve a BlockInfo through, and before the boot code below that calls it.
+#include "Core/Services/ScriptDevice.h"
+
 #include "PWM.h"
 #include "Button.h"
 #include "AccGyr.h"
@@ -296,7 +301,7 @@ if (!AppInterface.Connected) { ESP_LOGI("INIT","b2 backups"); }
     WifiSettingsInit();
 #endif
     ResetTraceMark(RESET_TRACE_SITE_SCRIPT, TimeFromBoot());
-Script.BootLoad();         // loads SCR_XXX scripts flagged load-on-boot (Docs/Services/Script.md)
+ScriptMgmt.BootLoad();     // loads the SCR_XXX files flagged load-on-boot into their declared slots
     // Each panel's map comes from the FILE its Layout File Name register names - the same load a
     // register write runs, done once here because the boot recall restores the field but does not
     // re-run its write trigger (owner rule, 2026-11-03: "No layout should be pre-loaded in the
@@ -459,7 +464,7 @@ LED.Setup();
         ProcessBus();
         ResetTraceMark(RESET_TRACE_SITE_LOOP_BUS, TimeFromBoot());
         Subscriptions.Tick(DeviceStatus.UptimeMs); // periodic provider triggers (docs: checked from the main loop)
-        Script.Tick(DeviceStatus.UptimeMs);       // run loaded script programs (Docs/Services/Script.md)
+        ScriptMgmt.Tick(DeviceStatus.UptimeMs);    // one dispatch per active slot, in slot order
 #ifdef TYPE_CORE
         DeviceSvc.PollBootloaderPassthrough();    // settles a bootloader passthrough (CIDs 0x20-0x22)
 #endif

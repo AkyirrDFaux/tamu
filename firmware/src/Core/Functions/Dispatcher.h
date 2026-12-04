@@ -9,6 +9,7 @@
 #include "Core/Services/LogHandler.h"
 #include "Core/Services/Storage.h"
 #include "Core/Services/Register.h"
+#include "Core/Services/ScriptDevice.h" // the script service's management CIDs (ScriptManage.h)
 #include "Core/Services/Subscriptions.h"
 // Backup/restore system needs these (not dispatched as services)
 #include "Core/Services/StaticMemory.h"
@@ -136,7 +137,11 @@ void DispatchPacket(const PacketFrame &Frame)
         case ServiceType::Script:
 #ifdef USE_SCRIPTS
             DeviceLog("DISP", "dispatch Script cid=%d", Cid);
-            Script.Handle(Frame);
+            // Management CIDs 0-7 belong to the new loader and VM
+            // (Core/Services/ScriptManage.h, bound in ScriptDevice.h). The previous format's
+            // service is still compiled for the retired Scripts register range, but it no longer
+            // answers a command: it loads nothing and ticks nothing.
+            ScriptMgmt.Handle(Frame);
 #endif
             break;
 
