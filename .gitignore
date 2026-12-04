@@ -61,3 +61,7 @@ Docs/.obsidian/workspace.json
 app/test/hil/logs/
 # --- Built images kept for flashing (build outputs, never committed) ---
 /binaries/
+
+# scratch and agent worktrees, never content
+.worktrees/
+firmware/.tmp-native/

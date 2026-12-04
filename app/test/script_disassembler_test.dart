@@ -27,8 +27,9 @@ import 'support/script_image_builder.dart';
 ///  3. run `flutter test --exclude-tags hil`, and settle a case the decoder cannot read in the
 ///     decoder or in the fixture - never by pointing a test back at the live directory.
 ///
-/// The copy at this commit came from firmware 34e448e (2026-12-04, "firmware: the script golden
-/// corpus - 11 hand-assembled images and their runner").
+/// The copy at this commit came from firmware e019594 (2026-12-04), the commit that put
+/// `InstructionCount` (uint16 at 12) and a uint16 `Reserved` at 14 in the header in place of the
+/// old uint32 word count.
 void main() {
   group('header', () {
     test('reads every count and lays the parts out from them', () {
@@ -38,7 +39,6 @@ void main() {
       expect(header.localCellCount, 16);
       expect(header.stackDepth, 8);
       expect(header.functionCount, 1);
-      expect(header.wordCount, 50);
       expect(header.instructionCount, 25);
       expect(header.dataCount, 1);
       expect(header.isFunctionLibrary, isFalse);
@@ -70,7 +70,7 @@ void main() {
       );
       expect(
         hexOf(image),
-        '08 00 10 00 10 00 08 00 00 00 00 00 04 00 00 00 00 00 ff ff '
+        '08 00 10 00 10 00 08 00 00 00 00 00 02 00 00 00 00 00 ff ff '
         '00 00 00 00 00 00 00 00 00 00 00 00 00 c4 07 00 00 46 00 00',
       );
     });
@@ -273,6 +273,22 @@ void main() {
       expect(row.problem, contains('unassigned'));
     });
 
+    test('an unassigned opcode is reported at its instruction index', () {
+      final decoded = ScriptDisassembler.disassemble(
+        buildScriptImage(
+          words: [
+            ...instructionWords(0xC1, 0),
+            ...instructionWords(0xC2, 1),
+            ...instructionWords(0x46),
+            ...instructionWords(0xD0),
+          ],
+        ),
+      );
+      expect(decoded.instructions.length, 4);
+      expect(decoded.problems.single, contains('instruction 3 (0xd0)'));
+      expect(decoded.problems.single, contains('unassigned'));
+    });
+
     test('a parameter on an opcode that takes none is reported', () {
       final decoded = ScriptDisassembler.disassemble(
         buildScriptImage(words: instructionWords(0x46, 7)),
@@ -338,16 +354,35 @@ void main() {
       );
     });
 
-    test('an odd word count is half an instruction, so it is refused', () {
+    test('a non-zero Reserved at offset 14 is an inconsistent header', () {
       expect(
         () => ScriptDisassembler.disassemble(
-          buildScriptImage(words: [0xC400, 3, 0x4600]),
+          buildScriptImage(words: instructionWords(0x46), reserved16: 1),
         ),
         throwsA(
           isA<ScriptImageRefused>().having(
             (r) => r.problems.single,
             'the reason',
-            contains('odd'),
+            allOf(contains('Reserved'), contains('offset 14')),
+          ),
+        ),
+      );
+    });
+
+    test('an InstructionCount the code part cannot fill is refused', () {
+      // Two instructions in the file, eight declared: the code part ends 28 B past the end.
+      expect(
+        () => ScriptDisassembler.disassemble(
+          buildScriptImage(
+            words: [...instructionWords(0xC4, 1), ...instructionWords(0x46)],
+            instructionCountOverride: 8,
+          ),
+        ),
+        throwsA(
+          isA<ScriptImageRefused>().having(
+            (r) => r.problems.single,
+            'the reason',
+            allOf(contains('instruction words'), contains('past the end')),
           ),
         ),
       );

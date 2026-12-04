@@ -2,8 +2,11 @@
 
 `app/test/fixtures/corpus/` is a copy of `firmware/test/corpus/`, taken from firmware commit
 
-    34e448e  firmware: the script golden corpus - 11 hand-assembled images and their runner
-             (t_5fa3b72f, 2026-12-04)
+    e019594  firmware: the script header carries `InstructionCount` (uint16 at 12) and a
+             `Reserved` uint16 at 14, so the images' word 6 halved (t_77dc5388, 2026-12-04)
+
+The case files are byte-identical to the firmware lane's: the only word that moved in this re-sync
+is word 6, the header's `InstructionCount`, which the old layout held as a uint32 word count.
 
 `firmware/test/corpus/` stays AUTHORITATIVE: the firmware lane owns it and adds a case whenever the
 interpreter grows one. This copy is the app's contract, and `test/script_disassembler_test.dart`

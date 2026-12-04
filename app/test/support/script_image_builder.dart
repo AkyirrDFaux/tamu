@@ -43,8 +43,9 @@ List<int> functionRecord(int entry, int inCount, int outCount) => [
 /// bytes before it - [bodyHashOverride] builds the mismatched block a stale copy has.
 /// [trailingBytes] adds bytes after the last part, unhashed, the way a foreign writer might.
 ///
-/// The overrides exist to build the *broken* images the refusals are about (an odd word count, a
-/// data section the header mis-declares); a well-formed image needs none of them.
+/// The overrides exist to build the *broken* images the refusals are about (an `InstructionCount`
+/// the body cannot fill, a non-zero Reserved at offset 14, a data section the header
+/// mis-declares); a well-formed image needs none of them.
 Uint8List buildScriptImage({
   // Properties word; bit 3 (encoding) is set by this format.
   int properties = 0x08,
@@ -57,8 +58,9 @@ Uint8List buildScriptImage({
   List<int> libraries = const [],
   List<ScriptDescriptionEntry> names = const [],
   int? bodyHashOverride,
-  int? wordCountOverride,
+  int? instructionCountOverride,
   int? dataCountOverride,
+  int reserved16 = 0,
   int trailingBytes = 0,
 }) {
   final payload = names.isEmpty
@@ -96,7 +98,8 @@ Uint8List buildScriptImage({
   image[9] = libraries.length & 0xFF;
   image[10] = 0; // binding records
   image[11] = 0; // reserved
-  u32(12, wordCountOverride ?? words.length);
+  u16(12, instructionCountOverride ?? words.length ~/ 2); // this file's own instructions
+  u16(14, reserved16); // the header's second Reserved field, 0
   u16(16, dataCountOverride ?? dataWords.length);
   u16(18, 0xFFFF); // ConstantFileId: this file shares no constant file
   u32(20, descriptionLength);

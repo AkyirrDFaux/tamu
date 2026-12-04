@@ -192,7 +192,6 @@ class _ScriptBytecodeViewState extends State<ScriptBytecodeView> {
             ),
             TamuChip('${decoded.imageSize} B'),
             TamuChip('cells ${header.cellCount}'),
-            TamuChip('words ${header.wordCount}'),
             TamuChip('data ${header.dataCount}'),
             if (header.functionCount > 0)
               TamuChip('functions ${header.functionCount}'),

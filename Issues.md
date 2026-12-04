@@ -2767,9 +2767,9 @@ format, the slot numbering or any opcode changed.
 
 ## E100 The app still writes the previous script file format, so nothing it stores has a v3 body (2026-12-04, card t_fd63054b)
 
-`Docs/Services/Script.md` specifies the current file: a 32-byte header (`CellCount`, `WordCount`,
-`DataCount`), a run of 4-byte instructions, and `Properties` bit 3 set by the format
-(`Script.md:234-260`). The app's codec (`app/lib/core/script_file.dart`, 24-byte header, ValueInfo
+`Docs/Services/Script.md` specifies the current file: a 32-byte header (`CellCount`,
+`InstructionCount`, `DataCount`), a run of 4-byte instructions, and `Properties` bit 3 set by the
+format (`Script.md:234-260`). The app's codec (`app/lib/core/script_file.dart`, 24-byte header, ValueInfo
 tables, the `Type|Subtype|Value` symbol stream with `Endline` terminators) and its editor
 (`script_draft.dart`) still write the previous generation, and `firmware/src/Core/Services/` carries
 no `PushImm`/`PushConst`/`CopyFromConst` yet, so the device and the app agree with each other and

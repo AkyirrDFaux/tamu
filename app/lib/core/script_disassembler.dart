@@ -12,10 +12,11 @@
 ///
 /// Two rules shape the API:
 ///
-///  * **The header is the authority.** `CellCount`, `WordCount` and `DataCount` come from the
-///    32-byte header, and each parameter is checked against the space the header declares. A
-///    body whose instructions run past the end of the image is REFUSED ([ScriptImageRefused]),
-///    never decoded short: guessing the missing words would invent instructions.
+///  * **The header is the authority.** `CellCount`, `InstructionCount` and `DataCount` come
+///    from the 32-byte header, and each parameter is checked against the space the header
+///    declares. A body whose instructions run past the end of the image is REFUSED
+///    ([ScriptImageRefused]), never decoded short: guessing the missing words would invent
+///    instructions.
 ///  * **The opcode fixes the parameter's space** (`Script.md:95`), so a parameter carries no type
 ///    tag here either: the table below is the single place an opcode's meaning is stated.
 library;
@@ -28,11 +29,9 @@ const int scriptImageHeaderSize = 32;
 /// Bytes of one instruction: an opcode word and a parameter word, each 16 bits.
 const int scriptInstructionBytes = 4;
 
-/// The largest instruction-word count a script file may declare (Docs "Load Order" step 9:
-/// `WordCount` above 131,070 is refused).
-const int scriptMaxInstructionWords = 131070;
-
-/// The largest instruction count a script file may declare (65,535 instructions, `Script.md:96`).
+/// The largest instruction count a script file may declare. `InstructionCount` is a uint16, so
+/// the field itself carries the 65,535-instruction cap of `Script.md:96` - 256 KB at 4 B per
+/// instruction - and a file larger than that cannot state it.
 const int scriptMaxInstructions = 65535;
 
 /// The bytes of a function record (Docs "Function Records").
@@ -810,7 +809,7 @@ class ScriptImageHeader {
     required this.localFunctionCount,
     required this.libraryCount,
     required this.bindingCount,
-    required this.wordCount,
+    required this.instructionCount,
     required this.dataCount,
     required this.constantFileId,
     required this.descriptionLength,
@@ -839,8 +838,9 @@ class ScriptImageHeader {
   final int libraryCount;
   final int bindingCount;
 
-  /// Instruction words, 2 B each and two per instruction, this file's own.
-  final int wordCount;
+  /// This file's own instructions, 4 B each: the header's `InstructionCount`, a uint16 at
+  /// offset 12 (`Script.md:246`).
+  final int instructionCount;
 
   /// Data words in the data section.
   final int dataCount;
@@ -858,7 +858,7 @@ class ScriptImageHeader {
   /// to a 4-byte boundary (`Script.md:233`).
   final int codeOffset;
 
-  /// The end of the instruction words, `codeOffset + 2 x WordCount`.
+  /// The end of the code, `codeOffset + 4 x InstructionCount`.
   final int codeEnd;
 
   /// Where the data section starts: the code's end, rounded up to a 4-byte boundary (the
@@ -874,9 +874,6 @@ class ScriptImageHeader {
 
   /// Where the image ends as the header's own counts describe it.
   final int imageEnd;
-
-  /// Instructions in this file's own body.
-  int get instructionCount => wordCount ~/ 2;
 
   bool get isFunctionLibrary =>
       properties & ScriptImageProperties.functionLibrary != 0;
@@ -1225,7 +1222,8 @@ ScriptImageHeader _layout(List<int> image) {
   final localFunctionCount = image[8];
   final libraryCount = image[9];
   final bindingCount = image[10];
-  final wordCount = uint32FromBytes(image, 12);
+  final instructionCount = u16FromBytes(image, 12);
+  final reserved16 = u16FromBytes(image, 14);
   final dataCount = u16FromBytes(image, 16);
   final constantFileId = u16FromBytes(image, 18);
   final descriptionLength = uint32FromBytes(image, 20);
@@ -1236,7 +1234,7 @@ ScriptImageHeader _layout(List<int> image) {
   final codeOffset = align4(
     functionOffset + functionCount * scriptFunctionRecordBytes,
   );
-  final codeEnd = codeOffset + wordCount * 2;
+  final codeEnd = codeOffset + instructionCount * scriptInstructionBytes;
   final dataOffset = align4(codeEnd);
   final dataEnd = dataOffset + dataCount * 4;
   final bindingOffset = dataEnd;
@@ -1262,19 +1260,12 @@ ScriptImageHeader _layout(List<int> image) {
       ]);
     }
   }
-  if (wordCount.isOdd) {
+  // A non-zero Reserved is a header this format never writes (`Script.md:265`), the same kind
+  // of inconsistency a part table that runs past the file is: say so rather than decode a body
+  // whose position the header cannot be trusted to state.
+  if (reserved16 != 0) {
     throw ScriptImageRefused([
-      'WordCount $wordCount is odd, and an instruction is two words',
-    ]);
-  }
-  if (wordCount > scriptMaxInstructionWords) {
-    throw ScriptImageRefused([
-      'WordCount $wordCount is above $scriptMaxInstructionWords, the most a file may declare',
-    ]);
-  }
-  if (wordCount ~/ 2 > scriptMaxInstructions) {
-    throw ScriptImageRefused([
-      '${wordCount ~/ 2} instructions is above the $scriptMaxInstructions a file may hold',
+      'the header Reserved field at offset 14 is $reserved16, and this format keeps it 0',
     ]);
   }
   return ScriptImageHeader(
@@ -1286,7 +1277,7 @@ ScriptImageHeader _layout(List<int> image) {
     localFunctionCount: localFunctionCount,
     libraryCount: libraryCount,
     bindingCount: bindingCount,
-    wordCount: wordCount,
+    instructionCount: instructionCount,
     dataCount: dataCount,
     constantFileId: constantFileId,
     descriptionLength: descriptionLength,
