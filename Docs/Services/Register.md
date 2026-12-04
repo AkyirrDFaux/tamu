@@ -23,8 +23,8 @@ Memory with 32-bit alignment, covering system, static and dynamic blocks. It is 
 | System             | 0           |                 |
 | Static block types | ...         |                 |
 | Dynamic            | 0x3F0-0x3F3 | Instances 0-63 per type; global index 0-255 across the four banks |
-| Scripts            | 0x3F4-0x3F7 | Instances 0-63 per type; global index 0-255 across the four banks |
 | Reserved           | 0x3F8-0x3FF |                 |
+Scripts are not a block type: the Scripts range is retired, and dynamic allocation covers the addresses it held.
 ### System + Static Memory Blocks
 Basic flat memory, directly accessible internally by the device, with a compile-time layout. A write of a different type fails; a write of a different length to a `Name`, `Filename` or `Text` field does not - those are fixed-size character fields, typically 8 or 16 bytes, where a shorter value is null-padded at the end and a longer one is cut off to fit the field (the write succeeds, clamped to the field width).
 

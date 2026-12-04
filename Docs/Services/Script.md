@@ -10,7 +10,7 @@ A script is a cell space, a stack, a set of bindings and a body of 16-bit instru
 
 A script is not a block: it has no Register block, no fields and no keys of its own, and its outputs are writes to fields the receiving blocks already expose. It is not typed at run time: no instruction reads a type, converts by one or dispatches on one. It is not migrated: a file written for the previous instruction format is refused by name, and the app recompiles stored scripts from the setup archive instead.
 
-**OPEN** - [[Services/Register|Register]] still lists the Scripts range 0x3F4-0x3F7, which no longer has script values to address; whether that range stays routed or is retired with the script blocks is undecided.
+The Scripts range is retired, and the addresses it held are absorbed into the dynamic range. A script's values are addressed through its description block and its binding records, never through [[Services/Register|Register]].
 ### Memory Layout
 #### Cell Space
 The cell space is `CellCount` cells of 4 bytes, little endian, indexed from 0 and 4-byte aligned by construction. A cell holds one scalar or one cell of a flattened container: a container occupies adjacent cells from its declared index, with no padding between elements. `CellCount` is a `uint8`, so a script has at most 255 cells.
@@ -96,7 +96,7 @@ A parked script is not refreshed: a script in `Waiting`, `Paused`, `Finished` or
 
 A read binding's cells are ordinary cells, and the script may write them. A field changes only through a write binding, so a script that clamps or corrects its input declares a read binding and a write binding on the same field.
 
-**OPEN** - whether a read binding copies its field on every dispatch or only when the field carries a new value or a changed stamp is undecided.
+A read binding copies its field on every dispatch of the script, never only when the field carries a new value or a changed stamp.
 #### Waiting
 `Delay` parks the script until a wake time and yields; each pass costs one comparison and, when due, the script returns to Running at the next word. A span of 0 parks the script until the next pass.
 
@@ -132,18 +132,13 @@ An instruction stream is a sequence of 16-bit little-endian words. Each word is 
 | 3 | Constant | 0 | 1 | Payload is a pool key, 0-0xFFF. |
 | 4 | Immediate integer | 0 | 1 | 0-4095. |
 | 5 | Immediate other | 0 | 1 | Bits 11-8 are the subtype, bits 7-0 the value. |
-| 6 | Escape | - | - | Two words, 4 bytes. |
-| 7-15 | Unassigned | - | - | Refused at load. |
+| 6-15 | Unassigned | - | - | Refused at load. |
 
 The immediate subtypes of class 5 are 0 for `Bool` (0 or 1), 1 for a state value, 2 for a type value and 3 for a `Char`. Every literal that does not fit the immediate form is a pool entry of class 3, so no operand needs a second word.
 #### Operand Words
 An opcode's operands follow it as bare `uint16` words: they carry no class, and their meaning is fixed by the opcode. A branch target is a word offset in the file's word array, and a word array holds at most 65,535 words for that reason.
 
 Where an instruction's effect is read from an operand - a call's arity, a field operation's cell count - the number is in the stream, so the effect at every site is still static and the app's depth analysis uses the operand rather than a run-time value.
-#### Escape
-An escape is two words: the first carries class 6, a 4-bit subtype in bits 11-8 and the high 8 bits of a 24-bit value in bits 7-0; the second carries the low 16 bits. Subtype 0 is a wide integer and subtype 1 a pool key above 0xFFF; subtypes 2-15 are unassigned.
-
-No instruction in this revision emits an escape, and the loader refuses one. **OPEN** - the use an escape is held for is undecided.
 ### Instruction Set
 An opcode is a category of 4 bits and an opcode number of 8 bits, held in one class 0 word. A binary operation takes its left operand from the deeper cell and its right operand from the top of the stack.
 
@@ -403,7 +398,7 @@ A failure names its kind. A refusal is a load result of `uint8` where 0 is a loa
 | 0 | `SCRIPT_REFUSE_NONE` | The script loaded. |
 | 1 | `SCRIPT_REFUSE_ID` | The file id is outside the file table or no such file exists. |
 | 2 | `SCRIPT_REFUSE_HEADER` | The header is short, or a part it declares lies outside the file. |
-| 3 | `SCRIPT_REFUSE_ENCODING` | Properties bit 3 is clear, a class or opcode is unassigned, or an escape word appears. |
+| 3 | `SCRIPT_REFUSE_ENCODING` | Properties bit 3 is clear, or a class or opcode is unassigned. |
 | 4 | `SCRIPT_REFUSE_OCCUPIED` | The named slot already holds a loaded script. |
 | 5 | `SCRIPT_REFUSE_STACK` | `StackDepth` is 0 or above this target's limit, or the cell space cannot be allocated. |
 | 6 | `SCRIPT_REFUSE_LIBRARY` | A library file in the table is absent. |
