@@ -19,6 +19,12 @@
 //   7  a cell range, one frame and streamed, and the operand refusal past CellCount.
 // Plus the two paths that ride on the same registry: the boot load (the slot the file declares) and
 // the script verbs (LoadScript/UnloadScript/Start... reach the same methods the CIDs do).
+//
+// t_fa415c42: and every reply's WHOLE BYTE IMAGE, for all five payload kinds, with the boundary
+// cases - CellCount 0 and 255, StackTop 0 and a full operation stack, CallDepth 0 and its limit, a
+// slot map with empty slots, and a reply that crosses a fragment boundary. The streamed replies are
+// cut into fragments through ScriptReply.h (the device's own arithmetic) with Packet.h's own
+// WriteFragInfo for each 4-byte header, so a shifted, dropped or repeated fragment fails here.
 
 #include <cstdint>
 #include <cstdio>
@@ -28,7 +34,13 @@
 
 #include "check.h"
 
+#include "Blocks/DeviceInfo.h" // DeviceStatusStruct, which Packet.h forward-uses
 #include "Core/Services/ScriptManage.h"
+#include "Core/Services/ScriptReply.h" // ScrReplySplit: the device's fragment cut
+
+// Packet.h's PacketConstruct/FinalizeReplyTo read the device's own identity; this test never builds
+// a frame (it writes the 4-byte frag info itself), so a zeroed record is enough to link.
+DeviceStatusStruct DeviceStatus = {};
 
 // ---- A file in the spec's layout --------------------------------------------
 struct Image {
@@ -472,6 +484,323 @@ static void TestInternal() {
     CHECK(!R.Answered(SCR_CID_INTERNAL, &Empty, 1));
 }
 
+//---- Byte-exact reply images and the fragment cut (t_fa415c42) ---------------
+//
+// A management reply is a byte count and a byte reader, so the failure this section guards is a
+// SHIFT: every field still "parses" - from the wrong offsets - and a CHECK on a field's value then
+// reads a plausible number. (That is what was reported for CID 5: the two bytes after the count
+// read as a gap, when they are the low half of cell 0.) So each payload kind is asserted as a whole
+// byte IMAGE, built from the documented layout (Docs/Services/Script.md "Management Commands (050x)")
+// by this file's own little-endian writer, never by asking ReplyByte twice.
+//
+// The five kinds that leave the device and their documented sizes:
+//   CID 1  refusal code u8, item u16                                      3 bytes
+//   CID 3  the report record: state u8, depth u8, word u16, error u32      8 bytes
+//   CID 5  count u16, cells u32xN, top u8, stack u32xT, depth u8,
+//          return words u16xD                           2 + 4N + 1 + 4T + 1 + 2D
+//   CID 0  a file id u16 per slot, 0xFFFF where the slot is empty 2 * MAX_SCRIPTS
+//   CID 7  a result code u8 (so do 2, 4 and 6)                             1 byte
+// CID 0 and 5 are the streamed ones, so they are also cut into fragments here through
+// ScriptReply.h - the same arithmetic the device layer sends with - and each fragment's 4-byte
+// [current u16][total u16] header is written by Packet.h's own WriteFragInfo.
+
+// The reply, as one image, against the image the layout says. On a difference it names the first
+// byte that disagrees, because "3 bytes, want 3 bytes" would hide exactly the shift.
+static void ExpectBytes(const char *What, const std::vector<uint8_t> &Reply,
+                        const std::vector<uint8_t> &Want, size_t PrintMax = 40) {
+    Print(What, Reply, PrintMax);
+    CHECK_EQ(Reply.size(), Want.size());
+    const size_t N = Reply.size() < Want.size() ? Reply.size() : Want.size();
+    size_t First = (size_t)-1;
+    for (size_t i = 0; i < N; ++i)
+        if (Reply[i] != Want[i]) { First = i; break; }
+    if (First != (size_t)-1) {
+        std::printf("  %-26s want:", "");
+        for (size_t i = 0; i < Want.size() && i < PrintMax; ++i) std::printf(" %02X", Want[i]);
+        std::printf("%s\n", Want.size() > PrintMax ? " ..." : "");
+        std::printf("  first difference at byte %u: got %02X, want %02X\n",
+                    (unsigned)First, Reply[First], Want[First]);
+    }
+    CHECK(First == (size_t)-1);
+}
+
+// A slot the layout boundaries need and no file can express: CellCount 0, or 255 cells, or a full
+// operation stack. Attached to the registry directly, and owned here (the manager does not free a
+// record a load did not create).
+struct RawSlot {
+    ScrSlot *S = nullptr;
+    uint32_t *Cell = nullptr;
+    uint32_t *Stack = nullptr;
+    RawSlot(Rig &R, uint16_t Slot, uint16_t Cells, uint8_t StackCells) {
+        S = new ScrSlot();
+        S->Slot = Slot;
+        S->FileId = 0x055;
+        S->CellCount = Cells;
+        S->LocalCellCount = Cells;
+        Cell = new uint32_t[Cells ? Cells : 1];
+        for (uint16_t i = 0; i < Cells; ++i) Cell[i] = 0xA5B6C7D8u + i * 0x01010101u;
+        S->Cells = Cell;
+        Stack = new uint32_t[SCR_STACK_CELLS];
+        for (uint32_t i = 0; i < SCR_STACK_CELLS; ++i) Stack[i] = 0;
+        S->Stack = Stack;
+        S->StackTop = StackCells;
+        R.M.Slots.Entry[Slot] = S;
+    }
+    ~RawSlot() {
+        delete[] Cell;
+        delete[] Stack;
+        delete S;
+    }
+};
+
+// The reply as the device puts it on the wire: one frame per fragment, each 4-byte frag info
+// followed by its content slice, concatenated back to the reply it was cut from.
+static std::vector<std::vector<uint8_t>> FragmentReply(const std::vector<uint8_t> &Reply,
+                                                       bool WordStream) {
+    const uint16_t Total = (uint16_t)Reply.size();
+    const ScrReplySplit Split = ScrReplySplitFor(Total, WordStream);
+    std::vector<std::vector<uint8_t>> Out;
+    size_t Covered = 0;
+    for (uint16_t F = 0; F < Split.Frags; ++F) {
+        const uint16_t Off = ScrReplyFragOffset(Split, F);
+        const uint16_t N = ScrReplyFragLen(Split, Total, F);
+        std::vector<uint8_t> Frame(4, 0);
+        WriteFragInfo(Frame.data(), F, Split.Frags);
+        Frame.insert(Frame.end(), Reply.begin() + Off, Reply.begin() + Off + N);
+        Out.push_back(std::move(Frame));
+        Covered += N;
+    }
+    // The cut may not drop or repeat a byte of the reply: the fragments' contents ARE the reply.
+    CHECK_EQ(Covered, Reply.size());
+    CHECK_EQ(Out.size(), Split.Frags);
+    return Out;
+}
+
+static void PrintFrags(const char *What, const std::vector<std::vector<uint8_t>> &Frags) {
+    for (size_t F = 0; F < Frags.size(); ++F) {
+        const std::vector<uint8_t> &B = Frags[F];
+        std::printf("  %-26s frag %u/%u info=%02X %02X %02X %02X content=%u B:",
+                    F == 0 ? What : "", (unsigned)F, (unsigned)Frags.size(),
+                    B[0], B[1], B[2], B[3], (unsigned)(B.size() - 4));
+        for (size_t i = 4; i < B.size() && i < 44; ++i) std::printf(" %02X", B[i]);
+        std::printf("%s\n", B.size() > 44 ? " ..." : "");
+    }
+}
+
+// CID 5, byte-exact, on the two shapes the rig actually answered (slot 22 of SCR_102 and slot 21 of
+// SCR_101). These are the live payloads: 24 B and 20 B, with no gap behind the count - the cell
+// pair `00 00 07 00` is ONE little-endian u32 (0x00070000), and the same pattern repeats for every
+// integral-looking cell.
+static void TestReplyImageCid5() {
+    {
+        Rig R;
+        R.AddFile(Counter(), 0x010); // 4 cells
+        CHECK_EQ(R.Load(0x010, 22), SCR_REFUSE_NONE);
+        ScrSlot *S = R.M.Loaded(22);
+        S->Cells[0] = 0x00070000;
+        S->Cells[1] = 0x00010000;
+        S->Cells[2] = 0;
+        S->Cells[3] = 0;
+        S->StackTop = 1;
+        S->Stack[0] = 0x00070000;
+        S->CallDepth = 0;
+
+        const uint8_t Slot = 22;
+        std::vector<uint8_t> Reply = R.Code(SCR_CID_INTERNAL, &Slot, 1);
+        std::vector<uint8_t> Want;
+        Put16(Want, 4);
+        Put32(Want, 0x00070000);
+        Put32(Want, 0x00010000);
+        Put32(Want, 0);
+        Put32(Want, 0);
+        Want.push_back(1); // operation-stack depth
+        Put32(Want, 0x00070000);
+        Want.push_back(0); // call depth
+        ExpectBytes("CID 5 slot 22 (the rig's readback)", Reply, Want);
+        CHECK_EQ(Reply.size(), 24);
+
+        // The whole reply is one fragment, and that fragment is the reply with a 4-byte header.
+        const std::vector<std::vector<uint8_t>> Frags = FragmentReply(Reply, false);
+        PrintFrags("CID 5 slot 22 on the wire", Frags);
+        CHECK_EQ(Frags.size(), 1);
+        CHECK_EQ(Frags[0].size(), Reply.size() + 4);
+        CHECK_EQ(Frags[0][0] | (Frags[0][1] << 8), 0); // current
+        CHECK_EQ(Frags[0][2] | (Frags[0][3] << 8), 1); // total
+        CHECK(std::memcmp(Frags[0].data() + 4, Reply.data(), Reply.size()) == 0);
+    }
+    {
+        // The other live shape: a loop counter and its limit, operation stack empty.
+        Rig R;
+        R.AddFile(Counter(), 0x010);
+        CHECK_EQ(R.Load(0x010, 21), SCR_REFUSE_NONE);
+        ScrSlot *S = R.M.Loaded(21);
+        S->Cells[0] = 1;
+        S->Cells[1] = 400;
+        S->Cells[2] = 0;
+        S->Cells[3] = 0;
+        S->StackTop = 0;
+        S->CallDepth = 0;
+        const uint8_t Slot = 21;
+        std::vector<uint8_t> Reply = R.Code(SCR_CID_INTERNAL, &Slot, 1);
+        std::vector<uint8_t> Want;
+        Put16(Want, 4);
+        Put32(Want, 1);
+        Put32(Want, 400);
+        Put32(Want, 0);
+        Put32(Want, 0);
+        Want.push_back(0); // StackTop 0: the depth byte, and no stack bytes behind it
+        Want.push_back(0); // CallDepth 0
+        ExpectBytes("CID 5 slot 21 (counter and limit)", Reply, Want);
+        CHECK_EQ(Reply.size(), 20);
+    }
+}
+
+// CID 5 at the ends of its three buffers: CellCount 0 and 255, a full operation stack, and the call
+// stack at SCR_CALL_DEPTH. The reply length is 2 + 4N + 1 + 4T + 1 + 2D every time, and the last
+// fragment is the remainder - the case a split that adds or drops a fragment header gets wrong.
+static void TestInternalBoundaries() {
+    {
+        Rig R;
+        RawSlot Slot(R, 4, 0, 0); // CellCount 0: count, depth, depth - four bytes
+        const uint8_t Id = 4;
+        std::vector<uint8_t> Reply = R.Code(SCR_CID_INTERNAL, &Id, 1);
+        std::vector<uint8_t> Want;
+        Put16(Want, 0);
+        Want.push_back(0);
+        Want.push_back(0);
+        ExpectBytes("CID 5 CellCount 0", Reply, Want);
+    }
+    {
+        Rig R;
+        RawSlot Slot(R, 5, 255, 0); // the widest cell space a reply can report
+        const uint8_t Id = 5;
+        std::vector<uint8_t> Reply = R.Code(SCR_CID_INTERNAL, &Id, 1);
+        std::vector<uint8_t> Want;
+        Put16(Want, 255);
+        for (uint16_t i = 0; i < 255; ++i) Put32(Want, 0xA5B6C7D8u + i * 0x01010101u);
+        Want.push_back(0);
+        Want.push_back(0);
+        ExpectBytes("CID 5 CellCount 255", Reply, Want, 32);
+        CHECK_EQ(Reply.size(), 2 + 4 * 255 + 1 + 0 + 1 + 0);
+        const std::vector<std::vector<uint8_t>> Frags = FragmentReply(Reply, false);
+        PrintFrags("CID 5 255 cells on the wire", Frags);
+        CHECK_EQ(Frags.size(), 10); // 1024 B over 112 B fragments: 9 full, 16 B left
+        CHECK_EQ(Frags[9].size() - 4, 16);
+    }
+    {
+        Rig R;
+        RawSlot Slot(R, 6, 1, SCR_STACK_CELLS); // the operation stack full
+        ScrSlot *S = R.M.At(6);
+        for (uint16_t i = 0; i < SCR_STACK_CELLS; ++i) S->Stack[i] = 0x0F0F0000u + i;
+        const uint8_t Id = 6;
+        std::vector<uint8_t> Reply = R.Code(SCR_CID_INTERNAL, &Id, 1);
+        std::vector<uint8_t> Want;
+        Put16(Want, 1);
+        Put32(Want, 0xA5B6C7D8u);
+        Want.push_back((uint8_t)SCR_STACK_CELLS);
+        for (uint16_t i = 0; i < SCR_STACK_CELLS; ++i) Put32(Want, 0x0F0F0000u + i);
+        Want.push_back(0); // call depth
+        ExpectBytes("CID 5 full operation stack", Reply, Want, 32);
+        CHECK_EQ(Reply.size(), 2 + 4 * 1 + 1 + 4 * SCR_STACK_CELLS + 1 + 0);
+        // 136 B crosses a fragment boundary: 112 + 24, and the joins ARE the reply.
+        const std::vector<std::vector<uint8_t>> Frags = FragmentReply(Reply, false);
+        PrintFrags("CID 5 stack across a fragment", Frags);
+        CHECK_EQ(Frags.size(), 2);
+        CHECK_EQ(Frags[0].size() - 4, 112);
+        CHECK_EQ(Frags[1].size() - 4, 24);
+        std::vector<uint8_t> Joined;
+        for (const std::vector<uint8_t> &F : Frags) Joined.insert(Joined.end(), F.begin() + 4, F.end());
+        CHECK_EQ(Joined.size(), Reply.size());
+        CHECK(std::memcmp(Joined.data(), Reply.data(), Reply.size()) == 0);
+    }
+    {
+        Rig R;
+        RawSlot Slot(R, 7, 1, 0); // the call stack at its limit: eight return words
+        ScrSlot *S = R.M.At(7);
+        S->CallDepth = SCR_CALL_DEPTH;
+        for (uint8_t i = 0; i < SCR_CALL_DEPTH; ++i) S->CallStack[i] = (uint16_t)(0x1100 + i);
+        const uint8_t Id = 7;
+        std::vector<uint8_t> Reply = R.Code(SCR_CID_INTERNAL, &Id, 1);
+        std::vector<uint8_t> Want;
+        Put16(Want, 1);
+        Put32(Want, 0xA5B6C7D8u);
+        Want.push_back(0);                    // StackTop 0
+        Want.push_back(SCR_CALL_DEPTH);       // call depth at the limit
+        for (uint8_t i = 0; i < SCR_CALL_DEPTH; ++i) Put16(Want, (uint16_t)(0x1100 + i));
+        ExpectBytes("CID 5 call stack at its limit", Reply, Want);
+        CHECK_EQ(Reply.size(), 2 + 4 + 1 + 0 + 1 + 2 * SCR_CALL_DEPTH);
+    }
+}
+
+// CID 0: a u16 file id per slot, 0xFFFF where the slot is empty, and a word stream cut 32 entries
+// (64 B) a fragment. Empty slots are the majority in every real map, so their 0xFFFF pattern is
+// what a shifted join would corrupt first.
+static void TestReplyImageSlotMap() {
+    Rig R;
+    R.AddFile(Counter(), 0x010);
+    R.AddFile(Counter(), 0x011);
+    CHECK_EQ(R.Load(0x010, 3), SCR_REFUSE_NONE);
+    CHECK_EQ(R.Load(0x011, 5), SCR_REFUSE_NONE);
+
+    std::vector<uint8_t> Reply = R.Map();
+    std::vector<uint8_t> Want;
+    for (uint16_t Slot = 0; Slot < SCR_MAX_SLOTS; ++Slot) {
+        if (Slot == 3) Put16(Want, 0x010);
+        else if (Slot == 5) Put16(Want, 0x011);
+        else Put16(Want, 0xFFFF);
+    }
+    ExpectBytes("CID 0 slot map (256 slots)", Reply, Want, 24);
+    CHECK_EQ(Reply.size(), 2 * SCR_MAX_SLOTS);
+
+    const std::vector<std::vector<uint8_t>> Frags = FragmentReply(Reply, true);
+    PrintFrags("CID 0 slot map fragments 0 and 1", Frags);
+    CHECK_EQ(Frags.size(), 8); // 512 B over 64 B word fragments
+    for (const std::vector<uint8_t> &F : Frags) CHECK_EQ(F.size() - 4, MAX_FRAG_WORD_BYTES);
+    // Fragment 0 is slots 0..31: three empty, slot 3's file id, one empty, slot 5's, the rest empty.
+    CHECK_EQ(Frags[0][4] | (Frags[0][5] << 8), 0xFFFF);
+    CHECK_EQ(Frags[0][4 + 6] | (Frags[0][5 + 6] << 8), 0x010);   // slot 3
+    CHECK_EQ(Frags[0][4 + 10] | (Frags[0][11] << 8), 0x011);     // slot 5
+    CHECK_EQ(Frags[7][4] | (Frags[7][5] << 8), 0xFFFF);          // slot 224 is empty
+    std::vector<uint8_t> Joined;
+    for (const std::vector<uint8_t> &F : Frags) Joined.insert(Joined.end(), F.begin() + 4, F.end());
+    CHECK_EQ(Joined.size(), Reply.size());
+    CHECK(std::memcmp(Joined.data(), Reply.data(), Reply.size()) == 0);
+}
+
+// CID 1 [code][item] and CID 3's report record, byte-exact - the two fixed-width replies that ride
+// behind a load and a report in every app interaction.
+static void TestReplyImageFixed() {
+    Rig R;
+    R.AddFile(Counter(), 0x010);
+    std::vector<uint8_t> Reply = R.LoadReply(0x010, 3);
+    const uint8_t Loaded[3] = { SCR_REFUSE_NONE, 0x00, 0x00 };
+    ExpectBytes("CID 1 load into slot 3", Reply, std::vector<uint8_t>(Loaded, Loaded + 3));
+
+    // A second load into the same slot: the refusal code, then the item (the slot).
+    Reply = R.LoadReply(0x010, 3);
+    const uint8_t Occupied[3] = { SCR_REFUSE_OCCUPIED, 0x03, 0x00 };
+    ExpectBytes("CID 1 occupied slot", Reply, std::vector<uint8_t>(Occupied, Occupied + 3));
+
+    // CID 3 at a stopped slot: state, call depth, the instruction word, the error word.
+    const uint8_t Slot = 3;
+    Reply = R.Report(Slot);
+    const uint8_t Stopped[8] = { (uint8_t)ScrState::Stopped, 0, 0x00, 0x00, 0, 0, 0, 0 };
+    ExpectBytes("CID 3 stopped slot", Reply, std::vector<uint8_t>(Stopped, Stopped + 8));
+
+    // CID 3 at a load-failed slot: the refusal code in Error, its item in Word, depth 0.
+    Prog Big(SCR_CELL_BUDGET + 1, 4);
+    Big.halt();
+    R.AddFile(Big.I, 0x012);
+    Reply = R.LoadReply(0x012, 8);
+    const uint8_t Budget[3] = { SCR_REFUSE_STACK, (uint8_t)((SCR_CELL_BUDGET + 1) & 0xFF),
+                                (uint8_t)((SCR_CELL_BUDGET + 1) >> 8) };
+    ExpectBytes("CID 1 cell budget refusal", Reply, std::vector<uint8_t>(Budget, Budget + 3));
+    Reply = R.Report(8);
+    const uint8_t Failed[8] = { (uint8_t)ScrState::LoadFailed, 0, (uint8_t)((SCR_CELL_BUDGET + 1) & 0xFF),
+                                (uint8_t)((SCR_CELL_BUDGET + 1) >> 8), SCR_REFUSE_STACK, 0, 0, 0 };
+    ExpectBytes("CID 3 load-failed slot", Reply, std::vector<uint8_t>(Failed, Failed + 8));
+}
+
 //---- CID 6: move to instruction ---------------------------------------------
 static void TestMove() {
     Rig R;
@@ -638,6 +967,10 @@ int main() {
     TestReport();
     TestSetState();
     TestInternal();
+    TestReplyImageCid5();
+    TestInternalBoundaries();
+    TestReplyImageSlotMap();
+    TestReplyImageFixed();
     TestMove();
     TestWriteCells();
     TestPass();

@@ -596,6 +596,14 @@ echo
 # with their depths, 6's instruction index, and 7's cell range (one frame and streamed, refused past
 # CellCount) - plus the pass (one dispatch per slot, slot order) and the verbs (a script's
 # LoadScript/UnloadScript reaching the same registry the CIDs do). Every reply's bytes are printed.
+#
+# t_fa415c42: and every reply's WHOLE BYTE IMAGE for all five payload kinds (CID 1 [code][item],
+# 3's record, 5's cells/stack/calls, 0's slot map, 7's result code) against the layout in
+# Docs/Services/Script.md - with CellCount 0 and 255, StackTop 0 and a full operation stack,
+# CallDepth 0 and its limit, a slot map full of empty slots, and a reply that crosses a fragment
+# boundary. The streamed replies are cut through ScriptReply.h (the device's own arithmetic) and
+# each 4-byte fragment header written by Packet.h's WriteFragInfo, so a shift, drop or repeat in the
+# join fails here rather than on the rig.
 echo "### native script management-CID tests (CIDs 0-7 over the real loader and VM)"
 build_run "script_mgmt" "script_mgmt_test.cpp" -DUSE_SCRIPTS
 echo
@@ -627,9 +635,18 @@ if [ "$(grep -c 'define SCR_REPORT_SIZE 8' "$MGMT_H")" != 1 ]; then
     MGMT_FAIL=1
 fi
 if ! grep -q 'Mgr.Handle(Cid, Payload, Len, Frag, Frags)' "$MGMT_DEV" ||
-   ! grep -q 'SendFragFragment(Frame, F, OutFrags, N);' "$MGMT_DEV" ||
+   ! grep -q 'SendFragFragment(Frame, F, Split.Frags, N);' "$MGMT_DEV" ||
    ! grep -q 'SendResponse(Frame, Reply, Total);' "$MGMT_DEV"; then
     echo "FAIL $MGMT_DEV: the device must stream CID 0/5 and frame every other reply from the manager's bytes"
+    MGMT_FAIL=1
+fi
+# t_fa415c42: the cut that turns a streamed reply into fragments is ScriptReply.h's - the same
+# arithmetic the native test drives - not a second copy inside the send loop. A copy is exactly how
+# a reply's declared length and the bytes actually sent come apart (a shift of one fragment header).
+if ! grep -q 'ScrReplySplitFor(Total, Cid == SCR_CID_SLOT_MAP)' "$MGMT_DEV" ||
+   ! grep -q 'ScrReplyFragLen(Split, Total, F)' "$MGMT_DEV" ||
+   grep -q 'OutFrags' "$MGMT_DEV"; then
+    echo "FAIL $MGMT_DEV: the CID 0/5 fragment cut must be ScriptReply.h's (ScrReplySplitFor / ScrReplyFragLen), or the native test proves nothing"
     MGMT_FAIL=1
 fi
 [ $MGMT_FAIL = 0 ] && echo "PASS: CIDs 0-7 are served by the new manager, and its pass and boot load are the device's"

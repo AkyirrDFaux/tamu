@@ -37,6 +37,7 @@
 #include "Core/Functions/MemoryTypes.h"   // ValueInfo, FieldResult
 #include "Core/Services/Register.h"       // BlockInfo -> metadata and data (RegisterResolve...)
 #include "Core/Services/ScriptManage.h"
+#include "Core/Services/ScriptReply.h" // the fragment cut the native suite drives
 
 // `SCR_XXX` (7 chars, space-padded) <-> file id, the naming the app writes. Kept here rather than
 // borrowed from the previous format's service so the new path has no dependency on it.
@@ -220,16 +221,15 @@ inline bool ScriptDeviceService::Handle(const PacketFrame &Frame) {
         // "Fragmentation, slot map" / "Fragmentation, Cell space, Operation stack, Call stack":
         // the reply is longer than one frame, so it goes out as FRAG fragments. CID 0 is a word
         // stream (a u16 per slot, 64 B a fragment); CID 5 mixes widths, so it uses the full content
-        // size. The whole reply is rendered a byte at a time - no count-sized buffer exists.
-        const uint16_t Cap = (Cid == SCR_CID_SLOT_MAP) ? MAX_FRAG_WORD_BYTES : MAX_FRAG_CONTENT_SIZE;
-        uint16_t OutFrags = (uint16_t)((Total + Cap - 1u) / Cap);
-        if (OutFrags == 0) OutFrags = 1;
-        for (uint16_t F = 0; F < OutFrags; ++F) {
-            const uint16_t Off = (uint16_t)(F * Cap);
-            const uint16_t N = (uint16_t)((Total - Off > Cap) ? Cap : (Total - Off));
+        // size. The whole reply is rendered a byte at a time - no count-sized buffer exists. The
+        // cut itself is ScrReplySplit (ScriptReply.h) so the native suite drives the same arithmetic.
+        const ScrReplySplit Split = ScrReplySplitFor(Total, Cid == SCR_CID_SLOT_MAP);
+        for (uint16_t F = 0; F < Split.Frags; ++F) {
+            const uint16_t Off = ScrReplyFragOffset(Split, F);
+            const uint16_t N = ScrReplyFragLen(Split, Total, F);
             uint8_t *Dst = TxFrame.Payload + 4;
             for (uint16_t i = 0; i < N; ++i) Dst[i] = Mgr.ReplyByte((uint16_t)(Off + i));
-            SendFragFragment(Frame, F, OutFrags, N);
+            SendFragFragment(Frame, F, Split.Frags, N);
         }
         return true;
     }
