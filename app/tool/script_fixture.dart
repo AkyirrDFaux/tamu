@@ -48,14 +48,24 @@ ScriptSource librarySource() => ScriptSource(
   ]),
 );
 
+/// The script's own cells: `left`, `right`, `sum` and one spare.
+const int scriptLocalCellCount = 4;
+
 /// The script: push two cells, call the library's function 0, store the result, halt.
 ///
 /// The library table names file id 0x010, so `CallLib`'s slot 0 is that file and its index 0 is
 /// the library entry above (`Script.md:99`, `:203`). The description block names the cells and
 /// the linked function, which is the app-only metadata the readable view labels the call from.
-ScriptSource scriptSource() => ScriptSource(
-  cellCount: 4,
-  localCellCount: 4,
+///
+/// `CellCount` is DERIVED, never stated: the header's one count relation is
+/// `CellCount` = `LocalCellCount` + the sum of the `CellCount` of every file in the library table
+/// (`Script.md:270`), and a file that breaks it is refused `SCRIPT_REFUSE_STACK` at load
+/// (`Script.md:309`). [libraryCellCount] is the linked library's own `CellCount`, which
+/// `main` reads back from the emitted library image, so a library that grows cells moves this
+/// file's total with it instead of leaving a stale literal behind.
+ScriptSource scriptSource({required int libraryCellCount}) => ScriptSource(
+  cellCount: scriptLocalCellCount + libraryCellCount,
+  localCellCount: scriptLocalCellCount,
   stackDepth: 4,
   libraries: [0x010],
   instructions: [
@@ -87,15 +97,25 @@ ScriptSource scriptSource() => ScriptSource(
 
 void main() {
   final directory = Directory(fixtureDirectory)..createSync(recursive: true);
-  final images = {
-    'LIB_010_v3.bin': ScriptEmitter.emit(librarySource()),
-    'SCR_call_lib_v3.bin': ScriptEmitter.emit(scriptSource()),
-  };
+  final library = ScriptEmitter.emit(librarySource());
+  // The script's cell total comes from the library's own header, not from a literal: the loader
+  // refuses a file whose `CellCount` is not `LocalCellCount` plus the linked libraries' cells
+  // (`Script.md:270`, `:309`), so the pair must be derived from the same numbers the loader reads.
+  final libraryHeader = ScriptDisassembler.disassemble(library).header;
+  final script = ScriptEmitter.emit(
+    scriptSource(libraryCellCount: libraryHeader.cellCount),
+  );
+  final images = {'LIB_010_v3.bin': library, 'SCR_call_lib_v3.bin': script};
   for (final MapEntry(key: name, value: image) in images.entries) {
     final file = File('${directory.path}/$name')..writeAsBytesSync(image);
     stdout.writeln('${file.path}: ${image.length} B');
     stdout.writeln('  header ${_headerLine(image)}');
   }
+  final scriptHeader = ScriptDisassembler.disassemble(script).header;
+  stdout.writeln(
+    '  cell relation: CellCount ${scriptHeader.cellCount} == LocalCellCount '
+    '${scriptHeader.localCellCount} + library CellCount ${libraryHeader.cellCount}',
+  );
 }
 
 /// The 32-byte header as hex pairs, which is what a handoff quotes.

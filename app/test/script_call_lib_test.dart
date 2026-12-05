@@ -67,6 +67,34 @@ void main() {
     });
   });
 
+  group('the pair', () {
+    // The header's ONE count relation (`Script.md:270`): `CellCount` is this file's own cells
+    // plus the `CellCount` of every file in the library table, and a file that breaks it is
+    // refused `SCRIPT_REFUSE_STACK` at load (`Script.md:309`). The library's number is read
+    // back from the library fixture's own header, so neither side can drift behind a stored
+    // total: a library that grows cells fails this test until the script's total follows.
+    test('the script CellCount is its own cells plus the linked library', () {
+      final library = ScriptDisassembler.disassemble(_fixture('LIB_010_v3.bin'));
+      final script = ScriptDisassembler.disassemble(_fixture('SCR_call_lib_v3.bin'));
+
+      final linkedCells = library.header.cellCount;
+      expect(
+        linkedCells,
+        greaterThan(0),
+        reason: 'the library must own cells for the sum to be a relation',
+      );
+      expect(library.header.libraryCount, 0);
+      expect(script.header.libraryCount, 1);
+      expect(
+        script.header.cellCount,
+        script.header.localCellCount + linkedCells,
+        reason:
+            'CellCount ${script.header.cellCount} must equal LocalCellCount '
+            '${script.header.localCellCount} + the library CellCount $linkedCells',
+      );
+    });
+  });
+
   group('the script that calls it', () {
     final image = _fixture('SCR_call_lib_v3.bin');
     late final ScriptDisassembly decoded;
