@@ -2875,3 +2875,17 @@ lowering today, recorded rather than guessed at:
   lowering requires the field's declared type to be Vector and its size to be 4 x the struct's field
   count; a struct block whose metadata says otherwise (a Matrix, or a per-field encoding) is refused
   with `SCRIPT_REFUSE_BINDING_TYPE` rather than guessed at.
+
+## The script language states aliases; the app's front end still parses the previous binding form (2026-12-05, card t_9eae02f1)
+
+`Docs/Services/Script Language.md` (c55e306) states an alias as `lux := @Block.Frame` - no type and
+no direction - an inline store as `@Block.Field = value`, and a field named by number as `@12.2`.
+`app/lib/core/script_lexer.dart` and `script_parser.dart` still parse the previous form
+`(input | output | sync) type IDENT := Block.Field`: both the doc's alias spelling and the inline
+store are refused by the lexer, and no binding the compile writes comes from the doc's text. So an
+alias record for a field only ever written inline (description kind 5 with an empty name) can be
+WRITTEN by `ScriptEmitter` and is read and named by both views, but no text compile produces one yet
+- `app/test/script_alias_description_test.dart` builds that image through the emitter for exactly
+that reason. The description-block side is in place (`script_description.dart` payload version 3,
+one `alias` record per `:=`), so the alias-compile card records its entries the moment the front end
+accepts the document's spelling.
