@@ -397,7 +397,12 @@ void main() {
       expect(store.convertedFromLegacy, 1);
       final record = store.lookup(_device, _file);
       expect(record, isNotNull, reason: 'an old-form record still opens');
-      expect(record!.text, printScriptDraft(draft));
+      // ignore: avoid_print
+      print(
+        'converted from the old form: '
+        '${const JsonEncoder.withIndent('  ').convert(record!.toJson())}',
+      );
+      expect(record.text, printScriptDraft(draft));
       expect(
         record.bodyHash,
         scriptBodyHash(image),
