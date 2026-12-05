@@ -49,12 +49,17 @@ abstract final class ScriptOptPass {
   /// A `while` whose condition is a constant false is dropped.
   static const String loop = 'loop';
 
+  /// A pure expression evaluated twice in one basic block with nothing written between is
+  /// evaluated once, and the second use reads the cell the first one stored.
+  static const String cse = 'cse';
+
   /// Every pass, in the order they run.
   static const Set<String> all = {
     propagate,
     fold,
     strength,
     loop,
+    cse,
     peephole,
     deadStore,
     unreachable,
@@ -81,6 +86,22 @@ class ScriptOptRow {
 
   /// The mnemonic, or `0xNN` for an opcode with no table row.
   String get mnemonic => instruction.info?.mnemonic ?? '';
+}
+
+/// One value on the CSE pass's symbolic stack: how it was computed, the row it started at, the
+/// cells it reads, and - once it has been stored - the cell that holds it.
+class _CseNode {
+  const _CseNode({
+    required this.key,
+    required this.start,
+    required this.cells,
+    this.cell,
+  });
+
+  final String key;
+  final int start;
+  final Set<int> cells;
+  final int? cell;
 }
 
 /// What one run of the passes did: the rewritten stream, its rows' field lengths, where each old
@@ -154,6 +175,9 @@ ScriptOptResult optimizeScriptStream(
     }
     if (passes.contains(ScriptOptPass.loop)) {
       changed = stream.loop(counts) || changed;
+    }
+    if (passes.contains(ScriptOptPass.cse)) {
+      changed = stream.cse(counts) || changed;
     }
     if (passes.contains(ScriptOptPass.peephole)) {
       changed = stream.peephole(counts) || changed;
@@ -351,6 +375,142 @@ class _Stream {
       }
     }
     return changed;
+  }
+
+  /// Common subexpression elimination inside a basic block.
+  ///
+  /// A symbolic stack walks the block: a push of a literal or a cell is a leaf, and a pure
+  /// instruction is a node over the nodes it popped. When a node is computed a second time and
+  /// the cell the first evaluation was STORED into has not been written since, and none of the
+  /// cells the expression reads has been written since, the second evaluation is one `Push` of
+  /// that cell.
+  ///
+  /// Why it cannot change behaviour: the first evaluation stored exactly this value into that
+  /// cell, nothing has overwritten the cell, and the expression reads only cells nothing has
+  /// written - so the value read back is the value the expression would have produced. Only pure,
+  /// non-faulting instructions form a node (`_pureEffect`), so the removed work could neither
+  /// fault nor have an effect, and a branch, a call, a `Yield`/`Delay`, a field operation or a
+  /// target ends the block and clears the table.
+  bool cse(Map<String, int> counts) {
+    var changed = false;
+    final table = <String, _CseNode>{};
+    final stack = <_CseNode>[];
+    var i = 0;
+    while (i < rows.length) {
+      final row = rows[i];
+      if (row.isTarget) {
+        // A branch lands here with a stack this walk knows nothing about, so the block starts
+        // again - but the instruction itself is still modelled, because a push that a branch
+        // lands on begins the new block.
+        stack.clear();
+        table.clear();
+      }
+      final leaf = _leafKey(row);
+      if (leaf != null) {
+        stack.add(
+          _CseNode(
+            key: leaf,
+            start: i,
+            cells: row.mnemonic == 'Push' ? {row.instruction.parameter} : const {},
+          ),
+        );
+        i++;
+        continue;
+      }
+      if (row.mnemonic == 'Store') {
+        final cell = row.instruction.parameter;
+        if (stack.isEmpty) {
+          stack.clear();
+          table.clear();
+          i++;
+          continue;
+        }
+        final node = stack.removeLast();
+        // The cell now holds the node's value: a later identical node may read it.
+        table[node.key] = _CseNode(
+          key: node.key,
+          start: node.start,
+          cells: node.cells,
+          cell: cell,
+        );
+        table.removeWhere((key, value) => value.cell == cell || value.cells.contains(cell));
+        table[node.key] = _CseNode(
+          key: node.key,
+          start: node.start,
+          cells: node.cells,
+          cell: cell,
+        );
+        i++;
+        continue;
+      }
+      final effect = _nodeEffect(row.mnemonic, row.instruction.parameter);
+      if (effect == null || effect.$2 != 1 || stack.length < effect.$1) {
+        stack.clear();
+        table.clear();
+        i++;
+        continue;
+      }
+      final args = stack.sublist(stack.length - effect.$1);
+      final key =
+          '${row.mnemonic}:${row.instruction.parameter}(${args.map((a) => a.key).join('|')})';
+      final hit = table[key];
+      if (hit != null && hit.cell != null) {
+        final start = args.first.start;
+        rows[start].instruction = ScriptSourceInstruction.named('Push', hit.cell!);
+        rows[start].fieldCells = 0;
+        final removed = i - start;
+        rows.removeRange(start + 1, i + 1);
+        counts[ScriptOptPass.cse] = (counts[ScriptOptPass.cse] ?? 0) + removed;
+        changed = true;
+        stack.removeRange(stack.length - effect.$1, stack.length);
+        stack.add(_CseNode(key: key, start: start, cells: hit.cells, cell: hit.cell));
+        i = start + 1;
+        continue;
+      }
+      final cells = <int>{for (final a in args) ...a.cells};
+      stack.removeRange(stack.length - effect.$1, stack.length);
+      stack.add(_CseNode(key: key, start: args.first.start, cells: cells));
+      i++;
+    }
+    return changed;
+  }
+
+  /// The `(pops, pushes)` of an instruction the CSE pass may model, or null.
+  ///
+  /// Wider than `_pureEffect`, because this pass REPLACES a recomputation with a read of the cell
+  /// the first evaluation stored - it does not delete work. An instruction that can fault
+  /// (`Multiply`'s TYPE, `IntToNumber`'s TYPE, `Absolute` at INT32_MIN, a zero `Divide`/`Modulo`)
+  /// is safe to model: the two evaluations have the same operands from the same unchanged cells,
+  /// so the first one would have faulted and stopped the script before the second could run.
+  (int, int)? _nodeEffect(String mnemonic, int parameter) {
+    final pure = _pureEffect(mnemonic, parameter);
+    if (pure != null) return pure;
+    switch (mnemonic) {
+      case 'Multiply':
+      case 'Divide':
+        return (parameter, 1);
+      case 'Modulo':
+        return (2, 1);
+      case 'IntToNumber':
+      case 'Absolute':
+        return (1, 1);
+      case 'Power':
+        return (2, 1);
+    }
+    return null;
+  }
+
+  /// The key a leaf push names: its value or the cell it reads.
+  String? _leafKey(ScriptOptRow row) {
+    switch (row.mnemonic) {
+      case 'Push':
+        return 'cell:${row.instruction.parameter}';
+      case 'PushImm':
+      case 'PushConst':
+        final value = constantOf(row);
+        return value == null ? null : 'lit:$value';
+    }
+    return null;
   }
 
   /// Drops a `while` whose condition is a constant false.

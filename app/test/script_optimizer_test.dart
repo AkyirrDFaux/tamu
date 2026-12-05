@@ -426,6 +426,167 @@ void main() {
     });
   });
 
+  group('common subexpression elimination', () {
+    const cse = {ScriptOptPass.cse};
+
+    List<String> only(
+      List<ScriptSourceInstruction> code, {
+      List<int>? data,
+      List<int> fieldCells = const [],
+      Set<int> targets = const {},
+    }) => _listing(
+      optimizeScriptStream(
+        code,
+        data: data,
+        fieldCells: fieldCells,
+        targets: targets,
+        passes: cse,
+      ).instructions,
+    );
+
+    test('a pure expression computed twice reads the cell the first one stored', () {
+      final data = <int>[3];
+      expect(
+        only([
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 1),
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 2),
+          _i('Halt'),
+        ], data: data),
+        [
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 1',
+          'Push 1',
+          'Store 2',
+          'Halt 0',
+        ],
+      );
+    });
+
+    test('a cell the expression reads that is written between the two keeps both', () {
+      final data = <int>[3];
+      expect(
+        only([
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 1),
+          _i('PushImm', 9),
+          _i('Store', 0),
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 2),
+        ], data: data),
+        [
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 1',
+          'PushImm 9',
+          'Store 0',
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 2',
+        ],
+      );
+    });
+
+    test('a cell that held the value but was overwritten is not read', () {
+      final data = <int>[3];
+      expect(
+        only([
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 1),
+          _i('PushImm', 9),
+          _i('Store', 1),
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 2),
+        ], data: data),
+        [
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 1',
+          'PushImm 9',
+          'Store 1',
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 2',
+        ],
+      );
+    });
+
+    test('a branch target between the two ends the block', () {
+      final data = <int>[3];
+      expect(
+        only([
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 1),
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 2),
+        ], data: data, targets: {0, 4}),
+        [
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 1',
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 2',
+        ],
+      );
+    });
+
+    test('a field write between the two ends the block', () {
+      final data = <int>[3];
+      expect(
+        only([
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 1),
+          _i('ReadField', 0x0101),
+          _i('Store', 3),
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 2),
+        ], data: data, fieldCells: const [0, 0, 0, 1]),
+        [
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 1',
+          'ReadField 257',
+          'Store 3',
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 2',
+        ],
+      );
+    });
+  });
+
   group('loops', () {
     test('a while over a constant false disappears with its body', () {
       // A top-tested loop: the condition, `While exit`, the body, one `Yield`, the back edge.

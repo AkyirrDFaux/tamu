@@ -107,9 +107,9 @@ const List<_Case> _cases = [
   ),
   _Case(
     'a value reused in a block',
-    'index a\n'
-        'index b\n'
-        'index c\n'
+    'number a\n'
+        'number b\n'
+        'number c\n'
         'b = a + 3\n'
         'c = a + 3\n',
   ),
@@ -226,6 +226,30 @@ void main() {
       final (optimised, plain) = _measure('x / 2', 'index x\nindex y\ny = x / 2\n');
       expect(_listing(optimised), _listing(plain));
       expect(_listing(optimised), contains('Divide count 2'));
+    });
+  });
+
+  group('common subexpression elimination', () {
+    test('a value computed twice in one block is computed once', () {
+      final (optimised, plain) = _measure(
+        'a value reused in a block',
+        'number a\nnumber b\nnumber c\nb = a + 3\nc = a + 3\n',
+      );
+      expect(optimised.report.instructionCount, lessThan(plain.report.instructionCount));
+      expect(
+        _body(optimised).where((line) => line.startsWith('Add count')).length,
+        1,
+        reason: 'the sum is evaluated once',
+      );
+      // With the cell the sum was stored into dead afterwards, the peephole then drops that
+      // store and its reload: what is left is the sum once, its store, and the halt.
+      expect(_body(optimised), [
+        'Push cell 0',
+        'PushConst const 0',
+        'Add count 2',
+        'Store cell 2',
+        'Halt',
+      ]);
     });
   });
 
