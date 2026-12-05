@@ -752,6 +752,114 @@ extension on _ScriptEditorPageState {
     ]);
   }
 
+  // ---------------------------------------------------------------------------
+  // A body this phone holds no source for
+  // ---------------------------------------------------------------------------
+
+  /// A stored script this phone did not write, shown READ-ONLY from its body.
+  ///
+  /// `Script.md` (Model) makes a script's types the app's own metadata, and a v3 body carries none
+  /// of it, so there is no draft to open. What the file does carry is the program the device runs,
+  /// and that is what these cards show: a sentence saying what is being looked at and why it
+  /// cannot be edited, the file's own facts, and the readable reconstruction (placeholder names,
+  /// real structure). No editable card is drawn - a buffer that only looks like the source would
+  /// upload a different script on its first save.
+  Widget _bodyOnlyBody(StoredScriptBody body) {
+    final theme = Theme.of(context);
+    return ListView(
+      padding: const EdgeInsets.only(bottom: Spacing.xxl),
+      children: [
+        if (widget.loaded) _controlsCard(),
+        _editorCard([
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Icon(Icons.lock_outline, color: kOrange, size: IconSize.md),
+              const SizedBox(width: Spacing.md),
+              Expanded(
+                child: Text(
+                  _readOnlyReason,
+                  style: theme.textTheme.bodyMedium,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: Spacing.md),
+          Tooltip(
+            message: _readOnlyReason,
+            child: FilledButton.icon(
+              onPressed: null,
+              icon: const Icon(Icons.edit),
+              label: const Text('Edit'),
+            ),
+          ),
+        ]),
+        _bodyFactsCard(body),
+        _editorCard([
+          ScriptCardHeading(
+            'Body',
+            icon: Icons.memory,
+            count: '${body.image.length} B',
+          ),
+          const SizedBox(height: Spacing.sm),
+          ScriptReadableView(
+            key: const ValueKey('body-only-readable'),
+            image: body.image,
+            // The structural view this phone could decode: the instructions' shape with the
+            // placeholder names a body no metadata names has.
+            readable: body.readable,
+            faultInstruction: _faultInstruction,
+            faultLabel: _faultInstruction == null
+                ? null
+                : ScriptErrorCode.name(_errorCode),
+          ),
+        ]),
+      ],
+    );
+  }
+
+  /// The stored file's own facts, as the description card reads them: its body hash, how many
+  /// instructions and cells it carries, its links and data words, and whether the description
+  /// block (which is what names any of them) verifies this body.
+  Widget _bodyFactsCard(StoredScriptBody body) {
+    final theme = Theme.of(context);
+    Widget fact(String label, String value) => Padding(
+      // Keyed so a test can read the fact it means: these counts are the card's evidence.
+      key: ValueKey('body-fact-$label'),
+      padding: const EdgeInsets.only(top: Spacing.xs),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 132,
+            child: Text(label, style: theme.textTheme.bodySmall),
+          ),
+          Expanded(child: MonoText(value)),
+        ],
+      ),
+    );
+    final description = body.description;
+    final blockNote = description == null
+        ? 'The file carries no description block, so no cell or field in it is named.'
+        : description.isVerified
+        ? 'The description block verifies this body\'s hash: the names the view prints come '
+              'from it.'
+        : description.refusal;
+    return _editorCard([
+      ScriptCardHeading('Compiled body', icon: Icons.description_outlined),
+      fact('Body hash', body.bodyHashText),
+      fact('Instructions', '${body.instructionCount}'),
+      fact('Cells', '${body.cellCount}'),
+      fact('Links', '${body.linkCount}'),
+      fact('Data words', '${body.disassembly.dataWords.length}'),
+      if (blockNote != null)
+        Padding(
+          padding: const EdgeInsets.only(top: Spacing.sm),
+          child: Text(blockNote, style: theme.textTheme.bodySmall),
+        ),
+    ]);
+  }
+
   /// Moves the editor's cursor onto the line a reader tapped in the readable view.
   ///
   /// The cursor is the device's instruction counter (CID 6, the same command the Move-to-line

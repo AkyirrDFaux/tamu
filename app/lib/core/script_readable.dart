@@ -15,10 +15,13 @@
 ///    image's description block (or the app's compiled source) names it AND its body hash is
 ///    this body's hash; otherwise it is `c12`. A field is `Eye.Width` when named and
 ///    `block6.f2` when not - never a raw `BlockInfo` word.
-///  * **No metadata, no reconstruction.** Without a verified description block or a matching
-///    compiled source, the mode is [ScriptReadableMode.rawOnly] and the view is the raw table:
-///    guessing names or structure from an image the app did not compile is exactly the failure
-///    the hash exists to catch.
+///  * **No metadata, no reconstruction - unless a caller asks for structure.** Without a verified
+///    description block or a matching compiled source the mode is [ScriptReadableMode.rawOnly] and
+///    the view is the raw table: guessing the NAMES an image the app did not compile carries is
+///    exactly the failure the hash exists to catch. A caller that only wants the body looked at
+///    (the editor's read-only view of a script this phone did not write) passes `allowStructure`
+///    and gets [ScriptReadableMode.structural]: the instructions' own shape, with every cell and
+///    field left at its placeholder name.
 library;
 
 import 'script_description.dart';
@@ -39,6 +42,18 @@ enum ScriptReadableMode {
     'named',
     'Names come from metadata the body hash verifies; the app holds no source map for this '
         'body.',
+  ),
+
+  /// Nothing names this body, but its instructions still lay out: the lines are reconstructed
+  /// with placeholder names (`c3`, `block6.f0`), and the view says so.
+  ///
+  /// This is the mode a body the app did not compile is SHOWN in. Refusing to reconstruct it at
+  /// all is what left a script uploaded from a PC with nothing to look at; a name is metadata,
+  /// but which cell a `Store` writes follows from the instruction stream itself.
+  structural(
+    'structure only',
+    'No metadata names this body, so its cells and fields are printed as c3 and block6.f0; the '
+        'structure is the instructions\' own.',
   ),
 
   /// Nothing is reconstructed: the view is the raw instruction table.
@@ -279,10 +294,18 @@ class ScriptReadable {
   ///
   /// [disassembly] is the same image decoded. [compiled] is the app's record of the compile, or
   /// null; it is used only when its own body hash is this body's hash.
+  ///
+  /// [allowStructure] lets a body with NO verified metadata still be laid out, in
+  /// [ScriptReadableMode.structural]: the lines are reconstructed from the instruction stream and
+  /// every cell and field keeps its placeholder name. The editor's read-only body view asks for
+  /// it - a script uploaded from a PC has to be lookable-at - while the default stays
+  /// [ScriptReadableMode.rawOnly], so a view that promises the metadata's names never silently
+  /// gains guesses.
   static ScriptReadable build({
     required List<int> image,
     required ScriptDisassembly disassembly,
     ScriptCompiledSource? compiled,
+    bool allowStructure = false,
   }) {
     ScriptDescription? description;
     var bodyHash = 0;
@@ -372,13 +395,14 @@ class ScriptReadable {
     final depths = _analyseDepths(disassembly, fieldLengths, localFunctions);
     final ScriptReadableMode mode;
     String? reason;
-    if (!laidOut || (!verified && !matched)) {
+    if (!laidOut) {
+      mode = ScriptReadableMode.rawOnly;
+      reason =
+          'The image cannot be laid out as a script file, so nothing is reconstructed.';
+    } else if (!verified && !matched && !allowStructure) {
       mode = ScriptReadableMode.rawOnly;
       final refusal = description?.refusal;
-      if (!laidOut) {
-        reason =
-            'The image cannot be laid out as a script file, so nothing is reconstructed.';
-      } else if (refusal != null) {
+      if (refusal != null) {
         reason = refusal;
       } else {
         reason =
@@ -394,6 +418,14 @@ class ScriptReadable {
         held != null &&
         held.lineOfInstruction.isNotEmpty) {
       mode = ScriptReadableMode.sourceMapped;
+    } else if (!verified && !matched) {
+      // Laid out, but nothing names it: the structure is still the instructions' own, so the
+      // body is shown with placeholder names rather than as a table of raw words.
+      mode = ScriptReadableMode.structural;
+      final refusal = description?.refusal;
+      reason = refusal == null
+          ? ScriptReadableMode.structural.description
+          : '$refusal ${ScriptReadableMode.structural.description}';
     } else {
       mode = ScriptReadableMode.named;
     }

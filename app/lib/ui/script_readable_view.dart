@@ -48,6 +48,7 @@ class ScriptReadableView extends StatefulWidget {
     super.key,
     required this.image,
     this.compiled,
+    this.readable,
     this.faultInstruction,
     this.faultLabel,
     this.activeInstruction,
@@ -60,6 +61,14 @@ class ScriptReadableView extends StatefulWidget {
 
   /// The app's record of the compile, or null when it holds none.
   final ScriptCompiledSource? compiled;
+
+  /// A view the caller already decoded, instead of one this widget builds.
+  ///
+  /// The editor's read-only body view has no verified metadata to name a body with, and asks
+  /// `ScriptReadable.build` for [ScriptReadableMode.structural] (`allowStructure`) - a policy this
+  /// widget cannot choose on its own without changing every other caller. When given, this is the
+  /// view that is drawn and [compiled] is not used.
+  final ScriptReadable? readable;
 
   /// The instruction index a fault names, or null when none is known.
   final int? faultInstruction;
@@ -117,13 +126,20 @@ class _ScriptReadableViewState extends State<ScriptReadableView> {
   void didUpdateWidget(ScriptReadableView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.image, widget.image) ||
-        !identical(oldWidget.compiled, widget.compiled)) {
+        !identical(oldWidget.compiled, widget.compiled) ||
+        !identical(oldWidget.readable, widget.readable)) {
       _showRaw = false;
       _decode();
     }
   }
 
   void _decode() {
+    final given = widget.readable;
+    if (given != null) {
+      _readable = given;
+      _refused = null;
+      return;
+    }
     try {
       final disassembly = ScriptDisassembler.disassemble(widget.image);
       _readable = ScriptReadable.build(
@@ -178,6 +194,7 @@ class _ScriptReadableViewState extends State<ScriptReadableView> {
     final tone = switch (readableMode) {
       ScriptReadableMode.sourceMapped => ChipTone.accent,
       ScriptReadableMode.named => ChipTone.subtle,
+      ScriptReadableMode.structural => ChipTone.warning,
       ScriptReadableMode.rawOnly => ChipTone.warning,
     };
     return Column(

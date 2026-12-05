@@ -18,8 +18,13 @@
 /// hash recorded when the app wrote them. That is `Script.md`'s own invalidation rule: a body
 /// changed outside the app, or a foreign body, no longer matches, and the editor refuses it by
 /// name instead of showing a stale draft that a later save would recompile into a different
-/// script. A file with no record at all keeps the previous behaviour - a v3 body is refused by
-/// name, a previous-generation body is decoded by the old parser.
+/// script.
+///
+/// A file with NO record at all is not a stale draft - it is a body this phone did not write.
+/// [readOnlyScriptBody] decodes such a body, so the editor shows it read-only (placeholder names,
+/// real structure) or, when it genuinely cannot be decoded, [ScriptDraft.fromStoredImage] refuses
+/// it by name: a v3 body is never half-read into an editable draft, and a previous-generation body
+/// is decoded by the old parser and compiles to v3 on save.
 library;
 
 import 'dart:convert';
@@ -32,6 +37,7 @@ import 'script_disassembler.dart';
 import 'script_draft.dart';
 import 'script_file.dart';
 import 'script_instructions.dart';
+import 'script_readable.dart';
 import 'types.dart';
 
 /// The store file's own layout version. A file written by a later version is not half-read: an
@@ -279,8 +285,10 @@ class ScriptSourceStore {
 /// * A record that exists but does not match is refused by [fileName]: the stored bytes are not
 ///   what the app wrote, so the source is stale and a save from it would silently replace the file
 ///   with a different script. This covers a body edited outside the app and a foreign body.
-/// * No record keeps the previous behaviour ([ScriptDraft.fromStoredImage]): a v3 body is refused
-///   by name, a previous-generation body is decoded and compiles to v3 on save.
+/// * No record means this phone did not write the body: [readOnlyScriptBody] is the caller's
+///   fallback (the editor shows it read-only). A caller that only wants a draft still reaches
+///   [ScriptDraft.fromStoredImage], where a v3 body is refused by name and a
+///   previous-generation body is decoded and compiles to v3 on save.
 ///
 /// Throws [FormatException] naming [fileName] for every refusal, the same way the by-name v3
 /// refusal does, so the editor shows one kind of load error.
@@ -314,6 +322,114 @@ String _stale(String fileName, int recorded, int? actual) {
 }
 
 String _hex8(int value) => value.toRadixString(16).padLeft(8, '0');
+
+/// A stored script this phone holds no SOURCE for, decoded as the body it is.
+///
+/// `Script.md` (Model) keeps a script's types in the app's own metadata, so a v3 body written by
+/// another machine carries no names, no input UI specification and no function table: there is no
+/// draft to open, and inventing one would upload a different script on the first save. What the
+/// body does carry - its instruction stream, its links, its data words and, when the file has one,
+/// a description block - is exactly what the device runs, and it is readable.
+///
+/// This is that view: [readable] in [ScriptReadableMode.structural] (placeholder names, real
+/// structure), plus the counts the description card prints. The editor shows it read-only.
+class StoredScriptBody {
+  const StoredScriptBody({
+    required this.image,
+    required this.bodyHash,
+    required this.disassembly,
+    required this.description,
+    required this.readable,
+  });
+
+  /// The file's bytes, exactly as the device served them.
+  final List<int> image;
+
+  /// `scriptBodyHash` of [image] (`Script.md` "Description Block").
+  final int bodyHash;
+
+  final ScriptDisassembly disassembly;
+
+  /// The description block, when the file carries one that decodes. It may be unverified; the
+  /// [readable] view already refuses its names then, and this is here for the counts.
+  final ScriptDescription? description;
+
+  final ScriptReadable readable;
+
+  /// `Docs/Services/Script.md` calls the block's CRC "the body hash"; the editor prints it the
+  /// way the card records it - lowercase hex, eight digits.
+  String get bodyHashText => '0x${bodyHash.toRadixString(16).padLeft(8, '0')}';
+
+  int get instructionCount => disassembly.instructions.length;
+  int get cellCount => disassembly.header.cellCount;
+  int get linkCount => disassembly.links.length;
+}
+
+/// The read-only view of [image] when the app holds no source for it, or null when the body is
+/// not this generation's image at all.
+///
+/// A body the file table says is a v3 image but whose parts do not fit the file is REFUSED here,
+/// by [fileName]: it is the one case where the truth is neither "show it" nor "let the old parser
+/// try", and a length complaint from the previous format's parser would name neither the file nor
+/// the generation. Null keeps `ScriptDraft.fromStoredImage`'s own path for everything else - a
+/// previous-generation body is decoded there and compiles to v3 on save.
+StoredScriptBody? readOnlyScriptBody(List<int> image, {required String fileName}) {
+  // A body that is not this generation's image is the old parser's business (and its refusal).
+  if (ScriptDisassembler.tryReadHeader(image) == null) {
+    if (!_declaresV3(image)) return null;
+    throw FormatException(_undecodable(fileName, image));
+  }
+  final ScriptDisassembly disassembly;
+  try {
+    disassembly = ScriptDisassembler.disassemble(image);
+  } on ScriptImageRefused {
+    // A v3 header whose instruction stream runs past the end of the file.
+    throw FormatException(_undecodable(fileName, image));
+  }
+  final int bodyHash;
+  try {
+    bodyHash = scriptBodyHash(image);
+  } on ScriptImageRefused {
+    throw FormatException(_undecodable(fileName, image));
+  }
+  ScriptDescription? description;
+  try {
+    description = ScriptDescription.read(image);
+  } on ScriptImageRefused {
+    description = null;
+  }
+  return StoredScriptBody(
+    image: image,
+    bodyHash: bodyHash,
+    disassembly: disassembly,
+    description: description,
+    readable: ScriptReadable.build(
+      image: image,
+      disassembly: disassembly,
+      allowStructure: true,
+    ),
+  );
+}
+
+/// True when [image] declares this generation's encoding, even if its parts do not fit.
+///
+/// The encoding bit is the header's own statement about what the file is (`Script.md`, "Header");
+/// a truncated v3 body has it set, so the previous format's parser must not be handed the file.
+bool _declaresV3(List<int> image) =>
+    image.length >= 2 &&
+    ((image[0] | (image[1] << 8)) & ScriptImageProperties.encoding) != 0;
+
+/// Why a body that says it is a v3 image cannot be decoded, with the decoder's own sentence.
+String _undecodable(String fileName, List<int> image) {
+  var reason = 'its header and parts do not fit the file';
+  try {
+    ScriptDisassembler.readHeader(image);
+  } on ScriptImageRefused catch (refusal) {
+    reason = refusal.text;
+  }
+  return '$fileName is a v3 script image, but its body does not decode, so there is nothing '
+      'this editor can show and no source draft to open: $reason';
+}
 
 // ---------------------------------------------------------------------------
 // JSON shapes. Readable and versioned by [scriptSourceStoreVersion]; a field this file does not

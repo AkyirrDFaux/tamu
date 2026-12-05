@@ -85,6 +85,14 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
 
   ScriptDraft? _draft;
 
+  /// The stored body this phone holds no SOURCE for, decoded for reading only.
+  ///
+  /// Set when the file is a v3 body and the app's source store has no record of writing it - a
+  /// script uploaded from a PC, which used to be refused outright. The page then draws
+  /// [_bodyOnlyBody] instead of the editor: showing it is what the owner asked for, and an
+  /// editable buffer invented from a compiled body would upload a different script on save.
+  StoredScriptBody? _body;
+
   /// The stored file's bytes as the device served them (or as the last upload wrote them), which
   /// is what the Bytecode card disassembles. Null for a script that has never been written: there
   /// are no bytes to decode, and the card says so instead of inventing a body.
@@ -271,6 +279,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     setState(() {
       _loading = true;
       _loadError = null;
+      _body = null;
       _wait = WaitProgress('Reading the file table');
       // A script is opened: its history starts at the document this load lands on, so undo can
       // never step into another script's text.
@@ -296,7 +305,8 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       // whose bytes no longer match the recorded body hash is refused by name below, never
       // opened as a stale draft.
       await _sourceStore.load();
-      ScriptDraft draft;
+      ScriptDraft? draft;
+      StoredScriptBody? bodyOnly;
       List<int>? image;
       if (!present) {
         // The file is not on the device: whatever source the app kept for this name describes a
@@ -316,30 +326,42 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
           setState(() => _wait = WaitProgress('Decoding $_fileName'));
         }
         image = read.bytes;
-        // A script this app wrote is reopened from the source it saved with it; a body written
-        // elsewhere keeps the by-name v3 refusal (or is decoded by the old parser when it is a
-        // previous-generation file, so its next save compiles it).
-        draft = reopenStoredScript(
-          image: image!,
-          fileName: _fileName,
-          record: _sourceStore.lookup(_deviceKey, _fileName),
-        );
+        final bytes = read.bytes!;
+        // A script this app wrote is reopened from the source it saved with it. A body this
+        // phone did not write - uploaded from a PC - has no source here at all, so it is SHOWN
+        // from its image, read-only, instead of being refused for lacking what it never carried.
+        final record = _sourceStore.lookup(_deviceKey, _fileName);
+        try {
+          draft = reopenStoredScript(
+            image: bytes,
+            fileName: _fileName,
+            record: record,
+          );
+        } on FormatException {
+          if (record != null) rethrow;
+          // A body that genuinely cannot be decoded is still refused, by the same name.
+          bodyOnly = readOnlyScriptBody(bytes, fileName: _fileName);
+          if (bodyOnly == null) rethrow;
+        }
       }
       if (!mounted) return;
       setState(() {
         _draft = draft;
+        _body = bodyOnly;
         _image = image;
         _loading = false;
         _wait = null;
       });
-      // The text compile resolves a field against the device's metadata (`Script Language.md:96`),
-      // so it is read once per open: a field the device does not answer for stays out of the map
-      // and the compile names it, instead of the write guessing a type or a size.
-      await _scriptFields(draft);
-      // The pane opens on the document the draft prints, with its diagnostics already placed.
-      _syncDocument();
-      final opened = _documentText == null ? _document(draft).text : null;
-      if (opened != null) _compileDocumentText(opened);
+      if (draft != null) {
+        // The text compile resolves a field against the device's metadata (`Script Language.md:96`),
+        // so it is read once per open: a field the device does not answer for stays out of the map
+        // and the compile names it, instead of the write guessing a type or a size.
+        await _scriptFields(draft);
+        // The pane opens on the document the draft prints, with its diagnostics already placed.
+        _syncDocument();
+        final opened = _documentText == null ? _document(draft).text : null;
+        if (opened != null) _compileDocumentText(opened);
+      }
       await _refresh();
     } catch (e) {
       // A device read can fail/time out (busy bus) or the file can be malformed: show a
@@ -1098,9 +1120,17 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   // Build
   // ---------------------------------------------------------------------------
 
+  /// Why a body with no source here cannot be edited, in the one sentence the banner, the
+  /// disabled control and the app bar's tooltips all show.
+  String get _readOnlyReason =>
+      'No source for $_fileName on this phone: this is the compiled body, shown read-only. '
+      'Editing needs the source it was compiled from.';
+
   @override
   Widget build(BuildContext context) {
     final draft = _draft;
+    final body = _body;
+    final readOnlyReason = body == null ? null : _readOnlyReason;
     return PopScope(
       canPop: !_dirty,
       onPopInvokedWithResult: (didPop, _) async {
@@ -1117,8 +1147,9 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         }
       },
       child: TamuPage(
-        title:
-            'Edit ${draft?.functionName.isNotEmpty == true ? draft!.functionName : widget.name}',
+        title: draft == null
+            ? widget.name
+            : 'Edit ${draft.functionName.isNotEmpty ? draft.functionName : widget.name}',
         actions: [
           IconButton(
             tooltip: 'Undo (both views)',
@@ -1135,12 +1166,14 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
                 : _redoDocument,
           ),
           IconButton(
-            tooltip: 'Check validity',
+            // A body with no source here has nothing to check or write: the reason is the
+            // tooltip, so the control is disabled with the story rather than silently inert.
+            tooltip: readOnlyReason ?? 'Check validity',
             icon: const Icon(Icons.rule),
             onPressed: draft == null ? null : _check,
           ),
           IconButton(
-            tooltip: 'Upload (write the file)',
+            tooltip: readOnlyReason ?? 'Upload (write the file)',
             icon: const Icon(Icons.upload_file),
             onPressed: draft == null || _busy ? null : _save,
           ),
@@ -1169,7 +1202,9 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         // frame would otherwise sit under "Could not load ..." with a Retry.
         state: _loadError != null
             ? StateKind.error
-            : (_loading || draft == null ? StateKind.loading : null),
+            : (_loading || (draft == null && body == null)
+                  ? StateKind.loading
+                  : null),
         stateProgress: _loadError != null
             ? null
             : (_wait ?? const WaitProgress('Preparing the editor')),
@@ -1189,7 +1224,9 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
                 label: const Text('Upload'),
               )
             : null,
-        child: draft == null ? null : _editorBody(draft),
+        child: draft != null
+            ? _editorBody(draft)
+            : (body == null ? null : _bodyOnlyBody(body)),
       ),
     );
   }
