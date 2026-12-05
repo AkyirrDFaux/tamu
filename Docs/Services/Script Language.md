@@ -154,7 +154,7 @@ A `use` line is a declaration at the top level, one for each file the script rea
 
 The second form binds one entry to a local name: `use eye.Width as width` is `Width` of `eye` read as `width`, and the rest of the script writes `width`. An alias is a name of its own, and neither an alias nor a file name is shadowed: a declaration, a parameter or a second alias that takes one is refused at compile with the name. Both forms may appear together, in either order, and each line adds one file or one entry.
 
-A constant is a typed value whose type and length are the constant file's `ValueInfo` for that entry: a `number`, an `index`, a `bool`, a `colour`, or a `vector<N>` of one of them, one cell for a scalar and `N` for a vector. The type is what a site reads, so a site of another type converts or is refused exactly as the Conversions table states. A constant is not a cell and not assignable: an assignment to a qualified entry or to an alias is refused as an `lvalue` with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name, and a call on one is refused the same way, because a constant file holds no function.
+A constant is a typed value whose type and length are the constant file's `ValueInfo` for that entry: a `number`, an `index`, a `bool`, a `colour`, or a `vector<N>` of one of them, one data word for a scalar and `N` for a vector. The type is what a site reads, so a site of another type converts or is refused exactly as the Conversions table states. A constant is not a cell and not assignable: an assignment to a qualified entry or to an alias is refused as an `lvalue` with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name, and a call on one is refused the same way, because a constant file holds no function.
 
 Constants live in a space of their own behind the bytecode, the data words of the constant file the script names, which the loaded slot reads beside its own data section. A use is a read from that space rather than a copy into this file's data section: `PushConst` pushes one of those data words and `CopyFromConst` copies a run of them into cells. A `use`d constant therefore costs no data word and no cell of the script's own, and the numbers it reads are the file's rather than a copy the compile wrote into the file.
 
@@ -198,7 +198,7 @@ The contract is a round trip. For every tree the picker builds, `parse(print(ast
 
 The picker shows one row per node, indented as the printer indents: a declaration row, a statement row, and an expression row holding its operator and its operands as slots, nested by precedence. Every slot is a name, a literal, a field, a constant or a type, and the choices it offers are the program's own declarations, the device's fields, the constants the program's `use` lines name and the builtins. Editing a slot produces a new node, the text is re-printed from it, and no picker edit produces text the grammar refuses.
 ### Worked Examples
-Each example is a program, one statement per line, and its indentation is the nesting: one tab per level, exactly as the printer writes it. Between them they use every statement form, every declaration form and every operator in the grammar.
+Each example is a program, one statement per line, and its indentation is the nesting: one tab per level, exactly as the printer writes it. Between them they use every statement form but the bare `yield`, every declaration form and every operator but `!=` and a bare `>`.
 #### The Darkness Switch
 xmas's slot-0 script in the new form: two bindings, one write before the loop, and a band in which no write happens.
 

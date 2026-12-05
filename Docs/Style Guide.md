@@ -40,7 +40,8 @@ document is corrected.
   (`0xAA`, `0xFFFFFFFF`), and full signatures.
 - Do not backtick concepts or prose words: bit, block, page, fragmentation, file table, subscription.
   Nor units, section names, or service names used as prose: Storage, Register, Script.
-- No fenced code blocks. Signatures and layouts are inline code or tables.
+- A whole program is a fenced block: one statement per line, tab-indented by its own nesting,
+  with no line numbers and no depth column. Signatures and layouts are inline code or tables.
 - Lists use `-` and nest with a tab.
 ### Types, Sizes and Numbers
 - A defined custom type is written by its name in [[Data Formats]]: `Number`, `Index`, `Filename`,
