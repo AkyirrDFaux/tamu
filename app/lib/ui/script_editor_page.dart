@@ -1179,9 +1179,12 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
           ),
           if (widget.loaded)
             IconButton(
-              tooltip: 'Update (reload live)',
+              // Applying the draft needs a draft: a body with no source here has none.
+              tooltip: readOnlyReason ?? 'Update (reload live)',
               icon: const Icon(Icons.sync),
-              onPressed: _busy ? null : () => _reloadLive(applyDraft: true),
+              onPressed: draft == null || _busy
+                  ? null
+                  : () => _reloadLive(applyDraft: true),
             ),
           if (widget.loaded)
             IconButton(
