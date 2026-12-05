@@ -315,6 +315,41 @@ class ScriptIf extends ScriptStatement {
   final List<ScriptStatement>? elseBody;
 }
 
+/// One arm of a `switch` (`Script Language.md:43,146`): `case <literal>:` or `default:`.
+class ScriptCase extends ScriptNode {
+  const ScriptCase(
+    super.line,
+    super.column, {
+    this.value,
+    required this.body,
+  });
+
+  /// The case's value as the text states it, or null for `default`.
+  final ScriptExpression? value;
+
+  /// The arm's statements; a case's body ends at the next case, so nothing falls through (`:160`).
+  final List<ScriptStatement> body;
+
+  /// Whether this is the `default` arm.
+  bool get isDefault => value == null;
+}
+
+/// `switch "(" expression ")" ":" case+` (`Script Language.md:42,146`).
+class ScriptSwitch extends ScriptStatement {
+  const ScriptSwitch(
+    super.line,
+    super.column, {
+    required this.selector,
+    required this.cases,
+  });
+
+  /// The selector is a scalar; a compound is refused (`:146`).
+  final ScriptExpression selector;
+
+  /// The arms in source order; at most one is `default` (`:158`).
+  final List<ScriptCase> cases;
+}
+
 /// `while "(" expression ")" ":" block` (`Script Language.md:40`).
 class ScriptWhile extends ScriptStatement {
   ScriptWhile(

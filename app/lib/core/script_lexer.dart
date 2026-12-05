@@ -102,10 +102,43 @@ class ScriptSourceLine {
 
 /// What the lexical pass produced.
 class ScriptLexResult {
-  const ScriptLexResult({required this.lines, required this.diagnostics});
+  const ScriptLexResult({
+    required this.lines,
+    required this.diagnostics,
+    this.indents = const [],
+    this.comments = const [],
+  });
 
   final List<ScriptSourceLine> lines;
   final List<ScriptDiagnostic> diagnostics;
+
+  /// Every line's leading run, with its absolute offset in [lexScript]'s text.
+  ///
+  /// The parser reads a line's indentation as [ScriptSourceLine.depth] and never needs this; a
+  /// view of the text paints it, and it is recorded here rather than re-scanned so the two cannot
+  /// disagree about where a line starts.
+  final List<ScriptSpan> indents;
+
+  /// Every `//` comment, with its absolute offset and the run to the line's end.
+  ///
+  /// `Script Language.md:6` gives a comment the rest of its line and the parser drops it; a view
+  /// paints it, and a comment-only line - which the parser also drops - is exactly the line a
+  /// reader looks for, so its span is recorded even though no [ScriptSourceLine] carries it.
+  final List<ScriptSpan> comments;
+}
+
+/// A place in the document's text: an absolute UTF-16 offset and a length, the coordinates a text
+/// view paints in and a selection uses.
+class ScriptSpan {
+  const ScriptSpan({required this.offset, required this.length});
+
+  final int offset;
+  final int length;
+
+  int get end => offset + length;
+
+  @override
+  String toString() => '$offset+$length';
 }
 
 /// Splits [text] into lines and tokens, reporting layout and number refusals as diagnostics.
@@ -115,15 +148,34 @@ class ScriptLexResult {
 ScriptLexResult lexScript(String text) {
   final diagnostics = <ScriptDiagnostic>[];
   final lines = <ScriptSourceLine>[];
+  final indents = <ScriptSpan>[];
+  final comments = <ScriptSpan>[];
   final raw = text.split('\n');
+  // Where each line begins in [text]: a token's column is 1-based within its line, so the absolute
+  // offset a view paints at is the line's start plus the column less one.
+  var lineStart = 0;
   for (var index = 0; index < raw.length; index++) {
     final number = index + 1;
     var content = raw[index];
+    final at = lineStart;
+    lineStart += raw[index].length + 1;
     if (content.endsWith('\r')) {
       content = content.substring(0, content.length - 1);
     }
     if (content.trim().isEmpty) continue;
     final leading = _leadingRun(content);
+    // The leading run and the comment are recorded for EVERY line with content, including the
+    // lines the parser drops below: a view of the text paints them, and a comment-only line is
+    // one the reader still sees.
+    if (leading.isNotEmpty) {
+      indents.add(ScriptSpan(offset: at, length: leading.length));
+    }
+    final comment = content.indexOf('//');
+    if (comment >= 0) {
+      comments.add(
+        ScriptSpan(offset: at + comment, length: content.length - comment),
+      );
+    }
     final afterRun = content.substring(leading.length);
     // A comment-only line is free, whether or not its comment is indented.
     if (afterRun.startsWith('//')) continue;
@@ -157,6 +209,8 @@ ScriptLexResult lexScript(String text) {
   return ScriptLexResult(
     lines: List.unmodifiable(lines),
     diagnostics: List.unmodifiable(diagnostics),
+    indents: List.unmodifiable(indents),
+    comments: List.unmodifiable(comments),
   );
 }
 
@@ -176,7 +230,19 @@ int? _spaceInLeadingRun(String run) {
 }
 
 /// The two-character symbols, longest first so `:=` wins over `:` and `==` over `=`.
-const List<String> _longSymbols = [':=', '==', '!=', '<=', '>=', '&&', '||'];
+const List<String> _longSymbols = [
+  ':=',
+  '==',
+  '!=',
+  '<=',
+  '>=',
+  '&&',
+  '||',
+  '++',
+  '--',
+  '.*',
+  './',
+];
 
 /// The one-character symbols the grammar quotes.
 ///

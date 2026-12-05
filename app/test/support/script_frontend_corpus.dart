@@ -344,9 +344,11 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 2,
   ),
   ScriptRefusalCase(
-    name: 'call: a member is not a function the language declares',
+    // `Script Language.md:129-136` states member calls; this app's front end does not lower one
+    // yet, so it is refused by name rather than read as a plain call.
+    name: 'call: a member call the front end does not lower yet',
     text: 'number n = 1\nnumber m = n.floor()\n',
-    diagnostic: ScriptDiagnostics.noFunction,
+    diagnostic: ScriptDiagnostics.notLowered,
     line: 2,
   ),
   ScriptRefusalCase(
@@ -429,27 +431,35 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 2,
   ),
   ScriptRefusalCase(
-    name: 'statement: `i++` is not a statement the language has',
-    text: 'index i = 0\ni++\n',
+    // `i++` is a statement (`Script Language.md:161-164`) and is no expression, so a line that
+    // spells it inside one is refused where it stands.
+    name: 'statement: `i++` inside an expression',
+    text: 'index i = 0\nindex j = 0\nj = i++\n',
     diagnostic: ScriptDiagnostics.unexpectedToken,
-    line: 2,
+    line: 3,
   ),
   ScriptRefusalCase(
-    name: 'expression: a `{x: 0}` struct literal is not the language\'s form',
+    // `Script Language.md:121-124` states the literal by field name; this app's front end does not
+    // lower it yet, so it is refused by name and never read as a positional list.
+    name: 'expression: a struct literal the front end does not lower yet',
     text: 'struct Sample:\n\tnumber x\n\nSample s = {x: 0}\n',
-    diagnostic: ScriptDiagnostics.unexpectedToken,
+    diagnostic: ScriptDiagnostics.notLowered,
     line: 4,
   ),
   ScriptRefusalCase(
-    name: 'statement: `switch` is not a statement the language has',
+    // `switch` is a statement (`Script Language.md:42,145`); its block holds `case` and `default`
+    // lines only, so a statement standing there is refused where it stands.
+    name: 'statement: a `switch` body line that is no case',
     text: 'number n = 0\nswitch (n):\n\tn = 1\n',
     diagnostic: ScriptDiagnostics.unexpectedToken,
-    line: 2,
+    line: 3,
   ),
   ScriptRefusalCase(
-    name: 'operator: `.*` is not an operator the language has',
+    // `.*` is element-wise multiplication (`Script Language.md:115-120`); this app's front end does
+    // not lower it yet, so it is refused by name rather than read as a product.
+    name: 'operator: `.*` the front end does not lower yet',
     text: 'vector<3> a = [1, 2, 3]\nvector<3> b = [1, 2, 3]\nvector<3> c = a .* b\n',
-    diagnostic: ScriptDiagnostics.unexpectedToken,
+    diagnostic: ScriptDiagnostics.notLowered,
     line: 3,
   ),
   ScriptRefusalCase(

@@ -251,6 +251,15 @@ class _ScriptPrinter {
       _block(statement.body, depth);
       return;
     }
+    if (statement is ScriptSwitch) {
+      _line(depth, 'switch (${_expression(statement.selector)}):');
+      for (final arm in statement.cases) {
+        final value = arm.value;
+        _line(depth + 1, value == null ? 'default:' : 'case ${_expression(value)}:');
+        _block(arm.body, depth + 1);
+      }
+      return;
+    }
     throw StateError('the printer has no text for $statement');
   }
 
@@ -422,17 +431,25 @@ class _ScriptPrinter {
   /// Every 16.16 value is a whole number of 2^-16, and 1/2^16 has a 16-digit decimal expansion
   /// (`5^16 / 10^16`), so the fraction is that product with its trailing zeros dropped: `1.5` for
   /// 98304, `0.100006103515625` for 6554.
-  String _q16_16Text(int raw) {
-    final sign = raw < 0 ? '-' : '';
-    final magnitude = raw.abs();
-    final whole = magnitude >> 16;
-    final fraction = magnitude & 0xFFFF;
-    if (fraction == 0) return '$sign$whole';
-    final digits =
-        (fraction * 152587890625) // 5^16
-            .toString()
-            .padLeft(16, '0')
-            .replaceFirst(RegExp(r'0+$'), '');
-    return '$sign$whole.$digits';
-  }
+  String _q16_16Text(int raw) => scriptQ16Text(raw);
+}
+
+/// [raw] as the shortest decimal that names exactly that Q16.16 value.
+///
+/// The one implementation of the format, shared by this printer and the document layer
+/// (`script_document.dart`, which writes a draft's constant and predefine words as text): a value
+/// that is a whole number of 1/65536 always has a finite decimal, and the shortest of them is what
+/// re-reads as the same word (`Script Language.md:66,73`).
+String scriptQ16Text(int raw) {
+  final sign = raw < 0 ? '-' : '';
+  final magnitude = raw.abs();
+  final whole = magnitude >> 16;
+  final fraction = magnitude & 0xFFFF;
+  if (fraction == 0) return '$sign$whole';
+  final digits =
+      (fraction * 152587890625) // 5^16
+          .toString()
+          .padLeft(16, '0')
+          .replaceFirst(RegExp(r'0+$'), '');
+  return '$sign$whole.$digits';
 }

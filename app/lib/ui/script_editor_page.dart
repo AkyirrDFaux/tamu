@@ -12,11 +12,11 @@ import 'package:flutter/material.dart';
 
 import '../core/device_db.dart' show DeviceDatabase;
 import '../core/diagnostics.dart';
+import '../core/register_client.dart';
 import '../core/script_client.dart';
-import '../core/script_compiler.dart';
 import '../core/script_description.dart' show scriptBodyHash;
+import '../core/script_document.dart';
 import '../core/script_draft.dart';
-import '../core/script_emitter.dart' show ScriptEmitRefused;
 import '../core/script_errors.dart';
 import '../core/script_fault.dart';
 import '../core/script_file.dart';
@@ -214,6 +214,10 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         _loading = false;
         _wait = null;
       });
+      // The text compile resolves a field against the device's metadata (`Script Language.md:96`),
+      // so it is read once per open: a field the device does not answer for stays out of the map
+      // and the compile names it, instead of the write guessing a type or a size.
+      await _scriptFields(draft);
       await _refresh();
     } catch (e) {
       // A device read can fail/time out (busy bus) or the file can be malformed: show a
@@ -322,22 +326,26 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     if (draft == null) return;
     if (!await _ensureValid(draft)) return;
     setState(() => _busy = true);
-    // The body is COMPILED first (`script_write.dart`): a draft that does not prove out throws
-    // before the storage write runs, so the device keeps the file it already holds.
-    final ScriptWrite result;
+    // The document's TEXT is compiled (`script_write.dart` -> `compileScriptDocument`): a draft
+    // that does not prove out refuses by name before the storage write runs, so the device keeps
+    // the file it already holds. There is no second path and no draft-compile fallback.
+    final ScriptTextWrite result;
     try {
-      result = await writeScriptDraft(
-        draft,
+      result = await writeScriptText(
+        printScriptDraft(draft),
+        fields: await _scriptFields(draft),
+        properties: draft.properties,
         write: (image) => _storage.writeFile(_fileName, image),
       );
-    } on ScriptCompileRefused catch (e) {
-      await _refuseCompile(e.text);
-      return;
-    } on ScriptEmitRefused catch (e) {
+    } on ScriptDocumentRefusal catch (e) {
       await _refuseCompile(e.text);
       return;
     }
     if (!mounted) return;
+    if (!result.ok) {
+      await _refuseCompile(result.refusalText);
+      return;
+    }
     setState(() {
       _busy = false;
       if (result.written) {
@@ -346,7 +354,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         _image = result.image;
       }
     });
-    if (result.written) await _rememberSource(draft, result.image);
+    if (result.written) await _rememberSource(draft, result.image!);
     showNotice(result.written ? 'Uploaded $_fileName' : 'Upload failed');
     if (result.written && widget.loaded && mounted) {
       final reload = await confirmDialog(
@@ -357,6 +365,97 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       );
       if (reload) await _reloadLive();
     }
+  }
+
+  /// The Register field metadata the text compile resolves a `@Block.Field` against, keyed by the
+  /// written reference (`@12.2`, `Script Language.md:89`).
+  ///
+  /// The compile resolves a field against the DEVICE's metadata, never a guess (`:96`), so the
+  /// editor reads it: the script's own declarations carry it already, and every other field the
+  /// body names is looked up in the device's static layout, one targeted read each when the
+  /// layout does not cover it (a field of a non-zero instance).
+  Map<String, ScriptFieldBinding> _fields = const {};
+
+  /// The field metadata already read, by `BlockInfo` word, so a re-save does not read the same
+  /// field again.
+  final Map<int, ScriptFieldBinding> _fieldsByInfo = {};
+
+  static String _fieldKey(int info) => '@${(info >> 22) & 0x3FF}.${(info >> 8) & 0xFF}';
+
+  /// The field map the text compile needs for [draft]: its own bindings plus the metadata of every
+  /// `BlockInfo` constant its body names.
+  Future<Map<String, ScriptFieldBinding>> _scriptFields(ScriptDraft draft) async {
+    final out = <String, ScriptFieldBinding>{};
+    void add(ScriptFieldBinding binding) {
+      out[_fieldKey(binding.target)] = binding;
+      _fieldsByInfo[binding.target] = binding;
+    }
+
+    for (final v in [...draft.inputs, ...draft.outputs]) {
+      final binding = v.binding;
+      if (binding != null) add(binding);
+    }
+    final wanted = <int>{
+      for (final c in draft.constants)
+        if (c.type == DataType.blockInfo) uint32FromBytes(c.value),
+    };
+    final missing = [
+      for (final info in wanted)
+        if (!out.containsKey(_fieldKey(info))) info,
+    ];
+    if (missing.isNotEmpty) {
+      try {
+        final client = RegisterClient(deviceId: widget.deviceId);
+        final layout = await client.readStaticFieldLayout();
+        for (final info in missing) {
+          final known = _fieldsByInfo[info];
+          if (known != null) {
+            add(known);
+            continue;
+          }
+          final type = (info >> 22) & 0x3FF;
+          final field = (info >> 8) & 0xFF;
+          final entry = layout[type]?.where((e) => e.field == field).firstOrNull;
+          if (entry != null) {
+            add(
+              ScriptFieldBinding(
+                target: info,
+                name: 'block$type.$field',
+                type: entry.type,
+                size: entry.size,
+              ),
+            );
+            continue;
+          }
+          // The layout covers instance 0; a field of another instance is one targeted read.
+          final read = await client.readBlockField(
+            type,
+            (info >> 16) & 0x3F,
+            field,
+            info & 0xFF,
+          );
+          if (read != null) {
+            add(
+              ScriptFieldBinding(
+                target: info,
+                name: 'block$type.$field',
+                type: read.meta.type,
+                size: read.meta.size,
+              ),
+            );
+          }
+        }
+      } catch (e) {
+        // A field the device did not answer for stays out of the map, and the compile refuses it
+        // by name with the line it stands on - never a guessed type or size.
+        AppDiagnostics.log(
+          'app',
+          'Could not read the field metadata $_fileName names: $e',
+        );
+      }
+    }
+    _fields = out;
+    return out;
   }
 
   /// Keeps the source this save compiled, keyed by the device's identity and the file name, so
@@ -406,9 +505,9 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   /// nesting past the call-depth cap, Docs "Functions and Macros"). One list for both callers: the
   /// Check action that reports it and the upload path that refuses on it.
   ///
-  /// The compile step's own refusal (`ScriptCompileRefused` / `ScriptEmitRefused`) is a problem
-  /// too: a body that cannot be proven would be a file the loader rejects, so Check names it and
-  /// the upload refuses on it instead of writing.
+  /// The compile step's own refusal (`ScriptDocumentRefusal` from the printer, or the compile's
+  /// named fault) is a problem too: a body that cannot be proven would be a file the loader
+  /// rejects, so Check names it and the upload refuses on it instead of writing.
   List<String> _validate(ScriptDraft draft) => [
     ...validateScriptLines(draft.lines, draft.validationContext),
     ...validateScriptFunctions(
@@ -419,14 +518,24 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   ];
 
   /// The compile refusal as one named line, or empty when the draft compiles. The image is
-  /// discarded here: the write path compiles again to send it.
+  /// discarded here: the write path compiles the same text again to send it.
+  ///
+  /// It goes through the same door the upload does - `printScriptDraft` then
+  /// `compileScriptDocument` - so Check and Upload can never disagree about a script.
   List<String> _compileProblems(ScriptDraft draft) {
     try {
-      compileScript(draft, functions: scriptCompileFunctions(draft));
-      return const [];
-    } on ScriptCompileRefused catch (e) {
-      return [e.text];
-    } on ScriptEmitRefused catch (e) {
+      final text = printScriptDraft(draft);
+      final compile = compileScriptDocument(
+        text,
+        fields: _fields,
+        properties: draft.properties,
+      );
+      if (compile.ok) return const [];
+      return [
+        compile.refusalText,
+        for (final error in compile.errors) error.text,
+      ].where((line) => line.isNotEmpty).toList();
+    } on ScriptDocumentRefusal catch (e) {
       return [e.text];
     }
   }
@@ -463,20 +572,23 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       final draft = _draft;
       if (draft == null) return;
       if (!await _ensureValid(draft)) return;
-      final ScriptWrite result;
+      final ScriptTextWrite result;
       try {
-        result = await writeScriptDraft(
-          draft,
+        result = await writeScriptText(
+          printScriptDraft(draft),
+          fields: await _scriptFields(draft),
+          properties: draft.properties,
           write: (image) => _storage.writeFile(_fileName, image),
         );
-      } on ScriptCompileRefused catch (e) {
-        await _refuseCompile(e.text);
-        return;
-      } on ScriptEmitRefused catch (e) {
+      } on ScriptDocumentRefusal catch (e) {
         await _refuseCompile(e.text);
         return;
       }
       if (!mounted) return;
+      if (!result.ok) {
+        await _refuseCompile(result.refusalText);
+        return;
+      }
       if (!result.written) {
         showNotice('Upload failed');
         return;
@@ -485,7 +597,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         _dirty = false;
         _image = result.image;
       });
-      await _rememberSource(draft, result.image);
+      await _rememberSource(draft, result.image!);
     }
     await _client.unload(_slot);
     final ok = await _client.load(widget.fileId, _slot);

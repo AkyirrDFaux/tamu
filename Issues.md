@@ -2950,3 +2950,26 @@ Known gaps this card leaves, for the next one:
   not run for it. A register write still runs them. The display blocks render every pass, so the
   visible effect is a frame of delay; a persistent field written by a script is saved only by a
   Save All.
+
+## The editor's write path is the text; three constructs it states are not lowered yet (2026-12-05, card t_cf47465e)
+
+The editor's Upload/Check/Update now compile the DOCUMENT (`lib/core/script_write.dart`
+`compileScriptDocument`): a picker edit is printed as the language's text
+(`lib/core/script_document.dart` `printScriptDraft`) and goes through the one text compile, so the
+same script written either way is the same bytes. Two consequences the owner should know:
+
+- **A draft the language cannot state refuses to save, by name and line.** A `wait until`,
+  `start`/`stop`/`pause`/`resume`, `error`, `report info`, `nop`, an authored `jump`, a raw `call`,
+  a `%`/`^`/xor/prefix-math operand, a field copied into a variable (`Register read` into a
+  variable - the language reads a field through its alias), a declaration with no written name, and
+  any script with a FUNCTION BODY (the draft's function table holds no results/parameters, and the
+  language's `fn` states them) are refused with `SCRIPT_DOCUMENT_*` and the line. Such a script
+  cannot be saved from the picker until its card lands; nothing is written, so the device keeps the
+  file it has.
+- **Three constructs the document settles are not lowered by the front end yet**: a struct literal
+  (`:121-124`), `matrix<r, c>` with `.*`/`./` (`:115-120`, `:125-128`), and a member call
+  (`v.size()`, `v.sum()`, `a.dot(b)`, `n.floor()` - `:129-136`). They are refused with
+  `SCRIPT_PARSE_NOT_LOWERED` and the line, never misread as something else. The rest of the
+  document now goes through: `switch` (one comparison and a branch per case, default last),
+  `i++`/`i--`, `_` as a result position, multi-result calls, `for`/`while`/`if`, aliases,
+  vector/struct brackets and the builtins.

@@ -465,6 +465,7 @@ class _ScriptParser {
     if (first.isName('if')) return _if(depth);
     if (first.isName('while')) return _while(depth);
     if (first.isName('for')) return _for(depth);
+    if (first.isName('switch')) return _switch(depth);
     final statement = _simpleStatement(line);
     _at++;
     return statement;
@@ -493,6 +494,10 @@ class _ScriptParser {
         return ScriptEnd(first.line, first.column);
       }
       if (first.text == 'return') return _return(cursor);
+      if (line.tokens.length == 2 &&
+          (line.tokens[1].isSymbol('++') || line.tokens[1].isSymbol('--'))) {
+        return _increment(line);
+      }
       if (line.tokens.length > 1 && line.tokens[1].isSymbol(':=')) {
         _fail(
           ScriptDiagnostics.declarationOrder,
@@ -530,6 +535,36 @@ class _ScriptParser {
       ScriptDiagnostics.unexpectedToken,
       first,
       'this line is not a statement the language has (Script Language.md:29-32)',
+    );
+  }
+
+  /// `increment = IDENT ( "++" | "--" )` (`Script Language.md:36,161-164`).
+  ///
+  /// It is no expression - `x = i++` and `f(i++)` are refused - so it reads as the store it is:
+  /// `i = i + 1` or `i = i - 1`, over the name's own place. The add is integer, because the name
+  /// holds a `number` or an `index` and `++` adds one to what it holds.
+  ScriptAssign _increment(ScriptSourceLine line) {
+    final nameToken = line.tokens.first;
+    final op = line.tokens[1];
+    final name = ScriptNameRef(nameToken.line, nameToken.column, nameToken.text);
+    final one = ScriptLiteral(
+      op.line,
+      op.column,
+      kind: ScriptLiteralKind.decimal,
+      source: '1',
+      number: 1,
+    );
+    return ScriptAssign(
+      nameToken.line,
+      nameToken.column,
+      target: ScriptLvalue(nameToken.line, nameToken.column, name: name),
+      value: ScriptBinary(
+        op.line,
+        op.column,
+        op: op.isSymbol('++') ? ScriptBinaryOp.add : ScriptBinaryOp.subtract,
+        left: name,
+        right: one,
+      ),
     );
   }
 
@@ -643,7 +678,127 @@ class _ScriptParser {
     );
   }
 
-  /// `while "(" expression ")" ":" eol block`.
+  /// `switch "(" expression ")" ":" case+` (`Script Language.md:42,146`).
+  ///
+  /// A `case` line carries a literal - negative included - and a `default` line carries none
+  /// (`:43,158`): no expression stands in a `case` line, so it is read here rather than as one.
+  ScriptSwitch _switch(int depth) {
+    final line = _lines[_at];
+    final cursor = _Line(line);
+    final token = cursor.take()!;
+    final selector = _condition(cursor);
+    _expectColon(cursor);
+    _finish(cursor);
+    _at++;
+    final cases = <ScriptCase>[];
+    while (_at < _lines.length && _lines[_at].depth == depth + 1) {
+      final caseLine = _lines[_at];
+      final caseCursor = _Line(caseLine);
+      final word = caseCursor.take()!;
+      if (word.isName('case')) {
+        final value = _caseLiteral(caseCursor);
+        _expectColon(caseCursor);
+        _finish(caseCursor);
+        _at++;
+        cases.add(
+          ScriptCase(
+            word.line,
+            word.column,
+            value: value,
+            body: List.unmodifiable(_block(depth + 1, caseLine)),
+          ),
+        );
+        continue;
+      }
+      if (word.isName('default')) {
+        _expectColon(caseCursor);
+        _finish(caseCursor);
+        _at++;
+        cases.add(
+          ScriptCase(
+            word.line,
+            word.column,
+            body: List.unmodifiable(_block(depth + 1, caseLine)),
+          ),
+        );
+        continue;
+      }
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        word,
+        'a `switch` body holds `case <literal>:` and `default:` lines '
+        '(Script Language.md:42-43)',
+      );
+    }
+    if (cases.isEmpty) {
+      _report(
+        ScriptDiagnostics.indent,
+        line.number,
+        line.tokens.last.column,
+        'a `switch` opens a block of cases, so the next line is one tab deeper '
+        '(Script Language.md:4-5,42)',
+      );
+    }
+    return ScriptSwitch(
+      token.line,
+      token.column,
+      selector: selector,
+      cases: List.unmodifiable(cases),
+    );
+  }
+
+  /// `case`'s value: `"-"? literal` (`Script Language.md:43`).
+  ScriptLiteral _caseLiteral(_Line cursor) {
+    final sign = cursor.match('-');
+    final token = cursor.peek();
+    final isNumber =
+        token != null &&
+        (token.kind == ScriptTokenKind.decimal ||
+            token.kind == ScriptTokenKind.hex);
+    final isBool =
+        token != null &&
+        token.kind == ScriptTokenKind.identifier &&
+        scriptBoolLiteralNames.contains(token.text);
+    if (sign && !isNumber) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        token ?? _lineEnd(cursor),
+        'a case is a literal the compile reads, negative included: no expression stands in a '
+        '`case` line (Script Language.md:158)',
+      );
+    }
+    if (isBool) {
+      cursor.take();
+      return ScriptLiteral(
+        token.line,
+        token.column,
+        kind: ScriptLiteralKind.boolean,
+        source: token.text,
+        boolean: token.text == 'true',
+      );
+    }
+    if (!isNumber) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        token ?? _lineEnd(cursor),
+        'a case is a literal the compile reads: no expression stands in a `case` line '
+        '(Script Language.md:158)',
+      );
+    }
+    cursor.take();
+    final value = scriptNumberValue(token);
+    return ScriptLiteral(
+      token.line,
+      token.column,
+      kind: token.kind == ScriptTokenKind.hex
+          ? ScriptLiteralKind.hex
+          : ScriptLiteralKind.decimal,
+      source: sign ? '-${token.text}' : token.text,
+      number: sign ? -value : value,
+    );
+  }
+
+  /// `while "(" expression ")" ":" block`.
   ScriptWhile _while(int depth) {
     final line = _lines[_at];
     final cursor = _Line(line);
@@ -927,8 +1082,17 @@ class _ScriptParser {
 
   ScriptExpression _multiplicative(_Line cursor) {
     var left = _unary(cursor);
-    while (cursor.at('*') || cursor.at('/')) {
+    while (cursor.at('*') || cursor.at('/') || cursor.at('.*') || cursor.at('./')) {
       final token = cursor.take()!;
+      if (token.isSymbol('.*') || token.isSymbol('./')) {
+        _fail(
+          ScriptDiagnostics.notLowered,
+          token,
+          '`${token.text}` multiplies or divides element by element, on two operands of one shape '
+          '(Script Language.md:115-120); this app\'s front end does not lower it yet, so the '
+          'operator is refused by name',
+        );
+      }
       left = ScriptBinary(
         token.line,
         token.column,
@@ -1044,10 +1208,11 @@ class _ScriptParser {
     if (token.isSymbol('[')) return _bracket(cursor);
     if (token.isSymbol('{')) {
       _fail(
-        ScriptDiagnostics.unexpectedToken,
+        ScriptDiagnostics.notLowered,
         token,
-        'the language has no `{...}` literal: a bracketed literal `[a, b, c]` fills a vector or a '
-        'struct in field order (Script Language.md:57-58,75)',
+        'a struct literal is `{x: 0, y: 0}` and fills the fields by name (Script Language.md:121-124); '
+        "this app's front end does not lower one yet, so the text is refused by name rather than "
+        'read as a positional list',
       );
     }
     _fail(
@@ -1104,10 +1269,17 @@ class _ScriptParser {
     );
   }
 
-  /// `target = lvalue | "-"`.
+  /// `target = lvalue | "_"` (`Script Language.md:37-38`): `_` is one result position and no value.
+  ///
+  /// `-` was this app's spelling before the document settled on `_`; it is kept as the same
+  /// discard, so a text written against the earlier document still reads.
   ScriptTarget _target(_Line cursor) {
     final token = cursor.peek();
     if (token != null && token.isSymbol('-')) {
+      cursor.take();
+      return ScriptDiscard(token.line, token.column);
+    }
+    if (token != null && token.kind == ScriptTokenKind.identifier && token.text == '_') {
       cursor.take();
       return ScriptDiscard(token.line, token.column);
     }
@@ -1175,6 +1347,14 @@ class _ScriptParser {
     }
     final type = scriptTypeNamed(token.text, _structNames);
     if (type == null) {
+      if (token.text == 'matrix') {
+        _fail(
+          ScriptDiagnostics.notLowered,
+          token,
+          'a matrix is `matrix<r, c>` of r rows and c columns (Script Language.md:125-128); this '
+          "app's front end does not lower one yet, so the type is refused by name",
+        );
+      }
       _fail(
         ScriptDiagnostics.unknownType,
         token,
@@ -1201,6 +1381,15 @@ class _ScriptParser {
         ScriptDiagnostics.unexpectedToken,
         token ?? _lineEnd(cursor),
         'expected $what (Script Language.md:7)',
+      );
+    }
+    if (token.text == '_') {
+      _fail(
+        ScriptDiagnostics.underscoreName,
+        token,
+        '`_` is one result position and no value: it stands only in a result list, so a '
+        'declaration, an argument, an initialiser and an operand each refuse it '
+        '(Script Language.md:172-174)',
       );
     }
     cursor.take();
@@ -1295,6 +1484,7 @@ class _ScriptParser {
     final first = tokens[0];
     if (first.kind != ScriptTokenKind.identifier) return false;
     if (first.text == 'vector') return tokens[1].isSymbol('<');
+    if (first.text == 'matrix') return tokens[1].isSymbol('<');
     if (scriptScalarTypeNames.contains(first.text) ||
         _structNames.contains(first.text)) {
       return tokens[1].kind == ScriptTokenKind.identifier;

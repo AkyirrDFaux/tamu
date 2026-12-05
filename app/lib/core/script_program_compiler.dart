@@ -637,6 +637,13 @@ class _ProgramFrontEnd {
           plan.allocate(_elementKey(loop), cellsOfType(loop.elementType, loop.line));
           plan.allocate(_indexKey(loop), 1);
           planBlock(loop.body, plan);
+        case ScriptSwitch selection:
+          // The selector is evaluated once and stored, so a call in it runs once even though
+          // every case compares it (`Script Language.md:160`: one comparison per case).
+          plan.allocate(selection, 1);
+          for (final arm in selection.cases) {
+            planBlock(arm.body, plan);
+          }
         default:
           break;
       }
@@ -1313,6 +1320,8 @@ class _ProgramEmitter {
         _selector(loop, ctx);
       case ScriptBreak():
         _break(statement.line);
+      case ScriptSwitch selection:
+        _switch(selection, ctx);
       case ScriptReturn returns:
         _return(returns, ctx);
       case ScriptYield():
@@ -1420,6 +1429,44 @@ class _ProgramEmitter {
     }
     if (statement.elseBody != null) {
       _block(statement.elseBody!, _Ctx(ctx.frame, _Scope(ctx.scope)));
+    }
+    end.at = compiler._code.length;
+  }
+
+  /// `switch (sel):` (`Script Language.md:145-160`).
+  ///
+  /// The compile lowers it to "one comparison per case and a branch, in the order the cases are
+  /// written, with the `default` body last and skipped when a case matched" (`:160`). The selector
+  /// is stored in one cell first, so it is evaluated once however many cases compare it.
+  void _switch(ScriptSwitch statement, _Ctx ctx) {
+    final plan = ctx.frame == null ? front.mainPlan : front.plans[ctx.frame!];
+    final offset = plan.offsetOf(statement, statement.line);
+    final base = ctx.frame == null
+        ? offset
+        : compiler._frameBase[ctx.frame!]! + offset;
+    final representation = _representationOf(statement.selector, ctx);
+    _value(statement.selector, ctx, want: representation);
+    _emit('Store', literalParameter: base);
+
+    final end = _label();
+    ScriptCase? fallback;
+    for (final arm in statement.cases) {
+      final value = arm.value;
+      if (value == null) {
+        fallback = arm;
+        continue;
+      }
+      final next = _label();
+      _emit('Push', literalParameter: base);
+      _value(value, ctx, want: representation);
+      _emit('Equal');
+      _emit('If', label: next);
+      _block(arm.body, _Ctx(ctx.frame, _Scope(ctx.scope)));
+      _emit('Jump', label: end);
+      next.at = compiler._code.length;
+    }
+    if (fallback != null) {
+      _block(fallback.body, _Ctx(ctx.frame, _Scope(ctx.scope)));
     }
     end.at = compiler._code.length;
   }

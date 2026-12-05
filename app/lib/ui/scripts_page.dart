@@ -8,11 +8,10 @@ import 'package:flutter/material.dart';
 import '../core/device_db.dart' show DeviceDatabase;
 import '../core/connection.dart';
 import '../core/script_client.dart';
-import '../core/script_compiler.dart';
 import '../core/script_description.dart' show scriptBodyHash;
 import '../core/script_disassembler.dart';
+import '../core/script_document.dart';
 import '../core/script_draft.dart';
-import '../core/script_emitter.dart' show ScriptEmitRefused;
 import '../core/script_fault.dart';
 import '../core/script_file.dart';
 import '../core/script_source_store.dart';
@@ -486,20 +485,29 @@ class _ScriptsPageState extends State<ScriptsPage>
       outputBindings: result.outputBindings,
     );
     final fileName = scriptFileName(result.fileId);
-    final ScriptWrite write;
+    final ScriptTextWrite write;
     try {
-      write = await writeScriptDraft(
-        draft,
+      write = await writeScriptText(
+        printScriptDraft(draft),
+        fields: {
+          for (final binding in [
+            for (final v in [...draft.inputs, ...draft.outputs])
+              if (v.binding != null) v.binding!,
+          ])
+            '@${(binding.target >> 22) & 0x3FF}.${(binding.target >> 8) & 0xFF}': binding,
+        },
+        properties: draft.properties,
         write: (image) => _storage.writeFile(fileName, image),
       );
-    } on ScriptCompileRefused catch (e) {
-      await _refuseCreate(e.text);
-      return;
-    } on ScriptEmitRefused catch (e) {
+    } on ScriptDocumentRefusal catch (e) {
       await _refuseCreate(e.text);
       return;
     }
     if (!mounted) return;
+    if (!write.ok) {
+      await _refuseCreate(write.refusalText);
+      return;
+    }
     showNotice(
       write.written ? 'Created $fileName (not loaded)' : 'Create failed',
     );
@@ -509,7 +517,7 @@ class _ScriptsPageState extends State<ScriptsPage>
       await _sourceStore.put(
         _deviceKey,
         fileName,
-        ScriptSourceRecord.of(draft, bodyHash: scriptBodyHash(write.image)),
+        ScriptSourceRecord.of(draft, bodyHash: scriptBodyHash(write.image!)),
       );
     }
     setState(() => _showLoaded = false);

@@ -444,6 +444,8 @@ class _Analyzer {
             '(Script Language.md:109)',
           );
         }
+      case ScriptSwitch selection:
+        _switch(selection);
       case ScriptReturn returned:
         final expected = _resultCount ?? 0;
         if (returned.values.length != expected) {
@@ -530,6 +532,67 @@ class _Analyzer {
     }
   }
 
+  /// `switch` (`Script Language.md:145-160`): the selector is a scalar, no case value is written
+  /// twice, at most one `default` is written, and every arm's body is walked in its own scope. A
+  /// case's body ends at the next case, so nothing falls through.
+  void _switch(ScriptSwitch selection) {
+    _expression(selection.selector);
+    final selector = _typeOf(selection.selector);
+    if (selector != null && !selector.isScalar) {
+      _error(
+        ScriptDiagnostics.switchSelector,
+        selection.line,
+        selection.column,
+        'the selector is `${selector.text}`, and a `switch` takes a scalar: a case compares one '
+        'value (Script Language.md:146)',
+      );
+    }
+    final seen = <String>{};
+    var sawDefault = false;
+    for (final arm in selection.cases) {
+      final value = arm.value;
+      if (value == null) {
+        if (sawDefault) {
+          _error(
+            ScriptDiagnostics.caseDuplicate,
+            arm.line,
+            arm.column,
+            'a second `default` could never run: at most one is written '
+            '(Script Language.md:158)',
+          );
+        }
+        sawDefault = true;
+      } else {
+        _expression(value);
+        final key = value is ScriptLiteral
+            ? (value.boolean != null
+                  ? 'bool:${value.boolean}'
+                  : 'number:${_q16Of(value.number)}')
+            : 'value:${value.line}';
+        if (!seen.add(key)) {
+          _error(
+            ScriptDiagnostics.caseDuplicate,
+            arm.line,
+            arm.column,
+            'this case value is written twice, so the second could never run '
+            '(Script Language.md:158)',
+          );
+        }
+      }
+      _push();
+      for (final inner in arm.body) {
+        _statement(inner);
+      }
+      _pop();
+    }
+  }
+
+  /// A literal's Q16.16 word, so `0` and `0.0` count as one case value.
+  static int? _q16Of(num? value) {
+    if (value == null) return null;
+    return (value * 65536).round();
+  }
+
   void _condition(ScriptExpression condition) {
     _expression(condition);
     final type = _typeOf(condition);
@@ -589,11 +652,12 @@ class _Analyzer {
     final callee = call.callee;
     if (callee.member != null) {
       _error(
-        ScriptDiagnostics.noFunction,
+        ScriptDiagnostics.notLowered,
         callee.line,
         callee.column,
-        '`${callee.text}` is a member, and the language declares no method: a call names a '
-        'declared function or a builtin (Script Language.md:55,122)',
+        '`${callee.text}` is a member call, and every value builtin hangs off its value that way '
+        '(Script Language.md:129-136: `v.size()`, `v.sum()`, `a.dot(b)`, `n.floor()`); this '
+        "app's front end does not lower one yet, so the call is refused by name",
       );
       return;
     }

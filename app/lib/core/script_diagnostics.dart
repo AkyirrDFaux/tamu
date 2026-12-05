@@ -87,6 +87,24 @@ abstract final class ScriptDiagnostics {
   /// `Script Language.md:12`: `program = declaration* statement*`.
   static const declarationOrder = 'SCRIPT_PARSE_DECLARATION_ORDER';
 
+  /// `Script Language.md:172-174`: "`_` is no name either ... a declaration of it, an argument, an
+  /// initialiser and an operand each refuse it. `_` stands only in a result list."
+  static const underscoreName = 'SCRIPT_PARSE_UNDERSCORE_NAME';
+
+  /// `Script Language.md:146`: "The selector is a scalar, and a compound is refused."
+  static const switchSelector = 'SCRIPT_COMPILE_SWITCH_SELECTOR';
+
+  /// `Script Language.md:158`: "Two cases of one value are refused, because the second could never
+  /// run, and at most one `default` is written, for the same reason."
+  static const caseDuplicate = 'SCRIPT_COMPILE_CASE_DUPLICATE';
+
+  /// A construct the document settles and this app's front end does not lower YET.
+  ///
+  /// The document is the specification, so such a text is not misread and not silently accepted: it
+  /// is refused with this name and the line, and the sentence says which construct and where it is
+  /// stated. It is the honest answer until the lowering lands - never a positional stand-in.
+  static const notLowered = 'SCRIPT_PARSE_NOT_LOWERED';
+
   // --- checks the document names ---------------------------------------------------------------
 
   /// `Script Language.md:75`: "a count that disagrees with the vector's n is refused with
