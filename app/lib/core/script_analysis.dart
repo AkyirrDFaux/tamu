@@ -744,6 +744,10 @@ class _Analyzer {
   /// ([:119](`Script Language.md:119`) states the same rule as "bound is a literal"; the document's
   /// own bounded-loop example at `:132-141` gives that `for` a bound read from `index n = 4` and
   /// calls it proven, so "literal" here is the value, not the spelling).
+  ///
+  /// A name resolves the way [`_lookup`] resolves it - scope first, then a binding, then a `const` -
+  /// so a name a scope holds is never read through to a `const` of the same name: the shadowed
+  /// `const`'s literal is not the value the loop sees.
   bool _isReadableBound(ScriptExpression expression) {
     switch (expression) {
       case ScriptLiteral():
@@ -751,10 +755,24 @@ class _Analyzer {
       case ScriptNameRef name:
         if (name.member != null) return false;
         if (_literalValues.containsKey(name.name)) return true;
+        // The name resolves the way [_lookup] resolves it: scope first, then a binding, then a
+        // `const`. A name a scope holds is that scope's value, so a `const` of the same name is
+        // shadowed and the compile may not read through to its literal - only the declaration's
+        // own literal is readable. The document does not define shadowing, so this is the
+        // conservative reading of `Script Language.md:133`.
+        if (_holdsName(name.name) || _bindings.containsKey(name.name)) return false;
         return _constants[name.name]?.value is ScriptLiteral;
       default:
         return false;
     }
+  }
+
+  /// Whether a scope the walk is inside holds [name]; [`_lookup`] resolves such a name first.
+  bool _holdsName(String name) {
+    for (final scope in _scopes.reversed) {
+      if (scope.containsKey(name)) return true;
+    }
+    return false;
   }
 
   /// The literal a variable's own declaration writes, when a loop bound may read it.

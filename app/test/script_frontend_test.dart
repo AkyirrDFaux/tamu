@@ -188,6 +188,50 @@ void main() {
       expect(loop.termination, ScriptLoopTermination.proven);
     });
 
+    // A `const` is not the only holder of a name: `_lookup` is scope-first, so a name a scope
+    // holds is that scope's value. The document does not define shadowing, so the conservative
+    // rule applies - the compile may read only the declaration's own literal, never through a
+    // shadowing name to the const of the same name (`Script Language.md:133`).
+    test('a parameter that shadows a `const` is not a bound the compile can read', () {
+      final result = parseScriptText(
+        'const index LIMIT = 4\n'
+        'number total = 0\n'
+        '() fn f(index LIMIT):\n'
+        '\tfor (index i = 0, i < LIMIT, i = i + 1):\n'
+        '\t\ttotal = total + i\n',
+      );
+      expect(result.errors, isEmpty, reason: result.report);
+      final loop = result.program!.functions.single.body
+          .whereType<ScriptForIndex>()
+          .single;
+      expect(loop.termination, ScriptLoopTermination.undecidable);
+      expect(
+        result.warnings.map((diagnostic) => diagnostic.name),
+        [ScriptDiagnostics.tripCount],
+        reason: result.report,
+      );
+    });
+
+    test('a block name that shadows a `const` is not a bound the compile can read', () {
+      final result = parseScriptText(
+        'const index LIMIT = 4\n'
+        'number total = 0\n'
+        'if (total == 0):\n'
+        '\tindex LIMIT = time()\n'
+        '\tfor (index i = 0, i < LIMIT, i = i + 1):\n'
+        '\t\ttotal = total + i\n',
+      );
+      expect(result.errors, isEmpty, reason: result.report);
+      final branch = result.program!.statements.whereType<ScriptIf>().single;
+      final loop = branch.branches.single.body.whereType<ScriptForIndex>().single;
+      expect(loop.termination, ScriptLoopTermination.undecidable);
+      expect(
+        result.warnings.map((diagnostic) => diagnostic.name),
+        [ScriptDiagnostics.tripCount],
+        reason: result.report,
+      );
+    });
+
     test('a name the program stores into is not a bound the compile can read', () {
       final result = parseScriptText(
         'index n = 4\n'
