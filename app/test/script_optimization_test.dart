@@ -251,6 +251,27 @@ void main() {
         'Halt',
       ]);
     });
+
+    test('an expression that reads the cell it stores into is evaluated twice', () {
+      // `a = a + 1; b = a + 1`: the second sum needs the OLD `a`, so the value the first store
+      // left in `a` is not the sum's value. Nothing is reused and the stream is the plain one:
+      // both sums are in it, and `b` gets `a_new + 1`, not `a_new`.
+      final (optimised, plain) = _measure(
+        'a = a + 1; b = a + 1',
+        'number a\nnumber b\na = a + 1\nb = a + 1\n',
+      );
+      expect(
+        _listing(optimised),
+        'Push cell 0 | PushConst const 0 | Add count 2 | Store cell 0 | '
+        'Push cell 0 | PushConst const 0 | Add count 2 | Store cell 1 | Halt',
+      );
+      expect(_listing(optimised), _listing(plain));
+      expect(
+        _body(optimised).where((line) => line == 'Add count 2').length,
+        2,
+        reason: 'the sum is evaluated twice, as written',
+      );
+    });
   });
 
   group('loops', () {

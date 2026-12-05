@@ -426,20 +426,21 @@ class _Stream {
           continue;
         }
         final node = stack.removeLast();
-        // The cell now holds the node's value: a later identical node may read it.
-        table[node.key] = _CseNode(
-          key: node.key,
-          start: node.start,
-          cells: node.cells,
-          cell: cell,
-        );
+        // Every entry that stored into this cell, or that READS it, is invalid now: the cell holds
+        // a new value, so a later identical computation would not read what the first one read.
         table.removeWhere((key, value) => value.cell == cell || value.cells.contains(cell));
-        table[node.key] = _CseNode(
-          key: node.key,
-          start: node.start,
-          cells: node.cells,
-          cell: cell,
-        );
+        // The cell now holds the node's value, so a later identical node may read it - but only
+        // when computing that node did not read the cell itself. `a = a + 1` reads `a`: the new
+        // `a` is not the value that expression produces for a later `a + 1`, which needs the OLD
+        // `a`, so the entry stays dropped rather than being put back.
+        if (!node.cells.contains(cell)) {
+          table[node.key] = _CseNode(
+            key: node.key,
+            start: node.start,
+            cells: node.cells,
+            cell: cell,
+          );
+        }
         i++;
         continue;
       }
@@ -621,6 +622,15 @@ class _Stream {
   /// walk, and then only the store itself is replaced by a `Drop`.
   bool _dropValue(int store) {
     _dropValueRemoved = 0;
+    // A store a branch lands on cannot be removed at all: an arrival there pops a value this walk
+    // knows nothing about, so replacing the store with nothing would leave that arrival popping
+    // an instruction that is gone. It becomes a `Drop`, which pops exactly what it popped.
+    if (rows[store].isTarget) {
+      rows[store].instruction = ScriptSourceInstruction.named('Drop');
+      rows[store].fieldCells = 0;
+      _dropValueRemoved = 1;
+      return false;
+    }
     var need = 1;
     var at = store - 1;
     var start = store;

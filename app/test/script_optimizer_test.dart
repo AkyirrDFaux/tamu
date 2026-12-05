@@ -343,6 +343,25 @@ void main() {
       );
     });
 
+    test('a store a branch lands on is kept as a pop when only it is a target', () {
+      // Only the store at 1 is marked. The walk back over its value reaches the push at 0, but the
+      // store itself must stay: an arrival at 1 pops a value from a stack this pass knows nothing
+      // about, so removing the store would leave that arrival popping nothing. It stays a `Drop`.
+      expect(
+        _optimised(
+          [
+            _i('PushImm', 1),
+            _i('Store', 0),
+            _i('PushImm', 2),
+            _i('Store', 0),
+            _i('Halt'),
+          ],
+          targets: {1},
+        ),
+        ['PushImm 1', 'Drop 0', 'PushImm 2', 'Store 0', 'Halt 0'],
+      );
+    });
+
     test('a store a branch lands on is kept, as a pop', () {
       // Instruction 1 is a target: an arrival there pops a value, so the store cannot disappear -
       // it becomes a `Drop`, and its (dead) value's push stays with it.
@@ -465,6 +484,36 @@ void main() {
           'Store 1',
           'Push 1',
           'Store 2',
+          'Halt 0',
+        ],
+      );
+    });
+
+    test('an expression that reads the cell it stores into is not reused', () {
+      // `a = a + 1; b = a + 1`: the second sum needs the value `a` held BEFORE the first store,
+      // so the new value in `a` is not the first sum's value again - both sums are evaluated.
+      final data = <int>[65536]; // 1.0
+      expect(
+        only([
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 0),
+          _i('Push', 0),
+          _i('PushConst', 0),
+          _i('Add', 2),
+          _i('Store', 1),
+          _i('Halt'),
+        ], data: data),
+        [
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 0',
+          'Push 0',
+          'PushConst 0',
+          'Add 2',
+          'Store 1',
           'Halt 0',
         ],
       );
