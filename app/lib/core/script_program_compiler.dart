@@ -129,6 +129,13 @@ List<ScriptDiagnostic> scriptProgramWarnings(ScriptProgram program) {
             walk(arm.body);
           }
           if (branch.elseBody != null) walk(branch.elseBody!);
+        // An arm's body is statements (`Script Language.md:158-160`), so a loop written inside
+        // one runs like a loop in a block and warns like one. The selector is an expression and
+        // holds no loop, so it has nothing to walk here.
+        case ScriptSwitch selection:
+          for (final arm in selection.cases) {
+            walk(arm.body);
+          }
         default:
           break;
       }
@@ -518,6 +525,12 @@ class _ProgramFrontEnd {
             scan(loop.body);
           case ScriptForSelector loop:
             scan(loop.body);
+          // An arm's body is statements, so a store written inside one is a store: the name's
+          // declared literal is no longer the value the body leaves in it.
+          case ScriptSwitch selection:
+            for (final arm in selection.cases) {
+              scan(arm.body);
+            }
           default:
             break;
         }
@@ -1882,6 +1895,13 @@ class _ProgramEmitter {
           if (_writesName(loop.body, name)) return true;
         case ScriptForSelector loop:
           if (_writesName(loop.body, name)) return true;
+        // A `switch` arm's body is statements (`Script Language.md:158-160`), so a store written
+        // inside one is a store this loop's own passes can run: the trip count is not proven. The
+        // selector is an expression and holds no store.
+        case ScriptSwitch selection:
+          for (final arm in selection.cases) {
+            if (_writesName(arm.body, name)) return true;
+          }
         default:
           break;
       }
