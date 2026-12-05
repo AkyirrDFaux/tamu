@@ -40,16 +40,30 @@
 /// expression stream (`script_instructions.dart`, `expressionOps`). The grammar mirrors the
 /// editor's validator exactly - left to right, no precedence - so a script the editor accepts is
 /// the script this compiler reads.
+///
+/// The second front end is the language's own tree: [compileScriptText] parses
+/// `Docs/Services/Script Language.md` with the front end in `script_frontend.dart` and lowers the
+/// [ScriptProgram] onto the same cell allocation, frame overlay, stack proof, `Yield` insertion
+/// and emitter this module already carries (`script_program_compiler.dart`, a part of this
+/// library). The line model above stays the editor's; the lowering only ADDS a front end, so the
+/// emitter and the proofs have one implementation.
 library;
 
 import 'dart:typed_data';
 
+import 'script_analysis.dart' show ScriptBlockKeys;
+import 'script_ast.dart' hide ScriptBindingKind;
+import 'script_ast.dart' as ast show ScriptBindingKind;
 import 'script_description.dart';
+import 'script_diagnostics.dart';
 import 'script_disassembler.dart';
 import 'script_draft.dart';
 import 'script_emitter.dart';
+import 'script_frontend.dart' show parseScriptText;
 import 'script_instructions.dart';
 import 'types.dart';
+
+part 'script_program_compiler.dart';
 
 /// `SCR_CELL_BUDGET` as the compile step applies it (`Script.md:14`).
 const int scriptCellBudget = 4096;
@@ -522,6 +536,7 @@ class _Compiler {
     required this.functions,
     required this.fieldTypes,
     required this.fieldCells,
+    this.program,
   });
 
   final ScriptDraft draft;
@@ -529,6 +544,12 @@ class _Compiler {
   final List<ScriptCompileFunction> functions;
   final Map<int, DataType> fieldTypes;
   final Map<int, int> fieldCells;
+
+  /// The language front end a text compile lowers, or null for the editor's line model.
+  final _ProgramFrontEnd? program;
+
+  /// The header's properties word, from the text compile or the editor's draft.
+  int get _properties => program != null ? program!.properties : draft.properties;
 
   final List<_Slot> _inputs = [];
   final List<_Slot> _outputs = [];
@@ -568,19 +589,29 @@ class _Compiler {
   int _mainEnd = 0;
 
   ScriptCompiled run() {
-    _allocate(draft.inputs, _inputs, 'Input');
-    _allocate(draft.outputs, _outputs, 'Output');
-    _allocate(draft.variables, _variables, 'Variable');
-    final mainCells = _nextCell;
-    _layoutConstants();
-    _checkBindings();
-
-    final edges = _callGraph();
+    final int mainCells;
+    final Map<int, List<int>> edges;
+    if (program != null) {
+      mainCells = _allocateProgramCells(this, program!);
+      edges = program!.edges;
+    } else {
+      _allocate(draft.inputs, _inputs, 'Input');
+      _allocate(draft.outputs, _outputs, 'Output');
+      _allocate(draft.variables, _variables, 'Variable');
+      mainCells = _nextCell;
+      _layoutConstants();
+      _checkBindings();
+      edges = _callGraph();
+    }
     _checkRecursion(edges);
     _checkCallDepth(edges);
     _layoutFunctions(edges, mainCells);
 
-    _emitLines(draft.lines, null);
+    if (program != null) {
+      _emitProgramMain(this, program!);
+    } else {
+      _emitLines(draft.lines, null);
+    }
     if (_code.isEmpty || _code.last.mnemonic != 'Halt') _emit('Halt');
     _mainEnd = _code.length;
 
@@ -588,8 +619,16 @@ class _Compiler {
     for (var i = 0; i < _laidOut.length; i++) {
       final f = _laidOut[i];
       _bodyStart[f] = _code.length;
-      _emitLines(functions[f].body, f);
-      _emit('Return', endOfBody: true);
+      if (program != null) {
+        final body = program!.bodies[f];
+        if (body == null) {
+          throw StateError('the text compile has no body for function $f');
+        }
+        _emitProgramFunction(this, f);
+      } else {
+        _emitLines(functions[f].body, f);
+        _emit('Return', endOfBody: true);
+      }
     }
     _functionAtEntry = {for (final f in _laidOut) _bodyStart[f]!: f};
 
@@ -628,7 +667,7 @@ class _Compiler {
       );
     }
 
-    final isLibrary = draft.properties & 0x04 != 0;
+    final isLibrary = _properties & 0x04 != 0;
     // A script carries no entry table (`Script.md:238`): what a `Call` names is an
     // instruction index, patched from the layout above, and the local functions' names and
     // counts travel in the description block, which is what the editor and the readable view
@@ -650,10 +689,10 @@ class _Compiler {
             ]
           : const [],
       bindings: _sourceBindings(),
-      loadOnBoot: draft.properties & 0x01 != 0,
-      runOnLoad: draft.properties & 0x02 != 0,
+      loadOnBoot: _properties & 0x01 != 0,
+      runOnLoad: _properties & 0x02 != 0,
       functionLibrary: isLibrary,
-      slot: (draft.properties >> 8) & 0xFF,
+      slot: (_properties >> 8) & 0xFF,
       description: compiledFunctions.isEmpty
           ? null
           : ScriptSourceDescription.entries([
@@ -823,6 +862,7 @@ class _Compiler {
   }
 
   List<ScriptSourceBinding> _sourceBindings() {
+    if (program != null) return program!.bindings;
     final out = <ScriptSourceBinding>[];
     for (final b in bindings) {
       final values = b.kind == ScriptBindingKind.read

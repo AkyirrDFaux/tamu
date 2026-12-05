@@ -2845,3 +2845,33 @@ hash check is unaffected. `app/test/fixtures/xmas/SCR_xmas_v3.bin` re-emits byte
 `059a6318...`) because that script has no local functions; the firmware-lane rig proof of the new
 bytes is `t_abe0be80`, and the app fixture pair for the linked call is
 `app/test/fixtures/script/` + `tool/script_fixture.dart`.
+
+## Script language lowering, end to end (2026-12-05, card t_9d6af7df)
+
+The language tree now lowers onto the compile step (`app/lib/core/script_program_compiler.dart`):
+`compileScriptText` runs the front end, the lowering, the same cell allocation, frame overlay, stack
+proof, `Yield` insertion and emitter the line model uses, and the image is read back by
+`script_disassembler.dart`. Five places where a documented (or documented-looking) form has no
+lowering today, recorded rather than guessed at:
+
+- **`delay(x)` needs a written span.** `Script Language.md:129` states `delay(ms)` without saying the
+  argument is a literal, but `Delay`'s parameter word IS the span (`Script.md:152`), so a computed
+  argument cannot be encoded: the lowering refuses anything but an integer literal 0-65,535.
+- **`NumberToInt` has no source form.** `Script Language.md:118` refuses a `number` at an `index`
+  site, so nothing the language states narrows Q16.16 into an index. The word exists (`Script.md:180`)
+  but the lowering never emits it, and the firmware corpus's `conversion` case is only half
+  expressible (the `k = n` half has no text).
+- **`min`/`max`/`select` over vectors are refused.** `Script Language.md:123` makes `min`/`max`
+  elementwise on two vectors and `:126` gives `select` the type of its arms, but `Minimum`,
+  `Maximum` and `Select` are scalar words (`Script.md:117-118`, `:134`) and the lowering has no
+  element-wise form for them (the four arithmetic operators do lower element-wise, and `&&`/`||` do
+  one scalar word per element).
+- **A block-level literal bound keeps a real loop.** The analysis proves a `for` whose bound reads a
+  literal-valued name; the lowering's own fold reads top-level `const`s and unmodified top-level
+  variables only, so a bound that is a literal-valued BLOCK variable compiles as a real loop with a
+  `Yield` at its back edge. It still terminates; "runs to completion in one pass" is not honoured for
+  that one shape.
+- **A struct binding is checked against the field's `ValueInfo` as a `Vector` of 4-byte cells.** The
+  lowering requires the field's declared type to be Vector and its size to be 4 x the struct's field
+  count; a struct block whose metadata says otherwise (a Matrix, or a per-field encoding) is refused
+  with `SCRIPT_REFUSE_BINDING_TYPE` rather than guessed at.

@@ -1,0 +1,2111 @@
+part of 'script_compiler.dart';
+
+/// A text compile's outcome: the front end's diagnostics, the warnings as a list, and the
+/// compiled image when the text is a whole program.
+///
+/// `Docs/Services/Script Language.md:119` makes a warning something the caller SHOWS and still
+/// writes the file, so [warnings] is a list on this result rather than a log line: the page that
+/// compiles a script renders one notice per entry, and a test asserts the list.
+class ScriptTextCompile {
+  const ScriptTextCompile({required this.diagnostics, this.compiled});
+
+  /// Every diagnostic the lexical pass, the parser and the checks raised, in that order.
+  final List<ScriptDiagnostic> diagnostics;
+
+  /// The compiled body, or null when an error refused the text.
+  final ScriptCompiled? compiled;
+
+  /// The refusals: nothing was written.
+  List<ScriptDiagnostic> get errors => [
+    for (final d in diagnostics)
+      if (d.severity == ScriptDiagnosticSeverity.error) d,
+  ];
+
+  /// The warnings: the file is written and the caller shows these.
+  List<ScriptDiagnostic> get warnings => [
+    for (final d in diagnostics)
+      if (d.severity == ScriptDiagnosticSeverity.warning) d,
+  ];
+
+  /// Whether the text compiled to an image.
+  bool get ok => compiled != null;
+}
+
+/// Parses [text] as `Docs/Services/Script Language.md` states it and compiles it to a `SCR` image.
+///
+/// A lexical, grammatical or checked error leaves [ScriptTextCompile.compiled] null and every
+/// error in [ScriptTextCompile.diagnostics]. A warning (`Script Language.md:119`: an undecidable
+/// loop's trip count) never suppresses the image and travels in [ScriptTextCompile.warnings].
+///
+/// [fields] resolves each `Block.Field` a binding names to the device field it mirrors: the
+/// `BlockInfo` word plus the field's own `DataType` and byte length, which the record's
+/// `ValueInfo` states (`Script.md:317`). A binding whose field is absent from [fields] is refused
+/// with [ScriptCompileFault.unresolvedBinding], never bound to a guessed word.
+///
+/// [blockKeys] is the device's block metadata, for the struct-binding check the front end runs
+/// (`Script Language.md:81`).
+///
+/// [properties] is the header's Properties word (`Script.md:261-268`): load on boot, run on load,
+/// function library and the load-on-boot slot.
+///
+/// Throws [ScriptCompileRefused] or [ScriptEmitRefused] when the text parses clean but cannot be
+/// laid out: over the cell budget, over the stack, a call to a name the program does not declare,
+/// or a name that is not declared at all.
+ScriptTextCompile compileScriptText(
+  String text, {
+  Map<String, ScriptFieldBinding> fields = const {},
+  List<ScriptBlockKeys> blockKeys = const [],
+  int properties = 0,
+}) {
+  final parse = parseScriptText(text, blockKeys: blockKeys);
+  final program = parse.program;
+  if (program == null) {
+    return ScriptTextCompile(diagnostics: parse.diagnostics);
+  }
+  final compiled = compileScriptProgram(
+    program,
+    fields: fields,
+    properties: properties,
+  );
+  return ScriptTextCompile(diagnostics: parse.diagnostics, compiled: compiled);
+}
+
+/// Compiles an already-parsed [program], or throws [ScriptCompileRefused].
+///
+/// A caller that holds a tree gets the same lowering [compileScriptText] runs. Its loop warnings
+/// are [scriptProgramWarnings].
+ScriptCompiled compileScriptProgram(
+  ScriptProgram program, {
+  Map<String, ScriptFieldBinding> fields = const {},
+  int properties = 0,
+}) {
+  final frontEnd = _ProgramFrontEnd(
+    program: program,
+    fields: fields,
+    properties: properties,
+  )..plan();
+  return _Compiler(
+    draft: ScriptDraft(),
+    bindings: const [],
+    functions: frontEnd.functions,
+    fieldTypes: const {},
+    fieldCells: const {},
+    program: frontEnd,
+  ).run();
+}
+
+/// Every loop warning the analysis wrote on [program], as a list (`Script Language.md:119`).
+///
+/// `parseScriptText` already carries the same warnings in its diagnostics; this is for a caller
+/// that holds a tree the analysis has run on and wants the warnings alone.
+List<ScriptDiagnostic> scriptProgramWarnings(ScriptProgram program) {
+  final out = <ScriptDiagnostic>[];
+  void walk(List<ScriptStatement> body) {
+    for (final statement in body) {
+      switch (statement) {
+        case ScriptWhile loop:
+          if (loop.termination == ScriptLoopTermination.undecidable) {
+            out.add(_tripWarning(loop.line, loop.column, 'the `while` on line ${loop.line}'));
+          }
+          walk(loop.body);
+        case ScriptForIndex loop:
+          if (loop.termination == ScriptLoopTermination.undecidable) {
+            out.add(_tripWarning(loop.line, loop.column, 'the `for` on line ${loop.line}'));
+          }
+          walk(loop.body);
+        case ScriptForSelector loop:
+          if (loop.termination == ScriptLoopTermination.undecidable) {
+            out.add(
+              _tripWarning(
+                loop.line,
+                loop.column,
+                'the selector loop on line ${loop.line}',
+              ),
+            );
+          }
+          walk(loop.body);
+        case ScriptIf branch:
+          for (final arm in branch.branches) {
+            walk(arm.body);
+          }
+          if (branch.elseBody != null) walk(branch.elseBody!);
+        default:
+          break;
+      }
+    }
+  }
+
+  walk(program.statements);
+  for (final function in program.functions) {
+    walk(function.body);
+  }
+  return out;
+}
+
+ScriptDiagnostic _tripWarning(int line, int column, String loop) =>
+    ScriptDiagnostic(
+      name: ScriptDiagnostics.tripCount,
+      severity: ScriptDiagnosticSeverity.warning,
+      line: line,
+      column: column,
+      message:
+          '$loop cannot have its trip count proven, so it is a warning and the file is still '
+          'written (Script Language.md:119)',
+    );
+
+/// One declared value's cells as the lowering places them, or a named constant's data words.
+///
+/// [base] is an absolute cell index for every body (a function's frame base is added when the
+/// slot is built for that body) and a data-word offset for a [isConstant] entry.
+class _ProgramSlot {
+  const _ProgramSlot(
+    this.base,
+    this.cells,
+    this.type,
+    this.name, {
+    this.struct,
+    this.isConstant = false,
+    this.readOnly = false,
+  });
+
+  final int base;
+  final int cells;
+  final ScriptType type;
+  final String name;
+  final ScriptStructDecl? struct;
+  final bool isConstant;
+  final bool readOnly;
+
+  _ProgramSlot element(int index, ScriptType elementType) => _ProgramSlot(
+    base + index,
+    1,
+    elementType,
+    '$name[$index]',
+    isConstant: isConstant,
+    readOnly: readOnly,
+  );
+}
+
+/// The cells one body has spoken for, and the offset of each declaration in it.
+///
+/// One plan per body: the main body's offsets are absolute cell indices, a function's are
+/// relative to the frame base the layout picks. A declaration is keyed by its own node, so two
+/// declarations that share a name in different blocks keep separate cells.
+class _FramePlan {
+  int used = 0;
+  final Map<Object, int> offsets = {};
+
+  int allocate(Object key, int cells) {
+    final at = used;
+    offsets[key] = at;
+    used += cells;
+    return at;
+  }
+
+  int offsetOf(Object key, int line) {
+    final at = offsets[key];
+    if (at == null) {
+      throw StateError('the front end did not plan $key (line $line)');
+    }
+    return at;
+  }
+}
+
+/// A block's names. A block declares its own variables (`Script Language.md:62`), so each block
+/// opened while emitting gets a child scope and a shadowed name keeps its own cells.
+class _Scope {
+  _Scope(this.parent);
+
+  final _Scope? parent;
+  final Map<String, _ProgramSlot> _names = {};
+
+  void declare(String name, _ProgramSlot slot) => _names[name] = slot;
+
+  _ProgramSlot? lookup(String name) => _names[name] ?? parent?.lookup(name);
+}
+
+/// Where a statement is emitted: the body's function index (null for main) and its names.
+class _Ctx {
+  const _Ctx(this.frame, this.scope);
+
+  final int? frame;
+  final _Scope scope;
+}
+
+/// The language front end a text compile lowers: the tree, the resolved device fields and the
+/// header properties, plus the plan the compiler's cell allocation and emission read.
+///
+/// The plan runs once, before the compiler is built, because the layout that places the frames
+/// needs each function's frame size and the emission needs the bases the layout produced.
+class _ProgramFrontEnd {
+  _ProgramFrontEnd({
+    required this.program,
+    required this.fields,
+    required this.properties,
+  });
+
+  final ScriptProgram program;
+  final Map<String, ScriptFieldBinding> fields;
+  final int properties;
+
+  final Map<String, ScriptStructDecl> structs = {};
+  final Map<String, int> functionIndex = {};
+  final List<ScriptFunctionDecl?> bodies = [];
+  final List<ScriptCompileFunction> functions = [];
+  final List<_FramePlan> plans = [];
+  final Map<int, List<int>> edges = {};
+  final List<ScriptSourceBinding> bindings = [];
+  final Map<String, _ProgramSlot> constants = {};
+
+  /// The data words the named constants occupy, in declaration order.
+  final List<int> data = [];
+
+  /// Names whose value is a literal the compile can read: a `const` whose value is a literal, or a
+  /// top-level variable declared with a literal initializer that no body stores into.
+  ///
+  /// `Script Language.md:119` proves "a `for` whose bound is a literal", and `:133`'s own example
+  /// binds its limit to `index n = 4`; the analysis (`script_analysis.dart`) reads "a literal" as
+  /// "known at compile time" the same way, so the lowering folds the same names. It only decides
+  /// whether the loop is unrolled; the warning verdict belongs to the analysis.
+  final Map<String, ScriptLiteral> literalValues = {};
+
+  late final _FramePlan mainPlan;
+  late _Scope mainScope;
+
+  void plan() {
+    for (final declaration in program.declarations) {
+      if (declaration is ScriptStructDecl) structs[declaration.name] = declaration;
+    }
+    _fillLiteralValues();
+    for (final declaration in program.functions) {
+      functionIndex[declaration.name] = bodies.length;
+      final plan = _FramePlan();
+      var inCount = 0;
+      for (final parameter in declaration.parameters) {
+        final cells = cellsOfType(parameter.type, parameter.line);
+        plan.allocate(parameter, cells);
+        inCount += cells;
+      }
+      planBlock(declaration.body, plan);
+      var outCount = 0;
+      for (final result in declaration.results) {
+        outCount += cellsOfType(result.type, result.line);
+      }
+      plans.add(plan);
+      bodies.add(declaration);
+      functions.add(
+        ScriptCompileFunction(
+          name: declaration.name,
+          body: const [],
+          locals: plan.used,
+          inCount: inCount,
+          outCount: outCount,
+        ),
+      );
+    }
+
+    edges[-1] = <int>[];
+    for (var i = 0; i < functions.length; i++) {
+      edges[i] = <int>[];
+    }
+    for (final declaration in program.declarations) {
+      // A top-level declaration's initializer is a call site too (`Sample t = id(s)`).
+      if (declaration is ScriptVarDecl && declaration.initializer != null) {
+        _scanCalls(declaration.initializer!, edges[-1]!);
+      }
+    }
+    _collectCalls(program.statements, edges[-1]!);
+    for (var i = 0; i < bodies.length; i++) {
+      _collectCalls(bodies[i]!.body, edges[i]!);
+    }
+
+    mainPlan = _FramePlan();
+    for (final declaration in program.declarations) {
+      switch (declaration) {
+        case ScriptBindingDecl binding:
+          _planBinding(binding);
+        case ScriptConstDecl constant:
+          _planConstant(constant);
+        case ScriptVarDecl variable:
+          mainPlan.allocate(variable, cellsOfType(variable.type, variable.line));
+        default:
+          break;
+      }
+    }
+    planBlock(program.statements, mainPlan);
+    if (mainPlan.used > scriptCellBudget) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.overCellBudget,
+        mainPlan.used,
+        'the main body declares ${mainPlan.used} cells; SCR_CELL_BUDGET is $scriptCellBudget',
+      );
+    }
+
+    mainScope = _Scope(null);
+    for (final declaration in program.declarations) {
+      switch (declaration) {
+        case ScriptBindingDecl binding:
+          mainScope.declare(binding.name, _declaredSlot(binding));
+        case ScriptVarDecl variable:
+          mainScope.declare(variable.name, _declaredSlot(variable));
+        case ScriptConstDecl constant:
+          mainScope.declare(constant.name, constants[constant.name]!);
+        default:
+          break;
+      }
+    }
+  }
+
+  /// The names whose value the lowering can read at compile time, for a loop bound.
+  void _fillLiteralValues() {
+    final stored = <String>{};
+    void scan(List<ScriptStatement> body) {
+      for (final statement in body) {
+        switch (statement) {
+          case ScriptAssign assign:
+            if (assign.target.name.member == null) {
+              stored.add(assign.target.name.name);
+            }
+          case ScriptResultAssign assign:
+            for (final target in assign.targets) {
+              if (target is ScriptLvalue && target.name.member == null) {
+                stored.add(target.name.name);
+              }
+            }
+          case ScriptIf branch:
+            for (final arm in branch.branches) {
+              scan(arm.body);
+            }
+            if (branch.elseBody != null) scan(branch.elseBody!);
+          case ScriptWhile loop:
+            scan(loop.body);
+          case ScriptForIndex loop:
+            if (loop.stepTarget.name.member == null) {
+              stored.add(loop.stepTarget.name.name);
+            }
+            scan(loop.body);
+          case ScriptForSelector loop:
+            scan(loop.body);
+          default:
+            break;
+        }
+      }
+    }
+
+    scan(program.statements);
+    for (final declaration in program.functions) {
+      scan(declaration.body);
+    }
+    for (final declaration in program.declarations) {
+      switch (declaration) {
+        case ScriptConstDecl constant:
+          if (_scalarLiteral(constant.value) != null &&
+              !stored.contains(constant.name)) {
+            literalValues[constant.name] = _scalarLiteral(constant.value)!;
+          }
+        case ScriptVarDecl variable:
+          final literal = variable.initializer == null
+              ? null
+              : _scalarLiteral(variable.initializer!);
+          if (literal != null && !stored.contains(variable.name)) {
+            literalValues[variable.name] = literal;
+          }
+        default:
+          break;
+      }
+    }
+  }
+
+  ScriptLiteral? _scalarLiteral(ScriptExpression expression) {
+    if (expression is ScriptLiteral) return expression;
+    if (expression is ScriptUnary && expression.op == ScriptUnaryOp.negate) {
+      final inner = expression.operand;
+      if (inner is ScriptLiteral && inner.number != null) {
+        return ScriptLiteral(
+          inner.line,
+          inner.column,
+          kind: inner.kind,
+          source: '-${inner.source}',
+          number: -inner.number!,
+        );
+      }
+    }
+    return null;
+  }
+
+  _ProgramSlot _declaredSlot(ScriptDeclaration declaration) {
+    final (name, type, readOnly) = switch (declaration) {
+      ScriptBindingDecl binding => (
+        binding.name,
+        binding.type,
+        binding.kind == ast.ScriptBindingKind.input,
+      ),
+      ScriptVarDecl variable => (variable.name, variable.type, false),
+      _ => throw StateError('not a value declaration'),
+    };
+    return _ProgramSlot(
+      mainPlan.offsetOf(declaration, declaration.line),
+      cellsOfType(type, declaration.line),
+      type,
+      name,
+      struct: type.kind == ScriptTypeKind.named ? structs[type.name] : null,
+      readOnly: readOnly,
+    );
+  }
+
+  int cellsOfType(ScriptType type, int line) {
+    switch (type.kind) {
+      case ScriptTypeKind.number:
+      case ScriptTypeKind.indexCell:
+      case ScriptTypeKind.bool:
+      case ScriptTypeKind.colour:
+        return 1;
+      case ScriptTypeKind.vector:
+        return type.vectorLength ?? 0;
+      case ScriptTypeKind.named:
+        final struct = structs[type.name];
+        if (struct == null) {
+          malformed(line, 'the type "${type.name}" is not declared');
+        }
+        return struct.fields.length;
+    }
+  }
+
+  Never malformed(int line, String problem) => throw ScriptCompileRefused(
+    ScriptCompileFault.malformedSource,
+    line,
+    'line $line: $problem',
+  );
+
+  void planBlock(List<ScriptStatement> body, _FramePlan plan) {
+    for (final statement in body) {
+      switch (statement) {
+        case ScriptVarDecl variable:
+          plan.allocate(variable, cellsOfType(variable.type, variable.line));
+        case ScriptIf branch:
+          for (final arm in branch.branches) {
+            planBlock(arm.body, plan);
+          }
+          if (branch.elseBody != null) planBlock(branch.elseBody!, plan);
+        case ScriptWhile loop:
+          planBlock(loop.body, plan);
+        case ScriptForIndex loop:
+          plan.allocate(_counterKey(loop), 1);
+          planBlock(loop.body, plan);
+        case ScriptForSelector loop:
+          plan.allocate(_elementKey(loop), cellsOfType(loop.elementType, loop.line));
+          plan.allocate(_indexKey(loop), 1);
+          planBlock(loop.body, plan);
+        default:
+          break;
+      }
+    }
+  }
+
+  void _planBinding(ScriptBindingDecl binding) {
+    final field = fields[binding.field.text];
+    final cells = cellsOfType(binding.type, binding.line);
+    mainPlan.allocate(binding, cells);
+    if (field == null) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.unresolvedBinding,
+        binding.line,
+        'the binding "${binding.name}" names ${binding.field.text}, and the device metadata '
+        'the compile was given holds no such field: it cannot be bound to a guessed BlockInfo '
+        '(Script Language.md:83)',
+      );
+    }
+    final declared = _programDataType(binding.type);
+    final bytes = cells * 4;
+    if (DataType.fromValue(field.type) != declared || field.size != bytes) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.bindingType,
+        binding.line,
+        'the binding "${binding.name}" is ${binding.type.text}, $bytes B, and '
+        '${binding.field.text} is ${DataType.fromValue(field.type).word}, ${field.size} B: '
+        'the record must state the field\'s own metadata (Script.md:317)',
+      );
+    }
+    final cell = mainPlan.offsetOf(binding, binding.line);
+    if (binding.kind != ast.ScriptBindingKind.output) {
+      bindings.add(
+        ScriptSourceBinding(
+          target: field.target,
+          cell: cell,
+          type: field.type,
+          size: field.size,
+          kind: ScriptBindingKind.read,
+        ),
+      );
+    }
+    if (binding.kind != ast.ScriptBindingKind.input) {
+      if (field.readOnly) {
+        throw ScriptCompileRefused(
+          ScriptCompileFault.readOnlyBinding,
+          binding.line,
+          'the binding "${binding.name}" is a '
+          '${binding.kind == ast.ScriptBindingKind.sync ? 'sync' : 'write'} binding, and '
+          '${binding.field.text} is read-only: the write cannot succeed',
+        );
+      }
+      bindings.add(
+        ScriptSourceBinding(
+          target: field.target,
+          cell: cell,
+          type: field.type,
+          size: field.size,
+          kind: ScriptBindingKind.write,
+        ),
+      );
+    }
+  }
+
+  void _planConstant(ScriptConstDecl constant) {
+    final cells = cellsOfType(constant.type, constant.line);
+    if (cells < 1) {
+      malformed(constant.line, 'the constant "${constant.name}" holds no cells');
+    }
+    constants[constant.name] = _ProgramSlot(
+      data.length,
+      cells,
+      constant.type,
+      constant.name,
+      struct: constant.type.kind == ScriptTypeKind.named
+          ? structs[constant.type.name]
+          : null,
+      isConstant: true,
+      readOnly: true,
+    );
+    data.addAll(_constantWords(constant.type, constant.value, constant.line));
+  }
+
+  List<int> _constantWords(ScriptType type, ScriptExpression value, int line) {
+    final cells = cellsOfType(type, line);
+    if (cells == 1) return [_wordOf(type, value, line)];
+    if (value is! ScriptBracket) {
+      malformed(
+        line,
+        'a ${type.text} constant takes a bracketed literal of $cells element(s)',
+      );
+    }
+    if (value.elements.length != cells) {
+      malformed(
+        line,
+        'the literal writes ${value.elements.length} element(s) and ${type.text} holds $cells',
+      );
+    }
+    final fields = type.kind == ScriptTypeKind.named
+        ? structs[type.name]?.fields ?? const <ScriptStructField>[]
+        : const <ScriptStructField>[];
+    return [
+      for (var i = 0; i < cells; i++)
+        _wordOf(
+          i < fields.length ? fields[i].type : const ScriptType.number(),
+          value.elements[i],
+          line,
+        ),
+    ];
+  }
+
+  int _wordOf(ScriptType type, ScriptExpression value, int line) {
+    final number = _literalNumber(value, line);
+    return switch (type.kind) {
+      ScriptTypeKind.number => (number * 65536).round(),
+      ScriptTypeKind.indexCell => number.toInt(),
+      ScriptTypeKind.bool => number == 0 ? 0 : 1,
+      ScriptTypeKind.colour => number.toInt(),
+      _ => malformed(line, 'a ${type.text} constant is not one cell'),
+    };
+  }
+
+  num _literalNumber(ScriptExpression value, int line) {
+    if (value is ScriptLiteral) {
+      if (value.boolean != null) return value.boolean! ? 1 : 0;
+      if (value.number != null) return value.number!;
+    }
+    if (value is ScriptUnary && value.op == ScriptUnaryOp.negate) {
+      return -_literalNumber(value.operand, line);
+    }
+    malformed(line, 'a constant value is a literal, and this is not');
+  }
+
+  void _collectCalls(List<ScriptStatement> body, List<int> into) {
+    for (final statement in body) {
+      switch (statement) {
+        case ScriptVarDecl variable:
+          if (variable.initializer != null) {
+            _scanCalls(variable.initializer!, into);
+          }
+        case ScriptAssign assign:
+          _scanCalls(assign.value, into);
+        case ScriptResultAssign assign:
+          _scanCalls(assign.call, into);
+        case ScriptCallStmt call:
+          _scanCalls(call.call, into);
+        case ScriptIf branch:
+          for (final arm in branch.branches) {
+            _scanCalls(arm.condition, into);
+            _collectCalls(arm.body, into);
+          }
+          if (branch.elseBody != null) _collectCalls(branch.elseBody!, into);
+        case ScriptWhile loop:
+          _scanCalls(loop.condition, into);
+          _collectCalls(loop.body, into);
+        case ScriptForIndex loop:
+          _scanCalls(loop.start, into);
+          _scanCalls(loop.condition, into);
+          _scanCalls(loop.stepValue, into);
+          _collectCalls(loop.body, into);
+        case ScriptForSelector loop:
+          _scanCalls(loop.source, into);
+          _collectCalls(loop.body, into);
+        case ScriptReturn returns:
+          for (final value in returns.values) {
+            _scanCalls(value, into);
+          }
+        default:
+          break;
+      }
+    }
+  }
+
+  void _scanCalls(ScriptExpression expression, List<int> into) {
+    switch (expression) {
+      case ScriptCall call:
+        final index = functionIndex[call.callee.name];
+        if (index != null &&
+            call.callee.member == null &&
+            !into.contains(index)) {
+          into.add(index);
+        }
+        for (final argument in call.arguments) {
+          _scanCalls(argument, into);
+        }
+      case ScriptBracket bracket:
+        for (final element in bracket.elements) {
+          _scanCalls(element, into);
+        }
+      case ScriptUnary unary:
+        _scanCalls(unary.operand, into);
+      case ScriptBinary binary:
+        _scanCalls(binary.left, into);
+        _scanCalls(binary.right, into);
+      case ScriptIndex index:
+        _scanCalls(index.target, into);
+      default:
+        break;
+    }
+  }
+}
+
+Object _counterKey(ScriptForIndex loop) => (loop, 'counter');
+Object _elementKey(ScriptForSelector loop) => (loop, 'element');
+Object _indexKey(ScriptForSelector loop) => (loop, 'index');
+
+DataType _programDataType(ScriptType type) => switch (type.kind) {
+  ScriptTypeKind.number => DataType.number,
+  ScriptTypeKind.indexCell => DataType.integer,
+  ScriptTypeKind.bool => DataType.bool_,
+  ScriptTypeKind.colour => DataType.colour,
+  ScriptTypeKind.vector => DataType.vector,
+  ScriptTypeKind.named => DataType.vector,
+};
+
+/// The opcode each arithmetic or comparison operator of the language names.
+///
+/// `&&` and `||` are absent on purpose: they compile to branches, never to an `And`/`Or` word
+/// (`Script Language.md:99`).
+const Map<ScriptBinaryOp, String> _astMnemonic = {
+  ScriptBinaryOp.add: 'Add',
+  ScriptBinaryOp.subtract: 'Subtract',
+  ScriptBinaryOp.multiply: 'Multiply',
+  ScriptBinaryOp.divide: 'Divide',
+  ScriptBinaryOp.equal: 'Equal',
+  ScriptBinaryOp.notEqual: 'NotEqual',
+  ScriptBinaryOp.less: 'Less',
+  ScriptBinaryOp.lessEqual: 'LessOrEqual',
+  ScriptBinaryOp.greater: 'Greater',
+  ScriptBinaryOp.greaterEqual: 'GreaterOrEqual',
+};
+
+/// The compiler's allocation for a text compile: the constants' data words, then the main
+/// body's planned cells. The frames are placed by [_Compiler._layoutFunctions] afterwards.
+int _allocateProgramCells(_Compiler compiler, _ProgramFrontEnd front) {
+  compiler._data.addAll(front.data);
+  compiler._nextCell = front.mainPlan.used;
+  return compiler._nextCell;
+}
+
+/// Emits the main body of a text compile's program.
+void _emitProgramMain(_Compiler compiler, _ProgramFrontEnd front) =>
+    _ProgramEmitter(compiler, front).emitMain();
+
+/// Emits one text function's body, after the layout placed its frame.
+void _emitProgramFunction(_Compiler compiler, int function) =>
+    _ProgramEmitter(compiler, compiler.program!).emitFunction(function);
+
+/// The lowering's emission half: the compiler's own cell space, data section, labels, stack proof
+/// and emitter, driven from the language tree instead of the editor's lines.
+///
+/// It shares `_emit`, `_label`, `_pushLiteral`, `_coerce`, `_code` and `_frameBase` with the line
+/// model, so a compile has one instruction stream, one proof and one emitter however the source
+/// was written.
+class _ProgramEmitter {
+  _ProgramEmitter(this.compiler, this.front);
+
+  final _Compiler compiler;
+  final _ProgramFrontEnd front;
+
+  /// The exit labels of the loops open at the current statement, innermost last: `break` jumps to
+  /// the innermost one (`Script Language.md:109`).
+  final List<_Label> _breaks = [];
+
+  /// The results the body being emitted states, for `return`'s conversions.
+  List<ScriptParam> _results = const [];
+
+  // -- primitives -----------------------------------------------------------------------------
+
+  _Label _label() => compiler._label();
+
+  void _emit(
+    String mnemonic, {
+    _Label? label,
+    int literalParameter = 0,
+    _ParameterKind? literalKind,
+    bool endOfBody = false,
+  }) => compiler._emit(
+    mnemonic,
+    label: label,
+    literalParameter: literalParameter,
+    literalKind: literalKind,
+    endOfBody: endOfBody,
+  );
+
+  void _pushLiteral(int value) => compiler._pushLiteral(value);
+
+  void _coerce(DataType from, DataType? to, int line) {
+    if (to != null && from != to) compiler._coerce(from, to, line);
+  }
+
+  Never _refuse(int line, String problem) => throw ScriptCompileRefused(
+    ScriptCompileFault.malformedSource,
+    line,
+    'line $line: $problem',
+  );
+
+  void _load(_ProgramSlot slot, int element) => _emit(
+    slot.isConstant ? 'PushConst' : 'Push',
+    literalParameter: slot.base + element,
+  );
+
+  void _store(_ProgramSlot slot, int element) =>
+      _emit('Store', literalParameter: slot.base + element);
+
+  /// The exit label of the loop a `break` closes, or a refusal outside a loop.
+  void _break(int line) {
+    if (_breaks.isEmpty) _refuse(line, '`break` has no loop around it');
+    _emit('Jump', label: _breaks.last);
+  }
+
+  int _cellsOf(ScriptType type, int line) => front.cellsOfType(type, line);
+
+  ScriptType _elementTypeOf(_ProgramSlot slot, int index) {
+    final struct = slot.struct ??
+        (slot.type.kind == ScriptTypeKind.named
+            ? front.structs[slot.type.name]
+            : null);
+    if (struct != null && index < struct.fields.length) {
+      return struct.fields[index].type;
+    }
+    return const ScriptType.number();
+  }
+
+  // -- bodies ---------------------------------------------------------------------------------
+
+  void emitMain() {
+    final ctx = _Ctx(null, front.mainScope);
+    for (final declaration in front.program.declarations) {
+      if (declaration is ScriptVarDecl && declaration.initializer != null) {
+        final slot = front.mainScope.lookup(declaration.name);
+        if (slot == null) {
+          throw StateError('the main scope lost "${declaration.name}"');
+        }
+        _assign(slot, declaration.initializer!, ctx);
+      }
+    }
+    _block(front.program.statements, ctx);
+  }
+
+  void emitFunction(int function) {
+    final declaration = front.bodies[function]!;
+    final plan = front.plans[function];
+    final base = compiler._frameBase[function]!;
+    final scope = _Scope(null);
+    for (final parameter in declaration.parameters) {
+      scope.declare(
+        parameter.name,
+        _ProgramSlot(
+          base + plan.offsetOf(parameter, parameter.line),
+          _cellsOf(parameter.type, parameter.line),
+          parameter.type,
+          parameter.name,
+          struct: parameter.type.kind == ScriptTypeKind.named
+              ? front.structs[parameter.type.name]
+              : null,
+        ),
+      );
+    }
+    final inCount = front.functions[function].inCount;
+    if (inCount > 0) {
+      // The arguments are on the stack in push order, the first deepest (`Script.md:50`); the
+      // parameters' cells are contiguous from the frame base, so one `PullN` lands them there.
+      _pushLiteral(base);
+      _emit('PullN', literalParameter: inCount);
+    }
+    _results = declaration.results;
+    final start = compiler._code.length;
+    _block(declaration.body, _Ctx(function, scope));
+    _results = const [];
+    // Every body ends with `Return` (`Script.md:220`). An authored `return` or `end` already ends
+    // it, and a second, unreachable Return would only enlarge the body.
+    if (compiler._code.length == start) {
+      _emit('Return', endOfBody: true);
+    } else {
+      final last = compiler._code.last.mnemonic;
+      if (last != 'Return' && last != 'Halt') {
+        _emit('Return', endOfBody: true);
+      }
+    }
+  }
+
+  void _block(List<ScriptStatement> body, _Ctx ctx) {
+    for (final statement in body) {
+      _statement(statement, ctx);
+    }
+  }
+
+  void _statement(ScriptStatement statement, _Ctx ctx) {
+    switch (statement) {
+      case ScriptVarDecl variable:
+        final slot = _local(variable, ctx);
+        ctx.scope.declare(variable.name, slot);
+        if (variable.initializer != null) {
+          _assign(slot, variable.initializer!, ctx);
+        }
+      case ScriptAssign assign:
+        _assign(_target(assign.target, ctx), assign.value, ctx);
+      case ScriptResultAssign assign:
+        _resultAssign(assign, ctx);
+      case ScriptCallStmt call:
+        _callStatement(call.call, ctx);
+      case ScriptIf branch:
+        _if(branch, ctx);
+      case ScriptWhile loop:
+        _while(loop, ctx);
+      case ScriptForIndex loop:
+        _forIndex(loop, ctx);
+      case ScriptForSelector loop:
+        _selector(loop, ctx);
+      case ScriptBreak():
+        _break(statement.line);
+      case ScriptReturn returns:
+        _return(returns, ctx);
+      case ScriptYield():
+        _emit('Yield');
+      case ScriptEnd():
+        _emit('Halt');
+    }
+  }
+
+  _ProgramSlot _local(ScriptVarDecl variable, _Ctx ctx) {
+    final plan = ctx.frame == null ? front.mainPlan : front.plans[ctx.frame!];
+    final offset = plan.offsetOf(variable, variable.line);
+    final base = ctx.frame == null
+        ? offset
+        : compiler._frameBase[ctx.frame!]! + offset;
+    return _ProgramSlot(
+      base,
+      _cellsOf(variable.type, variable.line),
+      variable.type,
+      variable.name,
+      struct: variable.type.kind == ScriptTypeKind.named
+          ? front.structs[variable.type.name]
+          : null,
+    );
+  }
+
+  _ProgramSlot _loopVariable(
+    Object key,
+    ScriptType type,
+    String name,
+    int line,
+    _Ctx ctx,
+  ) {
+    final plan = ctx.frame == null ? front.mainPlan : front.plans[ctx.frame!];
+    final offset = plan.offsetOf(key, line);
+    final base = ctx.frame == null
+        ? offset
+        : compiler._frameBase[ctx.frame!]! + offset;
+    return _ProgramSlot(
+      base,
+      _cellsOf(type, line),
+      type,
+      name,
+      struct: type.kind == ScriptTypeKind.named ? front.structs[type.name] : null,
+    );
+  }
+
+  // -- control flow ---------------------------------------------------------------------------
+
+  void _if(ScriptIf statement, _Ctx ctx) {
+    final end = _label();
+    for (var i = 0; i < statement.branches.length; i++) {
+      final arm = statement.branches[i];
+      _condition(arm.condition, ctx);
+      final next = _label();
+      _emit('If', label: next);
+      _block(arm.body, _Ctx(ctx.frame, _Scope(ctx.scope)));
+      if (i + 1 < statement.branches.length || statement.elseBody != null) {
+        _emit('Jump', label: end);
+      }
+      next.at = compiler._code.length;
+    }
+    if (statement.elseBody != null) {
+      _block(statement.elseBody!, _Ctx(ctx.frame, _Scope(ctx.scope)));
+    }
+    end.at = compiler._code.length;
+  }
+
+  void _while(ScriptWhile statement, _Ctx ctx) {
+    final condition = statement.condition;
+    if (condition is ScriptLiteral && condition.boolean == false) {
+      return; // `while (false)` never runs: proven (`Script Language.md:119`)
+    }
+    final header = _label()..at = compiler._code.length;
+    final exit = _label();
+    if (condition is ScriptLiteral && condition.boolean == true) {
+      _pushLiteral(1);
+    } else {
+      _condition(condition, ctx);
+    }
+    _emit('While', label: exit);
+    _breaks.add(exit);
+    _block(statement.body, _Ctx(ctx.frame, _Scope(ctx.scope)));
+    _breaks.removeLast();
+    // One `Yield` at the loop's back edge, then the jump to the condition code
+    // (`Script.md:219`, `:191`): the condition runs again and pushes a condition of its own.
+    _emit('Yield');
+    _emit('Jump', label: header);
+    exit.at = compiler._code.length;
+  }
+
+  void _forIndex(ScriptForIndex statement, _Ctx ctx) {
+    final counter = _loopVariable(
+      _counterKey(statement),
+      const ScriptType.index(),
+      statement.counter,
+      statement.counterLine,
+      ctx,
+    );
+    final scope = _Scope(ctx.scope)..declare(statement.counter, counter);
+    final body = _Ctx(ctx.frame, scope);
+    final count = _tripCount(statement, body);
+    if (count != null) {
+      // The bound is a literal: the trip count is known, so the loop runs to completion in one
+      // pass (`Script Language.md:119`) and no back edge exists to yield at (`Script.md:219`).
+      final end = _label();
+      _breaks.add(end);
+      for (var step = 0; step < count; step++) {
+        _pushLiteral(_tripStart(statement) + step * _tripStep(statement)!);
+        _store(counter, 0);
+        _block(statement.body, body);
+      }
+      _breaks.removeLast();
+      end.at = compiler._code.length;
+      return;
+    }
+    _assign(counter, statement.start, body);
+    final header = _label()..at = compiler._code.length;
+    final exit = _label();
+    _condition(statement.condition, body);
+    _emit('While', label: exit);
+    _breaks.add(exit);
+    _block(statement.body, body);
+    _breaks.removeLast();
+    _assign(_lvalue(statement.stepTarget, body), statement.stepValue, body);
+    _emit('Yield');
+    _emit('Jump', label: header);
+    exit.at = compiler._code.length;
+  }
+
+  void _selector(ScriptForSelector statement, _Ctx ctx) {
+    final source = _containerSlot(statement.source, ctx);
+    final element = _loopVariable(
+      _elementKey(statement),
+      statement.elementType,
+      statement.element,
+      statement.line,
+      ctx,
+    );
+    final index = _loopVariable(
+      _indexKey(statement),
+      const ScriptType.index(),
+      statement.index,
+      statement.line,
+      ctx,
+    );
+    final scope = _Scope(ctx.scope)
+      ..declare(statement.element, element)
+      ..declare(statement.index, index);
+    final body = _Ctx(ctx.frame, scope);
+    final end = _label();
+    _breaks.add(end);
+    // A subscript is written text, not a computed value (`Script Language.md:117`), so the
+    // selector is unrolled: each pass reads one element at a constant cell and binds its
+    // position as the same constant. That is also why its trip count is proven (`:119`).
+    for (var at = 0; at < source.cells; at++) {
+      _load(source, at);
+      _coerce(
+        _programDataType(_elementTypeOf(source, at)),
+        _programDataType(statement.elementType),
+        statement.line,
+      );
+      _store(element, 0);
+      _pushLiteral(at);
+      _store(index, 0);
+      _block(statement.body, body);
+    }
+    _breaks.removeLast();
+    end.at = compiler._code.length;
+  }
+
+  void _return(ScriptReturn statement, _Ctx ctx) {
+    if (ctx.frame == null) {
+      _refuse(statement.line, '`return` outside a function body');
+    }
+    if (statement.values.length != _results.length) {
+      _refuse(
+        statement.line,
+        'this function states ${_results.length} result(s) and the `return` carries '
+        '${statement.values.length}',
+      );
+    }
+    for (var i = 0; i < statement.values.length; i++) {
+      final type = _results[i].type;
+      if (_cellsOf(type, statement.line) > 1) {
+        final source = _containerSlot(statement.values[i], ctx);
+        for (var cell = 0; cell < source.cells; cell++) {
+          _load(source, cell);
+        }
+      } else {
+        _value(statement.values[i], ctx, want: _programDataType(type));
+      }
+    }
+    _emit('Return', endOfBody: true);
+  }
+
+  // -- the counted loop's trip count ----------------------------------------------------------
+
+  int? _tripCount(ScriptForIndex statement, _Ctx ctx) {
+    // The analysis owns the verdict: a loop it warned about keeps its real loop and its Yield.
+    if (statement.termination == ScriptLoopTermination.undecidable) return null;
+    final condition = statement.condition;
+    if (condition is! ScriptBinary || !condition.isComparison) return null;
+    final start = _intOf(statement.start);
+    final step = _tripStep(statement);
+    if (start == null || step == null || step == 0) return null;
+    if (_writesName(statement.body, statement.counter)) return null;
+    final leftIsCounter = _isCounter(condition.left, statement.counter);
+    final rightIsCounter = _isCounter(condition.right, statement.counter);
+    if (leftIsCounter == rightIsCounter) return null;
+    final bound = _intOf(leftIsCounter ? condition.right : condition.left);
+    if (bound == null) return null;
+    final op = leftIsCounter ? condition.op : _mirror(condition.op);
+    final int count;
+    switch (op) {
+      case ScriptBinaryOp.less when step > 0:
+        count = _ceilDiv(bound - start, step);
+      case ScriptBinaryOp.lessEqual when step > 0:
+        count = _floorDiv(bound - start, step) + 1;
+      case ScriptBinaryOp.greater when step < 0:
+        count = _ceilDiv(start - bound, -step);
+      case ScriptBinaryOp.greaterEqual when step < 0:
+        count = _floorDiv(start - bound, -step) + 1;
+      default:
+        return null;
+    }
+    if (count < 0) return 0;
+    // An unroll is code, not a loop: a bound that would explode the body keeps its loop.
+    if (count > 256) return null;
+    return count;
+  }
+
+  int? _intLiteral(ScriptExpression expression) {
+    final number = _literalNumberOf(expression);
+    if (number == null) return null;
+    if (number != number.truncateToDouble()) return null;
+    return number.toInt();
+  }
+
+  /// The integer [expression] denotes: a literal, or a name whose value the compile can read.
+  int? _intOf(ScriptExpression expression) {
+    if (expression is ScriptNameRef &&
+        expression.member == null &&
+        front.literalValues.containsKey(expression.name)) {
+      return _intLiteral(front.literalValues[expression.name]!);
+    }
+    return _intLiteral(expression);
+  }
+
+  num? _literalNumberOf(ScriptExpression expression) {
+    if (expression is ScriptLiteral) {
+      if (expression.boolean != null) return expression.boolean! ? 1 : 0;
+      return expression.number;
+    }
+    if (expression is ScriptUnary && expression.op == ScriptUnaryOp.negate) {
+      final inner = _literalNumberOf(expression.operand);
+      return inner == null ? null : -inner;
+    }
+    return null;
+  }
+
+  /// The counter's step: `i = i + k` or `i = i - k`, with `k` a literal.
+  int? _tripStep(ScriptForIndex statement) {
+    final target = statement.stepTarget;
+    if (target.name.member != null ||
+        target.name.name != statement.counter ||
+        target.index != null) {
+      return null;
+    }
+    final value = statement.stepValue;
+    if (value is! ScriptBinary) return null;
+    final ScriptExpression left;
+    final int sign;
+    switch (value.op) {
+      case ScriptBinaryOp.add:
+        left = value.left;
+        sign = 1;
+      case ScriptBinaryOp.subtract:
+        left = value.left;
+        sign = -1;
+      default:
+        return null;
+    }
+    if (!_isCounter(left, statement.counter)) return null;
+    final amount = _intOf(value.right);
+    if (amount == null) return null;
+    return sign * amount;
+  }
+
+  int _tripStart(ScriptForIndex statement) => _intOf(statement.start)!;
+
+  bool _isCounter(ScriptExpression expression, String name) =>
+      expression is ScriptNameRef &&
+      expression.member == null &&
+      expression.name == name;
+
+  ScriptBinaryOp _mirror(ScriptBinaryOp op) => switch (op) {
+    ScriptBinaryOp.less => ScriptBinaryOp.greater,
+    ScriptBinaryOp.lessEqual => ScriptBinaryOp.greaterEqual,
+    ScriptBinaryOp.greater => ScriptBinaryOp.less,
+    ScriptBinaryOp.greaterEqual => ScriptBinaryOp.lessEqual,
+    _ => op,
+  };
+
+  int _ceilDiv(int a, int b) => -((-a) ~/ b);
+  int _floorDiv(int a, int b) => a ~/ b;
+
+  bool _writesName(List<ScriptStatement> body, String name) {
+    bool target(ScriptLvalue lvalue) =>
+        lvalue.name.member == null && lvalue.name.name == name;
+    for (final statement in body) {
+      switch (statement) {
+        case ScriptAssign assign:
+          if (target(assign.target)) return true;
+        case ScriptResultAssign assign:
+          for (final at in assign.targets) {
+            if (at is ScriptLvalue && target(at)) return true;
+          }
+        case ScriptIf branch:
+          for (final arm in branch.branches) {
+            if (_writesName(arm.body, name)) return true;
+          }
+          if (branch.elseBody != null && _writesName(branch.elseBody!, name)) {
+            return true;
+          }
+        case ScriptWhile loop:
+          if (_writesName(loop.body, name)) return true;
+        case ScriptForIndex loop:
+          if (target(loop.stepTarget)) return true;
+          if (_writesName(loop.body, name)) return true;
+        case ScriptForSelector loop:
+          if (_writesName(loop.body, name)) return true;
+        default:
+          break;
+      }
+    }
+    return false;
+  }
+
+  // -- conditions -----------------------------------------------------------------------------
+
+  /// A condition compiles to branches and leaves exactly one 0-or-1 cell on the stack for the
+  /// `If`/`While` that consumes it: no cell holds the intermediate result (`Script Language.md:99`).
+  void _condition(ScriptExpression expression, _Ctx ctx) {
+    if (expression is ScriptBinary) {
+      switch (expression.op) {
+        case ScriptBinaryOp.and:
+          _and(expression.left, expression.right, ctx);
+          return;
+        case ScriptBinaryOp.or:
+          _or(expression.left, expression.right, ctx);
+          return;
+        default:
+          if (expression.isComparison) {
+            _comparison(expression, ctx);
+            return;
+          }
+      }
+      _refuse(expression.line, '`${expression.opText}` is not a condition');
+    }
+    if (expression is ScriptUnary && expression.op == ScriptUnaryOp.not) {
+      _condition(expression.operand, ctx);
+      _emit('Not');
+      return;
+    }
+    _value(expression, ctx, want: DataType.bool_);
+  }
+
+  /// `a && b`: `b` runs only when `a` is non-zero
+  /// (`Script Language.md:99`: "`a && b` does not run `b` when `a` is false").
+  void _and(ScriptExpression left, ScriptExpression right, _Ctx ctx) {
+    _condition(left, ctx);
+    final skip = _label();
+    final end = _label();
+    _emit('If', label: skip);
+    _condition(right, ctx);
+    _emit('Jump', label: end);
+    skip.at = compiler._code.length;
+    _pushLiteral(0);
+    end.at = compiler._code.length;
+  }
+
+  /// `a || b`: `b` runs only when `a` is zero.
+  void _or(ScriptExpression left, ScriptExpression right, _Ctx ctx) {
+    _condition(left, ctx);
+    final rightLabel = _label();
+    final end = _label();
+    _emit('If', label: rightLabel);
+    _pushLiteral(1);
+    _emit('Jump', label: end);
+    rightLabel.at = compiler._code.length;
+    _condition(right, ctx);
+    end.at = compiler._code.length;
+  }
+
+  void _comparison(ScriptBinary expression, _Ctx ctx) {
+    final representation = _comparisonRepresentation(expression, ctx);
+    _value(expression.left, ctx, want: representation);
+    _value(expression.right, ctx, want: representation);
+    _emit(_astMnemonic[expression.op] ?? 'Equal');
+  }
+
+  DataType _comparisonRepresentation(ScriptBinary expression, _Ctx ctx) {
+    final left = _representationOf(expression.left, ctx);
+    final right = _representationOf(expression.right, ctx);
+    if (left == DataType.number || right == DataType.number) {
+      return DataType.number;
+    }
+    if (left == DataType.integer || right == DataType.integer) {
+      return DataType.integer;
+    }
+    return DataType.integer;
+  }
+
+  // -- values ---------------------------------------------------------------------------------
+
+  void _value(ScriptExpression expression, _Ctx ctx, {DataType? want}) {
+    switch (expression) {
+      case ScriptLiteral literal:
+        _literal(literal, want, expression.line);
+      case ScriptNameRef name:
+        final slot = _named(name, ctx);
+        if (slot.cells != 1) {
+          _refuse(
+            expression.line,
+            'the container "${slot.name}" is not a single value',
+          );
+        }
+        _load(slot, 0);
+        _coerce(_programDataType(slot.type), want, expression.line);
+      case ScriptIndex index:
+        final slot = _containerSlot(index.target, ctx);
+        if (index.index < 0 || index.index >= slot.cells) {
+          _refuse(
+            expression.line,
+            'the subscript ${index.index} is outside "${slot.name}", '
+            'which holds ${slot.cells} element(s)',
+          );
+        }
+        _load(slot, index.index);
+        _coerce(
+          _programDataType(_elementTypeOf(slot, index.index)),
+          want,
+          expression.line,
+        );
+      case ScriptUnary unary:
+        if (unary.op == ScriptUnaryOp.not) {
+          _condition(unary, ctx);
+          _coerce(DataType.bool_, want, expression.line);
+        } else {
+          _value(unary.operand, ctx, want: want);
+          _emit('Negate');
+        }
+      case ScriptBinary binary:
+        _binaryValue(binary, ctx, want: want);
+      case ScriptCall call:
+        _callValue(call, ctx, want: want);
+      case ScriptBracket():
+        _refuse(
+          expression.line,
+          'a bracketed literal is a whole container value, not one cell',
+        );
+    }
+  }
+
+  void _literal(ScriptLiteral literal, DataType? want, int line) {
+    if (literal.boolean != null) {
+      _pushLiteral(literal.boolean! ? 1 : 0);
+      return;
+    }
+    final value = literal.number!;
+    switch (want ?? DataType.number) {
+      case DataType.integer:
+      case DataType.uint32:
+        if (value != value.truncateToDouble()) {
+          _refuse(line, 'the literal ${literal.source} is not a whole index');
+        }
+        _pushLiteral(value.toInt());
+      case DataType.bool_:
+        _pushLiteral(value == 0 ? 0 : 1);
+      case DataType.colour:
+        _pushLiteral(value.toInt());
+      default:
+        // Every `number` is Q16.16 (`Script Language.md:73,97`).
+        _pushLiteral((value * 65536).round());
+    }
+  }
+
+  void _binaryValue(ScriptBinary expression, _Ctx ctx, {DataType? want}) {
+    if (expression.isComparison) {
+      _comparison(expression, ctx);
+      _coerce(DataType.bool_, want, expression.line);
+      return;
+    }
+    if (expression.op == ScriptBinaryOp.and ||
+        expression.op == ScriptBinaryOp.or) {
+      _condition(expression, ctx);
+      _coerce(DataType.bool_, want, expression.line);
+      return;
+    }
+    final DataType representation;
+    switch (expression.op) {
+      case ScriptBinaryOp.multiply:
+      case ScriptBinaryOp.divide:
+        // The fixed-point words read Q16.16 (`Script.md:121-122`).
+        representation = DataType.number;
+      case ScriptBinaryOp.add:
+      case ScriptBinaryOp.subtract:
+        representation = _arithmeticRepresentation(expression, ctx, want);
+      default:
+        _refuse(expression.line, '`${expression.opText}` has no value lowering');
+    }
+    final args = <ScriptExpression>[];
+    _flattenLeft(expression, expression.op, args);
+    for (final argument in args) {
+      _value(argument, ctx, want: representation);
+    }
+    _emit(
+      _astMnemonic[expression.op]!,
+      literalParameter: args.length,
+    );
+    _coerce(representation, want, expression.line);
+  }
+
+  void _flattenLeft(
+    ScriptExpression expression,
+    ScriptBinaryOp op,
+    List<ScriptExpression> into,
+  ) {
+    if (expression is ScriptBinary && expression.op == op) {
+      _flattenLeft(expression.left, op, into);
+      into.add(expression.right);
+      return;
+    }
+    into.add(expression);
+  }
+
+  DataType _arithmeticRepresentation(
+    ScriptBinary expression,
+    _Ctx ctx,
+    DataType? want,
+  ) {
+    if (want == DataType.number || want == DataType.colour) {
+      return DataType.number;
+    }
+    final left = _representationOf(expression.left, ctx);
+    final right = _representationOf(expression.right, ctx);
+    if (left == DataType.number || right == DataType.number) {
+      return DataType.number;
+    }
+    if (want == DataType.integer || want == DataType.bool_) {
+      return DataType.integer;
+    }
+    if (left == DataType.integer && right == DataType.integer) {
+      return DataType.integer;
+    }
+    if (left == null && right == DataType.integer) return DataType.integer;
+    if (right == null && left == DataType.integer) return DataType.integer;
+    if (left == DataType.integer && right == null) return DataType.integer;
+    return DataType.number;
+  }
+
+  /// The representation an expression's value already carries, or null for a literal (which
+  /// takes the site's representation).
+  DataType? _representationOf(ScriptExpression expression, _Ctx ctx) {
+    switch (expression) {
+      case ScriptLiteral():
+        return null;
+      case ScriptNameRef name:
+        return _programDataType(_named(name, ctx).type);
+      case ScriptIndex index:
+        final slot = _containerSlot(index.target, ctx);
+        return _programDataType(_elementTypeOf(slot, index.index));
+      case ScriptUnary unary:
+        return unary.op == ScriptUnaryOp.not
+            ? DataType.bool_
+            : _representationOf(unary.operand, ctx);
+      case ScriptBinary binary:
+        if (binary.isComparison ||
+            binary.op == ScriptBinaryOp.and ||
+            binary.op == ScriptBinaryOp.or) {
+          return DataType.bool_;
+        }
+        if (binary.op == ScriptBinaryOp.multiply ||
+            binary.op == ScriptBinaryOp.divide) {
+          return DataType.number;
+        }
+        final left = _representationOf(binary.left, ctx);
+        final right = _representationOf(binary.right, ctx);
+        if (left == DataType.number || right == DataType.number) {
+          return DataType.number;
+        }
+        if (left != null && right != null) return DataType.integer;
+        return left ?? right;
+      case ScriptCall call:
+        final type = _callType(call, ctx);
+        return type == null ? null : _programDataType(type);
+      case ScriptBracket():
+        return DataType.vector;
+    }
+    return null;
+  }
+
+  // -- names and slots ------------------------------------------------------------------------
+
+  _ProgramSlot _named(ScriptNameRef name, _Ctx ctx) {
+    final slot = ctx.scope.lookup(name.name);
+    if (slot == null) {
+      _refuse(name.line, 'the name "${name.name}" is not declared');
+    }
+    if (name.member == null) return slot;
+    final struct = slot.struct;
+    if (struct == null) {
+      _refuse(
+        name.line,
+        '"${name.name}" is not a struct, so it has no member "${name.member}"',
+      );
+    }
+    final index = struct.fields.indexWhere((f) => f.name == name.member);
+    if (index < 0) {
+      _refuse(name.line, '"${struct.name}" has no field "${name.member}"');
+    }
+    return slot.element(index, struct.fields[index].type);
+  }
+
+  _ProgramSlot _containerSlot(ScriptExpression expression, _Ctx ctx) {
+    if (expression is ScriptNameRef) {
+      final slot = _named(expression, ctx);
+      if (slot.cells <= 1) {
+        _refuse(
+          expression.line,
+          '"${slot.name}" holds one cell, not a container',
+        );
+      }
+      return slot;
+    }
+    if (expression is ScriptIndex) {
+      final base = _containerSlot(expression.target, ctx);
+      if (expression.index < 0 || expression.index >= base.cells) {
+        _refuse(
+          expression.line,
+          'the subscript ${expression.index} is outside "${base.name}"',
+        );
+      }
+      return base.element(
+        expression.index,
+        _elementTypeOf(base, expression.index),
+      );
+    }
+    _refuse(
+      expression.line,
+      'only a declared value can be read element by element',
+    );
+  }
+
+  _ProgramSlot? _maybeContainer(ScriptExpression expression, _Ctx ctx) {
+    if (expression is ScriptNameRef) {
+      final slot = _named(expression, ctx);
+      return slot.cells > 1 ? slot : null;
+    }
+    if (expression is ScriptIndex) {
+      final base = _maybeContainer(expression.target, ctx);
+      if (base == null) return null;
+      return base.element(
+        expression.index,
+        _elementTypeOf(base, expression.index),
+      );
+    }
+    return null;
+  }
+
+  _ProgramSlot _target(ScriptTarget target, _Ctx ctx) {
+    if (target is! ScriptLvalue) {
+      _refuse(
+        target.line,
+        '`-` is only a position in a results-assignment (`Script Language.md:113`)',
+      );
+    }
+    return _lvalue(target, ctx);
+  }
+
+  _ProgramSlot _lvalue(ScriptLvalue target, _Ctx ctx) {
+    final base = _named(target.name, ctx);
+    if (target.index == null) return base;
+    if (base.cells <= 1) {
+      _refuse(
+        target.line,
+        '"${base.name}" holds one cell and cannot take a subscript',
+      );
+    }
+    if (target.index! < 0 || target.index! >= base.cells) {
+      _refuse(
+        target.line,
+        'the subscript ${target.index} is outside "${base.name}", '
+        'which holds ${base.cells} element(s)',
+      );
+    }
+    return base.element(target.index!, _elementTypeOf(base, target.index!));
+  }
+
+  // -- assignment -----------------------------------------------------------------------------
+
+  void _assign(_ProgramSlot destination, ScriptExpression value, _Ctx ctx) {
+    if (destination.readOnly) {
+      _refuse(
+        value.line,
+        '"${destination.name}" is read-only: an input\'s cells are the body\'s to read, and a '
+        'constant has no writable cell (Script Language.md:79,120)',
+      );
+    }
+    if (destination.cells > 1) {
+      _containerAssign(destination, value, ctx);
+      return;
+    }
+    _value(value, ctx, want: _programDataType(destination.type));
+    _store(destination, 0);
+  }
+
+  void _containerAssign(
+    _ProgramSlot destination,
+    ScriptExpression value,
+    _Ctx ctx,
+  ) {
+    final cells = destination.cells;
+    if (value is ScriptNameRef || value is ScriptIndex) {
+      final source = _containerSlot(value, ctx);
+      if (source.cells != cells) {
+        _refuse(
+          value.line,
+          '"${source.name}" holds ${source.cells} cell(s) and "${destination.name}" holds '
+          '$cells: a container copies one whole value',
+        );
+      }
+      if (source.isConstant) {
+        _pushLiteral(source.base);
+        _pushLiteral(destination.base);
+        _emit('CopyFromConst', literalParameter: cells);
+      } else {
+        _emit('Push', literalParameter: source.base);
+        _pushLiteral(destination.base);
+        _emit('Copy', literalParameter: cells);
+      }
+      return;
+    }
+    if (value is ScriptBracket) {
+      if (value.elements.length != cells) {
+        _refuse(
+          value.line,
+          'the literal writes ${value.elements.length} element(s) and '
+          '"${destination.name}" holds $cells',
+        );
+      }
+      final words = <int>[];
+      for (var at = 0; at < cells; at++) {
+        final type = _elementTypeOf(destination, at);
+        words.add(_wordFor(type, value.elements[at], value.line));
+      }
+      final offset = compiler._data.length;
+      compiler._data.addAll(words);
+      _pushLiteral(offset);
+      _pushLiteral(destination.base);
+      _emit('CopyFromConst', literalParameter: cells);
+      return;
+    }
+    if (value is ScriptBinary && _isElementwise(value.op)) {
+      _elementwiseAssign(destination, value, ctx);
+      return;
+    }
+    if (value is ScriptCall) {
+      final out = _call(value, ctx);
+      if (out != cells) {
+        _refuse(
+          value.line,
+          'the call leaves $out word(s) and "${destination.name}" holds $cells',
+        );
+      }
+      for (var at = cells - 1; at >= 0; at--) {
+        _store(destination, at);
+      }
+      return;
+    }
+    _refuse(
+      value.line,
+      'the right-hand side is not a ${destination.type.text} value',
+    );
+  }
+
+  int _wordFor(ScriptType type, ScriptExpression value, int line) {
+    final number = _literalNumberOf(value);
+    if (number == null) {
+      _refuse(line, 'a bracketed literal holds literals, and this element is not one');
+    }
+    return switch (type.kind) {
+      ScriptTypeKind.number => (number * 65536).round(),
+      ScriptTypeKind.indexCell => number.toInt(),
+      ScriptTypeKind.bool => number == 0 ? 0 : 1,
+      ScriptTypeKind.colour => number.toInt(),
+      _ => _refuse(line, 'a ${type.text} element is not one cell'),
+    };
+  }
+
+  bool _isElementwise(ScriptBinaryOp op) => switch (op) {
+    ScriptBinaryOp.add ||
+    ScriptBinaryOp.subtract ||
+    ScriptBinaryOp.multiply ||
+    ScriptBinaryOp.divide ||
+    ScriptBinaryOp.and ||
+    ScriptBinaryOp.or => true,
+    _ => false,
+  };
+
+  void _elementwiseAssign(
+    _ProgramSlot destination,
+    ScriptBinary expression,
+    _Ctx ctx,
+  ) {
+    final cells = destination.cells;
+    final leftSlot = _maybeContainer(expression.left, ctx);
+    final rightSlot = _maybeContainer(expression.right, ctx);
+    if (leftSlot != null && rightSlot != null) {
+      if (leftSlot.cells != cells || rightSlot.cells != cells) {
+        _refuse(
+          expression.line,
+          'an element-wise operation needs two vectors of $cells element(s)',
+        );
+      }
+      final vector = _vectorMnemonicOf(expression.op);
+      if (vector != null) {
+        for (var at = 0; at < cells; at++) {
+          _loadElement(leftSlot, at, DataType.number, expression.line);
+        }
+        for (var at = 0; at < cells; at++) {
+          _loadElement(rightSlot, at, DataType.number, expression.line);
+        }
+        _emit(vector, literalParameter: cells);
+        for (var at = cells - 1; at >= 0; at--) {
+          _store(destination, at);
+        }
+        return;
+      }
+      // No vector logical operation exists (`Script.md:189`): one scalar `And`/`Or` per element.
+      final logic = expression.op == ScriptBinaryOp.and ? 'And' : 'Or';
+      for (var at = 0; at < cells; at++) {
+        _loadElement(leftSlot, at, DataType.bool_, expression.line);
+        _loadElement(rightSlot, at, DataType.bool_, expression.line);
+        _emit(logic, literalParameter: 2);
+        _store(destination, at);
+      }
+      return;
+    }
+    if (leftSlot == null && rightSlot == null) {
+      _refuse(
+        expression.line,
+        'an element-wise operation needs a container operand and '
+        '"${destination.name}" is a container',
+      );
+    }
+    // One container and one scalar: the scalar scales every element (`Script Language.md:97`).
+    final logic = expression.op == ScriptBinaryOp.and ||
+        expression.op == ScriptBinaryOp.or;
+    final DataType wanted = logic ? DataType.bool_ : DataType.number;
+    final mnemonic = logic
+        ? (expression.op == ScriptBinaryOp.and ? 'And' : 'Or')
+        : _astMnemonic[expression.op]!;
+    for (var at = 0; at < cells; at++) {
+      _loadOperand(expression.left, leftSlot, at, wanted, ctx, expression.line);
+      _loadOperand(expression.right, rightSlot, at, wanted, ctx, expression.line);
+      _emit(mnemonic, literalParameter: 2);
+      _store(destination, at);
+    }
+  }
+
+  void _loadElement(
+    _ProgramSlot slot,
+    int element,
+    DataType want,
+    int line,
+  ) {
+    _load(slot, element);
+    _coerce(
+      _programDataType(_elementTypeOf(slot, element)),
+      want,
+      line,
+    );
+  }
+
+  void _loadOperand(
+    ScriptExpression expression,
+    _ProgramSlot? slot,
+    int element,
+    DataType want,
+    _Ctx ctx,
+    int line,
+  ) {
+    if (slot == null) {
+      _value(expression, ctx, want: want);
+      return;
+    }
+    _loadElement(slot, element, want, line);
+  }
+
+  String? _vectorMnemonicOf(ScriptBinaryOp op) => switch (op) {
+    ScriptBinaryOp.add => 'AddV',
+    ScriptBinaryOp.subtract => 'SubV',
+    ScriptBinaryOp.multiply => 'MulV',
+    ScriptBinaryOp.divide => 'DivV',
+    _ => null,
+  };
+
+  // -- calls ----------------------------------------------------------------------------------
+
+  void _callStatement(ScriptCall call, _Ctx ctx) {
+    final name = call.callee.name;
+    if (call.callee.member != null) {
+      _refuse(call.line, '"${call.callee.text}" is a member, and the language has no method');
+    }
+    if (name == 'delay') {
+      if (call.arguments.length != 1) {
+        _refuse(call.line, '`delay` takes one span');
+      }
+      final span = _intLiteral(call.arguments.first);
+      if (span == null || span < 0 || span > 0xFFFF) {
+        _refuse(
+          call.line,
+          '`delay` takes a written span of 0 to 65,535 ms (Script Language.md:129)',
+        );
+      }
+      _emit('Delay', literalParameter: span);
+      return;
+    }
+    if (name == 'log') {
+      if (call.arguments.length != 1) _refuse(call.line, '`log` takes one code');
+      _value(call.arguments.first, ctx, want: DataType.integer);
+      _emit('Log');
+      return;
+    }
+    final function = front.functionIndex[name];
+    if (function == null) {
+      _refuse(
+        call.line,
+        '"$name" is neither a declared function nor a builtin (Script Language.md:122)',
+      );
+    }
+    final out = _call(call, ctx);
+    for (var at = 0; at < out; at++) {
+      _emit('Drop');
+    }
+  }
+
+  void _resultAssign(ScriptResultAssign statement, _Ctx ctx) {
+    final call = statement.call;
+    final function = front.functionIndex[call.callee.name];
+    if (function == null || call.callee.member != null) {
+      _refuse(
+        statement.line,
+        '"${call.callee.text}" is not a declared function, so it states no results',
+      );
+    }
+    final declaration = front.bodies[function]!;
+    final out = _call(call, ctx);
+    var words = 0;
+    for (var at = 0; at < statement.targets.length; at++) {
+      words += _cellsOf(declaration.results[at].type, statement.line);
+    }
+    if (out != words) {
+      _refuse(
+        statement.line,
+        'the function leaves $out word(s) and these targets take $words',
+      );
+    }
+    for (var at = statement.targets.length - 1; at >= 0; at--) {
+      final target = statement.targets[at];
+      final type = declaration.results[at].type;
+      final cells = _cellsOf(type, statement.line);
+      if (target is ScriptDiscard) {
+        for (var cell = 0; cell < cells; cell++) {
+          _emit('Drop');
+        }
+        continue;
+      }
+      final destination = _target(target, ctx);
+      if (destination.readOnly) {
+        _refuse(target.line, '"${destination.name}" is read-only');
+      }
+      if (cells == 1) {
+        _coerce(
+          _programDataType(type),
+          _programDataType(destination.type),
+          target.line,
+        );
+        _store(destination, 0);
+      } else {
+        for (var cell = cells - 1; cell >= 0; cell--) {
+          _store(destination, cell);
+        }
+      }
+    }
+  }
+
+  /// Pushes the arguments left to right and emits the `Call` (`Script.md:50`), returning the
+  /// words the callee leaves.
+  int _call(ScriptCall call, _Ctx ctx) {
+    final function = front.functionIndex[call.callee.name];
+    if (function == null) {
+      _refuse(call.line, '"${call.callee.name}" is not a declared function');
+    }
+    final declaration = front.bodies[function]!;
+    if (call.arguments.length != declaration.parameters.length) {
+      _refuse(
+        call.line,
+        '"${declaration.name}" takes ${declaration.parameters.length} parameter(s) and this '
+        'call passes ${call.arguments.length}',
+      );
+    }
+    for (var at = 0; at < declaration.parameters.length; at++) {
+      _argument(call.arguments[at], declaration.parameters[at].type, ctx);
+    }
+    _emit(
+      'Call',
+      literalParameter: function,
+      literalKind: _ParameterKind.function,
+    );
+    return front.functions[function].outCount;
+  }
+
+  void _argument(ScriptExpression argument, ScriptType parameter, _Ctx ctx) {
+    final cells = _cellsOf(parameter, argument.line);
+    if (cells > 1) {
+      final source = _containerSlot(argument, ctx);
+      if (source.cells != cells) {
+        _refuse(
+          argument.line,
+          'the argument holds ${source.cells} cell(s) and the parameter is '
+          '${parameter.text} ($cells)',
+        );
+      }
+      for (var at = 0; at < cells; at++) {
+        _load(source, at);
+      }
+      return;
+    }
+    _value(argument, ctx, want: _programDataType(parameter));
+  }
+
+  void _callValue(ScriptCall call, _Ctx ctx, {DataType? want}) {
+    final name = call.callee.name;
+    if (call.callee.member != null) {
+      _refuse(call.line, '"${call.callee.text}" is a member, and the language has no method');
+    }
+    switch (name) {
+      case 'time':
+        _emit('GetTime');
+        _coerce(DataType.integer, want, call.line);
+        return;
+      case 'min':
+      case 'max':
+        _minMax(call, ctx, name == 'min' ? 'Minimum' : 'Maximum', want);
+        return;
+      case 'abs':
+        _exactArity(call, 1);
+        _value(call.arguments.first, ctx, want: DataType.number);
+        _emit('Absolute');
+        _coerce(DataType.number, want, call.line);
+        return;
+      case 'limit':
+        _exactArity(call, 3);
+        for (final argument in call.arguments) {
+          _value(argument, ctx, want: DataType.number);
+        }
+        _emit('Limit');
+        _coerce(DataType.number, want, call.line);
+        return;
+      case 'select':
+        _exactArity(call, 3);
+        final result = _callType(call, ctx) ?? const ScriptType.number();
+        _value(call.arguments[0], ctx, want: DataType.bool_);
+        _value(call.arguments[1], ctx, want: _programDataType(result));
+        _value(call.arguments[2], ctx, want: _programDataType(result));
+        _emit('Select');
+        _coerce(_programDataType(result), want, call.line);
+        return;
+      case 'pow':
+        _exactArity(call, 2);
+        for (final argument in call.arguments) {
+          _value(argument, ctx, want: DataType.number);
+        }
+        _emit('Power');
+        _coerce(DataType.number, want, call.line);
+        return;
+      case 'delay':
+      case 'log':
+        _refuse(call.line, '`$name` is a statement, not a value');
+    }
+    final function = front.functionIndex[name];
+    if (function == null) {
+      _refuse(
+        call.line,
+        '"$name" is neither a declared function nor a builtin (Script Language.md:122)',
+      );
+    }
+    final out = _call(call, ctx);
+    if (out != 1) {
+      _refuse(
+        call.line,
+        '"$name" leaves $out word(s) and an expression takes one value',
+      );
+    }
+    final result = front.bodies[function]!.results.isEmpty
+        ? const ScriptType.number()
+        : front.bodies[function]!.results.first.type;
+    _coerce(_programDataType(result), want, call.line);
+  }
+
+  void _exactArity(ScriptCall call, int arity) {
+    if (call.arguments.length != arity) {
+      _refuse(
+        call.line,
+        '`${call.callee.name}` takes $arity argument(s), and this call passes '
+        '${call.arguments.length}',
+      );
+    }
+  }
+
+  void _minMax(
+    ScriptCall call,
+    _Ctx ctx,
+    String mnemonic,
+    DataType? want,
+  ) {
+    if (call.arguments.length < 2) {
+      _refuse(call.line, '`${call.callee.name}` takes two or more arguments');
+    }
+    for (final argument in call.arguments) {
+      _value(argument, ctx, want: DataType.number);
+    }
+    _emit(mnemonic, literalParameter: call.arguments.length);
+    _coerce(DataType.number, want, call.line);
+  }
+
+  ScriptType? _callType(ScriptCall call, _Ctx ctx) {
+    final function = front.functionIndex[call.callee.name];
+    if (function != null) {
+      final results = front.bodies[function]!.results;
+      return results.isEmpty ? null : results.first.type;
+    }
+    switch (call.callee.name) {
+      case 'time':
+        return const ScriptType.index();
+      case 'select':
+        return call.arguments.length > 1
+            ? _typeOf(call.arguments[1], ctx)
+            : null;
+      case 'min':
+      case 'max':
+      case 'abs':
+      case 'limit':
+      case 'pow':
+        return const ScriptType.number();
+      default:
+        return null;
+    }
+  }
+
+  ScriptType _typeOf(ScriptExpression expression, _Ctx ctx) {
+    switch (expression) {
+      case ScriptLiteral literal:
+        return literal.boolean != null
+            ? const ScriptType.bool()
+            : const ScriptType.number();
+      case ScriptNameRef name:
+        return _named(name, ctx).type;
+      case ScriptIndex index:
+        final slot = _containerSlot(index.target, ctx);
+        return _elementTypeOf(slot, index.index);
+      case ScriptUnary unary:
+        return unary.op == ScriptUnaryOp.not
+            ? const ScriptType.bool()
+            : _typeOf(unary.operand, ctx);
+      case ScriptBinary binary:
+        if (binary.isComparison ||
+            binary.op == ScriptBinaryOp.and ||
+            binary.op == ScriptBinaryOp.or) {
+          return const ScriptType.bool();
+        }
+        final left = _typeOf(binary.left, ctx);
+        final right = _typeOf(binary.right, ctx);
+        if (left.kind == ScriptTypeKind.indexCell &&
+            right.kind == ScriptTypeKind.indexCell &&
+            binary.op != ScriptBinaryOp.multiply &&
+            binary.op != ScriptBinaryOp.divide) {
+          return const ScriptType.index();
+        }
+        return const ScriptType.number();
+      case ScriptCall call:
+        return _callType(call, ctx) ?? const ScriptType.number();
+      case ScriptBracket bracket:
+        return ScriptType.vector(bracket.elements.length);
+    }
+    return const ScriptType.number();
+  }
+}
