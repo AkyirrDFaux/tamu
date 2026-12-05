@@ -161,7 +161,13 @@ private:
     uint8_t OutSmall[SCR_REPORT_SIZE] = {};
 
     // The registry generation whose addresses the slots hold (ScriptManage.h's Tick re-resolves the
-    // dynamic links of every slot when it moves).
+    // dynamic links of every slot when it moves). It is INTERNAL on purpose: the card's item 4
+    // ("expose the generation the slot was loaded under") is retired by the owner's 2026-12-05
+    // rulings - a script carries no setup identity (> "as long the block ids, types and lengths
+    // match"), and correctness comes from resolving a link against the live registry, so a changed
+    // block is either still valid and the script runs, or it faults with the block and field named.
+    // Nothing the app can read from a counter would tell it more than the load's refusal and the
+    // access fault already do.
     uint32_t RegistryGen = 0;
 
     // The in-flight CID 7 stream.
