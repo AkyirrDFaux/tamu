@@ -139,6 +139,7 @@ class ScriptReadable {
     required this.instructionDepths,
     required this.cellNames,
     required this.fieldNames,
+    this.fieldAliases = const {},
     required this.localFunctions,
     required this.linkedFunctionNames,
     required this.constantNames,
@@ -168,6 +169,33 @@ class ScriptReadable {
   final Map<int, String> cellNames;
   final Map<int, String> fieldNames;
 
+  /// The aliases the metadata records, by the field's `BlockInfo` word: what the script called
+  /// each field, and both names as stored. A verified entry here is what a view prints as
+  /// `@Block.Field` where it would otherwise print `block6.f2`.
+  final Map<int, ScriptDescriptionEntry> fieldAliases;
+
+  /// The `@Block.Field` label each field operation's parameter names, keyed by that parameter
+  /// word - the shape the raw table's `fieldLabels` takes. A field the metadata does not verify
+  /// has no entry, so a table given this map prints the bare parameter for it.
+  ///
+  /// The parameter is a data-word offset and the data word is the field's `BlockInfo`
+  /// (`Script.md:191`), so the alias record keyed by that word is what names the row.
+  Map<int, String> get fieldLabelsByOffset {
+    final labels = <int, String>{};
+    final words = disassembly.dataWords;
+    for (final instruction in disassembly.instructions) {
+      if (!scriptFieldOpcodes.contains((instruction.opcodeWord >> 8) & 0xFF)) {
+        continue;
+      }
+      final offset = instruction.resolved;
+      if (offset == null || offset < 0 || offset >= words.length) continue;
+      final entry = fieldAliases[words[offset]];
+      final label = entry?.atLabel ?? fieldNames[words[offset]];
+      if (label != null) labels[instruction.parameterWord] = label;
+    }
+    return labels;
+  }
+
   /// The local functions the metadata names, by the instruction index their body starts at:
   /// what a `Call` carries (`Script.md:203`).
   final Map<int, ScriptDescriptionFunction> localFunctions;
@@ -190,9 +218,12 @@ class ScriptReadable {
   /// A cell's name: its metadata name, else `c12`.
   String nameOfCell(int index) => cellNames[index] ?? 'c$index';
 
-  /// A field's name: its metadata name, else a `Block.field` label never the raw word.
+  /// A field's name: the alias record's `@Block.Field`, else its metadata name, else a
+  /// `Block.field` label never the raw word.
   String nameOfField(int blockInfo) =>
-      fieldNames[blockInfo] ?? blockFieldLabel(blockInfo);
+      fieldAliases[blockInfo]?.atLabel ??
+      fieldNames[blockInfo] ??
+      blockFieldLabel(blockInfo);
 
   /// A local function's name: its metadata name, else `fn<entry>`.
   String nameOfFunction(int entry) => localFunctions[entry]?.name ?? 'fn$entry';
@@ -246,6 +277,7 @@ class ScriptReadable {
     final matched = compiled != null && compiled.bodyHash == bodyHash;
     final cellNames = <int, String>{};
     final fieldNames = <int, String>{};
+    final fieldAliases = <int, ScriptDescriptionEntry>{};
     final localFunctions = <int, ScriptDescriptionFunction>{};
     final linkedFunctionNames = <int, String>{};
     final constantNames = <int, String>{};
@@ -258,9 +290,11 @@ class ScriptReadable {
       Map<int, String> linked,
       Map<int, String> constants,
       Map<int, int> lengths,
+      Map<int, ScriptDescriptionEntry> aliases,
     ) {
       cellNames.addAll(cells);
       fieldNames.addAll(fields);
+      fieldAliases.addAll(aliases);
       localFunctions.addAll(functions);
       linkedFunctionNames.addAll(linked);
       constantNames.addAll(constants);
@@ -276,6 +310,7 @@ class ScriptReadable {
         block.linkedFunctionNames,
         block.constantNames,
         block.fieldLengths,
+        block.fieldAliases,
       );
     }
     // The app's own struct view wins over a file's block for the same entry: it is what the
@@ -304,6 +339,10 @@ class ScriptReadable {
             break;
           case ScriptDescriptionKind.constant:
             constantNames[entry.index] = entry.name;
+            break;
+          case ScriptDescriptionKind.alias:
+            fieldAliases[entry.index] = entry;
+            fieldLengths[entry.index] = entry.length == 0 ? 1 : entry.length;
             break;
         }
       }
@@ -344,6 +383,7 @@ class ScriptReadable {
             disassembly: disassembly,
             cellNames: cellNames,
             fieldNames: fieldNames,
+            fieldAliases: fieldAliases,
             localFunctions: localFunctions,
             linkedFunctionNames: linkedFunctionNames,
             constantNames: constantNames,
@@ -362,6 +402,7 @@ class ScriptReadable {
       instructionDepths: depths,
       cellNames: cellNames,
       fieldNames: fieldNames,
+      fieldAliases: fieldAliases,
       localFunctions: localFunctions,
       linkedFunctionNames: linkedFunctionNames,
       constantNames: constantNames,
@@ -628,6 +669,7 @@ class _Reconstructor {
     required this.disassembly,
     required this.cellNames,
     required this.fieldNames,
+    this.fieldAliases = const {},
     required this.localFunctions,
     required this.linkedFunctionNames,
     required this.constantNames,
@@ -639,6 +681,7 @@ class _Reconstructor {
   final ScriptDisassembly disassembly;
   final Map<int, String> cellNames;
   final Map<int, String> fieldNames;
+  final Map<int, ScriptDescriptionEntry> fieldAliases;
   final Map<int, ScriptDescriptionFunction> localFunctions;
   final Map<int, String> linkedFunctionNames;
   final Map<int, String> constantNames;
@@ -1249,7 +1292,9 @@ class _Reconstructor {
         : null;
     final name = blockInfo == null
         ? (offset == null ? 'field' : 'field@#$offset')
-        : (fieldNames[blockInfo] ?? blockFieldLabel(blockInfo));
+        : (fieldAliases[blockInfo]?.atLabel ??
+            fieldNames[blockInfo] ??
+            blockFieldLabel(blockInfo));
     final length = blockInfo == null ? 1 : (fieldLengths[blockInfo] ?? 1);
     final foreign = instruction.mnemonic == 'ReadFieldForeign' ||
         instruction.mnemonic == 'WriteFieldForeign';

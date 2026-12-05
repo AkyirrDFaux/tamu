@@ -153,6 +153,12 @@ ScriptDiagnostic _tripWarning(int line, int column, String loop) =>
           'written (Script Language.md:119)',
     );
 
+/// A written block or field name as the device stores it: every `_` stands for a space, because
+/// an identifier holds none (`Script Language.md:79`). The fold is literal and collapses nothing,
+/// so `a__b` is `a  b`; it is the same fold the binding's own lookup uses, so a name that exists
+/// only in the script is still recoverable from the image.
+String scriptStoredName(String written) => written.replaceAll('_', ' ');
+
 /// One declared value's cells as the lowering places them, or a named constant's data words.
 ///
 /// [base] is an absolute cell index for every body (a function's frame base is added when the
@@ -255,6 +261,13 @@ class _ProgramFrontEnd {
   final List<_FramePlan> plans = [];
   final Map<int, List<int>> edges = {};
   final List<ScriptSourceBinding> bindings = [];
+
+  /// One `alias` description record per `:=` binding: the name the text gave the field, the
+  /// field's `BlockInfo`, its length in cells and both names as stored. A binding a script reads
+  /// and writes is one declaration and so one record, because direction no longer decides what
+  /// the metadata says. The record is what lets a view print `@Block.Field` for a field access
+  /// and a text be rebuilt from the image alone.
+  final List<ScriptDescriptionEntry> aliases = [];
   final Map<String, _ProgramSlot> constants = {};
 
   /// The data words the named constants occupy, in declaration order.
@@ -527,6 +540,15 @@ class _ProgramFrontEnd {
       );
     }
     final cell = mainPlan.offsetOf(binding, binding.line);
+    aliases.add(
+      ScriptDescriptionEntry.alias(
+        blockInfo: field.target,
+        count: cells,
+        name: binding.name,
+        fieldName: scriptStoredName(binding.field.field),
+        blockName: scriptStoredName(binding.field.block),
+      ),
+    );
     if (binding.kind != ast.ScriptBindingKind.output) {
       bindings.add(
         ScriptSourceBinding(

@@ -1,0 +1,398 @@
+/// The description block's alias records: what a script called each field, the field's `BlockInfo`,
+/// its length in cells and both names as stored (`Docs/Services/Script.md` "Description Block" and
+/// `script_description.dart`, which states the payload this app writes).
+///
+/// Three things are proven here, and each is a rule the card states:
+///
+///  * **The record is the id, not the name.** A field is keyed by its `BlockInfo` word, so a setup
+///    that renames a block or a field still resolves, and the stored names ride along as
+///    decoration for the reader.
+///  * **One entry per alias.** A `sync` binding writes a read record and a write record but one
+///    alias record, because the field is one field and direction no longer decides anything.
+///  * **The views degrade, never guess.** With no verified description both views print the
+///    numeric form (`block6.f2`), and with one they print `@Block.Field`.
+library;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/script_compiler.dart';
+import 'package:tamuapp/core/script_description.dart';
+import 'package:tamuapp/core/script_disassembler.dart';
+import 'package:tamuapp/core/script_draft.dart' show ScriptFieldBinding;
+import 'package:tamuapp/core/script_emitter.dart';
+import 'package:tamuapp/core/script_readable.dart';
+import 'package:tamuapp/ui/script_bytecode_view.dart';
+import 'package:tamuapp/ui/theme.dart';
+
+/// `BlockInfo`: type 10 bits, instance 6, field 8, key 8 (`Script.md:315`).
+int blockInfo(int type, int instance, int field, [int key = 0]) =>
+    ((type & 0x3FF) << 22) | ((instance & 0x3F) << 16) | ((field & 0xFF) << 8) | (key & 0xFF);
+
+/// The three aliases the card names: a scalar, a four-cell struct and a field the text only ever
+/// writes inline, so it has no name of its own.
+final int luxInfo = blockInfo(6, 2, 2);
+final int sampleInfo = blockInfo(6, 2, 3);
+final int windowInfo = blockInfo(6, 2, 4);
+
+List<ScriptDescriptionEntry> threeAliases() => [
+  ScriptDescriptionEntry.alias(
+    blockInfo: luxInfo,
+    count: 1,
+    name: 'lux',
+    fieldName: 'Lux',
+    blockName: 'Panel',
+  ),
+  ScriptDescriptionEntry.alias(
+    blockInfo: sampleInfo,
+    count: 4,
+    name: 's',
+    fieldName: 'Sample',
+    blockName: 'Panel',
+  ),
+  // `@Panel.Brightness = 100` in the text: the field is written where the line stands and never
+  // declared, so the record carries the field's name and an empty alias name.
+  ScriptDescriptionEntry.alias(
+    blockInfo: windowInfo,
+    count: 1,
+    name: '',
+    fieldName: 'Brightness',
+    blockName: 'Panel',
+  ),
+];
+
+/// An image carrying [description] over a body that reads each of the three fields once.
+ScriptSource _source({
+  ScriptSourceDescription? description,
+  List<ScriptSourceBinding> bindings = const [],
+}) => ScriptSource(
+  cellCount: 8,
+  localCellCount: 8,
+  stackDepth: 8,
+  instructions: const [
+    // ReadField takes the key placeholder and the data-word offset the field's `BlockInfo` sits
+    // at; the status it pushes is dropped, which is the shape `script_readable.dart` folds into
+    // one `read @Block.Field` line (`Script.md:191`).
+    ScriptSourceInstruction(0xC4, 0),
+    ScriptSourceInstruction(0x81, 0),
+    ScriptSourceInstruction(0xC0),
+    ScriptSourceInstruction(0x46),
+  ],
+  constants: [luxInfo, sampleInfo, windowInfo],
+  entryTable: const [],
+  bindings: bindings,
+  libraries: const [],
+  loadOnBoot: false,
+  runOnLoad: false,
+  functionLibrary: false,
+  slot: 0,
+  constantFileId: scriptNoConstantFile,
+  description: description,
+);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('the payload', () {
+    test('three aliases round-trip, and the bytes they cost are stated', () {
+      final payload = ScriptDescription.encodePayload(threeAliases());
+      debugPrint('alias payload: ${payload.length} B for three aliases '
+          '(record = 9 B + alias name + field name + block name)');
+      // One version byte and three records: 9 + 3 + 3 + 5, 9 + 1 + 6 + 5, 9 + 0 + 10 + 5.
+      expect(payload.length, 1 + 20 + 21 + 24);
+
+      final image = ScriptEmitter.emit(
+        _source(description: ScriptSourceDescription.entries(threeAliases())),
+      );
+      final block = ScriptDescription.read(image);
+      expect(block, isNotNull);
+      expect(block!.problem, isNull, reason: block.problem ?? '');
+      expect(block.isVerified, isTrue, reason: block.refusal ?? '');
+      expect(block.version, scriptDescriptionVersion);
+
+      final aliases = block.fieldAliases;
+      expect(aliases.keys.toSet(), {luxInfo, sampleInfo, windowInfo});
+
+      final lux = aliases[luxInfo]!;
+      expect(lux.name, 'lux');
+      expect(lux.fieldName, 'Lux');
+      expect(lux.blockName, 'Panel');
+      expect(lux.length, 1);
+      expect(lux.blockType, 6);
+      expect(lux.blockInstance, 2);
+      expect(lux.fieldIndex, 2);
+      expect(lux.atLabel, '@Panel.Lux');
+
+      final sample = aliases[sampleInfo]!;
+      expect(sample.length, 4, reason: 'a four-cell struct alias states its count');
+      expect(sample.atLabel, '@Panel.Sample');
+
+      // The inline-only field still has a record: the disassembler has to name the field even
+      // when the text never named it.
+      final window = aliases[windowInfo]!;
+      expect(window.name, isEmpty);
+      expect(window.fieldName, 'Brightness');
+      expect(window.atLabel, '@Panel.Brightness');
+      expect(block.aliasNames.keys, {luxInfo, sampleInfo});
+      expect(block.aliasLabels[windowInfo], '@Panel.Brightness');
+      expect(block.fieldLengths[sampleInfo], 4);
+
+      // The block itself: the four-byte hash and the payload.
+      final header = ScriptDisassembler.readHeader(image);
+      debugPrint('description block: ${header.descriptionLength} B');
+      expect(header.descriptionLength, 4 + payload.length);
+    });
+
+    test('a version-2 payload still reads, and carries no aliases', () {
+      final payload = ScriptDescription.encodePayload(const [
+        ScriptDescriptionEntry(
+          kind: ScriptDescriptionKind.cell,
+          index: 3,
+          name: 'timer',
+        ),
+      ]);
+      // A file the previous app wrote: the same record layout under version 2.
+      payload[0] = 2;
+      final image = ScriptEmitter.emit(
+        _source(description: ScriptSourceDescription.payload(payload)),
+      );
+      final block = ScriptDescription.read(image)!;
+      expect(block.problem, isNull, reason: block.problem ?? '');
+      expect(block.isVerified, isTrue, reason: block.refusal ?? '');
+      expect(block.cellNames[3], 'timer');
+      expect(block.fieldAliases, isEmpty);
+    });
+
+    test('an alias record under version 2 is refused by name, not half read', () {
+      final payload = ScriptDescription.encodePayload(threeAliases())..[0] = 2;
+      final image = ScriptEmitter.emit(
+        _source(description: ScriptSourceDescription.payload(payload)),
+      );
+      final block = ScriptDescription.read(image)!;
+      expect(block.problem, contains('version 2 does not carry'));
+      expect(block.entries, isEmpty);
+      expect(block.isVerified, isFalse);
+    });
+
+    test('the hash covers the body below it, so a stale description is detected', () {
+      final image = ScriptEmitter.emit(
+        _source(description: ScriptSourceDescription.entries(threeAliases())),
+      );
+      final header = ScriptDisassembler.readHeader(image);
+      final verified = ScriptDescription.read(image)!;
+      expect(verified.isVerified, isTrue);
+
+      // The hash is over the file's bytes through the last binding record (`Script.md:278`), so
+      // a body edited after the block was written no longer matches it: the metadata is stale and
+      // none of it is used. A block's own bytes are outside its hash by construction - a hash
+      // cannot cover itself - so what this proves is that a description can never be trusted for
+      // a body it was not written for.
+      final bodyEdited = List<int>.of(image);
+      bodyEdited[32] ^= 0x01;
+      final stale = ScriptDescription.read(bodyEdited)!;
+      expect(stale.isVerified, isFalse);
+      expect(stale.computedHash, isNot(verified.bodyHash));
+      expect(stale.refusal, contains('hashes to'));
+      // A view never names anything from a block it cannot trust.
+      final staleView = ScriptReadable.build(
+        image: bodyEdited,
+        disassembly: ScriptDisassembler.disassemble(bodyEdited),
+      );
+      expect(staleView.mode, ScriptReadableMode.rawOnly);
+      expect(staleView.fieldAliases, isEmpty);
+      expect(staleView.nameOfField(luxInfo), 'block6.f2.2.0');
+      expect(staleView.reason, contains('hashes to'));
+      expect(header.descriptionOffset, greaterThan(32));
+    });
+
+
+    test('no description block reads as null, never as empty metadata', () {
+      final image = ScriptEmitter.emit(_source());
+      expect(ScriptDescription.read(image), isNull);
+      expect(ScriptDisassembler.readHeader(image).descriptionLength, 0);
+    });
+
+    test('a block with no stored block name still labels the field structurally', () {
+      final image = ScriptEmitter.emit(
+        _source(
+          description: const ScriptSourceDescription.entries([
+            ScriptDescriptionEntry.alias(
+              blockInfo: 0x01820200,
+              count: 1,
+              name: 'lux',
+              fieldName: 'Lux',
+            ),
+          ]),
+        ),
+      );
+      final block = ScriptDescription.read(image)!;
+      expect(block.aliasLabels[0x01820200], '@block6.2.Lux');
+    });
+  });
+
+  group('the compile records it', () {
+    const fields = {
+      'Panel.Lux': ScriptFieldBinding(
+        target: 0x01820200,
+        name: 'Lux',
+        type: 0x06, // Number
+        size: 4,
+      ),
+      'Panel.Lux_value': ScriptFieldBinding(
+        target: 0x01820500,
+        name: 'Lux value',
+        type: 0x06,
+        size: 4,
+      ),
+      'Panel.Gain': ScriptFieldBinding(
+        target: 0x01820600,
+        name: 'Gain',
+        type: 0x06,
+        size: 4,
+      ),
+      'Panel.Sample': ScriptFieldBinding(
+        target: 0x01820300,
+        name: 'Sample',
+        type: 0x07, // Vector: a struct is its cells
+        size: 16,
+      ),
+    };
+
+    test('a scalar alias and a four-cell struct alias are both recorded', () {
+      const text = 'struct Sample:\n'
+          '\tnumber x\n'
+          '\tnumber y\n'
+          '\tnumber width\n'
+          '\tnumber height\n'
+          'input number lux := Panel.Lux\n'
+          'sync Sample s := Panel.Sample\n'
+          'number total\n'
+          'total = lux\n';
+      final compiled = compileScriptText(text, fields: fields).compiled!;
+      final block = ScriptDescription.read(compiled.image)!;
+      expect(block.isVerified, isTrue, reason: block.refusal ?? '');
+
+      final aliases = block.fieldAliases;
+      expect(aliases[0x01820200]?.name, 'lux');
+      expect(aliases[0x01820200]?.length, 1);
+      expect(aliases[0x01820200]?.atLabel, '@Panel.Lux');
+      expect(aliases[0x01820300]?.name, 's');
+      expect(aliases[0x01820300]?.length, 4);
+      expect(aliases[0x01820300]?.atLabel, '@Panel.Sample');
+
+      // The names as STORED: the underscore in the text is a space on the device.
+      // (The compile's own record is what a text is rebuilt from.)
+      final stored = compileScriptText(
+        'input number lux := Panel.Lux_value\nnumber x\nx = lux\n',
+        fields: fields,
+      ).compiled!;
+      final folded = ScriptDescription.read(stored.image)!;
+      expect(folded.fieldAliases[0x01820500]?.fieldName, 'Lux value');
+      expect(folded.fieldAliases[0x01820500]?.atLabel, '@Panel.Lux value');
+    });
+
+    test('an alias used to read and to write is one entry, over two records', () {
+      const text = 'sync number g := Panel.Gain\nnumber x\ng = 1\nx = g\n';
+      final compiled = compileScriptText(text, fields: fields).compiled!;
+      // The body keeps one read record and one write record: the device states direction.
+      expect(compiled.source.bindings, hasLength(2));
+      // The metadata keeps ONE entry: the field is one field.
+      final block = ScriptDescription.read(compiled.image)!;
+      expect(block.fieldAliases, hasLength(1));
+      expect(block.fieldAliases[0x01820600]?.name, 'g');
+      // A field the script only reads still has one record and one entry.
+      const reads = 'input number lux := Panel.Lux\nnumber x\nx = lux\n';
+      final readOnly = compileScriptText(reads, fields: fields).compiled!;
+      expect(readOnly.source.bindings, hasLength(1));
+      expect(ScriptDescription.read(readOnly.image)!.fieldAliases, hasLength(1));
+    });
+  });
+
+  group('both views print them by name', () {
+    late ScriptReadable named;
+    late ScriptReadable unnamed;
+
+    setUpAll(() {
+      final image = ScriptEmitter.emit(
+        _source(description: ScriptSourceDescription.entries(threeAliases())),
+      );
+      named = ScriptReadable.build(
+        image: image,
+        disassembly: ScriptDisassembler.disassemble(image),
+      );
+      final bare = ScriptEmitter.emit(_source());
+      unnamed = ScriptReadable.build(
+        image: bare,
+        disassembly: ScriptDisassembler.disassemble(bare),
+      );
+    });
+
+    test('the readable view names the field it reads', () {
+      expect(named.mode, ScriptReadableMode.named);
+      expect(
+        [for (final line in named.lines) line.text],
+        contains('read @Panel.Lux → 1 value + status'),
+      );
+      expect(named.nameOfField(luxInfo), '@Panel.Lux');
+      expect(named.nameOfField(sampleInfo), '@Panel.Sample');
+    });
+
+    test('the raw table gets a label per field parameter', () {
+      expect(named.fieldLabelsByOffset, {0: '@Panel.Lux'});
+    });
+
+    test('with the description gone, both views fall back to the numeric form', () {
+      expect(unnamed.mode, ScriptReadableMode.rawOnly);
+      expect(unnamed.lines, isEmpty);
+      expect(unnamed.fieldLabelsByOffset, isEmpty);
+      expect(unnamed.nameOfField(luxInfo), 'block6.f2.2.0');
+      expect(
+        unnamed.reason,
+        contains('no description block'),
+        reason: unnamed.reason ?? '',
+      );
+    });
+  });
+
+  group('the raw bytecode table', () {
+    Future<void> pump(
+      WidgetTester tester, {
+      Map<int, String> labels = const {},
+    }) async {
+      final image = ScriptEmitter.emit(
+        _source(description: ScriptSourceDescription.entries(threeAliases())),
+      );
+      tester.view.physicalSize = const Size(800, 360);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildTheme(),
+          home: Scaffold(
+            body: SingleChildScrollView(
+              padding: Insets.page,
+              child: ScriptBytecodeView(
+                image: image,
+                layout: ScriptBytecodeLayout.wide,
+                fieldLabels: labels,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    testWidgets('the field parameter carries its @Block.Field label', (tester) async {
+      await pump(tester, labels: {0: '@Panel.Lux'});
+      expect(tester.takeException(), isNull);
+      expect(find.text('const 0 (@Panel.Lux)'), findsOneWidget);
+    });
+
+    testWidgets('without a label the parameter stays bare', (tester) async {
+      await pump(tester);
+      expect(tester.takeException(), isNull);
+      expect(find.text('const 0'), findsOneWidget);
+      expect(find.textContaining('@Panel'), findsNothing);
+    });
+  });
+}

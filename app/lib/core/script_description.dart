@@ -9,16 +9,27 @@
 /// The service doc leaves the payload's fields OPEN, so the app's own shape is stated here, in
 /// one place, and nowhere else:
 ///
-///     uint8 version (2)
+///     uint8 version (3)
 ///     records, until the block ends:
 ///       uint8  kind       0 cell, 1 field, 2 local function, 3 constant,
-///                         4 linked library function
-///       uint16 index      cell index, BlockInfo, the body's entry instruction
+///                         4 linked library function, 5 alias
+///       kind 0-4:
+///         uint16 index    cell index, BlockInfo, the body's entry instruction
 ///                         index, data-word offset, or the CallLib pair word
-///       uint16 length     cells/words the entry spans, 0 when it spans one; for
+///         uint16 length   cells/words the entry spans, 0 when it spans one; for
 ///                         a local function, in_count low byte, out_count high
-///       uint8  nameLength
-///       bytes  name        printable ASCII
+///         uint8  nameLength
+///         bytes  name      printable ASCII
+///       kind 5 (alias):
+///         uint32 blockInfo  the field's BlockInfo: type 10bit, instance 6bit,
+///                           field uint8, key uint8 - the id, never a name
+///         uint8  count      the alias's length in cells
+///         uint8  nameLength   the name the text used; 0 when the field is only
+///                             ever written inline, so the text has no name for it
+///         uint8  fieldNameLength  the field name as STORED (`_` folded to a space)
+///         uint8  blockNameLength  the block name as stored; decoration only, the
+///                                 blockInfo is the truth, 0 when unknown
+///         bytes  name, fieldName, blockName
 ///
 /// A payload this decoder cannot read is reported and yields no names at all: half the names
 /// would mean half the view guessed, which is what the hash exists to prevent.
@@ -34,11 +45,23 @@ import 'types.dart' show u16FromBytes, uint32FromBytes;
 /// layout no longer carries. Version 2 keys a local function by its body's entry instruction
 /// index (what a `Call` carries) and a linked one by its `CallLib` pair, and adds each local
 /// function's in/out counts in the record's `length` field, so the editor and the readable view
-/// keep the metadata the body no longer holds (`Script.md:291`).
-const int scriptDescriptionVersion = 2;
+/// keep the metadata the body no longer holds (`Script.md:291`). Version 3 adds an `alias` record
+/// (kind 5): the name a script gave a field, the field's `BlockInfo`, its length in cells and the
+/// names as stored, so both views can print `@Block.Field` instead of a bare instruction and a
+/// text can be rebuilt from the image alone.
+const int scriptDescriptionVersion = 3;
+
+/// The oldest payload this decoder still reads: a version-2 payload has no alias records but its
+/// cell, field, function, constant and library records are laid out as version 3's are, so a
+/// script written before aliases keeps its names.
+const int scriptDescriptionOldestVersion = 2;
 
 /// Bytes of a record's fixed part: kind, index, length and the name's length.
 const int scriptDescriptionRecordBytes = 6;
+
+/// Bytes of an alias record's fixed part: kind, the `BlockInfo` word, the cell count and the
+/// three name lengths.
+const int scriptDescriptionAliasBytes = 9;
 
 /// What a description entry names.
 enum ScriptDescriptionKind {
@@ -59,7 +82,13 @@ enum ScriptDescriptionKind {
 
   /// A linked library function, keyed by its `CallLib` pair word (slot in the high 4 bits, the
   /// function index in the low 12).
-  linkedFunction(4, 'linked function');
+  linkedFunction(4, 'linked function'),
+
+  /// A field a script aliases or writes inline, keyed by the field's `BlockInfo` word: the name
+  /// the text used (empty when it has none), the field's length in cells, and the names as stored.
+  /// One entry per alias, because a field a script reads and writes is one alias and direction no
+  /// longer decides what is stored.
+  alias(5, 'alias');
 
   const ScriptDescriptionKind(this.code, this.label);
 
@@ -86,6 +115,8 @@ class ScriptDescriptionEntry {
     required this.index,
     required this.name,
     this.length = 0,
+    this.fieldName = '',
+    this.blockName = '',
   });
 
   /// A local function: [entry] is the instruction index its body starts at (what a `Call`
@@ -97,7 +128,9 @@ class ScriptDescriptionEntry {
     int outCount = 0,
   }) : kind = ScriptDescriptionKind.localFunction,
        index = entry,
-       length = ((outCount & 0xFF) << 8) | (inCount & 0xFF);
+       length = ((outCount & 0xFF) << 8) | (inCount & 0xFF),
+       fieldName = '',
+       blockName = '';
 
   /// A linked library function: the `CallLib` slot and function index it is named by.
   const ScriptDescriptionEntry.linkedFunction({
@@ -106,19 +139,73 @@ class ScriptDescriptionEntry {
     required this.name,
   }) : kind = ScriptDescriptionKind.linkedFunction,
        index = ((slot & 0xF) << 12) | (function & 0xFFF),
-       length = 0;
+       length = 0,
+       fieldName = '',
+       blockName = '';
+
+  /// A field the script aliases, or writes inline: [blockInfo] is the field's `BlockInfo` word -
+  /// the id, never a name - [count] its length in cells, [name] the name the text used (empty
+  /// when the field is only ever written inline), [fieldName] the field's name as stored and
+  /// [blockName] the block's name as stored, which is decoration for the reader.
+  const ScriptDescriptionEntry.alias({
+    required int blockInfo,
+    required int count,
+    required this.name,
+    required this.fieldName,
+    this.blockName = '',
+  }) : kind = ScriptDescriptionKind.alias,
+       index = blockInfo,
+       length = count;
 
   final ScriptDescriptionKind kind;
 
   /// The cell index, `BlockInfo`, function entry index, data-word offset or `CallLib` pair the
-  /// entry names.
+  /// entry names. For a [ScriptDescriptionKind.alias] it is the field's 32-bit `BlockInfo` word,
+  /// which is why that one record carries it as a `uint32`.
   final int index;
 
-  /// The name; never blank, because a blank name would label a cell as nothing.
+  /// The name; never blank for a cell, field, function or constant, because a blank name would
+  /// label one as nothing. An [ScriptDescriptionKind.alias] may be blank: a field the script only
+  /// ever writes inline has no name in the text at all, and its record then carries only the
+  /// stored field name.
   final String name;
 
   /// Cells (a field), data words (a constant), or the two counts a local function carries.
   final int length;
+
+  /// For an [ScriptDescriptionKind.alias], the field's name as the device stores it: the written
+  /// name with every `_` folded to a space (`Script Language.md:79`). Empty for the other kinds.
+  final String fieldName;
+
+  /// For an [ScriptDescriptionKind.alias], the block's name as stored - decoration, because the
+  /// `BlockInfo` is the id that decides which block is meant. Empty when it was not recorded.
+  final String blockName;
+
+  /// The block's type, 10 bits of the `BlockInfo` word (`Script.md:315`).
+  int get blockType => (index >> 22) & 0x3FF;
+
+  /// The block's instance, 6 bits of the `BlockInfo` word.
+  int get blockInstance => (index >> 16) & 0x3F;
+
+  /// The field's index within its block, 8 bits of the `BlockInfo` word.
+  int get fieldIndex => (index >> 8) & 0xFF;
+
+  /// The field's key, the low 8 bits of the `BlockInfo` word.
+  int get fieldKey => index & 0xFF;
+
+  /// The block as a reader names it: the stored name when the record carries one, else the
+  /// structural `block<type>` (plus the instance when the field names a nonzero one).
+  String get blockLabel => blockName.isNotEmpty
+      ? blockName
+      : blockInstance == 0
+          ? 'block$blockType'
+          : 'block$blockType.$blockInstance';
+
+  /// The field as a reader names it: the stored name, else the structural `f<index>`.
+  String get fieldLabel => fieldName.isNotEmpty ? fieldName : 'f$fieldIndex';
+
+  /// The `@Block.Field` form both views print for this alias.
+  String get atLabel => '@$blockLabel.$fieldLabel';
 
   /// Words the function's caller pushes, for a local function; 0 otherwise.
   int get inCount => length & 0xFF;
@@ -224,14 +311,43 @@ class ScriptDescription {
   Map<int, String> get constantNames => _names(ScriptDescriptionKind.constant);
 
   /// The cell count of each named field, by `BlockInfo` word.
+  ///
+  /// An alias record carries the field's length too, so a field whose only metadata is an alias
+  /// entry - a field a script writes inline and never names - still gets its length.
   Map<int, int> get fieldLengths {
     final lengths = <int, int>{};
     for (final entry in entries) {
-      if (entry.kind != ScriptDescriptionKind.field) continue;
+      if (entry.kind != ScriptDescriptionKind.field &&
+          entry.kind != ScriptDescriptionKind.alias) {
+        continue;
+      }
       lengths[entry.index] = entry.length == 0 ? 1 : entry.length;
     }
     return lengths;
   }
+
+  /// The aliases, by the field's `BlockInfo` word: one entry per alias, whatever the script does
+  /// with it. A script that both reads and writes one field has one entry, because the field is
+  /// one field and direction no longer decides what is stored.
+  Map<int, ScriptDescriptionEntry> get fieldAliases => {
+    for (final entry in entries)
+      if (entry.kind == ScriptDescriptionKind.alias) entry.index: entry,
+  };
+
+  /// The name each alias gave its field, by `BlockInfo` word. A field a script only ever writes
+  /// inline has no name in the text, so it is absent here while its alias record still exists.
+  Map<int, String> get aliasNames => {
+    for (final entry in entries)
+      if (entry.kind == ScriptDescriptionKind.alias && entry.name.isNotEmpty)
+        entry.index: entry.name,
+  };
+
+  /// The `@Block.Field` label each alias record states, by `BlockInfo` word - what both views
+  /// print in place of a bare field instruction.
+  Map<int, String> get aliasLabels => {
+    for (final entry in entries)
+      if (entry.kind == ScriptDescriptionKind.alias) entry.index: entry.atLabel,
+  };
 
   Map<int, String> _names(ScriptDescriptionKind kind) => {
     for (final entry in entries)
@@ -279,14 +395,29 @@ class ScriptDescription {
   static List<int> encodePayload(List<ScriptDescriptionEntry> entries) {
     final out = <int>[scriptDescriptionVersion];
     for (final entry in entries) {
-      final name = entry.name.codeUnits;
+      final name = _ascii(entry.name);
+      if (entry.kind == ScriptDescriptionKind.alias) {
+        final field = _ascii(entry.fieldName);
+        final block = _ascii(entry.blockName);
+        out
+          ..add(entry.kind.code)
+          ..addAll(_u32(entry.index))
+          ..add(entry.length & 0xFF)
+          ..add(name.length)
+          ..add(field.length)
+          ..add(block.length)
+          ..addAll(name)
+          ..addAll(field)
+          ..addAll(block);
+        continue;
+      }
       out
         ..add(entry.kind.code)
         ..add(entry.index & 0xFF)
         ..add((entry.index >> 8) & 0xFF)
         ..add(entry.length & 0xFF)
         ..add((entry.length >> 8) & 0xFF)
-        ..add(name.length & 0xFF)
+        ..add(name.length)
         ..addAll(name);
     }
     return out;
@@ -315,23 +446,18 @@ _DecodedPayload _decodePayload(List<int> payload) {
     return const _DecodedPayload(0, [], 'the payload is empty');
   }
   final version = payload[0];
-  if (version != scriptDescriptionVersion) {
+  if (version < scriptDescriptionOldestVersion ||
+      version > scriptDescriptionVersion) {
     return _DecodedPayload(
       version,
       const [],
-      'the payload is version $version, not version $scriptDescriptionVersion',
+      'the payload is version $version, not one this app reads '
+      '($scriptDescriptionOldestVersion-$scriptDescriptionVersion)',
     );
   }
   final entries = <ScriptDescriptionEntry>[];
   var at = 1;
   while (at < payload.length) {
-    if (at + scriptDescriptionRecordBytes > payload.length) {
-      return _DecodedPayload(
-        version,
-        const [],
-        'a record header at byte $at runs past the payload',
-      );
-    }
     final kindCode = payload[at];
     final kind = ScriptDescriptionKind.ofCode(kindCode);
     if (kind == null) {
@@ -339,6 +465,30 @@ _DecodedPayload _decodePayload(List<int> payload) {
         version,
         const [],
         'record kind $kindCode at byte $at is not a kind this app writes',
+      );
+    }
+    if (kind == ScriptDescriptionKind.alias) {
+      if (version < 3) {
+        return _DecodedPayload(
+          version,
+          const [],
+          'record kind $kindCode at byte $at is an alias, which version $version does not '
+          'carry',
+        );
+      }
+      final record = _decodeAlias(payload, at);
+      if (record.problem != null) {
+        return _DecodedPayload(version, const [], record.problem);
+      }
+      entries.add(record.entry!);
+      at = record.end;
+      continue;
+    }
+    if (at + scriptDescriptionRecordBytes > payload.length) {
+      return _DecodedPayload(
+        version,
+        const [],
+        'a record header at byte $at runs past the payload',
       );
     }
     final index = u16FromBytes(payload, at + 1);
@@ -352,20 +502,18 @@ _DecodedPayload _decodePayload(List<int> payload) {
         'the name at byte $nameAt runs past the payload',
       );
     }
-    for (var i = nameAt; i < nameAt + nameLength; i++) {
-      if (payload[i] < 0x20 || payload[i] > 0x7E) {
-        return _DecodedPayload(
-          version,
-          const [],
-          'the name at byte $nameAt is not printable ASCII',
-        );
-      }
-    }
     if (nameLength == 0) {
       return _DecodedPayload(
         version,
         const [],
         'the record at byte $at has no name',
+      );
+    }
+    if (!_printable(payload, nameAt, nameLength)) {
+      return _DecodedPayload(
+        version,
+        const [],
+        'the name at byte $nameAt is not printable ASCII',
       );
     }
     entries.add(
@@ -380,5 +528,95 @@ _DecodedPayload _decodePayload(List<int> payload) {
   }
   return _DecodedPayload(version, entries, null);
 }
+
+/// One alias record, read: the entry and where it ends, or the sentence naming why it cannot be
+/// read.
+class _AliasRead {
+  const _AliasRead.done(this.entry, this.end) : problem = null;
+  const _AliasRead.refused(this.problem) : entry = null, end = 0;
+
+  final ScriptDescriptionEntry? entry;
+  final String? problem;
+  final int end;
+}
+
+/// One alias record: the entry, or the sentence naming why the payload cannot be read.
+_AliasRead _decodeAlias(List<int> payload, int at) {
+  if (at + scriptDescriptionAliasBytes > payload.length) {
+    return const _AliasRead.refused('an alias record runs past the payload');
+  }
+  final blockInfo = uint32FromBytes(payload, at + 1);
+  final count = payload[at + 5];
+  final nameLength = payload[at + 6];
+  final fieldLength = payload[at + 7];
+  final blockLength = payload[at + 8];
+  final nameAt = at + scriptDescriptionAliasBytes;
+  final fieldAt = nameAt + nameLength;
+  final blockAt = fieldAt + fieldLength;
+  final end = blockAt + blockLength;
+  if (end > payload.length) {
+    return const _AliasRead.refused('an alias name runs past the payload');
+  }
+  if (count == 0) {
+    return const _AliasRead.refused('an alias record names no cells');
+  }
+  if (fieldLength == 0) {
+    return const _AliasRead.refused(
+      'an alias record has no stored field name',
+    );
+  }
+  for (final (start, length) in [
+    (nameAt, nameLength),
+    (fieldAt, fieldLength),
+    (blockAt, blockLength),
+  ]) {
+    if (!_printable(payload, start, length)) {
+      return const _AliasRead.refused('an alias name is not printable ASCII');
+    }
+  }
+  return _AliasRead.done(
+    ScriptDescriptionEntry.alias(
+      blockInfo: blockInfo,
+      count: count,
+      name: String.fromCharCodes(payload.sublist(nameAt, nameAt + nameLength)),
+      fieldName: String.fromCharCodes(
+        payload.sublist(fieldAt, fieldAt + fieldLength),
+      ),
+      blockName: String.fromCharCodes(
+        payload.sublist(blockAt, blockAt + blockLength),
+      ),
+    ),
+    end,
+  );
+}
+
+bool _printable(List<int> bytes, int at, int length) {
+  for (var i = at; i < at + length; i++) {
+    if (bytes[i] < 0x20 || bytes[i] > 0x7E) return false;
+  }
+  return true;
+}
+
+List<int> _ascii(String text) {
+  final out = <int>[];
+  for (final unit in text.codeUnits) {
+    if (unit < 0x20 || unit > 0x7E) {
+      throw ArgumentError.value(
+        text,
+        'text',
+        'the description payload carries printable ASCII only',
+      );
+    }
+    out.add(unit);
+  }
+  return out;
+}
+
+List<int> _u32(int value) => [
+  value & 0xFF,
+  (value >> 8) & 0xFF,
+  (value >> 16) & 0xFF,
+  (value >> 24) & 0xFF,
+];
 
 String _hex8(int value) => value.toRadixString(16).padLeft(8, '0');

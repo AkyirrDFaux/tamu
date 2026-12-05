@@ -672,6 +672,21 @@ class _Compiler {
     // instruction index, patched from the layout above, and the local functions' names and
     // counts travel in the description block, which is what the editor and the readable view
     // read now that the body holds none of it. A library's own functions ARE its entry table.
+    //
+    // Every `:=` binding contributes one alias record for the same reason: a field access names
+    // a `BlockInfo`, and nothing else in the image says what the script called that field, so a
+    // view would have to fall back to `block6.f2`. One entry per alias, both directions together.
+    final aliases = program?.aliases ?? const <ScriptDescriptionEntry>[];
+    final entries = <ScriptDescriptionEntry>[
+      ...aliases,
+      for (final f in compiledFunctions)
+        ScriptDescriptionEntry.localFunction(
+          entry: f.entry,
+          name: f.name,
+          inCount: f.inCount,
+          outCount: f.outCount,
+        ),
+    ];
     final source = ScriptSource(
       cellCount: _nextCell,
       localCellCount: _nextCell,
@@ -693,17 +708,9 @@ class _Compiler {
       runOnLoad: _properties & 0x02 != 0,
       functionLibrary: isLibrary,
       slot: (_properties >> 8) & 0xFF,
-      description: compiledFunctions.isEmpty
+      description: entries.isEmpty
           ? null
-          : ScriptSourceDescription.entries([
-              for (final f in compiledFunctions)
-                ScriptDescriptionEntry.localFunction(
-                  entry: f.entry,
-                  name: f.name,
-                  inCount: f.inCount,
-                  outCount: f.outCount,
-                ),
-            ]),
+          : ScriptSourceDescription.entries(entries),
     );
     final image = ScriptEmitter.emit(source);
     return ScriptCompiled(

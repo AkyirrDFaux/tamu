@@ -45,10 +45,17 @@ class ScriptBytecodeView extends StatefulWidget {
     this.faultInstruction,
     this.faultLabel,
     this.layout,
+    this.fieldLabels = const {},
   });
 
   /// The script file's bytes.
   final List<int> image;
+
+  /// `@Block.Field` labels for the field operations, keyed by the parameter word each carries -
+  /// the constant offset whose data word is the field's `BlockInfo`. Built from metadata the body
+  /// hash has verified, so a table with no verified description simply passes nothing and prints
+  /// the bare parameter. The table stays raw: the label is appended, never substituted.
+  final Map<int, String> fieldLabels;
 
   /// The instruction index a fault names, or null when none is known.
   final int? faultInstruction;
@@ -115,6 +122,17 @@ class _ScriptBytecodeViewState extends State<ScriptBytecodeView> {
   }
 
   bool _isFault(int index) => widget.faultInstruction == index;
+
+  /// The parameter as the table prints it: the decoder's own text, with the verified
+  /// `@Block.Field` label appended when the row is a field operation the metadata names.
+  String _parameterOf(ScriptInstruction r) {
+    final label = widget.fieldLabels[r.parameterWord];
+    if (label == null) return r.parameterText;
+    if (!scriptFieldOpcodes.contains((r.opcodeWord >> 8) & 0xFF)) {
+      return r.parameterText;
+    }
+    return '${r.parameterText} ($label)';
+  }
 
   /// The ink of a mnemonic: the fault the device reported first, then a row this decoder could
   /// not make sense of.
@@ -286,7 +304,7 @@ class _ScriptBytecodeViewState extends State<ScriptBytecodeView> {
           label: 'Parameter',
           width: 132,
           cell: (context, r) => MonoText(
-            r.parameterText,
+            _parameterOf(r),
             muted: true,
             overflow: TextOverflow.clip,
           ),
@@ -342,9 +360,9 @@ class _ScriptBytecodeViewState extends State<ScriptBytecodeView> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 MonoText(r.mnemonic, tone: _ink(r)),
-                if (r.parameterText.isNotEmpty) ...[
+                if (_parameterOf(r).isNotEmpty) ...[
                   const SizedBox(width: Spacing.sm),
-                  Expanded(child: MonoText(r.parameterText, muted: true)),
+                  Expanded(child: MonoText(_parameterOf(r), muted: true)),
                 ],
               ],
             ),

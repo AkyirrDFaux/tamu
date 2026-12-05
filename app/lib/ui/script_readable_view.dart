@@ -237,6 +237,7 @@ class _ScriptReadableViewState extends State<ScriptReadableView> {
     image: widget.image,
     faultInstruction: widget.faultInstruction,
     faultLabel: widget.faultLabel,
+    fieldLabels: _readable?.fieldLabelsByOffset ?? const {},
   );
 
   Widget _lines(

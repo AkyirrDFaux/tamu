@@ -27,6 +27,11 @@ import 'types.dart' show align4, u16FromBytes, uint32FromBytes;
 /// Bytes of a script file's header (Docs/Services/Script.md "Header").
 const int scriptImageHeaderSize = 32;
 
+/// The opcode bytes that carry a field's `BlockInfo` as a data-word offset: `ReadField`,
+/// `WriteField` and their foreign siblings (`Script.md:191`). A viewer that names a field reads
+/// the parameter as an offset into the data section, and this is the one place the set is stated.
+const Set<int> scriptFieldOpcodes = {0x81, 0x82, 0x85, 0x86};
+
 /// Bytes of one instruction: an opcode word and a parameter word, each 16 bits.
 const int scriptInstructionBytes = 4;
 
