@@ -10,8 +10,11 @@ library;
 
 import 'package:flutter/material.dart';
 
+import '../core/device_db.dart' show DeviceDatabase;
+import '../core/diagnostics.dart';
 import '../core/script_client.dart';
 import '../core/script_compiler.dart';
+import '../core/script_description.dart' show scriptBodyHash;
 import '../core/script_draft.dart';
 import '../core/script_emitter.dart' show ScriptEmitRefused;
 import '../core/script_errors.dart';
@@ -20,6 +23,7 @@ import '../core/script_file.dart';
 import '../core/script_functions.dart';
 import '../core/script_instructions.dart';
 import '../core/script_readable.dart';
+import '../core/script_source_store.dart';
 import '../core/script_write.dart';
 import '../core/storage_client.dart';
 import '../core/types.dart';
@@ -118,6 +122,17 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
 
   String get _fileName => scriptFileName(widget.fileId);
 
+  /// Where this script's own source is kept between runs: the app's store
+  /// (`script_source_store.dart`), keyed by the device's identity and this file's name.
+  late final ScriptSourceStore _sourceStore = ScriptSourceStore.instance;
+
+  /// The key the store files this device's scripts under: its serial once the app has read one,
+  /// otherwise the address the app knows it by.
+  String get _deviceKey => scriptSourceDeviceKey(
+    deviceId: widget.deviceId,
+    serial: DeviceDatabase.instance.byId(widget.deviceId)?.serialNumber,
+  );
+
   /// The register slot the script is loaded into. The file id and the slot are independent;
   /// the caller passes the slot for a loaded script, and it falls back to the file id.
   int get _slot => widget.slot ?? widget.fileId;
@@ -159,9 +174,16 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         (f) =>
             normalizeFileName(f.name).toUpperCase() == _fileName.toUpperCase(),
       );
+      // The app's own record of this script's source, if it ever wrote the file. A stored file
+      // whose bytes no longer match the recorded body hash is refused by name below, never
+      // opened as a stale draft.
+      await _sourceStore.load();
       ScriptDraft draft;
       List<int>? image;
       if (!present) {
+        // The file is not on the device: whatever source the app kept for this name describes a
+        // file that no longer exists, so it is dropped rather than kept for a later create.
+        await _sourceStore.remove(_deviceKey, _fileName);
         draft = ScriptDraft(functionName: widget.name);
       } else {
         final read = await _storage.readFileWhole(
@@ -176,10 +198,14 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
           setState(() => _wait = WaitProgress('Decoding $_fileName'));
         }
         image = read.bytes;
-        // A v3 image is a compiled body with no recoverable source; the factory names that
-        // refusal instead of the old parser reporting a bogus length, and a previous-generation
-        // file is decoded so its next save compiles it.
-        draft = ScriptDraft.fromStoredImage(image!, fileName: _fileName);
+        // A script this app wrote is reopened from the source it saved with it; a body written
+        // elsewhere keeps the by-name v3 refusal (or is decoded by the old parser when it is a
+        // previous-generation file, so its next save compiles it).
+        draft = reopenStoredScript(
+          image: image!,
+          fileName: _fileName,
+          record: _sourceStore.lookup(_deviceKey, _fileName),
+        );
       }
       if (!mounted) return;
       setState(() {
@@ -320,6 +346,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         _image = result.image;
       }
     });
+    if (result.written) await _rememberSource(draft, result.image);
     showNotice(result.written ? 'Uploaded $_fileName' : 'Upload failed');
     if (result.written && widget.loaded && mounted) {
       final reload = await confirmDialog(
@@ -329,6 +356,28 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         confirmLabel: 'Reload',
       );
       if (reload) await _reloadLive();
+    }
+  }
+
+  /// Keeps the source this save compiled, keyed by the device's identity and the file name, so
+  /// the file can be reopened for editing instead of refused as a compiled body.
+  ///
+  /// Called only after the storage write accepted the image: the hash recorded is the one of the
+  /// bytes the device now holds, so a later reopen can tell whether it still describes them. A
+  /// store that cannot be written does not fail the upload - the file is on the device and the
+  /// reopen falls back to the by-name refusal - but it is logged rather than dropped silently.
+  Future<void> _rememberSource(ScriptDraft draft, List<int> image) async {
+    try {
+      await _sourceStore.put(
+        _deviceKey,
+        _fileName,
+        ScriptSourceRecord.of(draft, bodyHash: scriptBodyHash(image)),
+      );
+    } catch (e) {
+      AppDiagnostics.log(
+        'app',
+        'Could not keep the source of $_fileName: $e. Reopening it will refuse the body by name.',
+      );
     }
   }
 
@@ -436,6 +485,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         _dirty = false;
         _image = result.image;
       });
+      await _rememberSource(draft, result.image);
     }
     await _client.unload(_slot);
     final ok = await _client.load(widget.fileId, _slot);

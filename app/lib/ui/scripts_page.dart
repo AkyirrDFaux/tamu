@@ -5,14 +5,17 @@ library;
 
 import 'package:flutter/material.dart';
 
+import '../core/device_db.dart' show DeviceDatabase;
 import '../core/connection.dart';
 import '../core/script_client.dart';
 import '../core/script_compiler.dart';
+import '../core/script_description.dart' show scriptBodyHash;
 import '../core/script_disassembler.dart';
 import '../core/script_draft.dart';
 import '../core/script_emitter.dart' show ScriptEmitRefused;
 import '../core/script_fault.dart';
 import '../core/script_file.dart';
+import '../core/script_source_store.dart';
 import '../core/script_write.dart';
 import '../core/storage_client.dart';
 import '../core/notice.dart';
@@ -91,6 +94,15 @@ class _ScriptsPageState extends State<ScriptsPage>
     with AutoRefreshMixin<ScriptsPage> {
   late final ScriptClient _client = ScriptClient(deviceId: widget.deviceId);
   late final StorageClient _storage = StorageClient(deviceId: widget.deviceId);
+
+  /// The app's store of script sources (`script_source_store.dart`): a created script's source is
+  /// kept here, or reopening it would be refused as a compiled body.
+  late final ScriptSourceStore _sourceStore = ScriptSourceStore.instance;
+
+  String get _deviceKey => scriptSourceDeviceKey(
+    deviceId: widget.deviceId,
+    serial: DeviceDatabase.instance.byId(widget.deviceId)?.serialNumber,
+  );
 
   /// The link as the last build saw it, so a manager notification (which fires for every scan
   /// result and connect step) is only acted on when the link actually changed.
@@ -491,6 +503,15 @@ class _ScriptsPageState extends State<ScriptsPage>
     showNotice(
       write.written ? 'Created $fileName (not loaded)' : 'Create failed',
     );
+    if (write.written) {
+      // The source the body was compiled from, kept beside the app's settings so this script can
+      // be reopened for editing (its v3 body carries no source of its own).
+      await _sourceStore.put(
+        _deviceKey,
+        fileName,
+        ScriptSourceRecord.of(draft, bodyHash: scriptBodyHash(write.image)),
+      );
+    }
     setState(() => _showLoaded = false);
     await _loadAvailable();
   }
@@ -524,6 +545,9 @@ class _ScriptsPageState extends State<ScriptsPage>
     final ok = await _storage.deleteFile(name);
     if (!mounted) return;
     showNotice(ok ? 'Deleted $name' : 'Delete failed');
+    // The file is gone, so its saved source describes nothing; a later file at the same id starts
+    // without one instead of being refused against a stale body hash.
+    if (ok) await _sourceStore.remove(_deviceKey, name);
     await _loadAvailable();
   }
 

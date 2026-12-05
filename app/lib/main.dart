@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'core/connection.dart';
 import 'core/diagnostics.dart';
+import 'core/script_source_store.dart';
 import 'core/settings.dart';
 import 'ui/backup_page.dart';
 import 'ui/connection_page.dart';
@@ -25,6 +26,9 @@ void main() async {
   };
   // Load persisted settings (autoconnect target etc.) before the UI starts.
   await AppSettings.instance.load();
+  // The app's own record of each script's source, so a stored script can be reopened (`Docs/`
+  // leaves the description payload open and no device-side sidecar is allowed).
+  await ScriptSourceStore.instance.load();
   runApp(const TamuApp());
 }
 
