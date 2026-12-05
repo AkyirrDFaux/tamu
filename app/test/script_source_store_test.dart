@@ -1,23 +1,25 @@
-/// Reopening a script the app wrote (`lib/core/script_source_store.dart`).
+/// The app's own record of a script's SOURCE (`lib/core/script_source_store.dart`).
 ///
 /// A v3 body is a COMPILED body: it carries no source lines, function names or input
 /// specification (`Docs/Services/Script.md` Model: a script's types "exist only in the app's
-/// metadata"), so save -> reopen used to lose the script entirely
-/// (`ScriptDraft.fromStoredImage` refuses a v3 body by name). The app now keeps the source beside
-/// its other settings, keyed by device identity + file name, and only trusts it while the body
-/// hash it recorded is still the stored file's own hash - `Script.md` "Description Block": the
-/// hash "covers the file's bytes from offset 0 through the last binding record, so a body edited
-/// outside the app no longer matches the metadata the app holds".
+/// metadata"). The app keeps the source beside its other settings, keyed by device identity + file
+/// name, and only trusts it while the body hash it recorded is still the stored file's own hash -
+/// `Script.md` "Description Block": the hash "covers the file's bytes from offset 0 through the
+/// last binding record, so a body edited outside the app no longer matches the metadata the app
+/// holds".
 ///
-/// The cases this file pins, one test each:
-///   * draft -> write -> reopen gives the same lines and declarations, and a second write is
-///     byte-identical;
-///   * a v3 body whose bytes are not the ones the app wrote is refused by name - a changed body
-///     is never shown as a stale draft;
-///   * a v3 body with no record at all keeps today's by-name refusal, and a previous-generation
-///     body still decodes;
-///   * the store survives a fresh instance (a reload from disk), including the entries it had to
-///     read before writing.
+/// The record is the DOCUMENT and the facts outside it, exactly the shape a setup archive's script
+/// entry carries (`BackupScript`): `text`, `slot`, `function` name, `properties` words, the `links`
+/// as written, plus the body hash an archive does not need. The cases this file pins, one test each:
+///   * the store's own JSON is that entry, quoted, and the text round-trips through the compiler
+///     byte for byte;
+///   * a store in the FIRST form (the editable draft) converts once to text, and a re-save of the
+///     converted record is byte-identical to the body already on the device;
+///   * a v3 body whose bytes are not the ones the app wrote is refused BY KIND
+///     (`SCRIPT_SOURCE_STALE`) - a changed body is never shown as a stale source;
+///   * a v3 body with no record at all yields no source (the read-only body view is the caller's),
+///     and a previous-generation body still decodes;
+///   * the store survives a fresh instance, reads before it writes, and never half-reads a record.
 library;
 
 import 'dart:convert';
@@ -25,7 +27,9 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/backup_script.dart';
 import 'package:tamuapp/core/script_description.dart' show scriptBodyHash;
+import 'package:tamuapp/core/script_document.dart';
 import 'package:tamuapp/core/script_draft.dart';
 import 'package:tamuapp/core/script_file.dart';
 import 'package:tamuapp/core/script_instructions.dart';
@@ -50,12 +54,13 @@ ScriptLine _set(List<ScriptSymbol> destination, List<ScriptSymbol> expression) =
 
 ScriptLine _halt() => ScriptLine(instruction: ScriptSymbol.instruction(catFlow, 6));
 
-ScriptLine _return() =>
-    ScriptLine(instruction: ScriptSymbol.instruction(catFlow, 5));
-
-/// One authored script with every part a reopen has to recover: a function name and properties,
-/// an input with a UI specification and its Register field, an output with its field, a variable,
-/// a valued constant, a declared local function and a three-line program that calls it.
+/// One authored script with the facts a record has to recover beside the text: a function name
+/// and Properties words (load on boot, slot 2), an input bound to a Register field (the link), an
+/// output bound beside it, a variable and a two-line program.
+///
+/// It has no function table: the language states a function as a signature the draft does not
+/// carry, so a draft with one has no text (`SCRIPT_DOCUMENT_NO_SIGNATURE`) and the store keeps no
+/// record for it - which is the store's own rule, not a gap this file can paper over.
 ScriptDraft _authoredDraft() => ScriptDraft(
   functionName: 'Level fade',
   // Load on boot, slot 2 (the bits `Script.md` "File Format" gives the header).
@@ -98,9 +103,17 @@ ScriptDraft _authoredDraft() => ScriptDraft(
       value: Uint8List.fromList(const [0x78, 0x56, 0x34, 0x12]),
     ),
   ],
-  functions: [ScriptFunction(name: 'bump', body: [_return()])],
-  lines: [_set([_out(0)], [_in(0)]), ScriptLine.callTo(0), _halt()],
+  lines: [_set([_out(0)], [_in(0)]), _halt()],
 );
+
+/// The Register fields [_authoredDraft]'s declarations name, keyed the way the text compile
+/// resolves a written `@1008.0` - the same map the Scripts page builds from the draft's bindings.
+Map<String, ScriptFieldBinding> _fieldsOf(ScriptDraft draft) => {
+  for (final v in [...draft.inputs, ...draft.outputs])
+    if (v.binding != null)
+      '@${(v.binding!.target >> 22) & 0x3FF}.${(v.binding!.target >> 8) & 0xFF}':
+          v.binding!,
+};
 
 class _RecordingWriter {
   final calls = <Uint8List>[];
@@ -111,175 +124,131 @@ class _RecordingWriter {
   }
 }
 
-/// Writes [draft] and answers the image the app would have put on the device.
-Future<Uint8List> _write(ScriptDraft draft) async {
+/// Writes [text] and answers the body the app would have put on the device.
+Future<Uint8List> _writeText(
+  String text, {
+  Map<String, ScriptFieldBinding> fields = const {},
+  int properties = 0,
+}) async {
   final writer = _RecordingWriter();
-  final result = await writeScriptDraft(draft, write: writer.call);
-  expect(result.written, isTrue);
+  final result = await writeScriptText(
+    text,
+    fields: fields,
+    properties: properties,
+    write: writer.call,
+  );
+  expect(result.written, isTrue, reason: result.refusalText);
   expect(writer.calls, hasLength(1), reason: 'one write, after one compile');
-  return result.image;
+  return result.image!;
 }
 
-void _expectSameValues(
-  List<ScriptDraftValue> actual,
-  List<ScriptDraftValue> expected,
-  String what,
-) {
-  expect(actual, hasLength(expected.length), reason: '$what count');
-  for (var i = 0; i < expected.length; i++) {
-    final a = actual[i];
-    final e = expected[i];
-    expect(a.name, e.name, reason: '$what[$i] name');
-    expect(a.type, e.type, reason: '$what[$i] type');
-    expect(a.size, e.size, reason: '$what[$i] size');
-    expect(a.value, equals(e.value), reason: '$what[$i] value');
-    expect(a.spec.uiType, e.spec.uiType, reason: '$what[$i] ui type');
-    expect(a.spec.min, e.spec.min, reason: '$what[$i] min');
-    expect(a.spec.max, e.spec.max, reason: '$what[$i] max');
-    expect(a.spec.step, e.spec.step, reason: '$what[$i] step');
-    expect(a.spec.options, e.spec.options, reason: '$what[$i] options');
-    expect(
-      a.binding == null,
-      e.binding == null,
-      reason: '$what[$i] has a field binding',
-    );
-    if (e.binding != null) {
-      expect(a.binding!.target, e.binding!.target, reason: '$what[$i] field');
-      expect(a.binding!.name, e.binding!.name, reason: '$what[$i] field name');
-      expect(a.binding!.type, e.binding!.type, reason: '$what[$i] field type');
-      expect(a.binding!.size, e.binding!.size, reason: '$what[$i] field size');
-      expect(
-        a.binding!.readOnly,
-        e.binding!.readOnly,
-        reason: '$what[$i] field read-only flag',
-      );
-    }
-  }
-}
-
-void _expectSameLines(
-  List<ScriptLine> actual,
-  List<ScriptLine> expected,
-  String what,
-) {
-  String symbol(ScriptSymbol s) => '${s.type}/${s.subtype}/${s.value}';
-  expect(actual, hasLength(expected.length), reason: '$what line count');
-  for (var i = 0; i < expected.length; i++) {
-    final a = actual[i];
-    final e = expected[i];
-    expect(
-      [for (final d in a.destinations) symbol(d)],
-      [for (final d in e.destinations) symbol(d)],
-      reason: '$what[$i] destinations',
-    );
-    expect(symbol(a.instruction), symbol(e.instruction), reason: '$what[$i] instruction');
-    expect(
-      [for (final o in a.operands) symbol(o)],
-      [for (final o in e.operands) symbol(o)],
-      reason: '$what[$i] operands',
-    );
-    expect(a.functionTarget, e.functionTarget, reason: '$what[$i] call target');
-  }
-}
-
-void _expectSameDraft(ScriptDraft actual, ScriptDraft expected) {
-  expect(actual.functionName, expected.functionName);
-  expect(actual.properties, expected.properties);
-  _expectSameValues(actual.inputs, expected.inputs, 'inputs');
-  _expectSameValues(actual.outputs, expected.outputs, 'outputs');
-  _expectSameValues(actual.variables, expected.variables, 'variables');
-  _expectSameValues(actual.constants, expected.constants, 'constants');
-  expect(actual.functions, hasLength(expected.functions.length));
-  for (var i = 0; i < expected.functions.length; i++) {
-    expect(actual.functions[i].name, expected.functions[i].name);
-    expect(actual.functions[i].kind, expected.functions[i].kind);
-    _expectSameLines(
-      actual.functions[i].body,
-      expected.functions[i].body,
-      'function ${expected.functions[i].name}',
-    );
-  }
-  _expectSameLines(actual.lines, expected.lines, 'program');
+/// The record of [_authoredDraft] as a save would write it: the text it prints, compiled.
+Future<({ScriptSourceRecord record, Uint8List image, String text})>
+_authoredSave() async {
+  final draft = _authoredDraft();
+  final text = printScriptDraft(draft);
+  final image = await _writeText(
+    text,
+    fields: _fieldsOf(draft),
+    properties: draft.properties,
+  );
+  final record = ScriptSourceRecord.fromText(
+    text,
+    bodyHash: scriptBodyHash(image),
+    slot: ScriptSourceRecord.slotOfProperties(draft.properties),
+    functionName: draft.functionName,
+    properties: draft.properties,
+    links: scriptLinksOf(draft),
+  );
+  expect(record, isNotNull);
+  return (record: record!, image: image, text: text);
 }
 
 void main() {
   final v3 = File('test/fixtures/xmas/SCR_xmas_v3.bin').readAsBytesSync();
   final legacy = File('test/fixtures/xmas/SCR_000.bin').readAsBytesSync();
 
-  group('a script the app wrote reopens as its own source', () {
-    test('draft -> write -> reopen yields the same lines and declarations, and the '
-        'second write is byte-identical', () async {
-      final draft = _authoredDraft();
-      final first = await _write(draft);
-      final record = ScriptSourceRecord.of(
-        draft,
-        bodyHash: scriptBodyHash(first),
-      );
+  group('the record is the document', () {
+    test('its JSON is the archive\'s script entry plus the body hash, and compiles back '
+        'to the same body', () async {
+      final save = await _authoredSave();
+      final json = save.record.toJson();
 
-      final reopened = reopenStoredScript(
-        image: first,
-        fileName: _file,
-        record: record,
-      );
-      _expectSameDraft(reopened, draft);
+      // The facts outside the text, exactly as an archive states them, plus the hash an archive
+      // does not need (`Docs/App/Backup.md` "Script Entry").
+      expect(json['slot'], 2, reason: 'the slot the Properties word names');
+      expect(json['function'], 'Level fade');
+      expect(json['properties'], ['Load on boot']);
+      expect(json['text'], isA<String>());
+      expect(json['textSha256'], isNotNull);
+      expect(json['links'], [
+        {'name': 'level', 'target': '@1008.0'},
+        {'name': 'lamp', 'target': '@6.0'},
+      ]);
+      expect(json['bodyHash'], save.record.bodyHash);
+      // It is the archive entry and nothing else: no declaration tables, no lines, no image.
+      expect(json.containsKey('inputs'), isFalse);
+      expect(json.containsKey('lines'), isFalse);
+      expect(json.containsKey('image'), isFalse);
 
-      final second = await _write(reopened);
-      expect(
-        second,
-        equals(first),
-        reason: 'the same source compiles to the same body',
+      // What a save actually stores today, quoted: this is the acceptance's JSON.
+      // ignore: avoid_print
+      print('record JSON: ${const JsonEncoder.withIndent('  ').convert(json)}');
+
+      // The text is the source: compiled again, it is the same body, byte for byte.
+      final again = await _writeText(
+        save.text,
+        fields: _fieldsOf(_authoredDraft()),
+        properties: save.record.propertiesWord,
       );
+      expect(again, equals(save.image));
+
+      // And the record's Properties word is the one the compile took: words + slot.
+      expect(save.record.propertiesWord, _authoredDraft().properties);
     });
 
-    test('the record is a snapshot: editing the open draft does not move it', () async {
-      final draft = _authoredDraft();
-      final first = await _write(draft);
-      final record = ScriptSourceRecord.of(
-        draft,
-        bodyHash: scriptBodyHash(first),
-      );
-      draft.lines.clear();
-      draft.inputs.first.name = 'edited';
-
-      final reopened = reopenStoredScript(
-        image: first,
+    test('reopening a stored body returns its own text, and the text is the document',
+        () async {
+      final save = await _authoredSave();
+      final reopened = reopenStoredSource(
+        image: save.image,
         fileName: _file,
-        record: record,
+        record: save.record,
       );
-      expect(reopened.inputs.first.name, 'level');
-      expect(reopened.lines, hasLength(3));
+      expect(reopened, isNotNull);
+      expect(reopened!.text, save.text);
+      expect(reopened.functionName, 'Level fade');
+      expect(reopened.slot, 2);
+      expect(reopened.properties, ['Load on boot']);
+      expect(reopened.links, hasLength(2));
     });
   });
 
-  group('a body that is not the one the app wrote is refused by name', () {
-    test('a changed v3 body is refused, never opened as a stale draft', () async {
-      final draft = _authoredDraft();
-      final first = await _write(draft);
-      final record = ScriptSourceRecord.of(
-        draft,
-        bodyHash: scriptBodyHash(first),
-      );
+  group('a body that is not the one the app wrote is refused by kind', () {
+    test('a changed v3 body is refused NAME: sentence, never opened as a stale source',
+        () async {
+      final save = await _authoredSave();
       // One byte inside the body: the header still parses, so this is exactly the case the hash
       // exists for - the stored file is a valid v3 image the app did not write.
-      final changed = Uint8List.fromList(first);
+      final changed = Uint8List.fromList(save.image);
       changed[40] = changed[40] ^ 0xFF;
-      expect(scriptBodyHash(changed), isNot(record.bodyHash));
+      expect(scriptBodyHash(changed), isNot(save.record.bodyHash));
 
       expect(
-        () => reopenStoredScript(
+        () => reopenStoredSource(
           image: changed,
           fileName: _file,
-          record: record,
+          record: save.record,
         ),
         throwsA(
           isA<FormatException>().having(
             (e) => e.message,
             'message',
             allOf(
+              startsWith(ScriptSourceFaults.stale),
               contains(_file),
               contains('no longer describes the stored file'),
               contains('changed or written outside the app'),
-              isNot(contains('cannot recover a source draft')),
             ),
           ),
         ),
@@ -287,49 +256,47 @@ void main() {
     });
 
     test('a record for another body is refused too', () async {
+      final save = await _authoredSave();
       // The record describes the app's authored body; the file on the device is a different,
-      // perfectly valid v3 image (xmas's frozen access-form body).
-      final record = ScriptSourceRecord.of(
-        _authoredDraft(),
-        bodyHash: scriptBodyHash(await _write(_authoredDraft())),
-      );
+      // perfectly valid v3 image (xmas's frozen body).
       expect(
-        () => reopenStoredScript(image: v3, fileName: _file, record: record),
-        throwsA(
-          isA<FormatException>().having(
-            (e) => e.message,
-            'message',
-            allOf(contains(_file), contains('no longer describes the stored file')),
-          ),
-        ),
-      );
-    });
-
-    test('a foreign v3 body with no record keeps the by-name refusal', () {
-      expect(
-        () => reopenStoredScript(image: v3, fileName: 'SCR_000', record: null),
+        () => reopenStoredSource(image: v3, fileName: _file, record: save.record),
         throwsA(
           isA<FormatException>().having(
             (e) => e.message,
             'message',
             allOf(
-              contains('SCR_000'),
-              contains('v3 script image'),
-              contains('cannot recover a source draft'),
+              startsWith(ScriptSourceFaults.stale),
+              contains(_file),
+              contains('no longer describes the stored file'),
             ),
           ),
         ),
       );
     });
 
-    test('a previous-generation body with no record still decodes', () async {
-      final draft = reopenStoredScript(
-        image: legacy,
-        fileName: 'SCR_000',
-        record: null,
+    test('a foreign v3 body with no record yields no source, and the read-only view '
+        'still shows it', () {
+      expect(
+        reopenStoredSource(image: v3, fileName: 'SCR_000', record: null),
+        isNull,
       );
+      final body = readOnlyScriptBody(v3, fileName: 'SCR_000');
+      expect(body, isNotNull);
+      expect(body!.instructionCount, greaterThan(0));
+    });
+
+    test('a previous-generation body with no record still decodes', () async {
+      expect(
+        reopenStoredSource(image: legacy, fileName: 'SCR_000', record: null),
+        isNull,
+      );
+      final draft = ScriptDraft.fromStoredImage(legacy, fileName: 'SCR_000');
       expect(draft.lines, isNotEmpty);
-      expect(await _write(draft), equals(v3));
+      // The old body's program reads a field into a variable, which the language has no statement
+      // for, so it is re-written by the previous generation's encoder (compiling to v3 on save).
+      final second = await writeScriptDraft(draft, write: (bytes) async => true);
+      expect(second.image, equals(v3));
     });
   });
 
@@ -344,45 +311,30 @@ void main() {
     });
 
     test('a record written by one instance is read by the next', () async {
-      final draft = _authoredDraft();
-      final image = await _write(draft);
-      final record = ScriptSourceRecord.of(
-        draft,
-        bodyHash: scriptBodyHash(image),
-      );
-
-      await ScriptSourceStore(file: file).put(_device, _file, record);
+      final save = await _authoredSave();
+      await ScriptSourceStore(file: file).put(_device, _file, save.record);
       expect(file.existsSync(), isTrue, reason: 'the source is on disk');
       final onDisk = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
       expect(onDisk['version'], scriptSourceStoreVersion);
+      expect((onDisk['sources'] as Map).keys, ['$_device|$_file']);
 
       final reopened = ScriptSourceStore(file: file);
       await reopened.load();
+      expect(reopened.convertedFromLegacy, 0);
       final loaded = reopened.lookup(_device, _file);
       expect(loaded, isNotNull, reason: 'a fresh instance reads what was saved');
-      expect(loaded!.bodyHash, record.bodyHash);
-      _expectSameDraft(
-        reopenStoredScript(image: image, fileName: _file, record: loaded),
-        draft,
-      );
+      expect(loaded!.bodyHash, save.record.bodyHash);
+      expect(loaded.text, save.text);
       // Another device, or another file name, is a different source.
       expect(reopened.lookup(_device, _otherFile), isNull);
-      expect(
-        reopened.lookup(scriptSourceDeviceKey(deviceId: 3), _file),
-        isNull,
-      );
+      expect(reopened.lookup(scriptSourceDeviceKey(deviceId: 3), _file), isNull);
     });
 
     test('a write reads the stored entries first, so it cannot drop them', () async {
-      final draft = _authoredDraft();
-      final record = ScriptSourceRecord.of(
-        draft,
-        bodyHash: scriptBodyHash(v3),
-      );
-      await ScriptSourceStore(file: file).put(_device, _file, record);
-
+      final save = await _authoredSave();
+      await ScriptSourceStore(file: file).put(_device, _file, save.record);
       // A fresh, unloaded instance: put() has to load the file before adding its entry.
-      await ScriptSourceStore(file: file).put(_device, _otherFile, record);
+      await ScriptSourceStore(file: file).put(_device, _otherFile, save.record);
 
       final check = ScriptSourceStore(file: file);
       await check.load();
@@ -390,38 +342,127 @@ void main() {
       expect(check.lookup(_device, _otherFile), isNotNull);
     });
 
-    test('a removal is persisted, and a record this version cannot read is no '
-        'record at all', () async {
-      final draft = _authoredDraft();
-      final record = ScriptSourceRecord.of(
-        draft,
-        bodyHash: scriptBodyHash(v3),
-      );
+    test('a removal is persisted, and a record this version cannot read is no record '
+        'at all', () async {
+      final save = await _authoredSave();
       final store = ScriptSourceStore(file: file);
-      await store.put(_device, _file, record);
+      await store.put(_device, _file, save.record);
       await store.remove(_device, _file);
       final reloaded = ScriptSourceStore(file: file);
       await reloaded.load();
       expect(reloaded.lookup(_device, _file), isNull);
 
       // A store written by a later version is not half-read: the entry yields nothing, and the
-      // reopening path then refuses the body by name exactly as it did before the store existed.
+      // reopening path then answers no source exactly as it did before the store existed.
       file.writeAsStringSync(
         jsonEncode({
           'version': scriptSourceStoreVersion + 1,
-          'sources': {'$_device|$_file': record.toJson()},
+          'sources': {'$_device|$_file': save.record.toJson()},
         }),
       );
       final unreadable = ScriptSourceStore(file: file);
       await unreadable.load();
       expect(unreadable.lookup(_device, _file), isNull);
       expect(
-        () => reopenStoredScript(
+        reopenStoredSource(
           image: v3,
           fileName: _file,
           record: unreadable.lookup(_device, _file),
         ),
-        throwsA(isA<FormatException>()),
+        isNull,
+      );
+    });
+
+    test('a store written in the old DRAFT form converts once, and the converted record '
+        're-saves the body already on the device byte for byte', () async {
+      // The body the device holds was written by the app from this draft; the store that goes
+      // with it is the FIRST form (the draft's own fields, `properties` as a word, `lines`).
+      final draft = _authoredDraft();
+      final image = await _writeText(
+        printScriptDraft(draft),
+        fields: _fieldsOf(draft),
+        properties: draft.properties,
+      );
+      file.writeAsStringSync(
+        jsonEncode({
+          'version': scriptSourceStoreLegacyVersion,
+          'sources': {
+            '$_device|$_file': _legacyJson(draft, scriptBodyHash(image)),
+          },
+        }),
+      );
+
+      final store = ScriptSourceStore(file: file);
+      await store.load();
+      expect(store.convertedFromLegacy, 1);
+      final record = store.lookup(_device, _file);
+      expect(record, isNotNull, reason: 'an old-form record still opens');
+      expect(record!.text, printScriptDraft(draft));
+      expect(
+        record.bodyHash,
+        scriptBodyHash(image),
+        reason: 'the hash kept is the one of the body on the device',
+      );
+      expect(record.propertiesWord, draft.properties);
+      expect(
+        record.links.map((l) => l.target),
+        ['@1008.0', '@6.0'],
+        reason: 'the links are read off the draft the conversion printed',
+      );
+
+      // Converted ONCE: the file on disk is the document form now, with no draft shape left.
+      final onDisk = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
+      expect(onDisk['version'], scriptSourceStoreVersion);
+      final entry =
+          (onDisk['sources'] as Map)['$_device|$_file'] as Map<String, dynamic>;
+      expect(entry['text'], record.text);
+      expect(entry.containsKey('lines'), isFalse);
+      expect(entry.containsKey('inputs'), isFalse);
+
+      // And reopening that body with the converted record compiles to the same bytes: the
+      // re-save is byte-identical to the file the device already holds.
+      final reopened = reopenStoredSource(
+        image: image,
+        fileName: _file,
+        record: record,
+      );
+      expect(reopened, isNotNull);
+      final second = await _writeText(
+        reopened!.text,
+        fields: _fieldsOf(draft),
+        properties: reopened.propertiesWord,
+      );
+      expect(second, equals(image));
+    });
+
+    test('an old-form record the language cannot state as a text is dropped, not kept '
+        'in a second shape', () async {
+      // The same kind of record with a declared function table: `printScriptDraft` refuses it
+      // (`SCRIPT_DOCUMENT_NO_SIGNATURE`), so there is no document to keep.
+      final draft = ScriptDraft(
+        functionName: 'With a function',
+        properties: 0,
+        variables: [ScriptDraftValue(name: 'a', type: DataType.number)],
+        functions: [ScriptFunction(name: 'bump', body: [_halt()])],
+        lines: [ScriptLine.callTo(0), _halt()],
+      );
+      file.writeAsStringSync(
+        jsonEncode({
+          'version': scriptSourceStoreLegacyVersion,
+          'sources': {
+            '$_device|$_file': _legacyJson(draft, 0x11223344),
+          },
+        }),
+      );
+      final store = ScriptSourceStore(file: file);
+      await store.load();
+      expect(store.convertedFromLegacy, 0);
+      expect(store.lookup(_device, _file), isNull);
+      final onDisk = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
+      expect(
+        (onDisk['sources'] as Map).isEmpty,
+        isTrue,
+        reason: 'a record with no text is not written in either shape',
       );
     });
   });
@@ -443,4 +484,63 @@ void main() {
       );
     });
   });
+}
+
+/// The FIRST form's record for [draft]: the field names the old store wrote
+/// (`script_source_store.dart` version 1), so the migration is driven by a real old file.
+Map<String, Object?> _legacyJson(ScriptDraft draft, int bodyHash) {
+  Map<String, Object?> value(ScriptDraftValue v) => {
+    'name': v.name,
+    'type': v.type.value,
+    'size': v.size,
+    'value': base64Encode(v.value),
+    if (v.spec.uiType != ScriptUiType.auto)
+      'spec': {
+        'uiType': v.spec.uiType,
+        'min': v.spec.min,
+        'max': v.spec.max,
+        'step': v.spec.step,
+        'options': v.spec.options,
+      },
+    if (v.binding != null)
+      'binding': {
+        'target': v.binding!.target,
+        'name': v.binding!.name,
+        'type': v.binding!.type,
+        'size': v.binding!.size,
+        'readOnly': v.binding!.readOnly,
+      },
+  };
+  Map<String, Object?> symbol(ScriptSymbol s) => {
+    'type': s.type,
+    'subtype': s.subtype,
+    'value': s.value,
+  };
+  Map<String, Object?> line(ScriptLine l) => {
+    'destinations': [for (final d in l.destinations) symbol(d)],
+    'instruction': symbol(l.instruction),
+    'operands': [for (final o in l.operands) symbol(o)],
+    if (l.functionTarget != null) 'functionTarget': l.functionTarget,
+  };
+  return {
+    'bodyHash': bodyHash,
+    'functionName': draft.functionName,
+    'properties': draft.properties,
+    'inputs': [for (final v in draft.inputs) value(v)],
+    'outputs': [for (final v in draft.outputs) value(v)],
+    'variables': [for (final v in draft.variables) value(v)],
+    'constants': [for (final v in draft.constants) value(v)],
+    'functions': [
+      for (final f in draft.functions)
+        {
+          'name': f.name,
+          'kind': f.kind.code,
+          'body': [for (final l in f.body) line(l)],
+          'globalFileId': f.globalFileId,
+          'globalMemOffset': f.globalMemOffset,
+          'globalInstrOffset': f.globalInstrOffset,
+        },
+    ],
+    'lines': [for (final l in draft.lines) line(l)],
+  };
 }

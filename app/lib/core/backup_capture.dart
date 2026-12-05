@@ -132,9 +132,7 @@ Future<BackupDevice?> captureDevice(
       final record = sourceStore?.lookup(sourceKey, file.name);
       final source = recordedScriptSource(file, record);
       scripts.add(
-        source != null
-            ? BackupScript.fromDocument(slot, source)
-            : BackupScript.fromImage(slot, file.bytes),
+        source ?? BackupScript.fromImage(slot, file.bytes),
       );
       semanticallyArchived.add(file.name);
     } catch (error) {
@@ -235,21 +233,25 @@ Future<BackupDevice?> captureDevice(
   );
 }
 
-/// The draft the app recorded for [file], when the record still describes the bytes on the
+/// The archive entry the app recorded for [file], when the record still describes the bytes on the
 /// device: the same body-hash rule a reopen applies (`script_source_store.dart`), so a body
 /// written or edited outside the app keeps its raw bytes instead of being archived from a stale
 /// source.
 ///
 /// This is where the TEXT of an app-authored v3 script comes from: a v3 body carries no source,
-/// and `BackupScript.fromDraft` prints the record's draft as the document the archive keeps.
-ScriptDraft? recordedScriptSource(BackupFile file, ScriptSourceRecord? record) {
+/// and the record IS the archive's own script entry (the document plus the facts outside it), so
+/// the archive carries exactly what the app compiled.
+BackupScript? recordedScriptSource(BackupFile file, ScriptSourceRecord? record) {
   if (record == null) return null;
   try {
     if (scriptBodyHash(file.bytes) != record.bodyHash) return null;
   } on ScriptImageRefused {
     return null;
   }
-  return record.toDraft();
+  // The record states the slot its body was compiled with; the ARCHIVE names the file its entry
+  // restores, so the entry takes this file's own id.
+  final slot = scriptFileId(file.name);
+  return slot == null ? record.script : record.script.withSlot(slot);
 }
 
 Future<List<BackupFile>> _captureFiles(

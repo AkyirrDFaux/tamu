@@ -1,20 +1,24 @@
-/// The BACKUP/RESTORE lane records the source it compiled, so a restored script reopens for
-/// editing instead of being refused by name as a compiled body (Issues.md E102 gap 4).
+/// The app's source store (`ScriptSourceStore`) fed by the BACKUP/RESTORE lane: a restored script
+/// keeps its DOCUMENT, and an archive that is merely OPENED gives its text to this install.
 ///
-/// A restore writes a v3 BODY, which carries no source lines, function name or input
-/// specification (`Docs/Services/Script.md` Model). The archive does carry that source
-/// (`BackupScript`, `backup_script.dart`), so the run hands it to the app's one source store
-/// (`ScriptSourceStore`) after the storage write accepted the image - the same store the editor and
-/// the Scripts page record through. No device-side file format and no sidecar is added.
+/// A v3 BODY carries no source (`Docs/Services/Script.md` Model). The archive does carry it
+/// (`BackupScript.text`), and the app's store now keeps exactly that shape - the text plus the
+/// facts outside it (slot, Properties words, link names) and the body hash the text produced - so
+/// a script uploaded from another machine can be INSPECTED and EDITED where it is opened.
 ///
 /// The cases this file pins, one test each:
-///   * a restored script's record survives a fresh store instance, `reopenStoredScript` gives the
-///     archive's own lines and declarations, and writing that draft again is byte-identical to
-///     the restored image;
-///   * a restored body whose bytes no longer match its record is refused by name (the existing
-///     stale rule), never shown as a draft.
+///   * a restore writes the body and records the archive's text; reopening gives that text, and
+///     compiling it again writes the same bytes;
+///   * opening an archive (building its plan) records the text of every script whose body the
+///     device already holds: two records, quoted, then both scripts reopen and save unchanged with
+///     the image hash not moving;
+///   * a script the device holds with a DIFFERENT body is named and not recorded;
+///   * the hash rule still refuses a body that changed under its record, by kind;
+///   * a script the language cannot state as a text records no source (the read-only body view is
+///     the fallback card t_3bd11189 added).
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -22,8 +26,6 @@ import 'package:tamuapp/core/backup.dart';
 import 'package:tamuapp/core/backup_script.dart';
 import 'package:tamuapp/core/request_channel.dart';
 import 'package:tamuapp/core/script_description.dart' show scriptBodyHash;
-import 'package:tamuapp/core/script_draft.dart';
-import 'package:tamuapp/core/script_instructions.dart';
 import 'package:tamuapp/core/script_source_store.dart';
 import 'package:tamuapp/core/script_write.dart';
 import 'package:tamuapp/core/types.dart';
@@ -31,15 +33,7 @@ import 'package:tamuapp/core/types.dart';
 import 'support/restore_core.dart';
 import 'support/restore_script_fixtures.dart';
 
-/// A writer that records what it was handed, so "one write" is a fact.
-class _RecordingWriter {
-  final calls = <List<int>>[];
-
-  Future<bool> call(List<int> image) async {
-    calls.add(image);
-    return true;
-  }
-}
+const String _serial = 'A1B2C3D4E5F60718293A4B5C6D7E8F90';
 
 /// The restore's device, with the file table and whole-file reads modelled: the write stages,
 /// fragments and renames, and the run reads the old bytes back before it overwrites them.
@@ -62,51 +56,19 @@ LiveDevice _liveTarget(int id, {String? serial}) => LiveDevice(
   blocks: const [],
 );
 
-void _expectSameLines(
-  List<ScriptLine> actual,
-  List<ScriptLine> expected,
-  String what,
-) {
-  String symbol(ScriptSymbol s) => '${s.type}/${s.subtype}/${s.value}';
-  expect(actual, hasLength(expected.length), reason: '$what line count');
-  for (var i = 0; i < expected.length; i++) {
-    final a = actual[i];
-    final e = expected[i];
-    expect(
-      [for (final d in a.destinations) symbol(d)],
-      [for (final d in e.destinations) symbol(d)],
-      reason: '$what[$i] destinations',
-    );
-    expect(
-      symbol(a.instruction),
-      symbol(e.instruction),
-      reason: '$what[$i] instruction',
-    );
-    expect(
-      [for (final o in a.operands) symbol(o)],
-      [for (final o in e.operands) symbol(o)],
-      reason: '$what[$i] operands',
-    );
-    expect(a.functionTarget, e.functionTarget, reason: '$what[$i] call target');
-  }
-}
+/// One document as a setup archive carries it: the text, its slot and its Properties words.
+BackupScript _textScript(
+  int slot,
+  String text, {
+  String name = '',
+  List<String> properties = const [],
+}) => BackupScript.fromText(slot, text, functionName: name, properties: properties);
 
-/// The declarations a reopen has to give back: name, type, size, value, UI spec and binding.
-void _expectSameValues(
-  List<ScriptDraftValue> actual,
-  List<ScriptDraftValue> expected,
-  String what,
-) {
-  expect(actual, hasLength(expected.length), reason: '$what count');
-  for (var i = 0; i < expected.length; i++) {
-    final a = actual[i];
-    final e = expected[i];
-    expect(a.name, e.name, reason: '$what[$i] name');
-    expect(a.type, e.type, reason: '$what[$i] type');
-    expect(a.size, e.size, reason: '$what[$i] size');
-    expect(a.value, equals(e.value), reason: '$what[$i] value');
-    expect(a.binding == null, e.binding == null, reason: '$what[$i] binding');
-  }
+/// The body [entry]'s text compiles to, as a restore would write it.
+List<int> _bodyOf(BackupScript entry) {
+  final compile = compileArchivedScript(entry, fields: const {});
+  expect(compile.image, isNotNull, reason: compile.refusalText);
+  return compile.image!;
 }
 
 void main() {
@@ -124,112 +86,116 @@ void main() {
     addTearDown(() => dir.deleteSync(recursive: true));
   });
 
-  /// The archive of xmas's own stored script: its semantic form is what a capture keeps, and it
-  /// declares no I/O to bind, so the compile accepts it.
-  BackupScript archivedScript() => BackupScript.fromImage(
+  /// The archive of xmas's own stored script: an OLD structured entry, whose program names a
+  /// Register read the language has no statement for.
+  BackupScript xmasStructured() => BackupScript.fromImage(
     0,
     File('test/fixtures/xmas/SCR_000.bin').readAsBytesSync(),
   );
 
-  /// Restores [script] onto a fake core, recording the source through [store].
-  Future<({List<int> image, RestoreReport report, _FakeCore core})> restore(
-    BackupScript script,
-    ScriptSourceStore store, {
-    String? serial,
-  }) async {
-    final core = _FakeCore();
-    installRequestChannel(core);
-    final live = _liveTarget(0x2711, serial: serial);
-    final plan = planFromSnapshot(
-      devices: [
-        scriptArchive(id: idFromString('39.1')!, scripts: [script]),
-      ],
-      live: [live],
-    );
-    final report = await applyRestorePlan(plan, sourceStore: store);
-    return (image: core.files['SCR_000']!, report: report, core: core);
-  }
-
-  test('a restored script records its source, and reopens as the archive draft with a '
-      'byte-identical second write', () async {
-    const serial = 'A1B2C3D4E5F60718293A4B5C6D7E8F90';
-    final archived = archivedScript();
-    final store = ScriptSourceStore(file: storeFile);
-
-    final run = await restore(archived, store, serial: serial);
-    expect(run.report.failed, 0, reason: run.report.failures.toString());
-    final image = run.image;
-
-    // Read the record back through a FRESH instance: a record that only lives in the RAM of
-    // the run is not a record the editor can reopen a script from after a restart.
-    final reloaded = ScriptSourceStore(file: storeFile);
-    await reloaded.load();
-    final key = scriptSourceDeviceKey(deviceId: 0x2711, serial: serial);
-    expect(key, 'serial:$serial', reason: 'the key is the device serial');
-    final record = reloaded.lookup(key, 'SCR_000');
-    expect(record, isNotNull, reason: 'the restore recorded SCR_000');
-    expect(
-      record!.bodyHash,
-      scriptBodyHash(image),
-      reason: 'the hash describes the bytes the device now holds',
-    );
-
-    // The record is the archived draft, not a lossy copy of the compiled body.
-    final reopened = reopenStoredScript(
-      image: image,
-      fileName: 'SCR_000',
-      record: record,
-    );
-    final expected = archived.toDraft();
-    expect(reopened.functionName, expected.functionName);
-    expect(reopened.properties, expected.properties);
-    _expectSameValues(reopened.inputs, expected.inputs, 'inputs');
-    _expectSameValues(reopened.outputs, expected.outputs, 'outputs');
-    _expectSameValues(reopened.variables, expected.variables, 'variables');
-    _expectSameValues(reopened.constants, expected.constants, 'constants');
-    expect(reopened.functions, hasLength(expected.functions.length));
-    for (var i = 0; i < expected.functions.length; i++) {
-      expect(reopened.functions[i].name, expected.functions[i].name);
-      expect(reopened.functions[i].kind, expected.functions[i].kind);
-      _expectSameLines(
-        reopened.functions[i].body,
-        expected.functions[i].body,
-        'function ${expected.functions[i].name}',
+  group('a restore', () {
+    test('records the archive\'s TEXT, and a reopen compiles the same bytes again', () async {
+      final entry = _textScript(0, 'number a\na = 1\nend\n', name: 'Lamp');
+      final core = _FakeCore();
+      installRequestChannel(core);
+      final live = _liveTarget(0x2711, serial: _serial);
+      final plan = planFromSnapshot(
+        devices: [
+          scriptArchive(id: idFromString('39.1')!, scripts: [entry]),
+        ],
+        live: [live],
       );
-    }
-    _expectSameLines(reopened.lines, expected.lines, 'program');
-
-    // A save from the reopened draft does not change the file: the same source compiles to
-    // the same body.
-    final writer = _RecordingWriter();
-    final second = await writeScriptDraft(reopened, write: writer.call);
-    expect(writer.calls, hasLength(1));
-    expect(
-      second.image,
-      equals(image),
-      reason: 'a second write is byte-identical to the restored image',
-    );
-  });
-
-  test(
-    'a restored body whose bytes no longer match its record is refused by name',
-    () async {
-      final archived = archivedScript();
       final store = ScriptSourceStore(file: storeFile);
-      final run = await restore(archived, store);
-      expect(run.report.failed, 0, reason: run.report.failures.toString());
+      final report = await applyRestorePlan(plan, sourceStore: store);
+      expect(report.failed, 0, reason: report.failures.toString());
+      final image = core.files['SCR_000']!;
 
-      final key = scriptSourceDeviceKey(deviceId: 0x2711);
-      final record = store.lookup(key, 'SCR_000');
+      // Read the record back through a FRESH instance: a record that only lives in the RAM of
+      // the run is not a record the editor can reopen a script from after a restart.
+      final reloaded = ScriptSourceStore(file: storeFile);
+      await reloaded.load();
+      final key = scriptSourceDeviceKey(deviceId: 0x2711, serial: _serial);
+      expect(key, 'serial:$_serial', reason: 'the key is the device serial');
+      final record = reloaded.lookup(key, 'SCR_000');
       expect(record, isNotNull, reason: 'the restore recorded SCR_000');
+      expect(record!.text, entry.text);
+      expect(
+        record.bodyHash,
+        scriptBodyHash(image),
+        reason: 'the hash describes the bytes the device now holds',
+      );
+      // ignore: avoid_print
+      print('restored record: ${jsonEncode(record.toJson())}');
+
+      // The record is the archive's document, and compiling it again is the body on the device.
+      final reopened = reopenStoredSource(
+        image: image,
+        fileName: 'SCR_000',
+        record: record,
+      );
+      expect(reopened, isNotNull);
+      expect(reopened!.text, entry.text);
+      final second = await writeScriptText(
+        reopened.text,
+        fields: const {},
+        properties: reopened.propertiesWord,
+        write: (bytes) async => true,
+      );
+      expect(second.image, equals(image));
+    });
+
+    test('records no source for a program the language cannot state', () async {
+      final core = _FakeCore();
+      installRequestChannel(core);
+      final plan = planFromSnapshot(
+        devices: [
+          scriptArchive(
+            id: idFromString('39.1')!,
+            scripts: [xmasStructured()],
+          ),
+        ],
+        live: [_liveTarget(0x2711, serial: _serial)],
+      );
+      final store = ScriptSourceStore(file: storeFile);
+      final report = await applyRestorePlan(plan, sourceStore: store);
+      expect(report.failed, 0, reason: report.failures.toString());
+      expect(core.files.containsKey('SCR_000'), isTrue, reason: 'the body is written');
+      expect(
+        store.lookup(
+          scriptSourceDeviceKey(deviceId: 0x2711, serial: _serial),
+          'SCR_000',
+        ),
+        isNull,
+        reason: 'no text, no record: the body stays readable read-only',
+      );
+    });
+
+    test('a restored body whose bytes no longer match its record is refused by kind', () async {
+      final entry = _textScript(0, 'number a\na = 1\nend\n');
+      final core = _FakeCore();
+      installRequestChannel(core);
+      final plan = planFromSnapshot(
+        devices: [
+          scriptArchive(id: idFromString('39.1')!, scripts: [entry]),
+        ],
+        live: [_liveTarget(0x2711)],
+      );
+      final store = ScriptSourceStore(file: storeFile);
+      await applyRestorePlan(plan, sourceStore: store);
+      final image = core.files['SCR_000']!;
+      final record = store.lookup(
+        scriptSourceDeviceKey(deviceId: 0x2711),
+        'SCR_000',
+      );
+      expect(record, isNotNull);
 
       // The body is edited outside the app: one byte in the hashed range. The record still
-      // exists, so the reopen is the STALE refusal - never a draft that a save would recompile
+      // exists, so the reopen is the STALE refusal - never a source that a save would recompile
       // over the bytes somebody else wrote.
-      final changed = [...run.image];
+      final changed = [...image];
       changed[8] = changed[8] ^ 0xFF;
       expect(
-        () => reopenStoredScript(
+        () => reopenStoredSource(
           image: changed,
           fileName: 'SCR_000',
           record: record,
@@ -239,12 +205,129 @@ void main() {
             (e) => e.message,
             'message',
             allOf(
+              startsWith(ScriptSourceFaults.stale),
               contains('SCR_000'),
               contains('no longer describes the stored file'),
             ),
           ),
         ),
       );
-    },
-  );
+    });
+  });
+
+  group('opening an archive', () {
+    // Two documents, as a setup archive carries them, and the bodies a device holds once they are
+    // uploaded: the archive's own text is this install's source for both.
+    final first = _textScript(0, 'end\n', name: 'Blink');
+    final second = _textScript(1, 'number a\na = 1\nend\n', name: 'Fade');
+
+    RestorePlan planAgainst(Map<String, List<int>> held) {
+      expect(held.keys, unorderedEquals(['SCR_000', 'SCR_001']));
+      return planFromSnapshot(
+        devices: [
+          scriptArchive(id: idFromString('39.1')!, scripts: [first, second]),
+        ],
+        live: [_liveTarget(0x2711, serial: _serial)],
+        inventories: {
+          0x2711: LiveInventory(
+            fileNames: held.keys.toSet(),
+            fileSizes: {
+              for (final entry in held.entries) entry.key: entry.value.length,
+            },
+            files: held,
+          ),
+        },
+      );
+    }
+
+    test('records each script\'s text, and both scripts then open for editing and save '
+        'unchanged without the image hash moving', () async {
+      final held = {'SCR_000': _bodyOf(first), 'SCR_001': _bodyOf(second)};
+      final store = ScriptSourceStore(file: storeFile);
+      final adoptions = await adoptArchiveSources(
+        planAgainst(held),
+        store: store,
+      );
+
+      expect(adoptions.map((a) => a.fileName), ['SCR_000', 'SCR_001']);
+      expect(
+        [for (final a in adoptions) a.adopted],
+        [true, true],
+        reason: 'both bodies on the device are the archive text\'s own',
+      );
+      final json = jsonDecode(storeFile.readAsStringSync()) as Map<String, dynamic>;
+      // ignore: avoid_print
+      print('adopted records: ${const JsonEncoder.withIndent('  ').convert(json)}');
+      final sources = (json['sources'] as Map).cast<String, dynamic>();
+      final key = scriptSourceDeviceKey(deviceId: 0x2711, serial: _serial);
+      expect(sources.keys, unorderedEquals(['$key|SCR_000', '$key|SCR_001']));
+      expect((sources['$key|SCR_000'] as Map)['text'], 'end\n');
+      expect((sources['$key|SCR_000'] as Map)['function'], 'Blink');
+      expect((sources['$key|SCR_001'] as Map)['text'], 'number a\na = 1\nend\n');
+      expect(
+        (sources['$key|SCR_001'] as Map)['bodyHash'],
+        scriptBodyHash(held['SCR_001']!),
+      );
+
+      // Both scripts open for editing, and a save that changes nothing writes the same bytes.
+      for (final name in ['SCR_000', 'SCR_001']) {
+        final record = store.lookup(key, name)!;
+        final source = reopenStoredSource(
+          image: held[name]!,
+          fileName: name,
+          record: record,
+        )!;
+        final write = await writeScriptText(
+          source.text,
+          fields: const {},
+          properties: source.propertiesWord,
+          write: (bytes) async => true,
+        );
+        expect(write.image, equals(held[name]), reason: '$name is unchanged');
+        expect(
+          scriptBodyHash(write.image!),
+          record.bodyHash,
+          reason: '$name: the image hash did not move',
+        );
+      }
+    });
+
+    test('names a script whose body on the device differs, and does not record it', () async {
+      final ours = _bodyOf(first);
+      // The body really on the device: xmas's own stored script, which the harness uploaded and
+      // whose source the archive's text is not. Its body hash is the one the read-only body card
+      // prints (`0x4fb6f274`).
+      final other = File('test/fixtures/xmas/SCR_xmas_v3.bin').readAsBytesSync();
+      expect(scriptBodyHash(other), 0x4fb6f274);
+      expect(other, isNot(equals(_bodyOf(second))));
+      final store = ScriptSourceStore(file: storeFile);
+      final adoptions = await adoptArchiveSources(
+        planAgainst({'SCR_000': ours, 'SCR_001': other}),
+        store: store,
+      );
+
+      expect(adoptions.map((a) => a.adopted), [true, false]);
+      final refused = adoptions.last;
+      expect(refused.fileName, 'SCR_001');
+      expect(
+        refused.refusal,
+        allOf(
+          contains('different body'),
+          // Both hashes, so the line says what the device holds and what the text would write.
+          contains('0x4fb6f274'),
+          contains('the archive\'s text compiles to'),
+        ),
+      );
+      // ignore: avoid_print
+      print('not adopted: SCR_001: ${refused.refusal}');
+
+      final key = scriptSourceDeviceKey(deviceId: 0x2711, serial: _serial);
+      expect(store.lookup(key, 'SCR_000'), isNotNull);
+      expect(
+        store.lookup(key, 'SCR_001'),
+        isNull,
+        reason: 'a body this text did not produce is never given that source',
+      );
+    });
+  });
 }

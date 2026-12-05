@@ -212,8 +212,29 @@ class _BackupPageState extends State<BackupPage> {
       if (mounted) setState(() => _busy = false);
       return;
     }
+    // The archive is OPEN: its own text becomes this install's source for every script whose body
+    // the target already holds (`archiveSourceAdoptions`), so a script uploaded from another
+    // machine can be inspected AND edited where it is opened. A script the device holds with a
+    // different body is named and not recorded.
+    final adoptions = await adoptArchiveSources(
+      plan,
+      store: ScriptSourceStore.instance,
+    );
     if (mounted) setState(() => _busy = false);
     if (!mounted) return;
+    final adopted = adoptions.where((a) => a.adopted).length;
+    final refused = [for (final a in adoptions) if (!a.adopted) a];
+    if (adoptions.isNotEmpty) {
+      // One notice, naming every script that kept no source, so "the device holds a different
+      // SCR_001" is not hidden behind another snackbar.
+      _snack(
+        [
+          if (adopted > 0)
+            'kept the source of $adopted script(s), so they open for editing here',
+          for (final a in refused) '${a.fileName}: ${a.refusal}',
+        ].join(' · '),
+      );
+    }
 
     final applied = await Navigator.of(context).push<bool>(
       MaterialPageRoute(builder: (_) => RestorePlanPage(plan: plan)),

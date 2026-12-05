@@ -2933,43 +2933,92 @@ String? archivedScriptText(BackupScript script, {List<HexTruncation>? warnings})
   }
 }
 
+/// One field a `Block.Field` may name, from any device snapshot: the block's type, instance and
+/// name, and the field's own index, key, written name and read metadata.
+typedef ScriptFieldSite = ({
+  int blockType,
+  int instance,
+  String blockName,
+  int field,
+  int key,
+  String fieldName,
+  ValueInfo meta,
+});
+
+/// The compile's `fields` map from [sites]: each written `Block.Field` and each numeric `@T.F`
+/// form, both pointing at the one binding the metadata states.
+///
+/// `Script Language.md:83` makes the device's metadata the only authority a field reference may be
+/// resolved against, so every caller builds the map from a device read, never from a table of
+/// known blocks. One entry per field name: a multi-key field's keys are that field's cells, and the
+/// compile takes the lowest key for a name (`_resolveField`).
+Map<String, ScriptFieldBinding> scriptFieldsFromSites(
+  Iterable<ScriptFieldSite> sites,
+) {
+  final out = <String, ScriptFieldBinding>{};
+  final byName = <String>{};
+  for (final site in sites) {
+    final name = '${site.blockName}.${site.fieldName}';
+    if (!byName.add(name)) continue;
+    final binding = ScriptFieldBinding(
+      target: makeBlockInfo(
+        site.blockType,
+        site.instance,
+        site.field,
+        site.key,
+      ),
+      name: site.fieldName,
+      type: site.meta.type,
+      size: site.meta.size,
+      readOnly: site.meta.readOnly,
+    );
+    out[name] = binding;
+    out['@${site.blockType}.${site.field}'] = binding;
+  }
+  return out;
+}
+
 /// The Register fields a text compile resolves a document's `@Block.Field` against, from the
 /// TARGET device's own snapshot: its static and dynamic blocks with the `ValueInfo` each field
 /// was read with.
 ///
-/// `Script Language.md:83` makes the device's metadata the only authority a field reference may be
-/// resolved against, and a restore is a reader of the target, so this is the map a restored script
-/// compiles with. A field the target does not carry stays out, and the compile refuses the
-/// document by name instead of guessing a `BlockInfo`. Both written forms are keys - `@12.2` for a
-/// numeric reference and `Block.Field` (stored names, folded) for a named one - so a document is
-/// compiled the same way whichever form it writes.
-Map<String, ScriptFieldBinding> scriptFieldsForLive(LiveDevice device) {
-  final out = <String, ScriptFieldBinding>{};
-  final byName = <String>{};
-  for (final block in device.blocks) {
-    for (final entry in block.entries) {
-      final name = '${block.name}.${entry.fieldName}';
-      // One entry per field: a multi-key field's keys are that field's cells, and the compile
-      // takes the lowest key for a name (`_resolveField`).
-      if (!byName.add(name)) continue;
-      final binding = ScriptFieldBinding(
-        target: makeBlockInfo(
-          block.type,
-          block.instance,
-          entry.field,
-          entry.key,
-        ),
-        name: entry.fieldName,
-        type: entry.meta.type,
-        size: entry.meta.size,
-        readOnly: entry.meta.readOnly,
-      );
-      out[name] = binding;
-      out['@${block.type}.${entry.field}'] = binding;
-    }
-  }
-  return out;
-}
+/// Both written forms are keys - `@12.2` for a numeric reference and `Block.Field` (stored names,
+/// folded) for a named one - so a document is compiled the same way whichever form it writes.
+Map<String, ScriptFieldBinding> scriptFieldsForLive(LiveDevice device) =>
+    scriptFieldsFromSites([
+      for (final block in device.blocks)
+        for (final entry in block.entries)
+          (
+            blockType: block.type,
+            instance: block.instance,
+            blockName: block.name,
+            field: entry.field,
+            key: entry.key,
+            fieldName: entry.fieldName,
+            meta: entry.meta,
+          ),
+    ]);
+
+/// The same map from a device WALK (`walkDeviceBlocks`), which is what a page has.
+///
+/// A script opened from its OWN RECORD carries text and no draft, so the editor has no
+/// declarations to read bindings from: it resolves the document's links against the device's
+/// metadata exactly as a restore does, through the one walk that decides which fields a device has
+/// and how they are named.
+Map<String, ScriptFieldBinding> scriptFieldsForWalk(DeviceWalk walk) =>
+    scriptFieldsFromSites([
+      for (final block in walk.blocks)
+        for (final field in block.fields)
+          (
+            blockType: block.type,
+            instance: block.instance,
+            blockName: block.name,
+            field: field.field,
+            key: field.key,
+            fieldName: field.fieldName,
+            meta: field.meta,
+          ),
+    ]);
 
 /// Compiles an ARCHIVED script: its text, through the app's one compile door
 /// (`compileScriptDocument`), never the previous generation's encoder and never the image.
@@ -3042,15 +3091,182 @@ ScriptDocumentCompile compileArchivedScript(
   }
 }
 
-/// The source THIS archive entry would record for a restored script, or null when it carries only
-/// the text: a `ScriptSourceRecord` is draft-shaped (`script_source_store.dart`), and a text archive
-/// has no draft. The restore logs the skip rather than inventing one.
-ScriptDraft? archivedScriptSourceDraft(
+/// The source [script] is kept as, once its body is on the device: the archive's own text when it
+/// has one ([BackupScript.text]), otherwise the ONE conversion of its old structured form
+/// ([archivedScriptText]) - the archive migration, applied to a restore.
+///
+/// Null when the archive states no document and the language cannot write one (a function table, a
+/// `wait`, a raw call): the app's store keeps one shape, so such a script records no source and the
+/// editor falls back to the read-only body view of its image.
+///
+/// [bodyHash] is taken from the bytes the storage write accepted, never recomputed from the text:
+/// the hash has to describe the file the device now holds.
+ScriptSourceRecord? archiveSourceRecord(
   BackupScript script, {
+  required int bodyHash,
   List<HexTruncation>? warnings,
 }) {
-  if (!script.hasStructuredForm) return null;
-  return script.toDraft(warnings: warnings);
+  if (script.text != null) {
+    return ScriptSourceRecord.fromArchive(script, bodyHash: bodyHash);
+  }
+  final text = archivedScriptText(script, warnings: warnings);
+  if (text == null) return null;
+  return ScriptSourceRecord.fromText(
+    text,
+    bodyHash: bodyHash,
+    slot: script.slot,
+    functionName: script.functionName,
+    properties: script.propertiesWord,
+    links: script.links,
+  );
+}
+
+/// One script of an OPENED archive: the source record its text became for the target, or the
+/// reason it did not become one. The [fileName] always names the script, so a refusal can be said
+/// in words that identify it.
+class ScriptSourceAdoption {
+  const ScriptSourceAdoption({
+    required this.deviceId,
+    required this.serial,
+    required this.fileName,
+    this.record,
+    this.refusal,
+  });
+
+  final int deviceId;
+  final String? serial;
+  final String fileName;
+
+  /// The record the archive's text becomes, or null when it was refused.
+  final ScriptSourceRecord? record;
+
+  /// Why the text was not recorded, naming what stopped it - or null when it was.
+  final String? refusal;
+
+  bool get adopted => record != null;
+}
+
+/// The source records an opened archive can become for THIS install: one per script whose text
+/// compiles to the body the target device holds.
+///
+/// The rule is the store's own - a record is used only while its body hash is the stored file's
+/// hash (`Docs/Services/Script.md` "Description Block") - so adoption compares the archive's
+/// compiled image with the bytes on the device by `scriptBodyHash`. A script whose body differs is
+/// NOT recorded: the archive's text is not what produced that file, and keeping it would let the
+/// editor save a different script over it. Every script that is not adopted appears with its own
+/// [ScriptSourceAdoption.refusal], so opening an archive says which script it could not give a
+/// source for, by name.
+List<ScriptSourceAdoption> archiveSourceAdoptions(RestorePlan plan) {
+  final out = <ScriptSourceAdoption>[];
+  for (final item in plan.items) {
+    if (item.kind != RestoreKind.script) continue;
+    final script = item.script;
+    if (script == null) continue;
+    final target = item.targetDevice;
+    if (target == null) continue; // no target on this rig: nothing to compare it against
+    final slot = script.slot;
+    if (slot < 0) continue; // a script with no file has no name to key a source by
+    final name = scriptFileName(slot);
+    ScriptSourceAdoption refuse(String reason) => ScriptSourceAdoption(
+      deviceId: target.id,
+      serial: target.serial,
+      fileName: name,
+      refusal: reason,
+    );
+    final compiled = item.compiledScript;
+    if (compiled == null) {
+      out.add(
+        refuse(
+          'the archive\'s text does not compile, so there is no body to compare it '
+          'with',
+        ),
+      );
+      continue;
+    }
+    final inventory = plan.inventories[target.id];
+    if (inventory == null || inventory.fileNames == null) {
+      out.add(refuse('the device did not return its file table'));
+      continue;
+    }
+    if (!inventory.holds(name)) {
+      out.add(refuse('the device holds no $name'));
+      continue;
+    }
+    final held = inventory.bytesOf(name);
+    if (held == null) {
+      out.add(refuse('the bytes of $name could not be read back'));
+      continue;
+    }
+    final int heldHash;
+    final int archiveHash;
+    try {
+      heldHash = scriptBodyHash(held);
+      archiveHash = scriptBodyHash(compiled.image);
+    } on ScriptImageRefused {
+      out.add(refuse('the device or the archive body is not a v3 image'));
+      continue;
+    }
+    if (heldHash != archiveHash) {
+      out.add(
+        refuse(
+          'the device holds a different body (its hash is 0x'
+          '${heldHash.toRadixString(16).padLeft(8, '0')}, the archive\'s text compiles to '
+          '0x${archiveHash.toRadixString(16).padLeft(8, '0')})',
+        ),
+      );
+      continue;
+    }
+    final record = archiveSourceRecord(script, bodyHash: heldHash);
+    if (record == null) {
+      out.add(
+        refuse(
+          'the archive carries no text form for it, so there is nothing to keep as a '
+          'source',
+        ),
+      );
+      continue;
+    }
+    out.add(
+      ScriptSourceAdoption(
+        deviceId: target.id,
+        serial: target.serial,
+        fileName: name,
+        record: record,
+      ),
+    );
+  }
+  return out;
+}
+
+/// Adopts [archiveSourceAdoptions]' records into [store], and answers every row it looked at.
+///
+/// The device key is the target's serial once the live read carried one, otherwise its address -
+/// the same key the editor looks a script up by. Every refusal is logged with its script's name,
+/// so "the device holds a different SCR_001" is a line a reader can act on rather than a count.
+Future<List<ScriptSourceAdoption>> adoptArchiveSources(
+  RestorePlan plan, {
+  required ScriptSourceStore store,
+}) async {
+  final adoptions = archiveSourceAdoptions(plan);
+  for (final adoption in adoptions) {
+    final record = adoption.record;
+    if (record == null) {
+      AppDiagnostics.log(
+        'backup',
+        'no source kept for ${adoption.fileName}: ${adoption.refusal}',
+      );
+      continue;
+    }
+    await store.put(
+      scriptSourceDeviceKey(
+        deviceId: adoption.deviceId,
+        serial: adoption.serial,
+      ),
+      adoption.fileName,
+      record,
+    );
+  }
+  return adoptions;
 }
 
 /// Whether [held] already IS the body a restore writes for [script], byte for byte; null when the
@@ -4485,25 +4701,24 @@ pruneRequesterTable(RestorePlan plan) async {
 /// Records the source a restored script was written from, keyed by the TARGET's identity and the
 /// file name - the same key the editor looks a script up by when it opens it.
 ///
-/// [draft] is the archive's own semantic form and [image] the v3 body `writeScriptDraft` compiled
-/// from it, so a reopen recompiles to the same bytes. The device key is the serial once the live
+/// [record] is the archive's own document ([archiveSourceRecord]) whose text compiled to [bodyHash]:
+/// a reopen compiles the same text to the same bytes. The device key is the serial once the live
 /// read carried one (a serial IS the device, and survives a re-address), otherwise the address.
 ///
 /// A store that cannot be written does not fail the restore: the file is on the device and can
-/// still be read as bytecode; only the reopen falls back to the by-name refusal. It is logged
+/// still be read as bytecode; only the reopen falls back to the read-only body view. It is logged
 /// rather than dropped silently, like the editor's own `_rememberSource`.
 Future<void> _rememberRestoredSource(
   ScriptSourceStore store,
   LiveDevice target,
   String fileName,
-  ScriptDraft draft,
-  List<int> image,
+  ScriptSourceRecord record,
 ) async {
   try {
     await store.put(
       scriptSourceDeviceKey(deviceId: target.id, serial: target.serial),
       fileName,
-      ScriptSourceRecord.of(draft, bodyHash: scriptBodyHash(image)),
+      record,
     );
   } catch (error) {
     AppDiagnostics.log(
@@ -4822,31 +5037,29 @@ Future<RestoreReport> applyRestorePlan(
             );
             break;
           }
-          // A DRAFT-SHAPED source record is what lets the editor reopen a restored script instead
-          // of refusing the app's own v3 body by name. A text archive carries no draft to record:
-          // the skip is logged, never a fabricated empty draft. Recorded only after the storage
-          // write accepted the image, so the hash kept is the one of the bytes the device holds.
-          final sourceDraft = archivedScriptSourceDraft(
+          // The source this write compiled, kept so the editor reopens a restored script as its
+          // document instead of refusing the app's own v3 body by name. A program the language
+          // cannot state as a text records nothing (logged): the store keeps one shape, and the
+          // body stays readable read-only. Recorded only after the storage write accepted the
+          // image, so the hash kept is the one of the bytes the device holds.
+          final source = archiveSourceRecord(
             script,
+            bodyHash: scriptBodyHash(image),
             warnings: scriptWarnings,
           );
           // Collected after every pass that can add one (the compile above, and the archive's own
           // hex decode), so a warning is reported once and not dropped.
           runWarnings.addAll(scriptWarnings);
-          if (sourceStore != null && slot >= 0 && sourceDraft != null) {
-            await _rememberRestoredSource(
-              sourceStore,
-              target,
-              name,
-              sourceDraft,
-              image,
-            );
-          } else if (sourceStore != null && slot >= 0) {
-            AppDiagnostics.log(
-              'backup',
-              'the archive carries the text of $name: no draft-shaped source to '
-                  'record, so reopening it falls back to the by-name refusal',
-            );
+          if (sourceStore != null && slot >= 0) {
+            if (source != null) {
+              await _rememberRestoredSource(sourceStore, target, name, source);
+            } else {
+              AppDiagnostics.log(
+                'backup',
+                'the archive carries no text for $name: no source recorded, so '
+                    'reopening it falls back to the read-only body view',
+              );
+            }
           }
           if (slot >= 0) {
             // Measured from the bytes this write put there, for EVERY script (changed or not): a

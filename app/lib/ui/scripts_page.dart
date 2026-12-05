@@ -5,6 +5,7 @@ library;
 
 import 'package:flutter/material.dart';
 
+import '../core/backup_script.dart';
 import '../core/device_db.dart' show DeviceDatabase;
 import '../core/connection.dart';
 import '../core/script_client.dart';
@@ -486,9 +487,11 @@ class _ScriptsPageState extends State<ScriptsPage>
     );
     final fileName = scriptFileName(result.fileId);
     final ScriptTextWrite write;
+    late final String text;
     try {
+      text = printScriptDraft(draft);
       write = await writeScriptText(
-        printScriptDraft(draft),
+        text,
         fields: {
           for (final binding in [
             for (final v in [...draft.inputs, ...draft.outputs])
@@ -512,13 +515,19 @@ class _ScriptsPageState extends State<ScriptsPage>
       write.written ? 'Created $fileName (not loaded)' : 'Create failed',
     );
     if (write.written) {
-      // The source the body was compiled from, kept beside the app's settings so this script can
-      // be reopened for editing (its v3 body carries no source of its own).
-      await _sourceStore.put(
-        _deviceKey,
-        fileName,
-        ScriptSourceRecord.of(draft, bodyHash: scriptBodyHash(write.image!)),
+      // The source the body was compiled from IS its text, kept beside the app's settings so this
+      // script can be reopened for editing (its v3 body carries no source of its own).
+      final record = ScriptSourceRecord.fromText(
+        text,
+        bodyHash: scriptBodyHash(write.image!),
+        slot: ScriptSourceRecord.slotOfProperties(draft.properties),
+        functionName: draft.functionName,
+        properties: draft.properties,
+        links: scriptLinksOf(draft),
       );
+      if (record != null) {
+        await _sourceStore.put(_deviceKey, fileName, record);
+      }
     }
     setState(() => _showLoaded = false);
     await _loadAvailable();

@@ -243,6 +243,27 @@ extension on _ScriptEditorPageState {
     );
   }
 
+  /// What the page says when the document came from the app's own record of this script.
+  ///
+  /// The record is the TEXT (plus the slot, the Properties words and the links it declares), so
+  /// the text pane is the source and the declaration/instruction cards - which describe a draft -
+  /// are not drawn. Saying so is the difference between an empty card and a full document and a
+  /// reader wondering which one the device runs.
+  Widget _textSourceNotice() {
+    return Card(
+      margin: Insets.cardGap,
+      child: const ListTile(
+        leading: Icon(Icons.article_outlined, color: kOrange),
+        title: Text('Source kept for this script'),
+        subtitle: Text(
+          'This is the document the app saved for it (from a save here or from a setup '
+          'archive), and the text below is what Upload compiles. The declarations and '
+          'instruction cards describe a draft, which this script does not have.',
+        ),
+      ),
+    );
+  }
+
   Widget _functionCard(ScriptDraft draft) {
     return _editorCard([
       const ScriptCardHeading('Function'),

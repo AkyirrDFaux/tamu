@@ -439,11 +439,16 @@ void main() {
           ScriptLine(instruction: ScriptSymbol.instruction(catFlow, 6)),
         ],
       );
-      final body = compileScript(draft).image;
-      final record = ScriptSourceRecord.of(
-        draft,
+      // The body the device holds is the TEXT compile's, which is what the editor's save writes
+      // and what a source record states: the record and the body have to be one program.
+      final text = printScriptDraft(draft);
+      final body = compileScriptDocument(text).image!;
+      final record = ScriptSourceRecord.fromText(
+        text,
         bodyHash: scriptBodyHash(body),
+        functionName: draft.functionName,
       );
+      expect(record, isNotNull);
       BackupFile file(List<int> bytes) => BackupFile(
         name: 'SCR_005',
         kind: 'Script',
@@ -452,9 +457,9 @@ void main() {
 
       final source = recordedScriptSource(file(body), record);
       expect(source, isNotNull, reason: 'the record still describes these bytes');
-      final archived = BackupScript.fromDocument(5, source!);
-      debugPrint('captured from the record:\n${archived.text}--- end ---');
-      expect(archived.text, 'number a\na = 1\nend\n');
+      debugPrint('captured from the record:\n${source!.text}--- end ---');
+      expect(source.text, 'number a\na = 1\nend\n');
+      expect(source.slot, 5, reason: 'the archive names the file it restores');
 
       // A body whose bytes no longer hash to the record is not archived from it.
       final changed = ScriptDraft(
@@ -469,7 +474,7 @@ void main() {
           ScriptLine(instruction: ScriptSymbol.instruction(catFlow, 6)),
         ],
       );
-      final other = compileScript(changed).image;
+      final other = compileScriptDocument(printScriptDraft(changed)).image!;
       expect(other, isNot(equals(body)));
       expect(recordedScriptSource(file(other), record), isNull);
       expect(recordedScriptSource(file(body), null), isNull);

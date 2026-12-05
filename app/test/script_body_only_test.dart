@@ -14,6 +14,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/script_description.dart' show scriptBodyHash;
 import 'package:tamuapp/core/script_disassembler.dart';
+import 'package:tamuapp/core/script_draft.dart';
 import 'package:tamuapp/core/script_readable.dart';
 import 'package:tamuapp/core/script_source_store.dart';
 import 'package:tamuapp/core/sha256.dart';
@@ -82,7 +83,12 @@ void main() {
       ]);
       // And the same body is still refused as a DRAFT: no source, no editable buffer.
       expect(
-        () => reopenStoredScript(image: xmas, fileName: fileName, record: null),
+        reopenStoredSource(image: xmas, fileName: fileName, record: null),
+        isNull,
+        reason: 'no record means no source, which is the body view above',
+      );
+      expect(
+        () => ScriptDraft.fromStoredImage(xmas, fileName: fileName),
         throwsA(isA<FormatException>()),
       );
     },
@@ -107,11 +113,11 @@ void main() {
     );
     // And the draft path refuses the same file: it is never opened as an empty draft.
     expect(
-      () => reopenStoredScript(
-        image: truncated,
-        fileName: fileName,
-        record: null,
-      ),
+      reopenStoredSource(image: truncated, fileName: fileName, record: null),
+      isNull,
+    );
+    expect(
+      () => ScriptDraft.fromStoredImage(truncated, fileName: fileName),
       throwsA(isA<FormatException>()),
     );
   });
@@ -122,7 +128,11 @@ void main() {
     final junk = List<int>.filled(20, 0);
     expect(readOnlyScriptBody(junk, fileName: fileName), isNull);
     expect(
-      () => reopenStoredScript(image: junk, fileName: fileName, record: null),
+      reopenStoredSource(image: junk, fileName: fileName, record: null),
+      isNull,
+    );
+    expect(
+      () => ScriptDraft.fromStoredImage(junk, fileName: fileName),
       throwsA(
         isA<FormatException>().having(
           (e) => e.message,
@@ -134,23 +144,21 @@ void main() {
   });
 
   test('a body the app DID write still opens as its source, not as a body', () {
-    // The other half of the rule: a record whose hash matches is the draft, and the read-only
+    // The other half of the rule: a record whose hash matches IS the source, and the read-only
     // view is never reached for it.
-    final draft = reopenStoredScript(
+    final record = ScriptSourceRecord.fromText(
+      'end\n',
+      bodyHash: scriptBodyHash(xmas),
+      functionName: 'Darkness switch',
+    );
+    expect(record, isNotNull);
+    final source = reopenStoredSource(
       image: xmas,
       fileName: fileName,
-      record: ScriptSourceRecord(
-        bodyHash: scriptBodyHash(xmas),
-        functionName: 'Darkness switch',
-        properties: 0,
-        inputs: const [],
-        outputs: const [],
-        variables: const [],
-        constants: const [],
-        functions: [],
-        lines: [],
-      ),
+      record: record,
     );
-    expect(draft.functionName, 'Darkness switch');
+    expect(source, isNotNull);
+    expect(source!.text, 'end\n');
+    expect(source.functionName, 'Darkness switch');
   });
 }

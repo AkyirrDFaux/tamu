@@ -430,18 +430,47 @@ int _category(String? name) {
   return catService;
 }
 
-const List<String> _propertyWords = [
+/// The Properties words a script entry (and the app's source record) carries, in bit order.
+///
+/// `ScriptProperties` owns the bit VALUES; these are the words the archive writes beside a
+/// document, and the only spelling a reader of either file sees.
+const List<String> scriptPropertyWords = [
   'Load on boot',
   'Run on load',
   'Function library',
 ];
 
-/// The Properties bits matching [_propertyWords] by index (ScriptProperties owns the values).
-const List<int> _propertyBits = [
+/// The Properties bits matching [scriptPropertyWords] by index (ScriptProperties owns the values).
+const List<int> scriptPropertyBits = [
   ScriptProperties.loadOnBoot,
   ScriptProperties.runOnLoad,
   ScriptProperties.functionLibrary,
 ];
+
+/// The Properties words [word] sets, in [scriptPropertyWords] order.
+///
+/// A header's Properties word also carries the slot in bits 8-15; the slot is its own fact in an
+/// entry, so it is not a word and does not appear here.
+List<String> scriptPropertiesOf(int word) => [
+  for (var i = 0; i < scriptPropertyWords.length; i++)
+    if (word & scriptPropertyBits[i] != 0) scriptPropertyWords[i],
+];
+
+/// The header Properties word [words] set, with [slot] in bits 8-15 when it has one.
+///
+/// The boot load reads the slot from this word, so an entry without one would declare slot 0 for
+/// every file; [slot] < 0 means "no slot written" and leaves the bits alone.
+int scriptPropertiesWordOf(Iterable<String> words, {int slot = -1}) {
+  final written = words.toSet();
+  var props = 0;
+  for (var i = 0; i < scriptPropertyWords.length; i++) {
+    if (written.contains(scriptPropertyWords[i])) {
+      props |= scriptPropertyBits[i];
+    }
+  }
+  if (slot >= 0) props = scriptPropertiesWithSlot(props, slot);
+  return props;
+}
 
 /// The script as the restore plan names it: its function name and the `SCR_XXX` file / slot it
 /// occupies.
@@ -542,17 +571,28 @@ class BackupScript {
       functions.isNotEmpty ||
       functionReservations.isNotEmpty;
 
-  /// The header Properties word: the words this entry carries plus the slot in bits 8-15.
-  int get propertiesWord {
-    var props = 0;
-    for (var i = 0; i < _propertyWords.length; i++) {
-      if (properties.contains(_propertyWords[i])) props |= _propertyBits[i];
-    }
-    // The boot load reads the slot from the Properties word; without it every file declares slot 0
-    // and they collide.
-    if (slot >= 0) props = scriptPropertiesWithSlot(props, slot);
-    return props;
+  /// The same document as the entry for [slot]: the text, the Properties words and the links,
+  /// re-stated with another slot.
+  ///
+  /// A source record states the slot its body was COMPILED with (a load-on-boot script may load
+  /// into a slot other than its file's), while an archive names the `SCR_XXX` file its entry
+  /// restores; a capture asks for the file's own id here, so the archive keeps writing a file name
+  /// and a header it always did. Only a text entry may be re-slotted: a structured entry's slot
+  /// reaches the file name and nothing else, and is set where it is built.
+  BackupScript withSlot(int slot) {
+    final text = this.text;
+    if (text == null) return this;
+    return BackupScript.fromText(
+      slot,
+      text,
+      functionName: functionName,
+      properties: properties,
+      links: links,
+    );
   }
+
+  /// The header Properties word: the words this entry carries plus the slot in bits 8-15.
+  int get propertiesWord => scriptPropertiesWordOf(properties, slot: slot);
 
   Map<String, dynamic> toJson() {
     final text = this.text;
@@ -701,14 +741,7 @@ class BackupScript {
       lines: const [],
       text: text,
       textSha256: sha256OfText(text),
-      links: [
-        for (final v in [...draft.inputs, ...draft.outputs])
-          if (v.binding != null)
-            BackupScriptLink(
-              name: writeScriptName(v.name),
-              target: _fieldReference(v.binding!.target),
-            ),
-      ],
+      links: scriptLinksOf(draft),
     );
   }
 
@@ -736,10 +769,7 @@ class BackupScript {
     return BackupScript(
       slot: slot,
       functionName: draft.functionName,
-      properties: [
-        for (var i = 0; i < _propertyWords.length; i++)
-          if (draft.properties & _propertyBits[i] != 0) _propertyWords[i],
-      ],
+      properties: scriptPropertiesOf(draft.properties),
       inputs: [for (final v in draft.inputs) value(v, isInput: true)],
       outputs: [for (final v in draft.outputs) value(v, isInput: false)],
       variables: [for (final v in draft.variables) value(v, isInput: false)],
@@ -830,9 +860,24 @@ class BackupScript {
   }
 }
 
+/// One Register link [draft] declares, by the names its document writes: the alias a declaration
+/// is written as and the `@Block.Field` (or `@12.2`) its binding names.
+///
+/// The one place the links of a document are built, so the archive's capture, the app's source
+/// store and an archive's adoption of a text cannot disagree about what a link line says. A
+/// declaration with no binding names no field and contributes nothing.
+List<BackupScriptLink> scriptLinksOf(ScriptDraft draft) => [
+  for (final v in [...draft.inputs, ...draft.outputs])
+    if (v.binding != null)
+      BackupScriptLink(
+        name: writeScriptName(v.name),
+        target: fieldReference(v.binding!.target),
+      ),
+];
+
 /// `@Block.Field` by the metadata's own indices, the reference a converted document writes
 /// (`Script Language.md:89`, `script_document.dart`'s own `_fieldText`).
-String _fieldReference(int info) => '@${(info >> 22) & 0x3FF}.${(info >> 8) & 0xFF}';
+String fieldReference(int info) => '@${(info >> 22) & 0x3FF}.${(info >> 8) & 0xFF}';
 
 int _uiStyle(String style) {
   for (final v in [

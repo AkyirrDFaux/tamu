@@ -13,6 +13,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../core/backup.dart';
+import '../core/backup_script.dart';
 import '../core/device_db.dart' show DeviceDatabase;
 import '../core/diagnostics.dart';
 import '../core/register_client.dart';
@@ -65,6 +67,10 @@ class ScriptEditorPage extends StatefulWidget {
   /// slot are independent.
   final int? slot;
 
+  /// The app's source store. The page uses the app's one store; a test hands its own so a
+  /// reopened record can be driven without writing into `~/.config/tamuapp`.
+  final ScriptSourceStore? sourceStore;
+
   const ScriptEditorPage({
     super.key,
     required this.deviceId,
@@ -72,6 +78,7 @@ class ScriptEditorPage extends StatefulWidget {
     required this.name,
     required this.loaded,
     this.slot,
+    this.sourceStore,
   });
 
   @override
@@ -128,6 +135,14 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   /// and the cards can never be compiled against two different documents in one keystroke.
   String? _documentText;
 
+  /// Whether the document came from the app's own record of this script and nothing else.
+  ///
+  /// A record carries the TEXT and the facts outside it - never a draft - so the editor opens on
+  /// the text and the draft-shaped cards (declarations, function name, instruction lines) describe
+  /// a model this script does not have. They are not drawn then: an empty card beside a full
+  /// document is a second, wrong answer to "what does this script say".
+  bool _textSourced = false;
+
   /// The pane's controller: the text and its painted spans.
   final ScriptHighlightingController _textController =
       ScriptHighlightingController();
@@ -142,8 +157,6 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
 
   /// The text compile runs when typing pauses, not on every keystroke.
   Timer? _documentDebounce;
-
-  bool _textEdited = false;
 
   /// The setup the completion reads: the loaded device's block list, and each field's type where
   /// the device states it. Empty until the read lands, and empty for a device that answers none -
@@ -229,7 +242,8 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
 
   /// Where this script's own source is kept between runs: the app's store
   /// (`script_source_store.dart`), keyed by the device's identity and this file's name.
-  late final ScriptSourceStore _sourceStore = ScriptSourceStore.instance;
+  late final ScriptSourceStore _sourceStore =
+      widget.sourceStore ?? ScriptSourceStore.instance;
 
   /// The key the store files this device's scripts under: its serial once the app has read one,
   /// otherwise the address the app knows it by.
@@ -306,6 +320,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       // opened as a stale draft.
       await _sourceStore.load();
       ScriptDraft? draft;
+      ScriptSourceRecord? source;
       StoredScriptBody? bodyOnly;
       List<int>? image;
       if (!present) {
@@ -327,39 +342,64 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         }
         image = read.bytes;
         final bytes = read.bytes!;
-        // A script this app wrote is reopened from the source it saved with it. A body this
-        // phone did not write - uploaded from a PC - has no source here at all, so it is SHOWN
-        // from its image, read-only, instead of being refused for lacking what it never carried.
+        // A script this app wrote - or one whose text a setup archive gave it - is reopened from
+        // the source it saved. A body this phone holds no source for (uploaded from a PC) is
+        // SHOWN from its image, read-only, instead of being refused for lacking what it never
+        // carried.
         final record = _sourceStore.lookup(_deviceKey, _fileName);
-        try {
-          draft = reopenStoredScript(
+        if (record != null) {
+          // The app kept a source for this name: it is the document, unless the bytes on the
+          // device are no longer the ones it compiled to (a stale source refuses by kind, never
+          // opens as a buffer that a save would recompile over them).
+          source = reopenStoredSource(
             image: bytes,
             fileName: _fileName,
             record: record,
           );
-        } on FormatException {
-          if (record != null) rethrow;
-          // A body that genuinely cannot be decoded is still refused, by the same name.
-          bodyOnly = readOnlyScriptBody(bytes, fileName: _fileName);
-          if (bodyOnly == null) rethrow;
+        } else {
+          // A body this phone wrote nothing for: the previous generation's parser owns it (and
+          // its refusal), unless the body itself cannot be decoded - then it is read-only.
+          try {
+            draft = ScriptDraft.fromStoredImage(bytes, fileName: _fileName);
+          } on FormatException {
+            bodyOnly = readOnlyScriptBody(bytes, fileName: _fileName);
+            if (bodyOnly == null) rethrow;
+          }
+        }
+        if (source != null) {
+          // The record is the document plus the facts outside it. The draft carries only what the
+          // text has no place for, which is what its cards and the compile's Properties word read.
+          draft = ScriptDraft(
+            functionName: source.functionName.isEmpty
+                ? widget.name
+                : source.functionName,
+            properties: source.propertiesWord,
+          );
         }
       }
       if (!mounted) return;
+      final openedText = source?.text;
       setState(() {
         _draft = draft;
         _body = bodyOnly;
         _image = image;
+        _textSourced = source != null;
         _loading = false;
         _wait = null;
+        if (openedText != null) {
+          _documentText = openedText;
+          _textController.text = openedText;
+        }
       });
+      if (openedText != null) _documentHistory.reset(openedText);
       if (draft != null) {
         // The text compile resolves a field against the device's metadata (`Script Language.md:96`),
         // so it is read once per open: a field the device does not answer for stays out of the map
         // and the compile names it, instead of the write guessing a type or a size.
         await _scriptFields(draft);
-        // The pane opens on the document the draft prints, with its diagnostics already placed.
-        _syncDocument();
-        final opened = _documentText == null ? _document(draft).text : null;
+        // The pane opens on the record's own text; otherwise on the document the draft prints,
+        // with its diagnostics already placed.
+        final opened = openedText ?? _document(draft).text;
         if (opened != null) _compileDocumentText(opened);
       }
       await _refresh();
@@ -510,7 +550,6 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   void _onDocumentChanged(String text) {
     setState(() {
       _documentText = text;
-      _textEdited = true;
       _dirty = true;
     });
     _documentDebounce?.cancel();
@@ -631,7 +670,6 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     _textController.value = value;
     setState(() {
       _documentText = value.text;
-      _textEdited = true;
       _dirty = true;
     });
     // The offers described the old text; the listener's cache is keyed by the text, so clearing
@@ -669,7 +707,6 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     );
     setState(() {
       _documentText = text;
-      _textEdited = true;
       _dirty = true;
     });
     _documentHistory.record(text);
@@ -710,7 +747,6 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     );
     setState(() {
       _documentText = text;
-      _textEdited = true;
       _dirty = true;
     });
     _compileDocumentText(text);
@@ -802,19 +838,10 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       }
     });
     if (result.written) {
-      // The source record describes the DRAFT the pane prints. A text the user wrote is not that
-      // draft, so no record is kept for it: a record that recompiles to a different script would
-      // be worse than none, and reopening falls back to the by-name refusal. The store keeps text
-      // once the document layer does (TODO.md, the text editor's opening).
-      if (_textEdited) {
-        AppDiagnostics.log(
-          'app',
-          'Uploaded $_fileName from edited text: no source record is kept for it, so reopening '
-          'this file will refuse the compiled body by name.',
-        );
-      } else {
-        await _rememberSource(draft, result.image!);
-      }
+      // The source this save compiled IS its text (`script_source_store.dart`), so even a document
+      // the user typed is kept: reopening compiles the same text to the same bytes. A draft the
+      // language cannot state as a text keeps no record, which `_rememberSource` logs.
+      await _rememberSource(text, draft, result.image!);
     }
     showNotice(result.written ? 'Uploaded $_fileName' : 'Upload failed');
     if (result.written && widget.loaded && mounted) {
@@ -847,6 +874,10 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   /// `BlockInfo` constant its body names.
   Future<Map<String, ScriptFieldBinding>> _scriptFields(ScriptDraft draft) async {
     final out = <String, ScriptFieldBinding>{};
+    // A script opened from its own RECORD has text and no declarations, so there are no bindings
+    // to read off a draft: its links are resolved against the device's own metadata, exactly as a
+    // restore compiles an archived document.
+    if (_textSourced) out.addAll(await _deviceFields());
     void add(ScriptFieldBinding binding) {
       out[_fieldKey(binding.target)] = binding;
       _fieldsByInfo[binding.target] = binding;
@@ -919,24 +950,81 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     return out;
   }
 
-  /// Keeps the source this save compiled, keyed by the device's identity and the file name, so
-  /// the file can be reopened for editing instead of refused as a compiled body.
+  /// The device's own field metadata, keyed by both written `Block.Field` and `@T.F`, or empty
+  /// when the device does not answer its block list.
   ///
-  /// Called only after the storage write accepted the image: the hash recorded is the one of the
-  /// bytes the device now holds, so a later reopen can tell whether it still describes them. A
-  /// store that cannot be written does not fail the upload - the file is on the device and the
-  /// reopen falls back to the by-name refusal - but it is logged rather than dropped silently.
-  Future<void> _rememberSource(ScriptDraft draft, List<int> image) async {
+  /// Read through the one walk that decides which fields a device has and how they are named
+  /// (`walkDeviceBlocks`, the same one a capture uses), and cached for this open so every Check
+  /// and Save resolves the same document against the same metadata. A device that does not answer
+  /// leaves the map empty and the compile names the field it could not resolve - nothing guesses a
+  /// `BlockInfo`.
+  Future<Map<String, ScriptFieldBinding>> _deviceFields() async {
+    final cached = _deviceFieldMap;
+    if (cached != null) return cached;
     try {
-      await _sourceStore.put(
-        _deviceKey,
-        _fileName,
-        ScriptSourceRecord.of(draft, bodyHash: scriptBodyHash(image)),
-      );
+      final walk = await walkDeviceBlocks(RegisterClient(deviceId: widget.deviceId));
+      final map = walk == null
+          ? <String, ScriptFieldBinding>{}
+          : scriptFieldsForWalk(walk);
+      _deviceFieldMap = map;
+      for (final binding in map.values) {
+        _fieldsByInfo[binding.target] = binding;
+      }
+      return map;
     } catch (e) {
       AppDiagnostics.log(
         'app',
-        'Could not keep the source of $_fileName: $e. Reopening it will refuse the body by name.',
+        'Could not read the field metadata $_fileName needs: $e',
+      );
+      _deviceFieldMap = const {};
+      return const {};
+    }
+  }
+
+  Map<String, ScriptFieldBinding>? _deviceFieldMap;
+
+  /// Keeps the source this save compiled, keyed by the device's identity and the file name, so
+  /// the file can be reopened for editing instead of refused as a compiled body.
+  ///
+  /// [text] is exactly what the compile read, and the record is the archive's own script entry:
+  /// the document plus the facts outside it (the Properties words with the slot they name, and the
+  /// links as written). A draft the language cannot state as a text (a declared function table, a
+  /// `wait`, a raw call) keeps no record - logged, never a second shape - and its script falls back
+  /// to the read-only body view on the next open.
+  ///
+  /// Called only after the storage write accepted the image: the hash recorded is the one of the
+  /// bytes the device now holds, so a later reopen can tell whether it still describes them. A
+  /// store that cannot be written does not fail the upload - the file is on the device - but it is
+  /// logged rather than dropped silently.
+  Future<void> _rememberSource(
+    String text,
+    ScriptDraft draft,
+    List<int> image,
+  ) async {
+    final record = ScriptSourceRecord.fromText(
+      text,
+      bodyHash: scriptBodyHash(image),
+      // The slot the compile wrote into the header, which is what the record has to reproduce.
+      slot: ScriptSourceRecord.slotOfProperties(draft.properties),
+      functionName: draft.functionName,
+      properties: draft.properties,
+      links: scriptLinksOf(draft),
+    );
+    if (record == null) {
+      AppDiagnostics.log(
+        'app',
+        'the source of $_fileName is not a document (its text is empty), so no source was '
+            'kept: reopening it will show the read-only body.',
+      );
+      return;
+    }
+    try {
+      await _sourceStore.put(_deviceKey, _fileName, record);
+    } catch (e) {
+      AppDiagnostics.log(
+        'app',
+        'Could not keep the source of $_fileName: $e. Reopening it will show the '
+            'read-only body.',
       );
     }
   }
@@ -1077,9 +1165,8 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         _dirty = false;
         _image = result.image;
       });
-      // Same rule as `_save`: a text the user typed is not the draft, so it keeps no source
-      // record (see the comment there).
-      if (!_textEdited) await _rememberSource(draft, result.image!);
+      // Same rule as `_save`: the record is the text the write compiled.
+      await _rememberSource(text, draft, result.image!);
     }
     await _client.unload(_slot);
     final ok = await _client.load(widget.fileId, _slot);
@@ -1242,14 +1329,20 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       children: [
         if (widget.loaded) _controlsCard(),
         if (!widget.loaded) _storedNotice(),
+        if (_textSourced) _textSourceNotice(),
         _textCard(draft),
         _functionCard(draft),
-        _valueSection(draft, ScriptValueCategory.input),
-        _valueSection(draft, ScriptValueCategory.output),
-        _valueSection(draft, ScriptValueCategory.variable),
-        _valueSection(draft, ScriptValueCategory.constant),
-        _functionsCard(draft),
-        _instructionsCard(draft),
+        // The declaration and instruction cards describe a DRAFT. A script opened from its record
+        // has a document instead, so those cards would be empty and would offer edits the save
+        // does not read: the text is its source, and its document is what is compiled.
+        if (!_textSourced) ...[
+          _valueSection(draft, ScriptValueCategory.input),
+          _valueSection(draft, ScriptValueCategory.output),
+          _valueSection(draft, ScriptValueCategory.variable),
+          _valueSection(draft, ScriptValueCategory.constant),
+          _functionsCard(draft),
+          _instructionsCard(draft),
+        ],
         _bytecodeCard(),
         _validityCard(),
       ],
