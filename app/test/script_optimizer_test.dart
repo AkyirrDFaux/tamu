@@ -180,6 +180,71 @@ void main() {
     });
   });
 
+  group('strength reduction', () {
+    test('x + 0 collapses to x', () {
+      expect(
+        _optimised([_i('Push', 3), _i('PushImm', 0), _i('Add', 2), _i('Store', 4)]),
+        ['Push 3', 'Store 4'],
+      );
+    });
+
+    test('x - 0 collapses to x', () {
+      expect(
+        _optimised([_i('Push', 3), _i('PushImm', 0), _i('Subtract', 2)]),
+        ['Push 3'],
+      );
+    });
+
+    test('x * 0 collapses to the zero, and the operand push goes with it', () {
+      expect(
+        _optimised([_i('Push', 3), _i('PushImm', 0), _i('Multiply', 2)]),
+        ['PushImm 0'],
+      );
+    });
+
+    test('x * 0 keeps an operand that can fault, and therefore keeps the multiply', () {
+      // `IntToNumber` faults TYPE beyond +-32767, so it must stay; and since the multiply is the
+      // only instruction that pops the value it produced, the whole shape stays.
+      expect(
+        _optimised([
+          _i('Push', 3),
+          _i('IntToNumber'),
+          _i('PushImm', 0),
+          _i('Multiply', 2),
+        ]),
+        ['Push 3', 'IntToNumber 0', 'PushImm 0', 'Multiply 2'],
+      );
+    });
+
+    test('x * 1.0 and x / 1.0 collapse to x', () {
+      final data = <int>[65536]; // 1.0 in Q16.16
+      expect(
+        _optimised([_i('Push', 3), _i('PushConst', 0), _i('Multiply', 2)], data: data),
+        ['Push 3'],
+      );
+      expect(
+        _optimised([_i('Push', 3), _i('PushConst', 0), _i('Divide', 2)], data: data),
+        ['Push 3'],
+      );
+    });
+
+    test('multiplying by the INTEGER 1 is not the identity and is left alone', () {
+      // `(x * 1) >> 16` is 0, so `PushImm 1` before a Multiply must never be dropped.
+      expect(
+        _optimised([_i('Push', 3), _i('PushImm', 1), _i('Multiply', 2)]),
+        ['Push 3', 'PushImm 1', 'Multiply 2'],
+      );
+    });
+
+    test('x / 2 is still a division: the ISA has no shift and the truncation matters', () {
+      final data = <int>[131072]; // 2.0
+      expect(
+        _optimised([_i('Push', 3), _i('PushConst', 0), _i('Divide', 2)], data: data),
+        ['Push 3', 'PushConst 0', 'Divide 2'],
+      );
+    });
+  });
+
   group('unreachable code', () {
     test('a statement after a Return is removed', () {
       expect(

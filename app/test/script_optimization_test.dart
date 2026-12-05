@@ -92,7 +92,7 @@ const List<_Case> _cases = [
   _Case('x + 0', 'index x\nindex y\ny = x + 0\n'),
   _Case('x * 1', 'index x\nindex y\ny = x * 1\n'),
   _Case('x * 0', 'index x\nindex y\ny = x * 0\n'),
-  _Case('a number x * 0', 'number x\nnumber y\ny = x * 0\n'),
+  _Case('a number x * 0', 'number x\nnumber y\nx = 1\ny = x * 0\n'),
   _Case('store then push', 'index a\nindex b\nindex c\na = b + 1\nc = a\n'),
   _Case('dead store', 'index a\na = 1\na = 2\na = 3\n'),
   _Case('while over a false fact', 'index a\nwhile (1 == 0):\n\ta = a + 1\n'),
@@ -140,6 +140,52 @@ void main() {
     );
     expect(plain.report.instructionCount, greaterThan(0));
     expect(optimised.report.instructionCount, greaterThan(0));
+  });
+
+  group('strength reduction', () {
+    test('x + 0 and x * 1 lose their identity operand', () {
+      for (final entry in {
+        'x + 0': ('index x\nindex y\ny = x + 0\n', 'Push cell 0'),
+        'x * 1': ('index x\nindex y\ny = x * 1\n', 'Push cell 0'),
+      }.entries) {
+        final (optimised, plain) = _measure(entry.key, entry.value.$1);
+        expect(
+          optimised.report.instructionCount,
+          lessThan(plain.report.instructionCount),
+          reason: entry.key,
+        );
+      }
+    });
+
+    test('a multiplication of a number by zero is the zero', () {
+      // `x = 1` first, so the operand's push is not the body's first instruction: a branch may
+      // land on the first instruction, and this rewrite removes the operand's push.
+      final (optimised, plain) = _measure(
+        'a number x * 0',
+        'number x\nnumber y\nx = 1\ny = x * 0\n',
+      );
+      expect(optimised.report.instructionCount, lessThan(plain.report.instructionCount));
+      expect(_body(optimised), contains('PushImm imm 0'));
+      expect(_body(optimised), isNot(contains('Multiply count 2')));
+    });
+
+    test('an INDEX multiplied by zero keeps its conversion, and so keeps the multiply', () {
+      // `IntToNumber` can fault (it refuses a value beyond +-32767), so the operand cannot be
+      // dropped - and without dropping it the multiply cannot go either.
+      final (optimised, plain) = _measure('x * 0', 'index x\nindex y\ny = x * 0\n');
+      expect(
+        optimised.report.instructionCount,
+        plain.report.instructionCount,
+        reason: 'the conversion is the reason there is nothing to save here',
+      );
+      expect(_body(optimised), contains('Multiply count 2'));
+    });
+
+    test('a division by two is NOT reduced: no shift exists and the rounding matters', () {
+      final (optimised, plain) = _measure('x / 2', 'index x\nindex y\ny = x / 2\n');
+      expect(_listing(optimised), _listing(plain));
+      expect(_listing(optimised), contains('Divide count 2'));
+    });
   });
 
   group('unreachable code', () {

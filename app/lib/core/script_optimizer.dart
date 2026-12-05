@@ -36,8 +36,11 @@ abstract final class ScriptOptPass {
   /// Instructions no path from a body's entry reaches are removed.
   static const String unreachable = 'unreachable';
 
+  /// An operation with an identity operand collapses to its operand.
+  static const String strength = 'strength';
+
   /// Every pass, in the order they run.
-  static const Set<String> all = {propagate, fold, unreachable};
+  static const Set<String> all = {propagate, fold, strength, unreachable};
 }
 
 /// One row an optimisation can see: the instruction, the cells a field operation moves, where it
@@ -128,6 +131,9 @@ ScriptOptResult optimizeScriptStream(
       changed = stream.propagate() || changed;
     }
     if (passes.contains(ScriptOptPass.fold)) changed = stream.fold(counts) || changed;
+    if (passes.contains(ScriptOptPass.strength)) {
+      changed = stream.strength(counts) || changed;
+    }
     if (passes.contains(ScriptOptPass.unreachable)) {
       // Last, so it removes what the folds left behind rather than instructions a later fold
       // would have deleted anyway (which would under-report the fold's own saving).
@@ -246,6 +252,89 @@ class _Stream {
       changed = true;
     }
     return changed;
+  }
+
+  /// Collapses `value <identity> op`, where the operation cannot change the value or must
+  /// produce the identity itself.
+  ///
+  /// Four shapes, each one arithmetic fact about the VM's own operations:
+  ///
+  ///  * `x + 0` and `x - 0` are `x`. `0` here is the cell the immediate 0 pushes, whose 32-bit
+  ///    value is 0 in both integer and Q16.16 reading, and `Add`/`Subtract` are wrapping integer
+  ///    operations, so adding or subtracting zero is the identity.
+  ///  * `x * 0` is 0: `Multiply` is `(a * b) >> 16`, so a zero operand makes the product zero
+  ///    whatever the other operand is, and it cannot fault. The other operand's push is deleted
+  ///    too when it is a plain push (`Push`/`PushImm`/`PushConst`); a `ReadField` or a conversion is
+  ///    left in place, because it can fault and a script that would have faulted must still fault.
+  ///  * `x * 1.0` and `x / 1.0` are `x`. The identity is 65,536 - 1.0 in Q16.16 - NOT the integer
+  ///    1, because `Multiply` scales: `(x * 1) >> 16` is 0, not x. Division by 1.0 is
+  ///    `(x << 16) / 65,536`, which is exact for every x and cannot overflow.
+  ///
+  /// There is no shift form: this instruction set states no shift instruction
+  /// (`scriptInstructionTable`), so `x * 4` and `x / 2` stay a multiply and a divide. That is the
+  /// safe answer for the division anyway - `x / 2` truncates toward zero, which a right shift does
+  /// not for a negative x.
+  bool strength(Map<String, int> counts) {
+    var changed = false;
+    for (var i = rows.length - 1; i >= 2; i--) {
+      final op = rows[i];
+      if (op.isTarget) continue;
+      final mnemonic = op.mnemonic;
+      if (op.instruction.parameter != 2) continue;
+      final literal = constantOf(rows[i - 1]);
+      if (literal == null) continue;
+      final left = rows[i - 2];
+
+      // `x + 0` / `x - 0`: the operation is the identity, so it and its literal both go.
+      if ((mnemonic == 'Add' || mnemonic == 'Subtract') && literal == 0) {
+        if (rows[i - 1].isTarget) continue;
+        rows.removeRange(i - 1, i + 1);
+        counts[ScriptOptPass.strength] =
+            (counts[ScriptOptPass.strength] ?? 0) + 2;
+        changed = true;
+        i -= 1;
+        continue;
+      }
+
+      // `x * 0`: the product is zero whatever x is, so the two become one push of 0.
+      if (mnemonic == 'Multiply' && literal == 0) {
+        // The multiply consumes BOTH operands and pushes one, so the rewrite is only a rewrite
+        // when the left operand's push goes with it: with the operand left in place its value
+        // would stay on the stack and every later instruction would read the wrong cell.
+        if (rows[i - 1].isTarget || left.isTarget || !_isPlainPush(left)) continue;
+        rows[i].instruction = literalPush(0);
+        rows[i].fieldCells = 0;
+        rows.removeRange(i - 1, i);
+        rows.removeAt(i - 2);
+        counts[ScriptOptPass.strength] =
+            (counts[ScriptOptPass.strength] ?? 0) + 2;
+        changed = true;
+        i -= 2;
+        continue;
+      }
+
+      // `x * 1.0` / `x / 1.0`: the literal is the Q16.16 one, and the operation is the identity.
+      if ((mnemonic == 'Multiply' || mnemonic == 'Divide') && literal == 65536) {
+        if (rows[i - 1].isTarget) continue;
+        rows.removeRange(i - 1, i + 1);
+        counts[ScriptOptPass.strength] =
+            (counts[ScriptOptPass.strength] ?? 0) + 2;
+        changed = true;
+        i -= 1;
+      }
+    }
+    return changed;
+  }
+
+  /// A push that cannot fault and yields one cell: what `x * 0` may drop with the multiply.
+  bool _isPlainPush(ScriptOptRow row) {
+    switch (row.mnemonic) {
+      case 'Push':
+      case 'PushImm':
+      case 'PushConst':
+        return true;
+    }
+    return false;
   }
 
   /// Removes every instruction no path from a body's entry reaches.
