@@ -1,6 +1,6 @@
 The text of a Script: the bindings, constants, variables, structs, functions and body an author writes, which the app compiles into a `SCR_XXX` body. Its form is C's and its semantics are Lua's, and it is a subset of both rather than a language of its own. [[Services/Script|Script]] owns the file this text compiles to, and this document owns the text.
 ### Layout
-The text is the whole [[Services/Script|Script]], and its first line is a declaration. No header line names it: the setup holds the slot the Script runs in and the file name carries the name, so neither is written twice.
+The text is the whole [[Services/Script|Script]], and every declaration sits above the body. No header line names it: the setup holds the slot the Script runs in and the file name carries the name, so neither is written twice.
 - One declaration or statement to a line, and the line's end is the end of it: no semicolon, no brace and no continuation.
 - One tab is one level, and a block is the run of lines indented exactly one tab deeper than its header. A space in a line's leading run is refused with its line number, because a mixture counts two levels at once. The first line is level 0, and the printer writes one tab per level and never a space.
 - A header ends in `:` and takes its condition or its parameter list in parentheses: `while (true):`, never `while true:`. The headers are `struct`, `fn`, `if`, `else`, `else if`, `while` and `for`, and nothing else opens a block. A line deeper than the one above it under anything but a header is refused with its line number.
@@ -42,7 +42,7 @@ type           = scalar-type | IDENT
 scalar-type    = "number" | "index" | "bool" | "colour" | "vector" "<" NUMBER ">"
 
 block              = INDENT statement+ DEDENT
-statement          = assignment | results-assignment | call-statement
+statement          = variable | assignment | results-assignment | call-statement
                    | if | while | for-loop
                    | "break" eol | "return" ( expression ( "," expression )* )? eol
                    | "yield" eol | "end" eol
@@ -76,7 +76,7 @@ literal        = NUMBER | HEX | "true" | "false"
 
 A program is its declarations in order and then its body: the body is the statements after them, and it runs as one block from its first statement to its last. `type` naming an `IDENT` is a struct's own name, and a struct's fields are the five scalar types, so no struct holds another. `field` is a block and a key of the device's [[Services/Register|Register]], and it is the only place a block or a key is named. `qualified` is a name with an optional struct field after it, and a subscript's index is a `NUMBER` token rather than an expression, because a vector element is a compile-time cell index.
 
-A line that begins with a name is an assignment when the token after its qualifier is `=`, and a call when that token is `(`. A line that begins with `(` is a results assignment, and `-` is a target only there.
+A line that begins with a type is a `variable` declaration, wherever it sits. A line that begins with a name is a declaration of a struct variable when the token after its qualifier is another name, an assignment when that token is `=`, and a call when it is `(`. A line that begins with `(` is a results assignment, and `-` is a target only there. `variable` is the one production written in both `declaration` and `statement`, because a block declares a variable as the top level does.
 ### Types
 | Type | Cells | The cells hold |
 | ---- | ----- | -------------- |
@@ -119,7 +119,7 @@ No struct holds another: a field's type is a scalar or a vector, never a struct'
 ### Constants
 A `const` is a compile-time value: one signed literal or one bracketed literal, and its name is never assignable. `const number DUSK := 50` is one data word, and `const vector<3> WARM := [1, 0.8, 0.6]` is three, so a constant is a run of data words in the file's data section rather than a cell. Nothing evaluates an expression before the file is written, so no initialiser is more than a literal. An assignment to a constant's name is refused with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name.
 ### Variables
-A variable is a cell or a run of cells the body owns: `number prev := 0`, `index n`, `bool lit := false`. The initialiser is optional, and a variable without one starts at 0. A variable is one cell per scalar and n per `vector<n>`, and a struct variable is its fields' cells. An assignment targets a variable, an `output`'s name, a `sync`'s name, a parameter, a field of one of them, or one element of a vector, `tint[0] = 0.2`, whose index is a cell offset the compile fixes.
+A variable is a cell or a run of cells the body owns: `number prev := 0`, `index n`, `bool lit := false`. The initialiser is optional, and a variable without one starts at 0. A variable is one cell per scalar and n per `vector<n>`, and a struct variable is its fields' cells. A declaration inside a block declares a variable of the same kind: it takes its cells in the order its declaration is written, among the variables, and its name is visible from its line to the end of that block. An assignment targets a variable, an `output`'s name, a `sync`'s name, a parameter, a field of one of them, or one element of a vector, `tint[0] = 0.2`, whose index is a cell offset the compile fixes.
 ### Functions
 A signature is its results first, then `fn`, then its name and its parameters: `(number x, number y) fn g(number z, number w):` states two results and two parameters, and `() fn note(number v):` states no results. A function is visible in the whole program, above its declaration or below it.
 
@@ -174,7 +174,7 @@ A result saturates at the two ends of Q16.16, -32768 and 32767.99998474, for eve
 A pass runs from the statement the last one stopped at to the first `yield`, `delay` or `end`. A `delay` and an `end` end the pass by themselves, so neither is followed by a `yield`, and the cells keep their values between passes.
 
 A loop is judged three ways, and the judge is the compile's analysis rather than the keyword that opens it.
-- Termination proven: a `for` whose count is a literal, or a `while` whose limit follows from `const` values. It carries no yield requirement and no diagnostic, and it runs to completion in one pass, because its cost is a number the compile knows.
+- Termination proven: a `for` whose count is a compile-time number — a literal bound in the indexed form, or the `n` a selector's `vector<n>` gives — or a `while` whose limit follows from `const` values. It carries no yield requirement and no diagnostic, and it runs to completion in one pass, because its cost is a number the compile knows.
 - Non-termination proven, with no `yield`, no `delay` and no `end` in the body: `while (true)` is the plain case. It is a compile error that names the loop, refused with `SCRIPT_COMPILE_NO_BACK_EDGE`, and nothing is written.
 - Undecidable, because the limit comes from a binding or from a computed value: a warning, and the file is written all the same. The warning says the trip count cannot be proven and, where the body holds no `yield`, no `delay` and no `end`, that the loop therefore holds the pass to the 2,048-instruction budget.
 
@@ -228,14 +228,14 @@ output number spread := Panel.Spread
 		else if (t > hi):
 			hi = t
 	return last, lo, hi
-number lo
-number hi
-(-, lo, hi) = ends(quad)
-spread = hi - lo
+number lowest
+number highest
+(-, lowest, highest) = ends(quad)
+spread = highest - lowest
 end
 ```
 
-`ends` states three results and takes one parameter. Its `for` is the selector form: `t` is the element, `i` its position and `v` the `vector<4>` the call passed, so the count is the type's and the compiler proves the loop terminates without a `yield` in it. `return last, lo, hi` leaves the three results in declaration order, and `(-, lo, hi) = ends(quad)` takes all three and drops the count in the first position: the `-` holds that one position, so the count still matches the signature, and `lo` and `hi` are the two variables the statement then stores. The body writes the bound `spread` and ends the Script, which is the `Halt` that finishes the slot.
+`ends` states three results and takes one parameter. Its `for` is the selector form: `t` is the element, `i` its position and `v` the `vector<4>` the call passed, so the count is the type's and the compiler proves the loop terminates without a `yield` in it. `return last, lo, hi` leaves the three results in declaration order, and `(-, lowest, highest) = ends(quad)` takes all three and drops the count in the first position: the `-` holds that one position, so the count still matches the signature, and `lowest` and `highest` are the two variables the statement then stores. The body writes the bound `spread` and ends the Script, which is the `Halt` that finishes the slot.
 ### Departures
 Every row is a place where a C or a Lua reader's reflex is wrong.
 | Departure | Reason |
