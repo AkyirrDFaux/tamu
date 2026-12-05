@@ -175,15 +175,14 @@ class _ScriptParser {
     final first = line.tokens.first;
     if (first.kind == ScriptTokenKind.identifier) {
       switch (first.text) {
-        case 'input':
-        case 'output':
-        case 'sync':
-          return _binding(cursor);
         case 'const':
           return _constant(cursor);
         case 'struct':
           return _struct(cursor);
       }
+      // `Script Language.md:62`: "A line that begins with a name is an alias when the token after
+      // the name is `:=`".
+      if (_looksLikeAlias(line)) return _alias(cursor);
       if (_isTypeStart(line)) {
         final declaration = _variable(cursor);
         _at++;
@@ -196,43 +195,87 @@ class _ScriptParser {
     return null;
   }
 
-  /// `binding = ( "input" | "output" | "sync" ) type IDENT ":=" field eol`.
-  ScriptBindingDecl _binding(_Line cursor) {
-    final kindToken = cursor.take()!;
-    final kind = switch (kindToken.text) {
-      'input' => ScriptBindingKind.input,
-      'output' => ScriptBindingKind.output,
-      'sync' => ScriptBindingKind.sync,
-      _ => throw const _Abort(),
-    };
-    final type = _type(cursor);
-    final nameToken = _name(cursor, 'the binding\'s name');
-    if (!cursor.match(':=')) {
-      _fail(
-        ScriptDiagnostics.unexpectedToken,
-        cursor.peek() ?? nameToken,
-        'a binding links its name to a field with `:=` (Script Language.md:15,77)',
-      );
-    }
+  /// `alias = IDENT ":=" register` (`Script Language.md:87`).
+  ScriptAliasDecl _alias(_Line cursor) {
+    final nameToken = _name(cursor, 'the alias\'s name');
+    _expectSymbol(
+      cursor,
+      ':=',
+      '`:=` between the alias\'s name and the field it names (Script Language.md:87)',
+    );
     final field = _field(cursor);
     _finish(cursor);
     _at++;
-    return ScriptBindingDecl(
-      kindToken.line,
-      kindToken.column,
-      kind: kind,
-      type: type,
+    return ScriptAliasDecl(
+      nameToken.line,
+      nameToken.column,
       name: nameToken.text,
       field: field,
     );
   }
 
-  /// `field = IDENT "." IDENT`.
+  /// `register = "@" IDENT "." IDENT | "@" NUMBER "." NUMBER` (`Script Language.md:89`).
+  ///
+  /// The lexical pass reads `12.2` as one decimal, because a decimal's fraction is part of the
+  /// number (`Script Language.md:7`); the two indices are therefore one token here, and the parser
+  /// splits it at the point rather than teaching the lexical pass a second number shape.
   ScriptFieldRef _field(_Line cursor) {
-    final block = _name(cursor, 'the block\'s name');
-    _expectSymbol(cursor, '.', '`.` between the block and the field (Script Language.md:79)');
-    final field = _name(cursor, 'the field\'s name');
-    return ScriptFieldRef(block.line, block.column, block.text, field.text);
+    final at = cursor.peek();
+    if (at == null || !at.isSymbol('@')) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        at ?? _lineEnd(cursor),
+        'a field is written `@Block.Field` or `@12.2` (Script Language.md:89)',
+      );
+    }
+    cursor.take();
+    final first = cursor.peek();
+    if (first == null) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        _lineEnd(cursor),
+        '`@` names a field: `@Block.Field` or `@12.2` (Script Language.md:89)',
+      );
+    }
+    if (first.kind == ScriptTokenKind.identifier) {
+      cursor.take();
+      _expectSymbol(
+        cursor,
+        '.',
+        '`.` between the block and the field (Script Language.md:89)',
+      );
+      final field = _name(cursor, 'the field\'s name');
+      return ScriptFieldRef.named(at.line, at.column, first.text, field.text);
+    }
+    if (first.kind == ScriptTokenKind.decimal && first.text.contains('.')) {
+      cursor.take();
+      final point = first.text.indexOf('.');
+      return ScriptFieldRef.numbered(
+        at.line,
+        at.column,
+        int.parse(first.text.substring(0, point)),
+        int.parse(first.text.substring(point + 1)),
+      );
+    }
+    _fail(
+      ScriptDiagnostics.unexpectedToken,
+      first,
+      'a field is written `@Block.Field` or `@12.2` (Script Language.md:89)',
+    );
+  }
+
+  /// `field-store = register "=" expression` (`Script Language.md:89`): a store with no alias.
+  ScriptFieldStore _fieldStore(_Line cursor) {
+    final field = _field(cursor);
+    _expectSymbol(cursor, '=', '`=` before the stored expression');
+    final value = _expression(cursor);
+    _finish(cursor);
+    return ScriptFieldStore(
+      field.line,
+      field.column,
+      field: field,
+      value: value,
+    );
   }
 
   /// `constant = "const" type IDENT "=" constant-value eol`.
@@ -430,6 +473,7 @@ class _ScriptParser {
   ScriptStatement _simpleStatement(ScriptSourceLine line) {
     final cursor = _Line(line);
     final first = cursor.peek()!;
+    if (first.isSymbol('@')) return _fieldStore(cursor);
     if (_isTypeStart(line)) return _variable(cursor);
     if (first.kind == ScriptTokenKind.identifier) {
       if (first.text == 'else') {
@@ -449,6 +493,14 @@ class _ScriptParser {
         return ScriptEnd(first.line, first.column);
       }
       if (first.text == 'return') return _return(cursor);
+      if (line.tokens.length > 1 && line.tokens[1].isSymbol(':=')) {
+        _fail(
+          ScriptDiagnostics.declarationOrder,
+          first,
+          '`${first.text} :=` is an alias, a declaration, and a declaration comes before the '
+          'body: `program = declaration* statement*` (Script Language.md:12,87)',
+        );
+      }
       if (_looksLikeAssignment(line)) return _assignment(cursor);
       if (_looksLikeCall(line)) {
         final call = _call(cursor);
@@ -1248,6 +1300,15 @@ class _ScriptParser {
       return tokens[1].kind == ScriptTokenKind.identifier;
     }
     return false;
+  }
+
+  /// `Script Language.md:62`: "A line that begins with a name is an alias when the token after the
+  /// name is `:=`".
+  bool _looksLikeAlias(ScriptSourceLine line) {
+    final tokens = line.tokens;
+    return tokens.length > 1 &&
+        tokens[0].kind == ScriptTokenKind.identifier &&
+        tokens[1].isSymbol(':=');
   }
 
   /// `Script Language.md:62`: an assignment when the token after the name is `=`.

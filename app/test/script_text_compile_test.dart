@@ -10,7 +10,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/script_compiler.dart';
 import 'package:tamuapp/core/script_disassembler.dart';
 import 'package:tamuapp/core/script_draft.dart' show ScriptFieldBinding;
-import 'package:tamuapp/core/script_emitter.dart' show ScriptBindingKind;
 
 ScriptTextCompile _compile(String text, {int properties = 0}) =>
     compileScriptText(text, properties: properties);
@@ -359,7 +358,7 @@ void main() {
     });
   });
 
-  group('bindings', () {
+  group('aliases', () {
     const fields = {
       'Block.Field': ScriptFieldBinding(
         target: 0x0102,
@@ -379,38 +378,61 @@ void main() {
         type: 0x06,
         size: 4,
       ),
+      'Block.Note': ScriptFieldBinding(
+        target: 0x0405,
+        name: 'note',
+        type: 0x0A, // Text: not cells a script holds
+        size: 16,
+      ),
     };
 
-    test('an input is one read record at its cell', () {
-      const text = 'input number v := Block.Field\nnumber n\nn = v\n';
+    test('a read of the name is one ReadField against its field', () {
+      const text = 'v := @Block.Field\nnumber n\nn = v\n';
       final compiled = compileScriptText(text, fields: fields).compiled!;
-      expect(compiled.source.bindings, hasLength(1));
-      final record = compiled.source.bindings.single;
-      expect(record.target, 0x0102);
-      expect(record.cell, 0);
-      expect(record.type, 0x06);
-      expect(record.size, 4);
-      expect(record.kind, ScriptBindingKind.read);
+      // An alias is the field, not a cell mirror (Script Language.md:87), so the file carries the
+      // access and no binding record at all.
+      expect(compiled.source.bindings, isEmpty);
+      final reads = _stream(compiled).where((l) => l.startsWith('ReadField '));
+      expect(reads, hasLength(1));
+      final offset = int.parse(reads.single.split(' ').last);
+      expect(compiled.source.constants[offset], 0x0102);
     });
 
-    test('an output is one write record, and a sync is both on one cell', () {
-      const text = 'output bool lit := Block.Light\n'
-          'sync number g := Block.Gain\n'
+    test('a store into the name is one WriteField, per statement', () {
+      const text = 'lit := @Block.Light\n'
+          'g := @Block.Gain\n'
           'lit = true\n'
-          'g = 1\n';
+          'g = 1\n'
+          'number x\n'
+          'x = g\n';
       final compiled = compileScriptText(text, fields: fields).compiled!;
-      expect(compiled.source.bindings, hasLength(3));
-      expect(compiled.source.bindings[0].kind, ScriptBindingKind.write);
-      expect(compiled.source.bindings[0].cell, 0);
-      expect(compiled.source.bindings[1].kind, ScriptBindingKind.read);
-      expect(compiled.source.bindings[1].cell, 1);
-      expect(compiled.source.bindings[2].kind, ScriptBindingKind.write);
-      expect(compiled.source.bindings[2].cell, 1);
+      expect(compiled.source.bindings, isEmpty);
+      // Two stores, one access each, and one read of `g` where the line reads it - never a
+      // mirror refreshed before the dispatch.
+      expect(
+        _stream(compiled).where((l) => l.startsWith('WriteField ')),
+        hasLength(2),
+      );
+      expect(
+        _stream(compiled).where((l) => l.startsWith('ReadField ')),
+        hasLength(1),
+      );
     });
 
     test('a field the metadata does not hold is refused by name', () {
       expect(
-        () => compileScriptText('input number v := Block.Nope\n'),
+        () => compileScriptText('v := @Block.Nope\n'),
+        throwsA(
+          isA<ScriptCompileRefused>().having(
+            (r) => r.fault,
+            'fault',
+            ScriptCompileFault.unresolvedBinding,
+          ),
+        ),
+      );
+      // A number is resolved against the metadata too: no guessed `BlockInfo`.
+      expect(
+        () => compileScriptText('v := @9.9\n', fields: fields),
         throwsA(
           isA<ScriptCompileRefused>().having(
             (r) => r.fault,
@@ -421,12 +443,9 @@ void main() {
       );
     });
 
-    test('a declaration that disagrees with the field is refused', () {
+    test('a field whose metadata is not cells a script holds is refused', () {
       expect(
-        () => compileScriptText(
-          'input number v := Block.Light\n',
-          fields: fields,
-        ),
+        () => compileScriptText('v := @Block.Note\n', fields: fields),
         throwsA(
           isA<ScriptCompileRefused>().having(
             (r) => r.fault,

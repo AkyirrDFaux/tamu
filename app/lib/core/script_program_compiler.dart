@@ -172,6 +172,7 @@ class _ProgramSlot {
     this.struct,
     this.isConstant = false,
     this.readOnly = false,
+    this.alias,
   });
 
   final int base;
@@ -182,6 +183,11 @@ class _ProgramSlot {
   final bool isConstant;
   final bool readOnly;
 
+  /// The field an alias slot stands for, so every access can read the field at the line it runs
+  /// and write it back where the line stores (`Script Language.md:87`). Null for every other
+  /// declaration.
+  final _AliasCells? alias;
+
   _ProgramSlot element(int index, ScriptType elementType) => _ProgramSlot(
     base + index,
     1,
@@ -189,7 +195,29 @@ class _ProgramSlot {
     '$name[$index]',
     isConstant: isConstant,
     readOnly: readOnly,
+    alias: alias,
   );
+}
+
+/// One alias's field: the data word its `BlockInfo` occupies, the first cell of the range the body
+/// works in and how many cells the field spans.
+class _AliasCells {
+  const _AliasCells({
+    required this.word,
+    required this.base,
+    required this.cells,
+  });
+
+  /// The data-word offset of the field's `BlockInfo`, which a `ReadField`/`WriteField` parameter
+  /// names.
+  final int word;
+
+  /// The first cell of the body's own range for the field.
+  final int base;
+
+  /// The field's length in cells: one access moves all of them, never a subset
+  /// (`Script Language.md:89`).
+  final int cells;
 }
 
 /// The cells one body has spoken for, and the offset of each declaration in it.
@@ -262,16 +290,39 @@ class _ProgramFrontEnd {
   final Map<int, List<int>> edges = {};
   final List<ScriptSourceBinding> bindings = [];
 
-  /// One `alias` description record per `:=` binding: the name the text gave the field, the
-  /// field's `BlockInfo`, its length in cells and both names as stored. A binding a script reads
-  /// and writes is one declaration and so one record, because direction no longer decides what
-  /// the metadata says. The record is what lets a view print `@Block.Field` for a field access
-  /// and a text be rebuilt from the image alone.
+  /// One `alias` description record per field the script names: the name the text gave the field
+  /// (`:=`) or empty when the text only ever stores into it inline, the field's `BlockInfo`, its
+  /// length in cells and both names as stored. A field the script reads and writes is one
+  /// declaration and so one record, because direction no longer decides what the metadata says.
+  /// The record is what lets a view print `@Block.Field` for a field access and a text be rebuilt
+  /// from the image alone.
   final List<ScriptDescriptionEntry> aliases = [];
+
+  /// The `BlockInfo` word of every field an alias record already names, so a field stored inline
+  /// as well as aliased keeps the one record that carries its name.
+  final Set<int> aliasInfos = {};
+
+  /// The compile-time view of each alias's field, derived from the metadata: an alias states no
+  /// type (`Script Language.md:87`).
+  final Map<ScriptAliasDecl, ScriptType> aliasTypes = {};
+
+  /// Each alias's field: its `BlockInfo` word in the data section and the cells the body works in.
+  final Map<ScriptAliasDecl, _AliasCells> aliasCells = {};
+
+  /// The data word each inline store's field `BlockInfo` occupies, how many cells it moves and the
+  /// type those cells hold.
+  final Map<ScriptFieldStore, int> storeWords = {};
+  final Map<ScriptFieldStore, int> storeCells = {};
+  final Map<ScriptFieldStore, DataType> storeTypes = {};
+
   final Map<String, _ProgramSlot> constants = {};
 
   /// The data words the named constants occupy, in declaration order.
   final List<int> data = [];
+
+  /// The alias names the body stores into, collected once before the body is laid out, so a store
+  /// into a read-only field is refused by name (`Script Language.md:83`).
+  final Set<String> writtenAliases = {};
 
   /// Names whose value is a literal the compile can read: a `const` whose value is a literal, or a
   /// top-level variable declared with a literal initializer that no body stores into.
@@ -290,6 +341,7 @@ class _ProgramFrontEnd {
       if (declaration is ScriptStructDecl) structs[declaration.name] = declaration;
     }
     _fillLiteralValues();
+    _scanStoredAliases();
     for (final declaration in program.functions) {
       functionIndex[declaration.name] = bodies.length;
       final plan = _FramePlan();
@@ -335,8 +387,8 @@ class _ProgramFrontEnd {
     mainPlan = _FramePlan();
     for (final declaration in program.declarations) {
       switch (declaration) {
-        case ScriptBindingDecl binding:
-          _planBinding(binding);
+        case ScriptAliasDecl alias:
+          _planAlias(alias);
         case ScriptConstDecl constant:
           _planConstant(constant);
         case ScriptVarDecl variable:
@@ -357,8 +409,8 @@ class _ProgramFrontEnd {
     mainScope = _Scope(null);
     for (final declaration in program.declarations) {
       switch (declaration) {
-        case ScriptBindingDecl binding:
-          mainScope.declare(binding.name, _declaredSlot(binding));
+        case ScriptAliasDecl alias:
+          mainScope.declare(alias.name, _declaredSlot(alias));
         case ScriptVarDecl variable:
           mainScope.declare(variable.name, _declaredSlot(variable));
         case ScriptConstDecl constant:
@@ -366,6 +418,52 @@ class _ProgramFrontEnd {
         default:
           break;
       }
+    }
+  }
+
+  /// Collects every alias name the body stores into.
+  ///
+  /// An alias states no direction (`Script Language.md:87`), so the only thing the compile needs
+  /// before laying the body out is whether a name is written at all: a store into a read-only
+  /// field has to be refused by name rather than written to fail at load
+  /// (`Script Language.md:83`). A store into a member or an element of the name (`s[0] = 1`) is a
+  /// store into the field.
+  void _scanStoredAliases() {
+    void target(ScriptTarget t) {
+      if (t is ScriptLvalue) writtenAliases.add(t.name.name);
+    }
+
+    void body(List<ScriptStatement> statements) {
+      for (final statement in statements) {
+        switch (statement) {
+          case ScriptAssign assign:
+            target(assign.target);
+          case ScriptResultAssign assign:
+            for (final t in assign.targets) {
+              target(t);
+            }
+          case ScriptForIndex loop:
+            target(loop.stepTarget);
+            body(loop.body);
+          case ScriptIf branch:
+            for (final arm in branch.branches) {
+              body(arm.body);
+            }
+            final elseBody = branch.elseBody;
+            if (elseBody != null) body(elseBody);
+          case ScriptWhile loop:
+            body(loop.body);
+          case ScriptForSelector loop:
+            body(loop.body);
+          default:
+            break;
+        }
+      }
+    }
+
+    body(program.statements);
+    for (final function in program.functions) {
+      body(function.body);
     }
   }
 
@@ -448,10 +546,10 @@ class _ProgramFrontEnd {
 
   _ProgramSlot _declaredSlot(ScriptDeclaration declaration) {
     final (name, type, readOnly) = switch (declaration) {
-      ScriptBindingDecl binding => (
-        binding.name,
-        binding.type,
-        binding.kind == ast.ScriptBindingKind.input,
+      ScriptAliasDecl alias => (
+        alias.name,
+        aliasTypes[alias]!,
+        false,
       ),
       ScriptVarDecl variable => (variable.name, variable.type, false),
       _ => throw StateError('not a value declaration'),
@@ -463,6 +561,7 @@ class _ProgramFrontEnd {
       name,
       struct: type.kind == ScriptTypeKind.named ? structs[type.name] : null,
       readOnly: readOnly,
+      alias: declaration is ScriptAliasDecl ? aliasCells[declaration] : null,
     );
   }
 
@@ -495,6 +594,8 @@ class _ProgramFrontEnd {
       switch (statement) {
         case ScriptVarDecl variable:
           plan.allocate(variable, cellsOfType(variable.type, variable.line));
+        case ScriptFieldStore store:
+          _planFieldStore(store);
         case ScriptIf branch:
           for (final arm in branch.branches) {
             planBlock(arm.body, plan);
@@ -515,83 +616,219 @@ class _ProgramFrontEnd {
     }
   }
 
-  void _planBinding(ScriptBindingDecl binding) {
-    final field = fields[binding.field.text];
-    final cells = cellsOfType(binding.type, binding.line);
+  /// Plans one `name := @Block.Field`: the name's cells, the alias record that names the field and
+  /// the binding records the body's own use of the name needs.
+  ///
+  /// The field is resolved against the metadata the compile was given and never guessed
+  /// (`Script Language.md:83`): a field the device does not have is
+  /// [ScriptCompileFault.unresolvedBinding] and the declaration. The type comes from that metadata
+  /// too, because an alias states none (`Script Language.md:87`).
+  void _planAlias(ScriptAliasDecl alias) {
+    final field = _resolveField(
+      alias.field,
+      alias.line,
+      'the field the alias "${alias.name}" names',
+    );
+    final type = _aliasTypeView(field, alias);
+    final cells = cellsOfType(type, alias.line);
     if (cells > scriptDescriptionAliasMaxCells) {
       // The alias record states the field's cell count as a `uint16`. A bigger field has no
       // record that can name it, so the compile says so instead of writing a wrapped count.
       throw ScriptCompileRefused(
         ScriptCompileFault.bindingTooLarge,
-        binding.line,
-        'the binding "${binding.name}" is ${binding.type.text}, $cells cells, and an alias '
+        alias.line,
+        'the alias "${alias.name}" names ${alias.field.atText}, ${field.size} B, and an alias '
         'record states its cell count as a uint16: it cannot state more than '
         '$scriptDescriptionAliasMaxCells cells, so the compile refuses rather than write a '
         'truncated length',
       );
     }
-    mainPlan.allocate(binding, cells);
-    if (field == null) {
+    mainPlan.allocate(alias, cells);
+    aliasTypes[alias] = type;
+    final cell = mainPlan.offsetOf(alias, alias.line);
+    final word = data.length;
+    data.add(field.target);
+    final access = _AliasCells(word: word, base: cell, cells: cells);
+    aliasCells[alias] = access;
+    if (writtenAliases.contains(alias.name) && field.readOnly) {
       throw ScriptCompileRefused(
-        ScriptCompileFault.unresolvedBinding,
-        binding.line,
-        'the binding "${binding.name}" names ${binding.field.text}, and the device metadata '
-        'the compile was given holds no such field: it cannot be bound to a guessed BlockInfo '
-        '(Script Language.md:83)',
+        ScriptCompileFault.readOnlyBinding,
+        alias.line,
+        'the alias "${alias.name}" is stored into, and ${alias.field.atText} is read-only: the '
+        'write cannot succeed (Script Language.md:83)',
       );
     }
-    final declared = _programDataType(binding.type);
-    final bytes = cells * 4;
-    if (DataType.fromValue(field.type) != declared || field.size != bytes) {
-      throw ScriptCompileRefused(
-        ScriptCompileFault.bindingType,
-        binding.line,
-        'the binding "${binding.name}" is ${binding.type.text}, $bytes B, and '
-        '${binding.field.text} is ${DataType.fromValue(field.type).word}, ${field.size} B: '
-        'the record must state the field\'s own metadata (Script.md:317)',
-      );
-    }
-    final cell = mainPlan.offsetOf(binding, binding.line);
+    _recordAlias(
+      field: field,
+      name: alias.name,
+      cells: cells,
+      fieldName: alias.field.byNumber
+          ? field.name
+          : scriptStoredName(alias.field.field!),
+      blockName: alias.field.byNumber
+          ? ''
+          : scriptStoredName(alias.field.block!),
+    );
+  }
+
+  /// Adds an alias record for [field], unless one already names it.
+  ///
+  /// A field the text aliases AND stores into inline is one field, so it carries the one record
+  /// that has a name; the inline store alone leaves the name empty (`Script Language.md:89`).
+  void _recordAlias({
+    required ScriptFieldBinding field,
+    required String name,
+    required int cells,
+    required String fieldName,
+    required String blockName,
+  }) {
+    if (!aliasInfos.add(field.target)) return;
     aliases.add(
       ScriptDescriptionEntry.alias(
         blockInfo: field.target,
         count: cells,
-        name: binding.name,
-        fieldName: scriptStoredName(binding.field.field),
-        blockName: scriptStoredName(binding.field.block),
+        name: name,
+        fieldName: fieldName,
+        blockName: blockName,
       ),
     );
-    if (binding.kind != ast.ScriptBindingKind.output) {
-      bindings.add(
-        ScriptSourceBinding(
-          target: field.target,
-          cell: cell,
-          type: field.type,
-          size: field.size,
-          kind: ScriptBindingKind.read,
-        ),
+  }
+
+  /// The compile-time view of an alias's field, from the field's own metadata.
+  ///
+  /// `Script Language.md:87`: an alias carries no type, because it is the field. A field of one
+  /// cell is that cell's type; a field of several is that many `number` cells, addressed by
+  /// subscript. A field a script cannot hold as cells - `Text`, a name, a dictionary marker - is
+  /// refused rather than viewed as something it is not.
+  ScriptType _aliasTypeView(ScriptFieldBinding field, ScriptAliasDecl alias) {
+    final dataType = DataType.fromValue(field.type);
+    final supported =
+        dataType == DataType.number ||
+        dataType == DataType.integer ||
+        dataType == DataType.bool_ ||
+        dataType == DataType.colour ||
+        dataType == DataType.vector ||
+        dataType == DataType.matrix;
+    if (!supported) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.bindingType,
+        alias.line,
+        'the alias "${alias.name}" names ${alias.field.atText}, a ${dataType.word} field: a '
+        'script holds number, index, bool and colour cells, so this one has no view to compile '
+        'against (Script Language.md:25-26)',
       );
     }
-    if (binding.kind != ast.ScriptBindingKind.input) {
-      if (field.readOnly) {
-        throw ScriptCompileRefused(
-          ScriptCompileFault.readOnlyBinding,
-          binding.line,
-          'the binding "${binding.name}" is a '
-          '${binding.kind == ast.ScriptBindingKind.sync ? 'sync' : 'write'} binding, and '
-          '${binding.field.text} is read-only: the write cannot succeed',
-        );
+    if (field.size < 4 || field.size % 4 != 0) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.bindingType,
+        alias.line,
+        'the alias "${alias.name}" names ${alias.field.atText}, whose size is ${field.size} B: '
+        'a field a script holds is a whole number of 4-byte cells (Script.md:317)',
+      );
+    }
+    final cells = field.size ~/ 4;
+    if (cells > 1) return ScriptType.vector(cells);
+    return switch (dataType) {
+      DataType.number => const ScriptType.number(),
+      DataType.integer => const ScriptType.index(),
+      DataType.bool_ => const ScriptType.bool(),
+      DataType.colour => const ScriptType.colour(),
+      _ => ScriptType.vector(cells),
+    };
+  }
+
+  /// Plans one inline store: the data word its field's `BlockInfo` occupies and the record with no
+  /// name.
+  ///
+  /// The store carries no cell and no binding record: it writes the field where the line stands
+  /// (`Script Language.md:89`), so the body holds the one access and the alias record says what
+  /// field that access named.
+  void _planFieldStore(ScriptFieldStore store) {
+    final field = _resolveField(
+      store.field,
+      store.line,
+      'the field this store names',
+    );
+    final dataType = DataType.fromValue(field.type);
+    if (field.size < 4 || field.size % 4 != 0) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.bindingType,
+        store.line,
+        'the store names ${store.field.atText}, whose size is ${field.size} B: a field a script '
+        'holds is a whole number of 4-byte cells (Script.md:317)',
+      );
+    }
+    final cells = field.size ~/ 4;
+    final supported =
+        dataType == DataType.number ||
+        dataType == DataType.integer ||
+        dataType == DataType.bool_ ||
+        dataType == DataType.colour ||
+        dataType == DataType.vector ||
+        dataType == DataType.matrix;
+    if (!supported) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.bindingType,
+        store.line,
+        'the store names ${store.field.atText}, a ${dataType.word} field: a script holds number, '
+        'index, bool and colour cells, so this one cannot be written from a script '
+        '(Script Language.md:25-26)',
+      );
+    }
+    if (field.readOnly) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.readOnlyBinding,
+        store.line,
+        'this store writes ${store.field.atText}, which is read-only: the write cannot succeed '
+        '(Script Language.md:83)',
+      );
+    }
+    storeWords[store] = data.length;
+    storeCells[store] = cells;
+    storeTypes[store] = cells > 1 ? DataType.number : dataType;
+    data.add(field.target);
+    _recordAlias(
+      field: field,
+      name: '',
+      cells: cells,
+      fieldName: store.field.byNumber
+          ? field.name
+          : scriptStoredName(store.field.field!),
+      blockName: store.field.byNumber
+          ? ''
+          : scriptStoredName(store.field.block!),
+    );
+  }
+
+  /// The device field [ref] names, or the named refusal when the metadata holds none.
+  ///
+  /// A written name is the key the caller's map holds. A number is the block type's index and the
+  /// field's index inside the field's `BlockInfo` word, which the app resolves exactly as it
+  /// resolves a name (`Script Language.md:91`); a multi-key field resolves to its lowest key,
+  /// because the field is one record and its keys are that record's cells.
+  ScriptFieldBinding _resolveField(ScriptFieldRef ref, int line, String what) {
+    ScriptFieldBinding? found;
+    if (ref.byNumber) {
+      for (final candidate in fields.values) {
+        final info = candidate.target;
+        if (((info >> 22) & 0x3FF) != ref.blockIndex) continue;
+        if (((info >> 8) & 0xFF) != ref.fieldIndex) continue;
+        if (found == null || (info & 0xFF) < (found.target & 0xFF)) {
+          found = candidate;
+        }
       }
-      bindings.add(
-        ScriptSourceBinding(
-          target: field.target,
-          cell: cell,
-          type: field.type,
-          size: field.size,
-          kind: ScriptBindingKind.write,
-        ),
+    } else {
+      found = fields[ref.text];
+    }
+    if (found == null) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.unresolvedBinding,
+        line,
+        '$what, ${ref.atText}, is not in the device metadata the compile was given: it cannot be '
+        'resolved to a guessed BlockInfo (Script Language.md:83)',
       );
     }
+    return found;
   }
 
   void _planConstant(ScriptConstDecl constant) {
@@ -672,6 +909,8 @@ class _ProgramFrontEnd {
           }
         case ScriptAssign assign:
           _scanCalls(assign.value, into);
+        case ScriptFieldStore store:
+          _scanCalls(store.value, into);
         case ScriptResultAssign assign:
           _scanCalls(assign.call, into);
         case ScriptCallStmt call:
@@ -806,12 +1045,14 @@ class _ProgramEmitter {
     _Label? label,
     int literalParameter = 0,
     _ParameterKind? literalKind,
+    int fieldCells = 0,
     bool endOfBody = false,
   }) => compiler._emit(
     mnemonic,
     label: label,
     literalParameter: literalParameter,
     literalKind: literalKind,
+    fieldCells: fieldCells,
     endOfBody: endOfBody,
   );
 
@@ -834,6 +1075,55 @@ class _ProgramEmitter {
 
   void _store(_ProgramSlot slot, int element) =>
       _emit('Store', literalParameter: slot.base + element);
+
+  /// Reads the field an alias names into the alias's own cells, at the line that reads it
+  /// (`Script Language.md:87`: a read of the name reads the field).
+  ///
+  /// One `ReadField` moves the field's whole range, so a field of several cells cannot be read a
+  /// cell at a time (`Script Language.md:89`); the values land on the stack and are stored into
+  /// the alias's cells, which is where the expression then reads them. The access touches cells
+  /// only, never values already on the stack, but it does use the stack to move them, so the
+  /// caller must stand between values.
+  void _refreshAlias(_ProgramSlot? slot) {
+    final alias = slot?.alias;
+    if (alias == null) return;
+    // The access states one key word per cell: that is the form the app's instruction table gives
+    // `ReadField` ("count -> count + 1", `Script.md:157`), and the only shape its stack proof
+    // accepts for a field longer than one cell.
+    for (var key = 0; key < alias.cells; key++) {
+      _pushLiteral(0);
+    }
+    _emit(
+      'ReadField',
+      literalParameter: alias.word,
+      literalKind: _ParameterKind.offset,
+      fieldCells: alias.cells,
+    );
+    _emit('Drop'); // the status: this source model reads a value, not a status
+    for (var cell = alias.cells - 1; cell >= 0; cell--) {
+      _emit('Store', literalParameter: alias.base + cell);
+    }
+  }
+
+  /// Writes the alias's cells back into the field, at the statement that stored into them
+  /// (`Script Language.md:87`: a store into the name writes the field).
+  ///
+  /// One `WriteField` moves the whole range, which is why a store to one cell of a field writes the
+  /// field's every cell (`Script Language.md:89`).
+  void _flushAlias(_ProgramSlot? slot) {
+    final alias = slot?.alias;
+    if (alias == null) return;
+    for (var cell = 0; cell < alias.cells; cell++) {
+      _emit('Push', literalParameter: alias.base + cell);
+    }
+    _emit(
+      'WriteField',
+      literalParameter: alias.word,
+      literalKind: _ParameterKind.offset,
+      fieldCells: alias.cells,
+    );
+    _emit('Drop'); // the status
+  }
 
   /// The exit label of the loop a `break` closes, or a refusal outside a loop.
   void _break(int line) {
@@ -915,6 +1205,30 @@ class _ProgramEmitter {
   void _block(List<ScriptStatement> body, _Ctx ctx) {
     for (final statement in body) {
       _statement(statement, ctx);
+      _flushStoredAliases(statement, ctx);
+    }
+  }
+
+  /// Writes back every alias a statement stored into (`Script Language.md:87`).
+  ///
+  /// The flush belongs to the statement, not to the store: it has to run after whatever the line
+  /// did with the cells, and one statement's aliases are its own, so a nested block's stores are
+  /// flushed by the block that emitted them.
+  void _flushStoredAliases(ScriptStatement statement, _Ctx ctx) {
+    void flush(ScriptTarget target) {
+      if (target is! ScriptLvalue) return;
+      _flushAlias(ctx.scope.lookup(target.name.name));
+    }
+
+    switch (statement) {
+      case ScriptAssign assign:
+        flush(assign.target);
+      case ScriptResultAssign assign:
+        for (final target in assign.targets) {
+          flush(target);
+        }
+      default:
+        break;
     }
   }
 
@@ -928,6 +1242,8 @@ class _ProgramEmitter {
         }
       case ScriptAssign assign:
         _assign(_target(assign.target, ctx), assign.value, ctx);
+      case ScriptFieldStore store:
+        _fieldStore(store, ctx);
       case ScriptResultAssign assign:
         _resultAssign(assign, ctx);
       case ScriptCallStmt call:
@@ -949,6 +1265,51 @@ class _ProgramEmitter {
       case ScriptEnd():
         _emit('Halt');
     }
+  }
+
+  /// `@Block.Field = value` (`Script Language.md:89`): one `WriteField` where the line stands.
+  ///
+  /// No cell is stored and no binding record is written, because the store names no name: the
+  /// access itself carries the field's `BlockInfo` from the data section, and its count moves the
+  /// whole range in one instruction - which is why a field of several cells takes a bracketed
+  /// literal of exactly that many elements and a write cannot interleave with another
+  /// (`Script Language.md:89`).
+  void _fieldStore(ScriptFieldStore store, _Ctx ctx) {
+    final word = front.storeWords[store];
+    final cells = front.storeCells[store];
+    final type = front.storeTypes[store];
+    if (word == null || cells == null || type == null) {
+      throw StateError('the plan did not resolve the store on line ${store.line}');
+    }
+    final value = store.value;
+    if (cells == 1) {
+      _value(value, ctx, want: type);
+    } else {
+      if (value is! ScriptBracket) {
+        _refuse(
+          value.line,
+          'a store to ${store.field.atText}, $cells cells, takes a bracketed literal of $cells '
+          'element(s)',
+        );
+      }
+      if (value.elements.length != cells) {
+        _refuse(
+          value.line,
+          'the literal writes ${value.elements.length} element(s) and ${store.field.atText} '
+          'holds $cells',
+        );
+      }
+      for (final element in value.elements) {
+        _value(element, ctx, want: DataType.number);
+      }
+    }
+    _emit(
+      'WriteField',
+      literalParameter: word,
+      literalKind: _ParameterKind.offset,
+      fieldCells: cells,
+    );
+    _emit('Drop'); // the status: this source model writes a value, not a status
   }
 
   _ProgramSlot _local(ScriptVarDecl variable, _Ctx ctx) {
@@ -1066,7 +1427,9 @@ class _ProgramEmitter {
     _breaks.add(exit);
     _block(statement.body, body);
     _breaks.removeLast();
-    _assign(_lvalue(statement.stepTarget, body), statement.stepValue, body);
+    final step = _lvalue(statement.stepTarget, body);
+    _assign(step, statement.stepValue, body);
+    _flushAlias(step);
     _emit('Yield');
     _emit('Jump', label: header);
     exit.at = compiler._code.length;
@@ -1074,6 +1437,7 @@ class _ProgramEmitter {
 
   void _selector(ScriptForSelector statement, _Ctx ctx) {
     final source = _containerSlot(statement.source, ctx);
+    _refreshAlias(source);
     final element = _loopVariable(
       _elementKey(statement),
       statement.elementType,
@@ -1370,6 +1734,7 @@ class _ProgramEmitter {
             'the container "${slot.name}" is not a single value',
           );
         }
+        _refreshAlias(slot);
         _load(slot, 0);
         _coerce(_programDataType(slot.type), want, expression.line);
       case ScriptIndex index:
@@ -1381,6 +1746,7 @@ class _ProgramEmitter {
             'which holds ${slot.cells} element(s)',
           );
         }
+        _refreshAlias(slot);
         _load(slot, index.index);
         _coerce(
           _programDataType(_elementTypeOf(slot, index.index)),
@@ -1625,6 +1991,11 @@ class _ProgramEmitter {
 
   _ProgramSlot _lvalue(ScriptLvalue target, _Ctx ctx) {
     final base = _named(target.name, ctx);
+    // A store into ONE cell of a field still writes the field's whole range, so the cells the body
+    // is not storing have to be the field's own and not whatever a previous statement left behind.
+    // A store that covers the whole alias - a scalar, or a container assignment - needs no read
+    // first: every cell it writes is the value it was given.
+    if (target.index != null || target.name.member != null) _refreshAlias(base);
     if (target.index == null) return base;
     if (base.cells <= 1) {
       _refuse(
@@ -1668,6 +2039,7 @@ class _ProgramEmitter {
     final cells = destination.cells;
     if (value is ScriptNameRef || value is ScriptIndex) {
       final source = _containerSlot(value, ctx);
+      _refreshAlias(source);
       if (source.cells != cells) {
         _refuse(
           value.line,
@@ -1763,6 +2135,8 @@ class _ProgramEmitter {
     final cells = destination.cells;
     final leftSlot = _maybeContainer(expression.left, ctx);
     final rightSlot = _maybeContainer(expression.right, ctx);
+    _refreshAlias(leftSlot);
+    _refreshAlias(rightSlot);
     if (leftSlot != null && rightSlot != null) {
       if (leftSlot.cells != cells || rightSlot.cells != cells) {
         _refuse(
@@ -1903,6 +2277,13 @@ class _ProgramEmitter {
       );
     }
     final declaration = front.bodies[function]!;
+    // The targets are resolved BEFORE the call: a store into an alias reads the field into its
+    // cells first, and that access uses the stack, so it has to stand where the stack is empty
+    // (Script Language.md:87).
+    final destinations = <_ProgramSlot?>[
+      for (final target in statement.targets)
+        target is ScriptDiscard ? null : _target(target, ctx),
+    ];
     final out = _call(call, ctx);
     var words = 0;
     for (var at = 0; at < statement.targets.length; at++) {
@@ -1924,7 +2305,7 @@ class _ProgramEmitter {
         }
         continue;
       }
-      final destination = _target(target, ctx);
+      final destination = destinations[at]!;
       if (destination.readOnly) {
         _refuse(target.line, '"${destination.name}" is read-only');
       }
@@ -1940,6 +2321,7 @@ class _ProgramEmitter {
           _store(destination, cell);
         }
       }
+      _flushAlias(destination);
     }
   }
 

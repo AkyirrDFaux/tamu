@@ -2876,19 +2876,38 @@ lowering today, recorded rather than guessed at:
   count; a struct block whose metadata says otherwise (a Matrix, or a per-field encoding) is refused
   with `SCRIPT_REFUSE_BINDING_TYPE` rather than guessed at.
 
-## The script language states aliases; the app's front end still parses the previous binding form (2026-12-05, card t_9eae02f1)
+## An alias has no spelling for the struct the document says the body declares over it (2026-12-05, card t_3502e32e)
 
-`Docs/Services/Script Language.md` (c55e306) states an alias as `lux := @Block.Frame` - no type and
-no direction - an inline store as `@Block.Field = value`, and a field named by number as `@12.2`.
-`app/lib/core/script_lexer.dart` and `script_parser.dart` still parse the previous form
-`(input | output | sync) type IDENT := Block.Field`: both the doc's alias spelling and the inline
-store are refused by the lexer, and no binding the compile writes comes from the doc's text. So an
-alias record for a field only ever written inline (description kind 5 with an empty name) can be
-WRITTEN by `ScriptEmitter` and is read and named by both views, but no text compile produces one yet
-- `app/test/script_alias_description_test.dart` builds that image through the emitter for exactly
-that reason. The description-block side is in place (`script_description.dart` payload version 3,
-one `alias` record per `:=`), so the alias-compile card records its entries the moment the front end
-accepts the document's spelling.
+`Script Language.md:87-91` is now what the app's front end parses: `lux := @Block.Frame` and
+`@Block.Field = value`, by name and by number (`@12.2`), with no type and no direction on the
+binding; `app/lib/core/script_ast.dart` has `ScriptAliasDecl` and `ScriptFieldStore`,
+`script_parser.dart` and `script_printer.dart` round-trip both, and the compile lowers an alias to a
+live `ReadField`/`WriteField` against the field's one `BlockInfo` (no binding record and no
+pre-dispatch mirror), recording one alias record per field. What is left open, for the parent:
+
+- **`:83`'s "a struct the body declares over it" has no spelling.** The alias form carries no type,
+  so nothing in a text says which declared struct a multi-key field is read through. The compile
+  therefore views a field of several cells as that many `number` cells (`vector<n>`), addressed by
+  subscript, and a member access on such an alias (`sample.x`) is refused as "not a struct". The
+  document needs a way to name the struct - or `:83` needs to say the field's keys are its cells.
+  The two-key `struct` example in that paragraph (`sample := @Block.Sample` read through a two-field
+  struct) does not compile today.
+- **A field access carries one key word per cell.** The app's instruction table still states
+  `ReadField` as `count -> count + 1` and `WriteField` as `count -> 1` (`Script.md:157`, the
+  superseded access form), so the lowering pushes `count` key words before a read and drops the
+  status after both, and a multi-cell access is the only shape the stack proof accepts. The firmware
+  has no keys and no status (`ScriptInterface` moved to the link table, see the entry below); moving
+  the app's field accesses onto the link form is that card's work, not this one's.
+- **The editor's compile names a field but not its block.** `compileScript` now records the alias
+  entries the text compile records (`script_compiler.dart` `_sourceAliases`), from the draft's own
+  `ScriptFieldBinding`: the alias name, the field's stored name and its cell count. The draft never
+  holds a block name, so the record's `blockName` is empty and a view prints the structural
+  `block<type>` - the `BlockInfo` is the id either way (`script_description.dart:30`).
+- **`SCRIPT_COMPILE_BINDING_TYPE` is no longer raised by the analysis.** With no declared type to
+  compare against a block's keys, the front end cannot check the struct rule of `:81`; the compile
+  raises the same name when the metadata the caller gives it describes a field a script cannot hold
+  as cells (a `Text` field, a size that is not whole cells, a type it does not hold). The name stays
+  in `ScriptDiagnostics` because the document quotes it.
 
 ## The script documentation still states the copy model the code no longer implements (2026-12-05, card t_09660db9)
 

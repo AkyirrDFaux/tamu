@@ -118,39 +118,78 @@ class ScriptProgram extends ScriptNode {
       declarations.whereType<ScriptFunctionDecl>();
 }
 
-/// How a binding mirrors a Register field (`Script Language.md:77`).
-enum ScriptBindingKind { input, output, sync }
-
-/// The `Block.Field` a binding names (`Script Language.md:79`: "the name after it is the field's,
-/// written `Block.Field`").
+/// The field a statement or an alias names (`Script Language.md:89`).
+///
+/// Two spellings, one node: `@Block.Field`, a block's name and one of its fields' names, and
+/// `@12.2`, the block type's index and the field's index, which the app resolves against the block
+/// metadata exactly as it resolves a name (`Script Language.md:91`).
 class ScriptFieldRef extends ScriptNode {
-  const ScriptFieldRef(super.line, super.column, this.block, this.field);
+  /// `@Block.Field`.
+  const ScriptFieldRef.named(super.line, super.column, this.block, this.field)
+    : blockIndex = null,
+      fieldIndex = null;
 
-  /// The block's name, as in `Block`.
-  final String block;
+  /// `@12.2`.
+  const ScriptFieldRef.numbered(
+    super.line,
+    super.column,
+    this.blockIndex,
+    this.fieldIndex,
+  ) : block = null,
+      field = null;
 
-  /// The field's name, as in `Field`.
-  final String field;
+  /// The block's name, as in `Block`, for a field named by name.
+  final String? block;
 
-  /// `Block.Field`.
-  String get text => '$block.$field';
+  /// The field's name, as in `Field`, for a field named by name.
+  final String? field;
+
+  /// The block type's index, for a field named by number.
+  final int? blockIndex;
+
+  /// The field's index within its block, for a field named by number.
+  final int? fieldIndex;
+
+  /// Whether the text named the field by number rather than by name.
+  bool get byNumber => blockIndex != null;
+
+  /// `Block.Field`, or `12.2` for a field named by number.
+  String get text => byNumber ? '$blockIndex.$fieldIndex' : '$block.$field';
+
+  /// `@Block.Field`, the form the language writes (`Script Language.md:89`).
+  String get atText => '@$text';
 }
 
-/// `input`/`output`/`sync` `type IDENT ":=" field` (`Script Language.md:15`).
-class ScriptBindingDecl extends ScriptDeclaration {
-  const ScriptBindingDecl(
+/// `IDENT ":=" register` (`Script Language.md:87`): a name linked to a field of the device's
+/// Register.
+///
+/// An alias carries no type and no direction, because it is the field and not a copy of it: a read
+/// of the name reads the field, a store into it writes the field, and a field the body does both
+/// to is one alias (`Script Language.md:87`).
+class ScriptAliasDecl extends ScriptDeclaration {
+  const ScriptAliasDecl(
     super.line,
     super.column, {
-    required this.kind,
-    required this.type,
     required this.name,
     required this.field,
   });
 
-  final ScriptBindingKind kind;
-  final ScriptType type;
   final String name;
   final ScriptFieldRef field;
+}
+
+/// `register "=" expression` (`Script Language.md:89`): a store with no alias at all, which
+/// writes the field where the line stands.
+class ScriptFieldStore extends ScriptStatement {
+  const ScriptFieldStore(
+    super.line,
+    super.column, {
+    required this.field,
+    required this.value,
+  });
+
+  final ScriptFieldRef field;
+  final ScriptExpression value;
 }
 
 /// `const type IDENT "=" constant-value` (`Script Language.md:17`).

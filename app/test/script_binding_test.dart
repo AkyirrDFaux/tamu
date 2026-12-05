@@ -10,8 +10,10 @@ library;
 
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/script_compiler.dart';
+import 'package:tamuapp/core/script_description.dart';
 import 'package:tamuapp/core/script_disassembler.dart';
 import 'package:tamuapp/core/script_draft.dart';
 import 'package:tamuapp/core/script_emitter.dart' show ScriptBindingKind;
@@ -166,7 +168,13 @@ void main() {
       final header = ScriptDisassembler.readHeader(compiled.image);
       expect(header.bindingOffset, header.dataEnd);
       expect(header.descriptionOffset, header.bindingOffset + 12);
-      expect(compiled.image, hasLength(header.descriptionOffset));
+      // The description block follows the records and the hash covers the file up to it; it now
+      // carries the alias record that names the bound field.
+      expect(header.descriptionLength, greaterThan(0));
+      expect(
+        compiled.image,
+        hasLength(header.descriptionOffset + header.descriptionLength),
+      );
     });
   });
 
@@ -363,6 +371,43 @@ void main() {
         ),
       );
       expect(writer.calls, isEmpty, reason: 'nothing reached the storage write');
+    });
+  });
+
+  group('the editor\'s compile records the aliases the text compile records', () {
+    test('a bound declaration contributes an alias record with its field names', () {
+      final draft = ScriptDraft(
+        inputs: [_value('lux', DataType.number, binding: _field())],
+        outputs: [
+          _value(
+            'bright',
+            DataType.number,
+            binding: _field(target: 0x01800000, name: 'Lamp Brightness'),
+          ),
+        ],
+        lines: [
+          _set(_out(0), [_in(0)]),
+          _halt(),
+        ],
+      );
+      // The compile the editor runs (`script_editor_page.dart` -> `compileScript`, and the write
+      // path `writeScriptDraft` underneath it) carries the same description records the text
+      // compile writes, so the views name the fields a drafted script binds.
+      final compiled = compileScript(draft);
+      final block = ScriptDescription.read(compiled.image)!;
+      expect(block.isVerified, isTrue, reason: block.refusal ?? '');
+      final aliases = block.fieldAliases;
+      debugPrint(
+        'editor aliases: ${aliases.values.map((a) => '${a.atLabel} (${a.name}, '
+            '${a.length} cell(s))').join(', ')}',
+      );
+      expect(aliases, hasLength(2));
+      expect(aliases[0xFC000000]?.name, 'lux');
+      expect(aliases[0xFC000000]?.fieldName, 'Ch 1 level');
+      expect(aliases[0xFC000000]?.length, 1);
+      expect(aliases[0xFC000000]?.atLabel, '@block1008.Ch 1 level');
+      expect(aliases[0x01800000]?.name, 'bright');
+      expect(aliases[0x01800000]?.fieldName, 'Lamp Brightness');
     });
   });
 }

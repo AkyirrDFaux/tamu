@@ -371,8 +371,8 @@ void main() {
           '\tnumber y\n'
           '\tnumber width\n'
           '\tnumber height\n'
-          'input number lux := Panel.Lux\n'
-          'sync Sample s := Panel.Sample\n'
+          'lux := @Panel.Lux\n'
+          's := @Panel.Sample\n'
           'number total\n'
           'total = lux\n';
       final compiled = compileScriptText(text, fields: fields).compiled!;
@@ -390,7 +390,7 @@ void main() {
       // The names as STORED: the underscore in the text is a space on the device.
       // (The compile's own record is what a text is rebuilt from.)
       final stored = compileScriptText(
-        'input number lux := Panel.Lux_value\nnumber x\nx = lux\n',
+        'lux := @Panel.Lux_value\nnumber x\nx = lux\n',
         fields: fields,
       ).compiled!;
       final folded = ScriptDescription.read(stored.image)!;
@@ -409,7 +409,7 @@ void main() {
       };
       try {
         compileScriptText(
-          'input vector<65536> huge := Panel.Huge\nnumber x\nx = 1\n',
+          'huge := @Panel.Huge\nnumber x\nx = 1\n',
           fields: hugeFields,
         );
         fail('the compile wrote an alias record for a 65,536-cell field');
@@ -423,18 +423,19 @@ void main() {
     });
 
     test('an alias used to read and to write is one entry, over two records', () {
-      const text = 'sync number g := Panel.Gain\nnumber x\ng = 1\nx = g\n';
+      const text = 'g := @Panel.Gain\nnumber x\ng = 1\nx = g\n';
       final compiled = compileScriptText(text, fields: fields).compiled!;
-      // The body keeps one read record and one write record: the device states direction.
-      expect(compiled.source.bindings, hasLength(2));
+      // The body carries one access per use of the name, and no binding record: an alias is the
+      // field, not a mirror of it (Script Language.md:87).
+      expect(compiled.source.bindings, isEmpty);
       // The metadata keeps ONE entry: the field is one field.
       final block = ScriptDescription.read(compiled.image)!;
       expect(block.fieldAliases, hasLength(1));
       expect(block.fieldAliases[0x01820600]?.name, 'g');
-      // A field the script only reads still has one record and one entry.
-      const reads = 'input number lux := Panel.Lux\nnumber x\nx = lux\n';
+      // A field the script only reads still has one entry.
+      const reads = 'lux := @Panel.Lux\nnumber x\nx = lux\n';
       final readOnly = compileScriptText(reads, fields: fields).compiled!;
-      expect(readOnly.source.bindings, hasLength(1));
+      expect(readOnly.source.bindings, isEmpty);
       expect(ScriptDescription.read(readOnly.image)!.fieldAliases, hasLength(1));
     });
   });

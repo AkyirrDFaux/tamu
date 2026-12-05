@@ -93,12 +93,17 @@ abstract final class ScriptDiagnostics {
   /// `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration."
   static const vectorLength = 'SCRIPT_COMPILE_VECTOR_LENGTH';
 
-  /// `Script Language.md:81`: a struct binding "that matches in part is refused with
-  /// `SCRIPT_COMPILE_BINDING_TYPE` and the declaration."
+  /// `Script Language.md:81`: a struct "that matches in part is refused with
+  /// `SCRIPT_COMPILE_BINDING_TYPE` and the declaration`.
+  ///
+  /// The analysis no longer compares a declared struct with a block's keys, because an alias
+  /// carries no type to compare (`Script Language.md:87`); the compile raises the same name when
+  /// the metadata the caller gives it describes a field a script cannot hold as cells.
   static const bindingType = 'SCRIPT_COMPILE_BINDING_TYPE';
 
-  /// `Script Language.md:79,120`: a store into an `input`, or into a constant's name, "is refused
-  /// with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name."
+  /// `Script Language.md:120`: a store into a constant's name "is refused with
+  /// `SCRIPT_COMPILE_READ_ONLY_NAME` and the name". Whether a store into a field may land is the
+  /// field's own read-only flag, which the compile holds and refuses by the same name.
   static const readOnlyName = 'SCRIPT_COMPILE_READ_ONLY_NAME';
 
   /// `Script Language.md:115`: "A call cycle is refused with `SCRIPT_COMPILE_RECURSION`".

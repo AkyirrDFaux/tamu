@@ -39,12 +39,12 @@ class ScriptBlockField {
 
 /// One block field the caller knows about, with the keys under it.
 ///
-/// [field] is written the way a binding writes it (`Block.Sample`), so the analysis can compare a
-/// struct binding's fields with the block's keys without inventing a name form.
+/// [field] is written the way an alias writes it (`Block.Sample`), so the analysis can give an
+/// alias the compile-time view the device's own metadata states without inventing a name form.
 class ScriptBlockKeys {
   const ScriptBlockKeys({required this.field, required this.fields});
 
-  /// `Block.Field`, exactly as a binding's `:=` names it.
+  /// `Block.Field`, exactly as an alias's `:=` names it.
   final String field;
 
   /// The keys under that field, in the order the device holds them.
@@ -111,7 +111,7 @@ class _Analyzer {
   final List<ScriptDiagnostic> _diagnostics = [];
 
   final Map<String, ScriptStructDecl> _structs = {};
-  final Map<String, ScriptBindingDecl> _bindings = {};
+  final Map<String, ScriptAliasDecl> _aliases = {};
   final Map<String, ScriptConstDecl> _constants = {};
   final Map<String, ScriptFunctionDecl> _functions = {};
   final List<Map<String, ScriptType>> _scopes = [];
@@ -155,8 +155,8 @@ class _Analyzer {
       switch (declaration) {
         case ScriptStructDecl struct:
           _structs[struct.name] = struct;
-        case ScriptBindingDecl binding:
-          _bindings[binding.name] = binding;
+        case ScriptAliasDecl alias:
+          _aliases[alias.name] = alias;
         case ScriptConstDecl constant:
           _constants[constant.name] = constant;
         case ScriptFunctionDecl function:
@@ -172,12 +172,11 @@ class _Analyzer {
     // The declarations' own checks, after every name is known so a struct type resolves.
     for (final declaration in _program.declarations) {
       switch (declaration) {
-        case ScriptBindingDecl binding:
-          _checkBinding(binding);
         case ScriptConstDecl constant:
           _checkConstant(constant);
         case ScriptVarDecl variable:
           _checkVariable(variable);
+        case ScriptAliasDecl():
         case ScriptStructDecl():
         case ScriptFunctionDecl():
           break;
@@ -236,9 +235,22 @@ class _Analyzer {
       final type = scope[name];
       if (type != null) return type;
     }
-    final binding = _bindings[name];
-    if (binding != null) return binding.type;
+    final alias = _aliases[name];
+    if (alias != null) return _aliasType(alias);
     return _constants[name]?.type;
+  }
+
+  /// The compile-time view of an alias's field, when the caller's block metadata states it.
+  ///
+  /// An alias carries no type (`Script Language.md:87`): what a cell holds is the field's own
+  /// business, and the app reads it from the Register. With the device's keys in hand the view is
+  /// their count and type - one key is a scalar, several are that many number cells - and without
+  /// them it is unknown, so no check may refuse on it.
+  ScriptType? _aliasType(ScriptAliasDecl alias) {
+    final keys = _blockKeys[alias.field.text];
+    if (keys == null || keys.fields.isEmpty) return null;
+    if (keys.fields.length == 1) return keys.fields.first.type;
+    return ScriptType.vector(keys.fields.length);
   }
 
   /// The type of [expression], or null where the front end cannot tell and therefore must not
@@ -306,35 +318,6 @@ class _Analyzer {
   // Declarations
   // ---------------------------------------------------------------------------------------------
 
-  void _checkBinding(ScriptBindingDecl binding) {
-    if (binding.type.kind != ScriptTypeKind.named) return;
-    final keys = _blockKeys[binding.field.text];
-    // "when the block is known": without the device's keys there is nothing to compare.
-    if (keys == null) return;
-    final struct = _structs[binding.type.name];
-    if (struct == null) return;
-    final matches =
-        struct.fields.length == keys.fields.length &&
-        List.generate(struct.fields.length, (index) {
-          final declared = struct.fields[index];
-          final held = keys.fields[index];
-          return declared.name == held.name && declared.type == held.type;
-        }).every((same) => same);
-    if (matches) return;
-    _error(
-      ScriptDiagnostics.bindingType,
-      binding.line,
-      binding.column,
-      '`${binding.name}` binds `${binding.type.text}` to `${binding.field.text}`, whose keys are '
-      '${_keysText(keys)}; a struct binds only when its fields match the block\'s keys exactly, in '
-      'count, type and order (Script Language.md:81)',
-    );
-  }
-
-  String _keysText(ScriptBlockKeys keys) => keys.fields
-      .map((field) => '${field.type.text} ${field.name}')
-      .join(', ');
-
   void _checkConstant(ScriptConstDecl constant) {
     _checkShape(constant.type, constant.value, constant.line, constant.column);
     _expression(constant.value);
@@ -396,6 +379,8 @@ class _Analyzer {
         }
       case ScriptCallStmt call:
         _expression(call.call);
+      case ScriptFieldStore store:
+        _expression(store.value);
       case ScriptIf branch:
         for (final arm in branch.branches) {
           _condition(arm.condition);
@@ -480,20 +465,11 @@ class _Analyzer {
     }
   }
 
-  /// `Script Language.md:79,120`: an `input`'s cells and a constant are read-only.
+  /// `Script Language.md:120`: a constant is read-only. An alias is the field itself, so whether a
+  /// store into it may land is the field's own flag, which only the compile - holding the device's
+  /// metadata - can refuse (`SCRIPT_COMPILE_READ_ONLY_NAME`).
   void _checkStore(ScriptLvalue target) {
     final name = target.name.name;
-    final binding = _bindings[name];
-    if (binding != null && binding.kind == ScriptBindingKind.input) {
-      _error(
-        ScriptDiagnostics.readOnlyName,
-        target.line,
-        target.column,
-        '`$name` is an `input`, so its cells are the body\'s to read and a store into one is '
-        'refused (Script Language.md:79)',
-      );
-      return;
-    }
     if (_constants.containsKey(name)) {
       _error(
         ScriptDiagnostics.readOnlyName,
@@ -760,7 +736,7 @@ class _Analyzer {
         // shadowed and the compile may not read through to its literal - only the declaration's
         // own literal is readable. The document does not define shadowing, so this is the
         // conservative reading of `Script Language.md:133`.
-        if (_holdsName(name.name) || _bindings.containsKey(name.name)) return false;
+        if (_holdsName(name.name) || _aliases.containsKey(name.name)) return false;
         return _constants[name.name]?.value is ScriptLiteral;
       default:
         return false;
@@ -902,6 +878,7 @@ class _Analyzer {
           if (_hasPassEnder(loop.body)) return true;
         case ScriptVarDecl():
         case ScriptAssign():
+        case ScriptFieldStore():
         case ScriptResultAssign():
         case ScriptBreak():
         case ScriptReturn():
@@ -975,6 +952,8 @@ class _Analyzer {
         _callsInExpression(assignment.call, calls);
       case ScriptCallStmt call:
         _callsInExpression(call.call, calls);
+      case ScriptFieldStore store:
+        _callsInExpression(store.value, calls);
       case ScriptIf branch:
         for (final arm in branch.branches) {
           _callsInExpression(arm.condition, calls);

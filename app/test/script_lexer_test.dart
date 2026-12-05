@@ -84,7 +84,7 @@ void main() {
   group('tokens', () {
     test('the two-character symbols are single tokens', () {
       final result = lex(
-        'sync number gain := Block.Gain\n'
+        'gain := @Block.Gain\n'
         'bool a = 1 <= 2\n'
         'bool b = 1 >= 2\n'
         'bool c = 1 != 2\n'

@@ -42,13 +42,19 @@ class ScriptRefusalCase {
 /// The valid corpus: one or more snippets for every production the grammar lists.
 const List<ScriptSnippet> scriptValidCorpus = [
   ScriptSnippet(
-    'binding: input, output and sync to Block.Field',
-    'input number value := Block.Field\n'
-        'output bool lit := Block.Light\n'
-        'sync number gain := Block.Gain\n'
+    'alias: three names linked to fields of a Register block',
+    'value := @Block.Field\n'
+        'lit := @Block.Light\n'
+        'gain := @Block.Gain\n'
         'number scaled = value + gain\n'
         'lit = scaled > 10\n'
         'gain = scaled\n',
+  ),
+  ScriptSnippet(
+    'alias: a field named by number, and an inline store with no alias',
+    'twelve := @12.2\n'
+        'twelve = 1\n'
+        '@12.3 = 2\n',
   ),
   ScriptSnippet(
     'constant: decimal, hex, negative, fraction and bracketed',
@@ -98,8 +104,8 @@ const List<ScriptSnippet> scriptValidCorpus = [
   ),
   ScriptSnippet(
     'if / else if / else, the document\'s own branch example',
-    'input number value := Block.Field\n'
-        'output number band := Block.Out\n'
+    'value := @Block.Field\n'
+        'band := @Block.Out\n'
         'if (value < 10):\n'
         '\tband = 1\n'
         'else if (value < 20):\n'
@@ -167,8 +173,8 @@ const List<ScriptSnippet> scriptValidCorpus = [
   ),
   ScriptSnippet(
     'comment: a whole-line comment and a trailing one, with blank lines free',
-    '// The binding the body reads.\n'
-        'input number value := Block.Field // trailing comment\n'
+    '// The alias the body reads.\n'
+        'value := @Block.Field // trailing comment\n'
         '\n'
         'number n = 0\n'
         'n = n + 1\n',
@@ -203,12 +209,10 @@ const List<ScriptSnippet> scriptValidCorpus = [
         'yield\n',
   ),
   ScriptSnippet(
-    'struct binding: the block is unknown, so nothing is compared',
-    'struct Sample:\n'
-        '\tnumber x\n'
-        '\tnumber y\n'
-        'sync Sample s := Block.Sample\n'
-        's.x = 1\n',
+    'alias: a field of several cells, read and written by subscript',
+    'sample := @Block.Sample\n'
+        'sample[0] = 1\n'
+        'number first = sample[1]\n',
   ),
   ScriptSnippet(
     'call statement: a declared function called twice',
@@ -370,25 +374,10 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 2,
   ),
   ScriptRefusalCase(
-    name: 'binding: a struct whose fields are not the block\'s keys',
-    text:
-        'struct Sample:\n'
-        '\tnumber x\n'
-        '\tnumber y\n'
-        '\tnumber z\n'
-        '\n'
-        'sync Sample s := Block.Sample\n',
-    diagnostic: ScriptDiagnostics.bindingType,
-    line: 6,
-    blockKeys: [
-      ScriptBlockKeys(
-        field: 'Block.Sample',
-        fields: [
-          ScriptBlockField('x', ScriptType.number()),
-          ScriptBlockField('y', ScriptType.number()),
-        ],
-      ),
-    ],
+    name: 'alias: a name linked to a field inside a block is a declaration there',
+    text: 'number n = 0\nif (n < 1):\n\tvalue := @Block.Field\n',
+    diagnostic: ScriptDiagnostics.declarationOrder,
+    line: 3,
   ),
   ScriptRefusalCase(
     name: 'break: outside any loop',
@@ -422,10 +411,16 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 2,
   ),
   ScriptRefusalCase(
-    name: 'store: an `input` is the body\'s to read',
-    text: 'input number value := Block.Field\nvalue = 1\n',
-    diagnostic: ScriptDiagnostics.readOnlyName,
+    name: 'alias: the block metadata gives the field an `index`, which no condition takes',
+    text: 'n := @Block.Count\nif (n):\n\tn = 1\n',
+    diagnostic: ScriptDiagnostics.conditionType,
     line: 2,
+    blockKeys: [
+      ScriptBlockKeys(
+        field: 'Block.Count',
+        fields: [ScriptBlockField('Count', ScriptType.index())],
+      ),
+    ],
   ),
   ScriptRefusalCase(
     name: 'store: a constant\'s name',
@@ -475,9 +470,9 @@ const List<ScriptRefusalCase> scriptWarningCorpus = [
     line: 2,
   ),
   ScriptRefusalCase(
-    name: 'for: a bound that comes from a binding',
+    name: 'for: a bound that comes from an alias',
     text:
-        'input number limit := Block.Limit\n'
+        'limit := @Block.Limit\n'
         'number total = 0\n'
         'for (index i = 0, i < limit, i = i + 1):\n'
         '\ttotal = total + i\n',

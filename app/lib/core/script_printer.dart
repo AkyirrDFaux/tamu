@@ -117,12 +117,8 @@ class _ScriptPrinter {
   // ---------------------------------------------------------------------------------------------
 
   void _declaration(ScriptDeclaration declaration, int depth) {
-    if (declaration is ScriptBindingDecl) {
-      _line(
-        depth,
-        '${_bindingWord(declaration.kind)} ${declaration.type.text} '
-        '${declaration.name} := ${declaration.field.text}',
-      );
+    if (declaration is ScriptAliasDecl) {
+      _line(depth, '${declaration.name} := ${declaration.field.atText}');
       return;
     }
     if (declaration is ScriptConstDecl) {
@@ -156,12 +152,6 @@ class _ScriptPrinter {
     throw StateError('the printer has no text for $declaration');
   }
 
-  String _bindingWord(ScriptBindingKind kind) => switch (kind) {
-    ScriptBindingKind.input => 'input',
-    ScriptBindingKind.output => 'output',
-    ScriptBindingKind.sync => 'sync',
-  };
-
   String _parameters(List<ScriptParam> parameters) => parameters
       .map((parameter) => '${parameter.type.text} ${parameter.name}')
       .join(', ');
@@ -177,6 +167,13 @@ class _ScriptPrinter {
   // ---------------------------------------------------------------------------------------------
 
   void _statement(ScriptStatement statement, int depth) {
+    if (statement is ScriptFieldStore) {
+      _line(
+        depth,
+        '${statement.field.atText} = ${_expression(statement.value)}',
+      );
+      return;
+    }
     if (statement is ScriptVarDecl) {
       _line(depth, _variable(statement));
       return;

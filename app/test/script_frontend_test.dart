@@ -80,7 +80,6 @@ void main() {
       expect(names, contains(ScriptDiagnostics.vectorLength));
       expect(names, contains(ScriptDiagnostics.structFields));
       expect(names, contains(ScriptDiagnostics.indexRange));
-      expect(names, contains(ScriptDiagnostics.bindingType));
       expect(names, contains(ScriptDiagnostics.breakOutsideLoop));
       expect(names, contains(ScriptDiagnostics.recursion));
       expect(names, contains(ScriptDiagnostics.noBackEdge));

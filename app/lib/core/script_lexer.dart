@@ -31,10 +31,9 @@ const Set<String> scriptTypeNames = {...scriptScalarTypeNames, 'vector'};
 /// The words the grammar quotes as syntax rather than as names (`Script Language.md:15-37`).
 ///
 /// A name the parser meets where one of these belongs is a refusal, not a declaration called `if`.
+/// `input`, `output` and `sync` are NOT here: the language has no binding keyword, and an alias is
+/// a name followed by `:=` (`Script Language.md:87`).
 const Set<String> scriptReservedWords = {
-  'input',
-  'output',
-  'sync',
   'const',
   'struct',
   'fn',
@@ -180,7 +179,11 @@ int? _spaceInLeadingRun(String run) {
 const List<String> _longSymbols = [':=', '==', '!=', '<=', '>=', '&&', '||'];
 
 /// The one-character symbols the grammar quotes.
+///
+/// `@` opens a register reference: `lux := @Block.Frame` and `@Block.Field = value`
+/// (`Script Language.md:87-89`).
 const Set<String> _shortSymbols = {
+  '@',
   '=',
   '<',
   '>',

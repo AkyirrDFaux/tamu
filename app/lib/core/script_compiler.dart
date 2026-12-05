@@ -52,8 +52,7 @@ library;
 import 'dart:typed_data';
 
 import 'script_analysis.dart' show ScriptBlockKeys;
-import 'script_ast.dart' hide ScriptBindingKind;
-import 'script_ast.dart' as ast show ScriptBindingKind;
+import 'script_ast.dart';
 import 'script_description.dart';
 import 'script_diagnostics.dart';
 import 'script_disassembler.dart';
@@ -678,10 +677,11 @@ class _Compiler {
     // counts travel in the description block, which is what the editor and the readable view
     // read now that the body holds none of it. A library's own functions ARE its entry table.
     //
-    // Every `:=` binding contributes one alias record for the same reason: a field access names
-    // a `BlockInfo`, and nothing else in the image says what the script called that field, so a
-    // view would have to fall back to `block6.f2`. One entry per alias, both directions together.
-    final aliases = program?.aliases ?? const <ScriptDescriptionEntry>[];
+    // Every alias the script names contributes one alias record for the same reason: a field
+    // access names a `BlockInfo`, and nothing else in the image says what the script called that
+    // field, so a view would have to fall back to `block6.f2`. One entry per alias, both
+    // directions together.
+    final aliases = _sourceAliases();
     final entries = <ScriptDescriptionEntry>[
       ...aliases,
       for (final f in compiledFunctions)
@@ -871,6 +871,37 @@ class _Compiler {
         'read-only: the write cannot succeed',
       );
     }
+  }
+
+  /// The alias records the description block carries: one per field the script's declarations bind.
+  ///
+  /// `Script Language.md:87`: an alias is a name linked to a field, and nothing in the body says
+  /// what the script called that field. The draft records the field's own name on each bound input
+  /// and output, so the record carries the name as stored; the block's name is not in the draft at
+  /// all, and it is decoration - the `BlockInfo` is the id (`script_description.dart:30`).
+  List<ScriptDescriptionEntry> _sourceAliases() {
+    if (program != null) return program!.aliases;
+    final out = <ScriptDescriptionEntry>[];
+    final named = <int>{};
+    for (final b in bindings) {
+      final values = b.kind == ScriptBindingKind.read
+          ? draft.inputs
+          : draft.outputs;
+      final index = values.indexWhere((v) => v.name == b.name);
+      if (index < 0) continue; // a binding for an undeclared value resolves to nothing
+      if (!named.add(b.target)) continue; // one record per field, both directions together
+      final slot = b.kind == ScriptBindingKind.read ? _inputs[index] : _outputs[index];
+      final field = values[index].binding;
+      out.add(
+        ScriptDescriptionEntry.alias(
+          blockInfo: b.target,
+          count: slot.cells,
+          name: b.name,
+          fieldName: field == null ? '' : scriptStoredName(field.name),
+        ),
+      );
+    }
+    return out;
   }
 
   List<ScriptSourceBinding> _sourceBindings() {

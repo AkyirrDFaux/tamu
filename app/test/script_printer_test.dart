@@ -23,9 +23,11 @@ String shape(Object? node) {
   if (node is ScriptProgram) {
     return 'program(${shape(node.declarations)};${shape(node.statements)})';
   }
-  if (node is ScriptBindingDecl) {
-    return 'binding(${node.kind.name},${node.type.text},${node.name},'
-        '${node.field.text})';
+  if (node is ScriptAliasDecl) {
+    return 'alias(${node.name},${node.field.text})';
+  }
+  if (node is ScriptFieldStore) {
+    return 'fieldStore(${node.field.text},${shape(node.value)})';
   }
   if (node is ScriptConstDecl) {
     return 'const(${node.type.text},${node.name},${shape(node.value)})';
@@ -107,8 +109,8 @@ const String _docLoopExample =
     '\ttotal = total + i * n\n';
 
 const String _docBranchExample =
-    'input number value := Block.Field\n'
-    'output number band := Block.Out\n'
+    'value := @Block.Field\n'
+    'band := @Block.Out\n'
     'if (value < 10):\n'
     '\tband = 1\n'
     'else if (value < 20):\n'
