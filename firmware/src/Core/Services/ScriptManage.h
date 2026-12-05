@@ -74,6 +74,17 @@ static_assert(SCR_REPORT_SIZE == 8, "the report record is one 8-byte frame (spec
 #define SCR_CID_INTERNAL 5
 #define SCR_CID_MOVE 6
 #define SCR_CID_WRITE_CELLS 7
+// 8 is this build's addition, outside the spec's table, and it exists because CID 3's report record
+// is fixed at 8 bytes and an access fault has to NAME the link, block and field it met (the card of
+// 2026-12-05). It answers, for a slot, the access its fault record holds:
+//   Link   (u8)  - the link the instruction named;
+//   Reason (u8)  - SCR_ACCESS_UNRESOLVED, 0 when the slot has no access fault;
+//   Block  (u16) - the block index that link described: type << 6 | instance;
+//   Field  (u16) - the block table's Field&Key: field << 8 | key.
+// Every byte is 0 at a slot whose fault is not an access fault, so the reply is never ambiguous.
+#define SCR_CID_ACCESS_FAULT 8
+// The reply's size: 6 bytes, inside the 8-byte `OutSmall` buffer the other short replies use.
+#define SCR_ACCESS_REPORT_SIZE 6
 
 // The CID 4 action enum (READING above: the app's ScriptAction, the Service instructions' numbers).
 enum ScrAction : uint8_t {
@@ -148,6 +159,10 @@ private:
     uint16_t OutSlot = 0;
     uint8_t OutSmall[SCR_REPORT_SIZE] = {};
 
+    // The registry generation whose addresses the slots hold (ScriptManage.h's Tick re-resolves the
+    // dynamic links of every slot when it moves).
+    uint32_t RegistryGen = 0;
+
     // The in-flight CID 7 stream.
     uint16_t WriteSlot = 0;
     uint16_t WriteFirst = 0;
@@ -158,6 +173,7 @@ private:
     void ReplyCode(uint8_t Code) { ReplyBytes(&Code, 1); }
     void ReplyLoad(uint8_t Code, uint16_t Item);
     void ReplyReport(const ScrSlot &S);
+    void ReplyAccessFault(const ScrSlot &S);
     void ReplySlotMap();
     void ReplyInternal(const ScrSlot &S);
 };
@@ -217,6 +233,21 @@ inline void ScriptManager::ReplySlotMap() {
     OutLen = (uint16_t)(2u * SCR_MAX_SLOTS);
 }
 
+// CID 8: the access fault's names. Every byte is 0 at a slot whose fault is not an access fault, so
+// a reader cannot mistake a plain fault for block 0 field 0.
+inline void ScriptManager::ReplyAccessFault(const ScrSlot &S) {
+    uint8_t B[SCR_ACCESS_REPORT_SIZE] = {};
+    if (S.State == (uint8_t)ScrState::Error && S.FaultCode == SCR_ERR_ACCESS) {
+        B[0] = S.FaultLink;
+        B[1] = S.FaultReason;
+        B[2] = (uint8_t)(S.FaultBlock & 0xFFu);
+        B[3] = (uint8_t)(S.FaultBlock >> 8);
+        B[4] = (uint8_t)(S.FaultField & 0xFFu);
+        B[5] = (uint8_t)(S.FaultField >> 8);
+    }
+    ReplyBytes(B, SCR_ACCESS_REPORT_SIZE);
+}
+
 inline void ScriptManager::ReplyInternal(const ScrSlot &S) {
     OutKind = ScrReplyKind::Internal;
     OutSlot = S.Slot;
@@ -267,6 +298,8 @@ inline uint8_t ScriptManager::ReplyByte(uint16_t Index) const {
 inline uint8_t ScriptManager::Load(uint16_t FileId, uint16_t SlotId, uint16_t &Item) {
     const ScrResult R = ScrLoad(Io, Slots, FileId, SlotId);
     Item = R.Item;
+    // A load resolves every link at its own registry generation, so it is current by construction;
+    // the pass only re-resolves what a LATER change made stale. Nothing to do here.
     return R.Code;
 }
 
@@ -295,6 +328,10 @@ inline uint8_t ScriptManager::SetState(uint16_t SlotId, uint8_t Action) {
             S->FaultCode = SCR_ERR_NONE;
             S->FaultIp = SCR_NO_INSTRUCTION;
             S->FaultDepth = 0;
+            S->FaultLink = 0;
+            S->FaultReason = 0;
+            S->FaultBlock = 0;
+            S->FaultField = 0;
             S->WaitKind = SCR_WAIT_NONE;
             S->WakeMs = 0;
             return SCR_REFUSE_NONE;
@@ -315,6 +352,21 @@ inline uint8_t ScriptManager::SetState(uint16_t SlotId, uint8_t Action) {
 
 // ---- The pass and the boot load -----------------------------------------------
 inline void ScriptManager::Tick(uint32_t NowMs) {
+    // A registry change re-resolves the dynamic links of every slot ONCE, here, before anything is
+    // dispatched - the owner's rule (2026-12-05): "resolve on registry change ... but only dynamic
+    // facing links". A static block's address cannot move, so its link is never touched. One
+    // comparison per pass when nothing changed.
+    if (World.Generation) {
+        const uint32_t Gen = World.Generation(World.Ctx);
+        if (Gen != RegistryGen) {
+            RegistryGen = Gen;
+            for (uint16_t Id = 0; Id < SCR_MAX_SLOTS; ++Id) {
+                ScrSlot *S = Slots.Entry[Id];
+                if (!S || !S->Links) continue;
+                ScrRelinkDynamic(Io, *S, World);
+            }
+        }
+    }
     // Slot order, every slot, nothing skipped (spec "Slot Order"): a lower slot's write reaches its
     // fields at the end of its own dispatch, so a higher slot in this same pass sees it.
     for (uint16_t Id = 0; Id < SCR_MAX_SLOTS; ++Id) {
@@ -475,6 +527,14 @@ inline ScrAnswer ScriptManager::Handle(uint8_t Cid, const uint8_t *P, uint16_t L
                 return ScrAnswer::Ok;
             }
             ReplyCode(SCR_REFUSE_NONE);
+            return ScrAnswer::Ok;
+        }
+
+        case SCR_CID_ACCESS_FAULT: { // CID 8: script id -> the access fault's block, count, reason
+            if (Len < 1) return ScrAnswer::Fail;
+            const ScrSlot *S = At(P[0]);
+            if (!S) return ScrAnswer::Fail;
+            ReplyAccessFault(*S);
             return ScrAnswer::Ok;
         }
 

@@ -18,6 +18,23 @@ static inline uint16_t AlignValue(uint16_t Off, uint8_t Size) {
     return (uint16_t)((Off + AlignBy - 1) & ~(uint16_t)(AlignBy - 1));
 }
 
+// The block registry's generation: one counter for every structural change to the register - a block
+// created or removed, a field added, removed or resized. It is what tells a service that resolved a
+// block's address that the address may no longer be the same one (the script service re-resolves its
+// dynamic links on it, and a static block - a compile-time table - never moves, so it is never
+// re-resolved). Value writes do NOT bump it: a value is not a structure, and a reader that follows
+// the field's memory sees a value change without any address changing.
+//
+// A target without dynamic blocks has no structure that can move, so the counter is a constant
+// there and costs no RAM (the DAS keeps its 2 KB to the byte).
+#ifdef USE_DYNAMIC_BLOCKS
+uint32_t BlockRegistryGeneration = 0;
+inline void BlockRegistryChanged() { ++BlockRegistryGeneration; }
+#else
+inline void BlockRegistryChanged() {}
+static constexpr uint32_t BlockRegistryGeneration = 0;
+#endif
+
 // One entry in a dynamic block's table (Docs/Services/Register.md "Dynamic Block Table"):
 // Field&Key(16) + MemoryOffset(16) + ValueInfo(32).
 struct DynamicEntry
@@ -189,7 +206,8 @@ struct DynamicBlockDescriptor
         {
             // Fast path: same size and persistence - overwrite the value in place. This is
             // the hot path (e.g. a script rewriting the same render matrix every tick) and
-            // avoids the append + full-space compaction.
+            // avoids the append + full-space compaction. A value change is not a structural one, so
+            // the registry generation is left alone.
             if (Table[i].Info.Size == Len && IsPersistent(Table[i]) == Pers)
             {
                 uint8_t *Sp = Pers ? PersistentData : VolatileData;
@@ -198,6 +216,9 @@ struct DynamicBlockDescriptor
                 Generation++;
                 return true;
             }
+            // A size, type or persistence change moves the field: an address resolved before this
+            // is no longer the field's.
+            BlockRegistryChanged();
             // Size/persistence changed: stash the new value at the end of its space first,
             // then RebuildSpaces compacts (reads the new value from the tail).
             uint16_t Off = AppendValue(Pers, Value, Len);
@@ -217,6 +238,7 @@ struct DynamicBlockDescriptor
             Entry.Info = Info;
             Entry.MemoryOffset = Off;
             EntryCount++;
+            BlockRegistryChanged(); // a new field
         }
         Generation++;
         return RebuildSpaces();
@@ -235,6 +257,7 @@ struct DynamicBlockDescriptor
             Table[j] = Table[j + 1];
         EntryCount--;
         Generation++;
+        BlockRegistryChanged(); // a field removed
         return RebuildSpaces();
     }
 
@@ -315,6 +338,7 @@ struct BlockRegistry
         Blocks[BlockCount] = Value();
         Blocks[BlockCount].Present = true;
         BlockCount++;
+        BlockRegistryChanged();
         return true;
     }
 
@@ -342,6 +366,7 @@ struct BlockRegistry
         {
             Blocks[Index] = Value();
             Blocks[Index].Present = true;
+            BlockRegistryChanged();
             return true;
         }
         // Insert: shift the occupied slot and everything after it right by one.
@@ -350,6 +375,7 @@ struct BlockRegistry
             Blocks[i] = Blocks[i - 1];
         Blocks[Index] = Value();
         Blocks[Index].Present = true;
+        BlockRegistryChanged();
         return true;
     }
 
@@ -360,6 +386,7 @@ struct BlockRegistry
         Blocks[Index].Release();
         Blocks[Index] = Value();
         Blocks[Index].Present = false;
+        BlockRegistryChanged();
     }
 
     // Returns the block descriptor at `index`, or nullptr if out of range.

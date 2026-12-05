@@ -49,6 +49,25 @@ inline bool RegisterService::RegisterResolveByBlockInfo(uint32_t Bi, FieldResult
     return true;
 }
 
+// Whether the block a BlockInfo names is on this device, apart from whether it has the field.
+inline bool RegisterService::BlockRegistered(uint32_t Bi) {
+    const uint16_t Type = BlockInfoType(Bi);
+    const uint8_t Inst = BlockInfoInstance(Bi);
+#ifdef USE_SCRIPTS
+    if (BlockTypeRange::IsScript(Type)) // Script I/O: a loaded slot is the block
+        return Script.Active(BlockTypeRange::ScriptGlobal(Type, Inst)) != nullptr;
+#endif
+#ifdef USE_DYNAMIC_BLOCKS
+    if (BlockTypeRange::IsDynamic(Type)) {
+        const uint16_t Gi = BlockTypeRange::DynamicGlobal(Type, Inst);
+        if (Gi >= DynamicBlockRegistry.BlockCount) return false;
+        const DynamicBlockDescriptor *Block = DynamicBlockRegistry.GetBlock(Gi);
+        return Block && Block->Present;
+    }
+#endif
+    return FindBlock(Type, Inst) != nullptr;
+}
+
 // Generic register access by BlockInfo (shared by the Subscriptions and Script services).
 inline bool RegisterService::RegisterGetByBlockInfo(uint32_t Bi, ValueInfo &Meta, uint8_t *Vbuf, uint8_t &Vsz) {
     FieldResult Fr;

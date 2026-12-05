@@ -40,6 +40,10 @@ public:
     bool RegisterResolveByBlockInfo(uint32_t Bi, FieldResult &Fr);
     bool RegisterGetByBlockInfo(uint32_t Bi, ValueInfo &Meta, uint8_t *Vbuf, uint8_t &Vsz);
     bool RegisterSetByBlockInfo(uint32_t Bi, const ValueInfo &Meta, const uint8_t *Val, uint16_t Vlen);
+    // Whether the device has the block a BlockInfo names at all, apart from its fields. The script
+    // loader has to say which of the two a binding failed on - the block is not registered, or the
+    // block is there and the field is not - and RegisterResolveByBlockInfo answers both the same way.
+    bool BlockRegistered(uint32_t Bi);
 
     // Called by the boot path (Dispatcher.h's LoadAllBackups) until it self-wires.
     // Returns false when a present .SV could not be read (the values are left as they are).

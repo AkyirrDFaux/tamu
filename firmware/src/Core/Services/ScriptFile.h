@@ -59,7 +59,7 @@
 // sizes the code part as InstructionCount x 4 B, and the RAM copy holds the same two words.
 #define SCR_INSTRUCTION_SIZE 4
 #define SCR_DATA_WORD_SIZE 4
-#define SCR_BINDING_SIZE 12
+#define SCR_LINK_DESC_SIZE 8
 #define SCR_DESCRIPTION_HASH_SIZE 4
 
 // The stack is a constant of 32 cells, 128 B per loaded script (spec "Stack").
@@ -128,6 +128,13 @@ inline uint8_t ScrPropSlot(uint16_t Properties) { return (uint8_t)((Properties >
 #define SCR_REFUSE_BINDING 12
 #define SCR_REFUSE_BINDING_TYPE 13
 #define SCR_REFUSE_MEMORY 14
+// 15 names the FIELD half of a binding's resolution apart from code 12's block half, so a refused
+// load says which of the three things failed: the block is not registered (12), the block is there
+// and has no such field or key (15), or the field's type or length is not the alias's (13). The
+// item is the binding record index in all three, which is what the app resolves against its own copy
+// of the file (Docs/Services/Script.md "Refusal and Fault Codes"; the code is the card's
+// 2026-12-05 rule that a mismatch names which of the three it was).
+#define SCR_REFUSE_BINDING_FIELD 15
 
 // Logged at load, and the load proceeds (spec "Refusal and Fault Codes", warning table).
 #define SCR_WARN_BODY_CHANGED 0x81
@@ -148,7 +155,7 @@ inline uint8_t ScrPropSlot(uint16_t Properties) { return (uint8_t)((Properties >
 //                        parameter word (a pair the named library cannot resolve)
 //   OPERAND 8            the cell index, constant offset or slot
 //   CONSTANT 9/10        the constant file id
-//   BINDING 12/13        the binding record index
+//   BINDING 12/13/15     the binding record index
 //   MEMORY 14            the bytes the load asked for, saturated to 0xFFFF
 // The rule above is why the record layout below carries these codes and no message: the app
 // resolves the item against its own copy of the file.
@@ -250,7 +257,7 @@ inline ScrParts ScrLayout(const ScrHeader &H) {
     // alignment of its own: it starts exactly InstructionCount x 4 B after the code's start.
     const uint64_t DataOffset = CodeOffset + (uint64_t)H.InstructionCount * SCR_INSTRUCTION_SIZE;
     const uint64_t BindingOffset = DataOffset + (uint64_t)H.DataCount * SCR_DATA_WORD_SIZE;
-    const uint64_t DescriptionOffset = BindingOffset + (uint64_t)H.BindingCount * SCR_BINDING_SIZE;
+    const uint64_t DescriptionOffset = BindingOffset + (uint64_t)H.BindingCount * SCR_LINK_DESC_SIZE;
     const uint64_t End = DescriptionOffset + (uint64_t)H.DescriptionLength;
 
     ScrParts P;
@@ -284,42 +291,102 @@ inline ScrFunction ScrReadFunction(const uint8_t *P) {
     return F;
 }
 
-// ---- Binding record (spec "Binding Record") --------------------------------
-// A binding is 12 bytes: its fields take 11 and one byte is reserved, so the ValueInfo word stays
-// 4-byte aligned in a sequentially read table. The Value is the declared compile-time view - the
-// loader compares its type and size with the field's own metadata, once.
-#define SCR_BINDING_KIND_READ 0
-#define SCR_BINDING_KIND_WRITE 1
+// ---- A link description (spec "Binding Record", settled 2026-12-05) --------
+// 8 bytes, one per link a file declares:
+//
+//   0  u16 Block    the block index: type (10 bits) << 6 | instance (6 bits)
+//   2  u16 Field    the block table's Field&Key: field (8 bits) << 8 | key (8 bits)
+//   4  u16 Offset   byte offset into the field's value - 4 per cell
+//   6  u16 Length   the bytes this link covers, 1 .. the field's length
+//
+// There is no type and no kind byte. The type is the block's own: its ValueInfo answers when the
+// link is resolved, so a description cannot state a type the block has moved away from, and a
+// length change is the one layout fact a description does state. The instruction says whether it
+// reads or writes, so a record does not.
+//
+// A link is an ADDRESS, not a copy: the loader resolves it once into the slot's address table (one
+// pointer per link, 4 B each, per slot and never shared), and an access instruction dereferences
+// that pointer. The description outlives resolution for exactly two things:
+//   - the load check: the block is registered, the block has the field and key, and the field's
+//     value covers [Offset, Offset + Length) - three failures, three codes (12, 15, 13);
+//   - re-resolution: when the registry changes, a link whose BLOCK INDEX is in the dynamic range is
+//     resolved again (the registry knows its own ranges; a static block's address cannot move), so
+//     a description is what lets a dynamic link find its field a second time.
+//
+// Whether to drop a static link's description after its first resolution is a size trade: 8 B per
+// link against a branch in the re-resolve walk. Kept here - a handful of links is not worth the
+// branch, and a fault record can then name the block and field of any link.
+#define SCR_LINK_SIZE 8
+#define SCR_LINK_BLOCK_SHIFT 6
+#define SCR_LINK_INSTANCE_MASK 0x3Fu
 
-struct ScrBinding {
-    uint32_t Target; // the field's BlockInfo: type 10bit, instance 6bit, field u8, key u8
-    uint16_t Cell;   // the first cell of the range
-    uint8_t Kind;    // 0 reads the field into the cells, 1 writes the cells into the field
-    uint8_t Reserved;
-    ValueInfo Value; // the declared type, size and flags
+struct ScrLink {
+    uint16_t Block;  // type << 6 | instance
+    uint16_t Field;  // (field << 8) | key, the block table's own Field&Key
+    uint16_t Offset; // bytes into the field's value
+    uint16_t Length; // bytes the link covers
 };
-static_assert(sizeof(ScrBinding) == SCR_BINDING_SIZE, "a binding record is 12 bytes");
+static_assert(sizeof(ScrLink) == SCR_LINK_SIZE, "a link description is 8 bytes");
 
-inline ScrBinding ScrReadBinding(const uint8_t *P) {
-    ScrBinding B;
-    B.Target = ScrRd32(P + 0);
-    B.Cell = ScrRd16(P + 4);
-    B.Kind = P[6];
-    B.Reserved = P[7];
-    B.Value.Type = ScrRd16(P + 8);
-    B.Value.Size = P[10];
-    B.Value.Flags = P[11];
-    return B;
+inline ScrLink ScrReadLink(const uint8_t *P) {
+    ScrLink L;
+    L.Block = ScrRd16(P + 0);
+    L.Field = ScrRd16(P + 2);
+    L.Offset = ScrRd16(P + 4);
+    L.Length = ScrRd16(P + 6);
+    return L;
 }
 
-// The cells a field of `Size` bytes occupies: cells are 4 bytes, a container has no padding
-// between elements, and a Char holds one byte in the low 8 bits of its own cell (spec "Cell
-// Space"). Used only to prove a binding's range fits the cell space.
+inline uint16_t ScrBlockType(uint16_t Block) { return (uint16_t)(Block >> SCR_LINK_BLOCK_SHIFT); }
+inline uint8_t ScrBlockInstance(uint16_t Block) { return (uint8_t)(Block & SCR_LINK_INSTANCE_MASK); }
+inline uint16_t ScrBlockIndex(uint16_t Type, uint8_t Instance) {
+    return (uint16_t)((Type << SCR_LINK_BLOCK_SHIFT) | (Instance & SCR_LINK_INSTANCE_MASK));
+}
+// The BlockInfo the Register speaks, from a block index and a Field&Key: the BlockInfo's own layout
+// is type << 22 | instance << 16 | field << 8 | key, which is exactly (Block << 16) | Field.
+inline uint32_t ScrLinkTarget(const ScrLink &L) { return ((uint32_t)L.Block << 16) | L.Field; }
+inline uint16_t ScrLinkBlock(uint32_t Target) { return (uint16_t)(Target >> 16); }
+
+// The cells a link covers: cells are 4 bytes, a container has no padding between elements, and a
+// Char holds one byte in the low 8 bits of its own cell (spec "Cell Space").
 inline uint16_t ScrCellSpan(uint32_t Size) { return (uint16_t)((Size + 3u) / 4u); }
+inline uint16_t ScrLinkCells(const ScrLink &L) { return ScrCellSpan(L.Length); }
+
+// ---- The access operand (spec "Instruction Set": ReadField and WriteField) ---
+// A read or a write is ONE INSTRUCTION over a link's cells, and the parameter word is the access
+// operand:
+//
+//   bits 15-8   the link's index in this file's table, 0..LinkCount-1
+//   bits  7-0   the cells to move, 1..ScrLinkCells(link)
+//
+// The instruction names a LINK, never a block: the link's description carries the block index, the
+// field, the byte offset and the byte length, and the address table carries where that landed. So
+// "link, offset, length" is the triple that decides what an access touches, with offset and length
+// in the description where they belong - the instruction has 16 bits and a block index alone would
+// take 16.
+//
+// A multi-cell field moves in one instruction, so a 4-cell read followed by a 4-cell write is two
+// instructions nothing can interleave: the main loop is cooperative and no other service runs
+// between two instructions of one pass. That is what makes a multi-cell write atomic.
+//
+// An access with no alias declared (`@Panel.Brightness = 100`) is the same instruction: the app
+// emits a link for the field it touches, so every access in a file is checked at load and listed in
+// the file. Two scripts naming one field is not an error and nothing arbitrates between them.
+//
+// Stack cost: a read pushes `Cells` and a write pops `Cells`, so the compiler proves `Cells` against
+// SCRIPT_STACK_CELLS (32) before it writes the file; a field wider than the stack is a compile-time
+// refusal and a file that declares a count past its own StackDepth is refused at load.
+#define SCR_ACCESS_SHIFT 8
+#define SCR_ACCESS_CELL_MASK 0xFFu
+inline uint16_t ScrAccessOperand(uint8_t Link, uint8_t Cells) {
+    return (uint16_t)(((uint16_t)Link << SCR_ACCESS_SHIFT) | (Cells & SCR_ACCESS_CELL_MASK));
+}
+inline uint8_t ScrAccessLink(uint16_t Param) { return (uint8_t)(Param >> SCR_ACCESS_SHIFT); }
+inline uint8_t ScrAccessCells(uint16_t Param) { return (uint8_t)(Param & SCR_ACCESS_CELL_MASK); }
 
 // ---- Description block (spec "Description Block") --------------------------
 // Offset 0 is the body hash: uint32 over the file's bytes from offset 0 through the last binding
-// record, i.e. over [0, BindingOffset + BindingCount x 12). The payload is app-only and opaque
+// record, i.e. over [0, BindingOffset + BindingCount x 8). The payload is app-only and opaque
 // to the device.
 //
 // The hash algorithm is OPEN in the spec. This build uses CRC-32/ISO-HDLC - reflected poly
@@ -389,7 +456,11 @@ enum ScrParam : uint8_t {
     ScrParamCall,
     ScrParamLib,
     ScrParamCell,
-    ScrParamConst
+    ScrParamConst,
+    // The access operand (ScriptFile.h, "The access operand"): a binding record index and the cell
+    // within its field. ReadField and WriteField carry it, so a block is reached by an id the
+    // loader checked, never by a data-word target or an address.
+    ScrParamAccess
 };
 
 // A CallLib parameter word: the library slot is its high 4 bits and the function index its low 12
@@ -450,8 +521,8 @@ inline bool ScrOpParamKind(uint8_t Op, ScrParam &Kind) {
         case ScrOpYield: Kind = ScrParamNone; return true;
 
         case ScrOpLog: Kind = ScrParamNone; return true;
-        case ScrOpReadField: Kind = ScrParamConst; return true;
-        case ScrOpWriteField: Kind = ScrParamConst; return true;
+        case ScrOpReadField: Kind = ScrParamAccess; return true;
+        case ScrOpWriteField: Kind = ScrParamAccess; return true;
         case ScrOpNop: Kind = ScrParamNone; return true;
         case ScrOpReadFieldForeign: Kind = ScrParamConst; return true;
         case ScrOpWriteFieldForeign: Kind = ScrParamConst; return true;

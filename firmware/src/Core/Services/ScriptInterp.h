@@ -15,11 +15,19 @@
 //
 // ===== The outside world =====
 //
+// A field's ADDRESS is resolved once, at load, into the slot's address table, and again for a
+// dynamic link when the registry changes (settled 2026-12-05: "resolve on registry change ... but
+// only dynamic facing links"). An access is then a copy to or from that pointer, so a script's I/O
+// costs no lookup at all - and a static block, whose address cannot move, is never even looked at
+// again.
+//
 // A field operation, a `Log`, a script verb and `ReportInfo` reach the outside through `ScrWorld`,
 // which the device binds to Register, Log and the script registry and the native suite to an
-// in-RAM table. An instruction that faces the outside never faults: it pushes its outcome as a
-// status word (spec "Faults"). Only an internal failure - a stack violation, a bad target, a zero
-// divisor, a domain failure, a budget overrun - sets the fault record.
+// in-RAM table. An instruction that faces the outside pushes its outcome as a status word and does
+// not fault (spec "Faults") - with one exception the card of 2026-12-05 adds: a block access whose
+// block or field no longer exists faults with SCR_ERR_ACCESS, because it has no value to give. Only
+// an internal failure - a stack violation, a bad target, a zero divisor, a domain failure, a budget
+// overrun - and that missing-block access set the fault record.
 //
 // ===== Readings =====
 //
@@ -31,12 +39,16 @@
 //   - `Absolute` and `Negate` on the most negative cell (INT32_MIN) have no representable result:
 //     `Absolute` faults TYPE (the Q16.16 range check the table names), `Negate` wraps.
 //   - `Add`, `Minimum` and `Maximum`, and every comparison, order cells as signed 32-bit values.
-//   - A field's cell count comes from `ScrWorld::FieldCount` (Register holds it and the load
-//     checked it). A field the world no longer knows pushes its status alone, with no blank words,
-//     because the count the instruction's static effect needs no longer exists.
-//   - A read binding whose field the world refuses leaves the bound cells as they were, so the
-//     script keeps the last value it saw rather than reading a blank. The spec fixes the blank
-//     words for a FAILED INSTRUCTION (a status word is pushed) and says nothing about a binding.
+//   - A `ReadField` / `WriteField` moves a link's cells in ONE instruction through the slot's address
+//     table (ScriptFile.h "The access operand"): a read pushes `Cells` values, a write pops them, and
+//     neither carries a status - the address is either there or the instruction faults. A field a
+//     `ReadFieldForeign` / `WriteFieldForeign` names by a data-word target is read whole, by its live
+//     length, and a target the world no longer knows pushes its status alone with no value words.
+//   - A link with no address FAULTS with SCR_ERR_ACCESS and records the link, the block and the
+//     field. That is the card's rule (2026-12-05): a missing block is named, never silently read as
+//     stale memory. A static link's address is resolved once and never moves; a dynamic link's is
+//     resolved again when the registry changes, and a block that is gone leaves it null, so the
+//     script stays loaded and faults at its next access.
 //   - `Halt` leaves the instruction pointer at the `Halt` (the report then names the word that
 //     finished the script); `Yield` and `Delay` leave it at the next instruction.
 //   - A `WaitUntil` park is a Waiting state with the instruction pointer moved to the target; the
@@ -74,6 +86,16 @@
 #define SCR_ERR_TIMEOUT 7
 #define SCR_ERR_NOT_IMPL 8
 #define SCR_ERR_BUDGET 9
+// 10: a block access whose link has no address. A link is resolved at load and again when the
+// registry changes, so "no address" means the block or the field went away, or the field no longer
+// covers the link's length - and that must be a named fault rather than a read of stale memory or
+// of a neighbour. The slot records the link, and the block and field it described.
+#define SCR_ERR_ACCESS 10
+
+// Why an access faulted. One reason is enough: the address table is filled only when the link
+// resolves, so a null address is exactly "no address to use" - the app reads the block and field
+// from the fault record and says which of them changed.
+#define SCR_ACCESS_UNRESOLVED 1 // the block or field is gone, or the field no longer covers the link
 
 // The per-dispatch instruction budget (spec "One Pass"). A dispatch executes at most this many
 // instructions; reaching for one more faults SCRIPT_ERR_BUDGET.
@@ -94,10 +116,22 @@ enum ScrVerb : uint8_t {
 // ---- What the interpreter needs from the world ------------------------------
 //
 // FieldCount: a block field's length in CELLS (Register's metadata, which the load checked), or
-//             false when the field is unknown. Device 0 is this device.
+//             false when the field is unknown. Device 0 is this device. ReadFieldForeign and
+//             WriteFieldForeign are the only operations that use it - they name a field by a
+//             data-word target and read or write all of it.
 // FieldRead:  reads `Count` cells of a field into `Cells`; the return value is the status word
 //             (0, SCR_ERR_REGISTER, SCR_ERR_TIMEOUT). A status never faults the script.
 // FieldWrite: the same, writing the cells into the field.
+// ResolveLink: a link's block and Field&Key against the registry: true with the field's metadata and
+//             a pointer to its value, false when the block is gone or the field/key is not on it
+//             (and, at load, when the field no longer covers the link). This is what fills the
+//             slot's address table.
+// BlockDynamic: whether a block index falls in the registry's dynamic range. The registry knows its
+//             own ranges, so the script layer does not carry them: a static link's address cannot
+//             move and is never re-resolved, a dynamic one's is, every time the registry changes.
+// Generation:  a counter the registry bumps on every structural change - a block created or removed,
+//             a field added, removed or resized. The manager compares it once per pass and
+//             re-resolves the dynamic links of every slot when it moved.
 // Log:        one log entry carrying a 32-bit code ("Log", a fault, `Error`'s code).
 // Verb:       a script verb; A and B are the two operand words (a file id and a slot, or a slot).
 // Info:       `ReportInfo`: logs the script's state and carries on.
@@ -108,6 +142,10 @@ struct ScrWorld {
     bool (*FieldCount)(void *Ctx, uint16_t Device, uint32_t Target, uint16_t &Cells) = nullptr;
     uint8_t (*FieldRead)(void *Ctx, uint16_t Device, uint32_t Target, uint32_t *Cells, uint16_t Count) = nullptr;
     uint8_t (*FieldWrite)(void *Ctx, uint16_t Device, uint32_t Target, const uint32_t *Cells, uint16_t Count) = nullptr;
+    bool (*ResolveLink)(void *Ctx, uint16_t Block, uint16_t Field, ValueInfo &Meta, uint8_t *&Data,
+                        uint8_t &Why) = nullptr;
+    bool (*BlockDynamic)(void *Ctx, uint16_t Block) = nullptr;
+    uint32_t (*Generation)(void *Ctx) = nullptr;
     void (*Log)(void *Ctx, uint32_t Code) = nullptr;
     uint8_t (*Verb)(void *Ctx, uint8_t Verb, uint32_t A, uint32_t B) = nullptr;
     void (*Info)(void *Ctx, const ScrSlot &S) = nullptr;
@@ -115,7 +153,7 @@ struct ScrWorld {
 
 // Why a dispatch ended.
 enum class ScrStop : uint8_t {
-    Skipped = 0, // the slot was not running (nothing executed, no binding refresh)
+    Skipped = 0, // the slot was not running (nothing executed, no field touched)
     Halted,      // reached a Halt: the state is Finished
     Yielded,     // a Yield gave up the rest of the pass
     Parked,      // Delay or WaitUntil parked the slot: the state is Waiting
@@ -191,15 +229,33 @@ inline bool ScrOpHandled(uint8_t Op) {
 // ---- The fault record -------------------------------------------------------
 // A fault sets the state to Error, records the offending instruction, its code and the call depth,
 // writes one log entry and stops the slot (spec "Faults"). The state is what makes the log entry
-// once: an Error slot is never dispatched again until Start clears it.
+// once: an Error slot is never dispatched again until Start clears it. The block a fault named is
+// cleared with it, so a later fault cannot report an earlier fault's block.
 inline ScrStop ScrFault(ScrSlot &S, uint32_t Ip, uint8_t Code, const ScrWorld &W) {
     S.State = (uint8_t)ScrState::Error;
     S.FaultCode = Code;
     S.FaultIp = (uint16_t)Ip;
     S.FaultDepth = S.CallDepth;
+    S.FaultLink = 0;
+    S.FaultReason = 0;
+    S.FaultBlock = 0;
+    S.FaultField = 0;
     S.Ip = (uint16_t)Ip;
     if (W.Log) W.Log(W.Ctx, Code);
     return ScrStop::Faulted;
+}
+
+// The one fault that names a block: a ReadField or WriteField whose link has no address. The record
+// carries the link the instruction named and the block and field that link described, so an app can
+// name both without the slot's description table (and CID 8 reports all four).
+inline ScrStop ScrAccessFault(ScrSlot &S, uint32_t Ip, const ScrLink *L, uint8_t Link, uint8_t Reason,
+                              const ScrWorld &W) {
+    const ScrStop How = ScrFault(S, Ip, SCR_ERR_ACCESS, W);
+    S.FaultLink = Link;
+    S.FaultReason = Reason;
+    S.FaultBlock = L ? L->Block : 0;
+    S.FaultField = L ? L->Field : 0;
+    return How;
 }
 
 // Start: clears the fault, the instruction pointer, the stack and the call depth (spec "Faults",
@@ -212,47 +268,73 @@ inline void ScrSlotStart(ScrSlot &S) {
     S.FaultCode = SCR_ERR_NONE;
     S.FaultIp = SCR_NO_INSTRUCTION;
     S.FaultDepth = 0;
+    S.FaultLink = 0;
+    S.FaultReason = 0;
+    S.FaultBlock = 0;
+    S.FaultField = 0;
     S.WaitKind = SCR_WAIT_NONE;
     S.WakeMs = 0;
 }
 
-// ---- Binding refresh (spec "Binding Refresh") ------------------------------
-// A read binding copies its field into the bound cells immediately before that script's dispatch,
-// on every dispatch; a write binding copies the bound cells out immediately after. The cell range
-// is the binding's declared size, in whole cells.
-inline uint16_t ScrBindingCount(const ScrBinding &B) { return ScrCellSpan(B.Value.Size); }
-
-inline void ScrBindingsIn(ScrSlot &S, const ScrWorld &W) {
-    if (!S.Bindings || !W.FieldRead) return;
-    for (uint8_t i = 0; i < S.BindingCount; ++i) {
-        const ScrBinding &B = S.Bindings[i];
-        if (B.Kind != SCR_BINDING_KIND_READ) continue;
-        const uint16_t Count = ScrBindingCount(B);
-        if ((uint32_t)B.Cell + Count > S.CellCount) continue; // the load proved this already
-        // READING: a refused read leaves the cells as they were (see the header).
-        W.FieldRead(W.Ctx, 0, B.Target, S.Cells + B.Cell, Count);
+// ---- One block access (spec "Instruction Set": ReadField, WriteField) -------
+// A read or a write is one instruction over a link's cells, and the link's address is in the slot's
+// address table - resolved at load, and again for a dynamic link when the registry changes. Nothing
+// is looked up here: an access is a pointer and a copy. That is the whole point of the address
+// table, and it is why a static link costs nothing after its one resolution.
+//
+// A null address is the fault: the link has no field to read or write any more.
+// The cells a link's bytes make, and the bytes a link's cells make: a cell holds the field's bytes
+// in its low bytes, little endian, and the last cell of a link whose length is not a multiple of 4
+// keeps only the bytes the field has (spec "Cell Space").
+inline void ScrCellsFromBytes(uint32_t *Cells, const uint8_t *Bytes, uint16_t Length, uint16_t Count) {
+    for (uint16_t i = 0; i < Count; ++i) {
+        uint32_t Cell = 0;
+        const uint32_t At = (uint32_t)i * 4u;
+        uint16_t Take = (At < Length) ? (uint16_t)(Length - At) : 0;
+        if (Take > 4) Take = 4;
+        if (Take) memcpy(&Cell, Bytes + At, Take);
+        Cells[i] = Cell;
     }
 }
 
-inline void ScrBindingsOut(ScrSlot &S, const ScrWorld &W) {
-    if (!S.Bindings || !W.FieldWrite) return;
-    for (uint8_t i = 0; i < S.BindingCount; ++i) {
-        const ScrBinding &B = S.Bindings[i];
-        if (B.Kind != SCR_BINDING_KIND_WRITE) continue;
-        const uint16_t Count = ScrBindingCount(B);
-        if ((uint32_t)B.Cell + Count > S.CellCount) continue;
-        W.FieldWrite(W.Ctx, 0, B.Target, S.Cells + B.Cell, Count);
+inline void ScrBytesFromCells(uint8_t *Bytes, const uint32_t *Cells, uint16_t Length, uint16_t Count) {
+    for (uint16_t i = 0; i < Count; ++i) {
+        const uint32_t At = (uint32_t)i * 4u;
+        uint16_t Take = (At < Length) ? (uint16_t)(Length - At) : 0;
+        if (Take > 4) Take = 4;
+        if (Take) memcpy(Bytes + At, &Cells[i], Take);
+    }
+}
+
+inline const ScrLink *ScrLinkAt(const ScrSlot &S, uint8_t Index) {
+    return (S.Links && Index < S.LinkCount) ? &S.Links[Index] : nullptr;
+}
+
+// Re-resolves one link (null when it no longer resolves) - the whole of what a registry change does
+// to a slot.
+inline void ScrRelinkOne(const ScrIo &Io, ScrSlot &S, uint16_t Index) {
+    if (!S.LinkAddr || Index >= S.LinkCount) return;
+    S.LinkAddr[Index] = ScrLinkResolve(Io, S.Links[Index]);
+}
+
+// Re-resolves every DYNAMIC link of a slot. A static block's address cannot move, so its link is
+// never touched (settled 2026-12-05). A dynamic link whose block is gone is left null - the script
+// stays loaded and its next access faults, naming the block and field.
+inline void ScrRelinkDynamic(const ScrIo &Io, ScrSlot &S, const ScrWorld &W) {
+    if (!S.Links || !S.LinkAddr || !W.BlockDynamic) return;
+    for (uint16_t i = 0; i < S.LinkCount; ++i) {
+        if (!W.BlockDynamic(W.Ctx, S.Links[i].Block)) continue;
+        S.LinkAddr[i] = ScrLinkResolve(Io, S.Links[i]);
     }
 }
 
 // ---- One dispatch -----------------------------------------------------------
-// Executes from S.Ip until one of the spec's five stops, with the bindings refreshed around it.
+// Executes from S.Ip until one of the spec's five stops. Nothing is copied in or out around it: a
+// field is read and written by the access instructions themselves, at the instruction that runs.
 inline ScrStop ScrDispatch(ScrSlot &S, uint32_t NowMs, const ScrWorld &W) {
     S.Executed = 0; // "the counter resets at the start of every dispatch"
     if (S.State != (uint8_t)ScrState::Running) return ScrStop::Skipped;
     if (S.Words == nullptr || S.Cells == nullptr) return ScrFault(S, S.Ip, SCR_ERR_BOUNDS, W);
-
-    ScrBindingsIn(S, W);
 
     uint32_t Ip = S.Ip;
     uint32_t Executed = 0;
@@ -632,51 +714,55 @@ inline ScrStop ScrDispatch(ScrSlot &S, uint32_t NowMs, const ScrWorld &W) {
                 break;
             }
             case ScrOpReadField: {
-                const uint32_t Target = (Param < S.DataCount && S.Data) ? S.Data[Param] : 0;
-                uint16_t Count = 0;
-                const bool Known = Param < S.DataCount && S.Data && W.FieldCount &&
-                                   W.FieldCount(W.Ctx, 0, Target, Count);
-                if (!Known) {
-                    // READING: the field is gone, so its length is. The status is still the
-                    // instruction's answer; there are no value words to push.
-                    Push(SCR_ERR_REGISTER);
+                // One instruction over the link's first `Cells` cells (ScriptFile.h "The access
+                // operand"): the link's address is the table's, and the copy is the whole access.
+                // A link with no address faults, and the record names the block and field.
+                const uint8_t Index = ScrAccessLink(Param);
+                const uint8_t Cells = ScrAccessCells(Param);
+                const ScrLink *L = ScrLinkAt(S, Index);
+                const uint8_t *Bytes = (S.LinkAddr && Index < S.LinkCount) ? S.LinkAddr[Index] : nullptr;
+                if (!L || !Bytes) {
+                    How = ScrAccessFault(S, Ip, L, Index, SCR_ACCESS_UNRESOLVED, W);
+                    Advance = false;
+                    Done = true;
                     break;
                 }
-                if (S.StackTop < Count) { // "Pop count"
-                    Err = SCR_ERR_STACK;
+                if (Cells == 0 || Cells > ScrLinkCells(*L)) {
+                    Err = SCR_ERR_OPERAND; // the load proved it; a hand-built word may not
                     break;
                 }
-                S.StackTop = (uint8_t)(S.StackTop - Count); // the placeholders the table pops
-                if ((uint32_t)S.StackTop + Count + 1u > S.StackDepth) {
-                    Err = SCR_ERR_STACK;
+                if ((uint32_t)S.StackTop + Cells > S.StackDepth) {
+                    Err = SCR_ERR_STACK; // "count larger than the stack has room for"
                     break;
                 }
-                uint32_t *Out = S.Stack + S.StackTop;
-                const uint8_t Status = W.FieldRead ? W.FieldRead(W.Ctx, 0, Target, Out, Count)
-                                                   : (uint8_t)SCR_ERR_REGISTER;
-                if (Status != SCR_ERR_NONE) memset(Out, 0, (size_t)Count * 4u); // blank + status
-                S.StackTop = (uint8_t)(S.StackTop + Count);
-                Push(Status);
+                ScrCellsFromBytes(S.Stack + S.StackTop, Bytes, L->Length, Cells);
+                S.StackTop = (uint8_t)(S.StackTop + Cells);
                 break;
             }
             case ScrOpWriteField: {
-                const uint32_t Target = (Param < S.DataCount && S.Data) ? S.Data[Param] : 0;
-                uint16_t Count = 0;
-                const bool Known = Param < S.DataCount && S.Data && W.FieldCount &&
-                                   W.FieldCount(W.Ctx, 0, Target, Count);
-                if (!Known) {
-                    Push(SCR_ERR_REGISTER);
+                // Pops the link's `Cells` values (cell 0 deepest, as a read pushed them) and stores
+                // them at the link's address in ONE copy: a multi-cell value lands whole, and nothing
+                // runs between its cells.
+                const uint8_t Index = ScrAccessLink(Param);
+                const uint8_t Cells = ScrAccessCells(Param);
+                const ScrLink *L = ScrLinkAt(S, Index);
+                uint8_t *Bytes = (S.LinkAddr && Index < S.LinkCount) ? S.LinkAddr[Index] : nullptr;
+                if (!L || !Bytes) {
+                    How = ScrAccessFault(S, Ip, L, Index, SCR_ACCESS_UNRESOLVED, W);
+                    Advance = false;
+                    Done = true;
                     break;
                 }
-                if (S.StackTop < Count) {
+                if (Cells == 0 || Cells > ScrLinkCells(*L)) {
+                    Err = SCR_ERR_OPERAND;
+                    break;
+                }
+                if (S.StackTop < Cells) {
                     Err = SCR_ERR_STACK;
                     break;
                 }
-                const uint32_t *Vals = S.Stack + (S.StackTop - Count);
-                const uint8_t Status = W.FieldWrite ? W.FieldWrite(W.Ctx, 0, Target, Vals, Count)
-                                                    : (uint8_t)SCR_ERR_REGISTER;
-                S.StackTop = (uint8_t)(S.StackTop - Count);
-                Push(Status);
+                ScrBytesFromCells(Bytes, S.Stack + (S.StackTop - Cells), L->Length, Cells);
+                S.StackTop = (uint8_t)(S.StackTop - Cells);
                 break;
             }
             case ScrOpReadFieldForeign: {
@@ -933,13 +1019,12 @@ inline ScrStop ScrDispatch(ScrSlot &S, uint32_t NowMs, const ScrWorld &W) {
     }
 
     S.Executed = (uint16_t)(Executed > 0xFFFFu ? 0xFFFFu : Executed);
-    if (How != ScrStop::Faulted) ScrBindingsOut(S, W); // "a faulted dispatch writes no outputs"
     return How;
 }
 
 // ---- One pass over a slot (spec "One Pass" and "Waiting") ------------------
 // A Waiting slot checks what it waits on: one comparison for a Delay, and a condition park runs
-// again from its target. A slot that may run is dispatched with its bindings refreshed.
+// again from its target. A slot that may run is dispatched; nothing is refreshed around it.
 inline ScrStop ScrTick(ScrSlot &S, uint32_t NowMs, const ScrWorld &W) {
     if (S.State == (uint8_t)ScrState::Waiting) {
         if (S.WaitKind == SCR_WAIT_TIME) {

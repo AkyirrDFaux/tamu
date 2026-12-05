@@ -72,7 +72,7 @@ public:
         Mgr.Io.Ctx = nullptr;
         Mgr.Io.Size = &ScriptDeviceService::IoSize;
         Mgr.Io.Read = &ScriptDeviceService::IoRead;
-        Mgr.Io.ResolveBinding = &ScriptDeviceService::IoResolve;
+        Mgr.Io.ResolveLink = &ScriptDeviceService::ResolveLink;
         Mgr.Io.Warn = &ScriptDeviceService::IoWarn;
         Mgr.Io.Alloc = nullptr; // malloc/free
         Mgr.Io.Free = nullptr;
@@ -81,6 +81,9 @@ public:
         Mgr.World.FieldCount = &ScriptDeviceService::WorldFieldCount;
         Mgr.World.FieldRead = &ScriptDeviceService::WorldFieldRead;
         Mgr.World.FieldWrite = &ScriptDeviceService::WorldFieldWrite;
+        Mgr.World.ResolveLink = &ScriptDeviceService::ResolveLink;
+        Mgr.World.BlockDynamic = &ScriptDeviceService::WorldBlockDynamic;
+        Mgr.World.Generation = &ScriptDeviceService::WorldGeneration;
         Mgr.World.Log = &ScriptDeviceService::WorldLog;
         Mgr.World.Info = &ScriptDeviceService::WorldInfo;
     }
@@ -112,15 +115,23 @@ private:
         const uint32_t Got = Storage.ReadFromFile(Name, Offset, Len, (char *)Dst);
         return Got == Len;
     }
-    // A binding names a BlockInfo: Register holds whether the field exists, its metadata and
-    // whether a write may reach it.
-    static bool IoResolve(void *Ctx, uint32_t Target, ValueInfo &Meta, bool &Writable) {
+    // A link names a block index and a Field&Key; Register holds whether the field is there, its
+    // metadata and a pointer to its value - which is what the slot's address table keeps. `Why`
+    // separates the two halves the load must tell apart: the block is not registered, or it is and
+    // the field or key is not on it. The same function is the world's ResolveLink, so a link is
+    // resolved by exactly the code that checked it.
+    static bool ResolveLink(void *Ctx, uint16_t Block, uint16_t Field, ValueInfo &Meta, uint8_t *&Data,
+                            uint8_t &Why) {
         (void)Ctx;
+        const uint32_t Target = ((uint32_t)Block << 16) | Field;
         FieldResult Fr;
-        if (!RegisterResolveByBlockInfo(Target, Fr) || !Fr.Data) return false;
-        if (Fr.Descriptor.Size == 0) return false; // a row with no bytes is not a value
+        if (!RegisterResolveByBlockInfo(Target, Fr) || !Fr.Data || !ValueReadable(Fr.Descriptor)) {
+            Why = Register.BlockRegistered(Target) ? SCR_BIND_NO_FIELD : SCR_BIND_NO_BLOCK;
+            return false;
+        }
         Meta = Fr.Descriptor;
-        Writable = !ValueIsReadOnly(Meta);
+        Data = (uint8_t *)Fr.Data;
+        Why = SCR_BIND_OK;
         return true;
     }
     static void IoWarn(void *Ctx, uint8_t Code, uint16_t Item) {
@@ -133,6 +144,17 @@ private:
     }
 
     // ---- ScrWorld: fields, the log, ReportInfo --------------------------------
+    // A registry change is what a link's address has to follow. `BlockDynamic` reads the register's
+    // own ranges (BlockTypeRange), so the script layer carries none of them; the generation is the
+    // registry's structural counter (Core/Functions/MemoryBlocks.h).
+    static bool WorldBlockDynamic(void *Ctx, uint16_t Block) {
+        (void)Ctx;
+        return BlockTypeRange::IsDynamic(ScrBlockType(Block));
+    }
+    static uint32_t WorldGeneration(void *Ctx) {
+        (void)Ctx;
+        return BlockRegistryGeneration;
+    }
     static bool WorldFieldCount(void *Ctx, uint16_t Device, uint32_t Target, uint16_t &Cells) {
         (void)Ctx;
         if (Device != 0) return false; // a foreign field is not reachable in this build
@@ -147,11 +169,12 @@ private:
         if (Device != 0) return SCR_ERR_REGISTER; // see the header: foreign I/O is not wired
         FieldResult Fr;
         if (!RegisterResolveByBlockInfo(Target, Fr) || !Fr.Data) return SCR_ERR_REGISTER;
-        const uint8_t Bytes = Fr.Descriptor.Size;
-        if (Bytes == 0 || (uint32_t)Count * 4u < Bytes) return SCR_ERR_REGISTER;
+        if (!ValueReadable(Fr.Descriptor)) return SCR_ERR_REGISTER;
         // The field's bytes are the low bytes of its cells, little endian; the tail of the last
         // cell is not the field's, so it is cleared rather than read as garbage.
         memset(Cells, 0, (size_t)Count * 4u);
+        uint32_t Bytes = (uint32_t)Count * 4u;
+        if (Bytes > Fr.Descriptor.Size) Bytes = Fr.Descriptor.Size;
         memcpy(Cells, Fr.Data, Bytes);
         return SCR_ERR_NONE;
     }
@@ -161,11 +184,19 @@ private:
         if (Device != 0) return SCR_ERR_REGISTER;
         FieldResult Fr;
         if (!RegisterResolveByBlockInfo(Target, Fr) || !Fr.Data) return SCR_ERR_REGISTER;
-        const uint8_t Bytes = Fr.Descriptor.Size;
-        if (Bytes == 0 || (uint32_t)Count * 4u < Bytes) return SCR_ERR_REGISTER;
-        // Register's own write path: a write binding is a register write, triggers and persistence
-        // included. The cells' low bytes ARE the field's byte image (little endian).
-        if (!RegisterSetByBlockInfo(Target, Fr.Descriptor, (const uint8_t *)Cells, Bytes))
+        if (!ValueReadable(Fr.Descriptor)) return SCR_ERR_REGISTER;
+        // The FOREIGN half of the instruction set (ReadFieldForeign / WriteFieldForeign), which is
+        // not wired to another device in this build. A local access never comes through here: it is
+        // a copy to the slot's resolved address, which is why Register's trigger and persistence
+        // paths do not run for a script's write (a script writes the field's memory; a register
+        // write still runs them).
+        if (Fr.Descriptor.Size > VALUE_PAD_MAX) return SCR_ERR_REGISTER;
+        uint8_t Buf[VALUE_PAD_MAX];
+        memcpy(Buf, Fr.Data, Fr.Descriptor.Size);
+        uint32_t Bytes = (uint32_t)Count * 4u;
+        if (Bytes > Fr.Descriptor.Size) Bytes = Fr.Descriptor.Size;
+        memcpy(Buf, Cells, Bytes);
+        if (!RegisterSetByBlockInfo(Target, Fr.Descriptor, Buf, Fr.Descriptor.Size))
             return SCR_ERR_REGISTER;
         return SCR_ERR_NONE;
     }
@@ -190,7 +221,7 @@ inline bool ScriptDeviceService::Handle(const PacketFrame &Frame) {
     if (Frame.Flags & FLAG_TYPE) return true; // a response is not a command
 
     const uint8_t Cid = GetServiceCID(Frame.Cmd);
-    if (Cid > SCR_CID_WRITE_CELLS) {
+    if (Cid > SCR_CID_ACCESS_FAULT) {
         RespondStatus(Frame, false);
         return true;
     }
