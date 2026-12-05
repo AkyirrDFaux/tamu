@@ -54,7 +54,8 @@ Exit codes: 0 ok; 2 bad usage or bad archive; 3 no rig, or a device refused (wro
     dart run tool/contrast.dart                  # WCAG contrast of the theme's colour pairs
     dart run tool/plan_bench.dart [--runs N]     # restore-plan build time
     dart run tool/script_fixture.dart            # regenerate the link-call fixture pair
-    dart run tool/script_literals_report.dart <setup.zip>   # per-script cost from a setup
+    dart run tool/script_literals_report.dart <device.json> [...]   # per-script cost from a setup
+    dart run tool/script_literals_report.dart --diff <before> <after>
     dart run tool/storage_read.dart              # live rig: storage reads and cold start
 
 `tool/rig_link.dart` is not a program: it is the plain-Dart serial link (framing, packet stream,
