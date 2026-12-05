@@ -246,7 +246,7 @@ static bool CorpusResolveLink(void *Ctx, uint16_t Block, uint16_t FieldKey, Valu
         if (F.Target != Target) continue;
         Meta.Type = F.Type;
         Meta.Size = F.Size;
-        Meta.Flags = 0;
+        Meta.Flags = F.Writable ? 0 : ValueReadOnly;
         Data = F.Bytes();
         Why = SCR_BIND_OK;
         return true;

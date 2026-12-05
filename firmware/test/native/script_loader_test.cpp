@@ -182,7 +182,7 @@ static bool StoreResolveLink(void *Ctx, uint16_t Block, uint16_t Field, ValueInf
         if (F.Target != Target) continue;
         Meta.Type = F.Type;
         Meta.Size = F.Size;
-        Meta.Flags = 0;
+        Meta.Flags = F.Writable ? 0 : ValueReadOnly;
         if (F.Value.size() < F.Size) F.Value.resize(F.Size, 0);
         Data = F.Value.data();
         Why = SCR_BIND_OK;
@@ -769,6 +769,56 @@ static void TestRefuseAccess() {
     CHECK_EQ(R.Code, SCR_REFUSE_OPERAND);
     CHECK_EQ(R.Item, ScrAccessOperand(0, 2));
     ScrUnload(Io, One_, 0);
+
+    // A count EQUAL to StackDepth fits. The reference is the interpreter's own guard
+    // (`StackTop + Cells > StackDepth`), which allows equality, and the owner's rule is "refuse at
+    // compile when the field is BIGGER than SCRIPT_STACK_CELLS" - so a 32-cell field read at depth
+    // 0 loads and runs.
+    S.Fields.push_back({0x00000105u, (uint16_t)DataType::Vector, 128, true, {}});
+    ScrLink Wide{};
+    Wide.Block = 0;
+    Wide.Field = 0x0105;
+    Wide.Length = 128; // 32 cells
+    Image Full = Base();
+    Full.StackDepth = SCR_STACK_CELLS;
+    Full.Words = {ReadField, ScrAccessOperand(0, SCR_STACK_CELLS), 0x4600, 0};
+    Full.Links = {Wide};
+    S.Add(0x0A2, Build(Full));
+    ScrSlotTable FullT = Fresh();
+    R = ScrLoad(Io, FullT, 0x0A2, 0);
+    if (R.Code != SCR_REFUSE_NONE)
+        std::printf("FAIL a count equal to StackDepth (%u): code %u\n", (unsigned)SCR_STACK_CELLS, R.Code);
+    CHECK_EQ(R.Code, SCR_REFUSE_NONE);
+    ScrUnload(Io, FullT, 0);
+
+    // A WRITE binds a writable field: the read-only field's link is still READABLE, so a read of it
+    // loads, and a write of it is code 12 with the LINK as the item (the alias is what is wrong, not
+    // the count or the offset).
+    S.Fields.push_back({0x00000104u, (uint16_t)DataType::Number, 4, false, {}});
+    ScrLink Ro{};
+    Ro.Block = 0;
+    Ro.Field = 0x0104;
+    Ro.Length = 4;
+    Image RoRead = Base();
+    RoRead.StackDepth = 2;
+    RoRead.Words = {ReadField, ScrAccessOperand(0, 1), 0x4600, 0};
+    RoRead.Links = {Ro};
+    S.Add(0x0A3, Build(RoRead));
+    ScrSlotTable RoT = Fresh();
+    R = ScrLoad(Io, RoT, 0x0A3, 0);
+    CHECK_EQ(R.Code, SCR_REFUSE_NONE);
+    ScrUnload(Io, RoT, 0);
+
+    Image RoWrite = Base();
+    RoWrite.StackDepth = 2;
+    RoWrite.Words = {WriteField, ScrAccessOperand(0, 1), 0x4600, 0};
+    RoWrite.Links = {Ro};
+    S.Add(0x0A4, Build(RoWrite));
+    ScrSlotTable RoW = Fresh();
+    R = ScrLoad(Io, RoW, 0x0A4, 0);
+    CHECK_EQ(R.Code, SCR_REFUSE_BINDING);
+    CHECK_EQ(R.Item, 0);
+    ScrUnload(Io, RoW, 0);
 }
 
 // The fourth case the card asks for: a setup that differs in unrelated blocks loads and runs

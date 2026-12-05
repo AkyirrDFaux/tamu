@@ -158,7 +158,7 @@ static bool StoreResolveLink(void *Ctx, uint16_t Block, uint16_t FieldKey, Value
         if (F.Target != Target) continue;
         Meta.Type = F.Type;
         Meta.Size = F.Size;
-        Meta.Flags = 0;
+        Meta.Flags = F.Writable ? 0 : ValueReadOnly;
         Data = F.Bytes();
         Why = SCR_BIND_OK;
         return true;
@@ -1250,6 +1250,31 @@ static void TestAccessFault() {
         CHECK(M.L->LinkAddr[0] == Addr);
         CHECK(M.Tick(0) == ScrStop::Halted);
         CHECK_EQ(M.Cell(0), 458752);
+    }
+
+    // 6. A field that became READ-ONLY after the load: the write is refused at run time too, because
+    // a hand-built file must not overwrite what the register path would refuse. The load refuses
+    // such a link (code 12), so this is the one reachable form - the flag changed under a loaded
+    // slot - and it is a named access fault, not a write.
+    {
+        Prog W(4, 2);
+        W.imm(5).op(ScrOpWriteField, ScrAccessOperand(0, 1)).halt();
+        W.I.Links = {Link};
+        Machine M;
+        M.S.Dynamic = {0};
+        CHECK(M.Load(W.I, {A}));
+        CHECK(M.L->LinkFlags[0] & SCR_LINK_WRITABLE);
+        M.S.Fields[0].Writable = false;
+        M.RegistryChanged();
+        CHECK((M.L->LinkFlags[0] & SCR_LINK_WRITABLE) == 0);
+        CHECK(M.Tick(0) == ScrStop::Faulted);
+        CHECK_EQ(M.State(), (uint8_t)ScrState::Error);
+        CHECK_EQ(M.Fault(), SCR_ERR_ACCESS);
+        CHECK_EQ(M.L->FaultLink, 0);
+        CHECK_EQ(M.L->FaultReason, SCR_ACCESS_READ_ONLY);
+        CHECK_EQ(M.L->FaultBlock, 0);
+        CHECK_EQ(M.L->FaultField, 0x0101);
+        CHECK_EQ(M.S.Fields[0].Value[0], 458752); // the field was not written
     }
 
     // Start clears the access fault's names with the rest of the record.

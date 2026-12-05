@@ -80,6 +80,8 @@ JSON number or as a hex string (`"0x00010000"`). Words in `image` are always `"0
 | `access_refused_block` | A link whose block is not registered: refused `BINDING` (12) with the link's index. |
 | `access_refused_field` | A link whose block has no such field: refused `BINDING_FIELD` (15) with the link's index. |
 | `access_refused_length` | A link that reaches past its field: refused `BINDING_TYPE` (13) with the link's index. |
+| `access_refused_readonly` | A `WriteField` naming a link to a read-only field: refused `BINDING` (12) with the link's index. The same link is readable, so only the write is refused. |
+| `access_full_stack` | A count EQUAL to `StackDepth`: a 32-cell field read at depth 0 loads and pushes all 32 cells, which is the owner's ceiling. |
 | `load_refused_target` | An `If` whose target lies outside the body: the loader refuses `TARGET` (7) with item 9. |
 
 ## Links, and what a case's `fields` are
