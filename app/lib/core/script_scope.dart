@@ -136,27 +136,25 @@ class ScriptDeclaredName {
     case 'vector':
       if (at + 3 >= tokens.length) return null;
       if (!tokens[at + 1].isSymbol('<')) return null;
-      // A length is a whole decimal (`Script Language.md:26`). A fractional one is no type the
-      // language has, so the answer here is "nothing", not an exception ([scriptIntValue] would
-      // throw on `1.5`, and the type site is asked on every caret move in the editor).
-      if (!scriptIsWholeDecimal(tokens[at + 2])) return null;
+      // A length is a whole decimal (`Script Language.md:26`). A fraction, and a literal too
+      // large for `int`, are no length the language has, so the answer here is "nothing", not an
+      // exception ([scriptIntValue] would throw, and the type site is asked on every caret move
+      // in the editor).
+      final length = scriptWholeIntValue(tokens[at + 2]);
+      if (length == null) return null;
       if (!tokens[at + 3].isSymbol('>')) return null;
-      return (
-        type: ScriptType.vector(scriptIntValue(tokens[at + 2])),
-        next: at + 4,
-      );
+      return (type: ScriptType.vector(length), next: at + 4);
     case 'matrix':
       if (at + 5 >= tokens.length) return null;
       if (!tokens[at + 1].isSymbol('<')) return null;
-      if (!scriptIsWholeDecimal(tokens[at + 2])) return null;
+      final rows = scriptWholeIntValue(tokens[at + 2]);
+      if (rows == null) return null;
       if (!tokens[at + 3].isSymbol(',')) return null;
-      if (!scriptIsWholeDecimal(tokens[at + 4])) return null;
+      final columns = scriptWholeIntValue(tokens[at + 4]);
+      if (columns == null) return null;
       if (!tokens[at + 5].isSymbol('>')) return null;
       return (
-        type: ScriptType.matrix(
-          scriptIntValue(tokens[at + 2]),
-          scriptIntValue(tokens[at + 4]),
-        ),
+        type: ScriptType.matrix(rows, columns),
         next: at + 6,
       );
   }

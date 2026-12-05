@@ -480,15 +480,24 @@ int scriptIntValue(ScriptToken token) => token.kind == ScriptTokenKind.hex
     ? int.parse(token.text.substring(2), radix: 16)
     : int.parse(token.text);
 
-/// Whether [token] is a decimal literal that spells a whole number, with no `.`.
+/// Whether [token] is a decimal literal whose value is a whole number an `int` can hold.
 ///
-/// The lexer's `decimal` kind also spells a fraction (`1.5`), and [scriptIntValue] runs
-/// `int.parse` on the token's text, which throws on one - so every caller that reads an integer
-/// asks this first. A `vector<n>`/`matrix<r, c>` length and a literal subscript are whole-number
-/// positions, and a fraction at either is not a value the language has: the answer there is "no
-/// integer", never an exception out of the completion or the correction.
-bool scriptIsWholeDecimal(ScriptToken token) =>
-    token.kind == ScriptTokenKind.decimal && !token.text.contains('.');
+/// [scriptIntValue] runs `int.parse` on the token's text, which throws on two shapes the lexer's
+/// `decimal` kind spells: a fraction (`1.5`) and a literal past `int`'s range
+/// (`99999999999999999999`). Every caller that reads an integer asks this first. A
+/// `vector<n>`/`matrix<r, c>` length and a literal subscript are whole-number positions, and
+/// neither a fraction nor an oversized literal is a value the language has: the answer there is
+/// "no integer", never an exception out of the completion or the correction.
+bool scriptIsWholeDecimal(ScriptToken token) => scriptWholeIntValue(token) != null;
+
+/// The value of [token] as a whole number, or null when it is not one.
+///
+/// This is the total reader behind [scriptIsWholeDecimal]: null for a non-decimal token, for a
+/// fraction, and for a literal too large for `int`. The editor asks these readers on every caret
+/// move (`v[1.`, `vector<99999999999999999999>`), so an unreadable literal must answer "no
+/// integer" here rather than throw; a compile states the refusal by name.
+int? scriptWholeIntValue(ScriptToken token) =>
+    token.kind == ScriptTokenKind.decimal ? int.tryParse(token.text) : null;
 
 /// The value of a decimal or hex token, fraction included, so `1.5` stays a `number`.
 num scriptNumberValue(ScriptToken token) {

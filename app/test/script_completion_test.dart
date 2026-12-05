@@ -458,4 +458,43 @@ void main() {
       expect(result.note, ScriptCompletionNotes.unknownSubject);
     });
   });
+
+  // `int.parse` also throws on a literal past `int`'s range, which the lexer spells as an
+  // ordinary `decimal` (`99999999999999999999`). The editor asks these readers on every caret
+  // move, so such a document must answer at every offset, and a length that large is no type the
+  // language has.
+  group('a literal too large for int never ends the front end', () {
+    const documents = [
+      'vector<99999999999999999999> v = [1, 2]\nnumber s = v',
+      'matrix<99999999999999999999, 2> m = [[1, 2]]\nnumber e = m',
+      'matrix<2, 99999999999999999999> m = [[1, 2]]\nnumber e = m[0, 0]',
+      'vector<3> v = [1, 2, 3]\nnumber s = v[99999999999999999999]',
+      'vector<3> v = [1, 2, 3]\nnumber s = v[99999999999999999999.5]',
+    ];
+
+    test('every caret of such a document answers with a result', () {
+      for (final document in documents) {
+        for (var caret = 0; caret <= document.length; caret++) {
+          expect(
+            () => scriptCompletionAt(document, caret, setup: _setup),
+            returnsNormally,
+            reason: 'caret $caret in\n$document',
+          );
+        }
+      }
+    });
+
+    test('a type site whose length is past int is no type site at all', () {
+      const marked = 'vector<99999999999999999999>| v = [1, 2]\nnumber s = 0\n';
+      final result = scriptCompletionAt(
+        marked.replaceFirst('|', ''),
+        marked.indexOf('|'),
+        setup: _setup,
+      );
+      // The oversized length makes `scriptTypeAt` answer "no type here", so the caret is not
+      // offered the five scalar type names (and nothing throws on the way).
+      expect(result.site, isNot(ScriptCompletionSite.type));
+      expect(result.labels, ['true', 'false']);
+    });
+  });
 }

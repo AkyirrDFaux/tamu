@@ -267,4 +267,55 @@ void main() {
       expect(scriptTypeAt(whole.lines.first.tokens, 0)?.type, const ScriptType.vector(2));
     });
   });
+
+  // The same readers also run on a literal past `int`'s range: `int.parse` throws there too, and
+  // the lexer spells such a literal as a plain `decimal` (`99999999999999999999`). A caret inside
+  // it must answer, not end the pane; the correction refuses the index by name with the bound.
+  group('a literal too large for int never ends the front end', () {
+    const documents = [
+      'vector<99999999999999999999> v = [1, 2]\nnumber s = v[0]\n',
+      'matrix<99999999999999999999, 2> m = [[1, 2]]\nnumber e = m[0, 0]\n',
+      'matrix<2, 99999999999999999999> m = [[1, 2]]\nnumber e = m[0, 0]\n',
+      'vector<3> v = [1, 2, 3]\nnumber s = v[99999999999999999999]\n',
+      'vector<3> v = [1, 2, 3]\nnumber s = v[99999999999999999999.5]\n',
+    ];
+
+    test('scriptCorrections answers each document with a list', () {
+      for (final text in documents) {
+        expect(
+          () => scriptCorrections(text, setup: _setup),
+          returnsNormally,
+          reason: text,
+        );
+        expect(scriptCorrections(text, setup: _setup), isA<List<ScriptCorrection>>());
+      }
+    });
+
+    test('an oversized subscript is refused with the bound and nothing is written', () {
+      const text = 'vector<3> v = [1, 2, 3]\nnumber s = v[99999999999999999999]\n';
+      final correction = _only(text, ScriptCorrectionNames.indexRange);
+      expect(correction.applies, isFalse);
+      expect(correction.replacement, isNull);
+      expect(correction.reason, contains('the last index is 2'));
+    });
+
+    test('a fraction whose whole part is past int is refused, not narrowed', () {
+      const text = 'vector<3> v = [1, 2, 3]\nnumber s = v[99999999999999999999.5]\n';
+      final correction = _only(text, ScriptCorrectionNames.indexRange);
+      expect(correction.applies, isFalse);
+      expect(correction.replacement, isNull);
+      expect(correction.reason, contains('a fraction'));
+      expect(correction.reason, contains('the last index is 2'));
+    });
+
+    test('scriptTypeAt reads an oversized length as no type, and keeps whole ones', () {
+      final vector = lexScript('vector<99999999999999999999> v = [1, 2]\n');
+      expect(scriptTypeAt(vector.lines.first.tokens, 0), isNull);
+      final matrix = lexScript('matrix<2, 99999999999999999999> m = [[1, 2]]\n');
+      expect(scriptTypeAt(matrix.lines.first.tokens, 0), isNull);
+      // The whole-number form is still a type: the guard narrows nothing legal.
+      final whole = lexScript('vector<2> v = [1, 2]\n');
+      expect(scriptTypeAt(whole.lines.first.tokens, 0)?.type, const ScriptType.vector(2));
+    });
+  });
 }
