@@ -75,6 +75,7 @@ Future<BackupDevice?> captureDevice(
   int deviceId, {
   bool includeFiles = true,
   int maxFileBytes = defaultMaxFileBytes,
+  ScriptSourceStore? sourceStore,
 }) async {
   // The identity is read off the device, so a capture describes the device itself rather than
   // whatever the app's device database last saw.
@@ -112,12 +113,29 @@ Future<BackupDevice?> captureDevice(
   // (`Issues.md` E102 gap 4), so it is archived as its own bytes and restored unchanged.
   final scripts = <BackupScript>[];
   final semanticallyArchived = <String>{};
+  // The app's own record of the source it wrote a file from, when the capture was given the
+  // store: a v3 body carries no source, and this is where the text of an app-authored script comes
+  // from. The record is used only while its body hash still describes the bytes on the device, the
+  // same rule a reopen applies - a body written outside the app keeps its bytes instead.
+  final sourceKey = scriptSourceDeviceKey(
+    deviceId: deviceId,
+    serial: identity?.serial,
+  );
+  // The store loads on first use; `lookup` is a map read, so a capture that did not load would
+  // silently see no source at all.
+  await sourceStore?.load();
   for (final file in files) {
     if (file.kind != 'Script') continue;
     final slot = scriptFileId(file.name);
     if (slot == null) continue;
     try {
-      scripts.add(BackupScript.fromImage(slot, file.bytes));
+      final record = sourceStore?.lookup(sourceKey, file.name);
+      final source = recordedScriptSource(file, record);
+      scripts.add(
+        source != null
+            ? BackupScript.fromDocument(slot, source)
+            : BackupScript.fromImage(slot, file.bytes),
+      );
       semanticallyArchived.add(file.name);
     } catch (error) {
       AppDiagnostics.log('backup', 'script ${file.name} parse failed: $error');
@@ -215,6 +233,23 @@ Future<BackupDevice?> captureDevice(
     sndb: sndb,
     files: files,
   );
+}
+
+/// The draft the app recorded for [file], when the record still describes the bytes on the
+/// device: the same body-hash rule a reopen applies (`script_source_store.dart`), so a body
+/// written or edited outside the app keeps its raw bytes instead of being archived from a stale
+/// source.
+///
+/// This is where the TEXT of an app-authored v3 script comes from: a v3 body carries no source,
+/// and `BackupScript.fromDraft` prints the record's draft as the document the archive keeps.
+ScriptDraft? recordedScriptSource(BackupFile file, ScriptSourceRecord? record) {
+  if (record == null) return null;
+  try {
+    if (scriptBodyHash(file.bytes) != record.bodyHash) return null;
+  } on ScriptImageRefused {
+    return null;
+  }
+  return record.toDraft();
 }
 
 Future<List<BackupFile>> _captureFiles(

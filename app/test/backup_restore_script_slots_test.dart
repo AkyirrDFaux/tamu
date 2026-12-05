@@ -58,8 +58,7 @@ BackupScript _hexConstantScript(int slot, String name, String hex) =>
 
 /// The body a restore WRITES for [script]: the compiled v3 image, so a case can seed the device
 /// with the SAME bytes (unchanged) or different ones (changed).
-List<int> _image(BackupScript script) =>
-    compileArchivedScript(script.toDraft()).image;
+List<int> _image(BackupScript script) => compileArchivedScript(script).image!;
 
 /// A v3 body that LINKS the library file [library]: the header's library table names it
 /// (`Docs/Services/Script.md` "File Format"), which is what a restore measures a link from.

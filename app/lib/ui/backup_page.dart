@@ -120,7 +120,11 @@ class _BackupPageState extends State<BackupPage> {
           completed: index,
           total: _selected.length,
         );
-        final captured = await captureDevice(id, includeFiles: _includeFiles);
+        final captured = await captureDevice(
+          id,
+          includeFiles: _includeFiles,
+          sourceStore: ScriptSourceStore.instance,
+        );
         if (captured != null) devices.add(captured);
       }
       if (devices.isEmpty) {

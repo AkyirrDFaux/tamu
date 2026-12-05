@@ -32,6 +32,7 @@ import 'script_client.dart';
 import 'script_compiler.dart';
 import 'script_disassembler.dart';
 import 'script_description.dart';
+import 'script_document.dart';
 import 'script_draft.dart';
 import 'script_emitter.dart';
 import 'script_file.dart';

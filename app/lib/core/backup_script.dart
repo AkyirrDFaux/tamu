@@ -1,20 +1,40 @@
-/// Semantic script representation for backups (Docs/App/Backup.md: the storage
-/// format describes "all the functionalities", including Scripts, in words).
+/// A script in a setup archive: its DOCUMENT, plus the setup-specific facts the document cannot
+/// state (Docs/App/Backup.md "Script Entry").
 ///
-/// A `SCR_XXX` file is decoded into a [BackupScript] (function name, properties,
-/// inputs/outputs/variables/constants with type words and semantic values, and the
-/// instruction lines) so a firmware change to the binary packing does not invalidate
-/// a backup. It re-serialises through the normal [ScriptDraft] codec.
+/// `Script Language.md:1` makes the text the whole definition of a program, so an archive carries
+/// the text a restore compiles. Beside it travel only what the text has no place for: the file's
+/// slot, its Properties words, and the names of the Register links it declares (the alias a
+/// document writes and the `@Block.Field` it names, exactly as written). An archive never carries a
+/// compiled image: the body is rebuilt by the app's own compiler on restore.
+///
+/// An archive written before this form still reads: it stored the previous generation's semantic
+/// model (inputs/outputs/variables/constants and the instruction lines), which [toDraft] rebuilds
+/// and [convertedText] writes as text once ([printScriptDraft]). Such an entry is re-saved as text
+/// the next time it is captured; [text] is null until then and the structured fields are what the
+/// restore compiles.
+///
+/// [textSha256] is the sha256 of the text's UTF-8 bytes. An archive whose text no longer hashes to
+/// the recorded digest is REFUSED by kind ([ScriptArchiveFaults.textHash]), never restored: a text
+/// edited by hand in the archive is not silently taken for the one the setup was saved with.
 library;
 
 import 'dart:typed_data';
 
 import 'backup_value.dart';
 import 'hex_bytes.dart';
+import 'name_fold.dart';
+import 'script_document.dart';
 import 'script_draft.dart';
 import 'script_file.dart';
 import 'script_instructions.dart';
+import 'sha256.dart';
 import 'types.dart';
+
+/// The stable names this library reports, in the same vocabulary as the compile's faults.
+abstract final class ScriptArchiveFaults {
+  /// The archived text does not hash to the digest the archive recorded (or carries none).
+  static const textHash = 'SCRIPT_ARCHIVE_TEXT_HASH';
+}
 
 class BackupInputSpec {
   final String style; // ScriptUiType label
@@ -60,12 +80,19 @@ class BackupScriptValue {
   value; // input default / constant value (semantic; null when unused)
   final BackupInputSpec? ui; // inputs only
 
+  /// The Register field an input or output mirrors (`Docs/App/Backup.md` "Script Entry": the
+  /// binding states the field the value reads or writes). Absent in an archive captured before the
+  /// field existed, and on a declaration that names none: the compile then refuses that declaration
+  /// by name ([ScriptCompileFault.unresolvedBinding]) rather than writing a binding nobody stated.
+  final ScriptFieldBinding? binding;
+
   const BackupScriptValue({
     required this.name,
     required this.type,
     required this.size,
     this.value,
     this.ui,
+    this.binding,
   });
 
   Map<String, dynamic> toJson() => {
@@ -74,6 +101,14 @@ class BackupScriptValue {
     'size': size,
     if (value != null) 'value': value,
     if (ui != null) 'ui': ui!.toJson(),
+    if (binding != null)
+      'binding': {
+        'target': binding!.target,
+        'name': binding!.name,
+        'type': binding!.type,
+        'size': binding!.size,
+        'readOnly': binding!.readOnly,
+      },
   };
 
   static BackupScriptValue fromJson(Map<String, dynamic> json) =>
@@ -85,6 +120,56 @@ class BackupScriptValue {
         ui: json['ui'] == null
             ? null
             : BackupInputSpec.fromJson(json['ui'] as Map<String, dynamic>),
+        binding: _bindingFromJson(json['binding']),
+      );
+}
+
+/// The Register field [json] states, or null when it states none (or not exactly).
+ScriptFieldBinding? _bindingFromJson(Object? json) {
+  if (json is! Map) return null;
+  final target = json['target'];
+  final name = json['name'];
+  final type = json['type'];
+  final size = json['size'];
+  final readOnly = json['readOnly'];
+  if (target is! int ||
+      name is! String ||
+      type is! int ||
+      size is! int ||
+      readOnly is! bool) {
+    return null;
+  }
+  return ScriptFieldBinding(
+    target: target,
+    name: name,
+    type: type,
+    size: size,
+    readOnly: readOnly,
+  );
+}
+
+/// One Register link the document declares, by the names the text writes: the alias an input or
+/// output is declared as and the `@Block.Field` (or `@12.2`) it names.
+///
+/// This is the only setup-specific fact a document cannot state for itself in a form a reader can
+/// resolve by name, so the archive records it beside the text (`Docs/App/Backup.md` "Script
+/// Entry"). The compile still resolves the field against the TARGET device's metadata, never this
+/// record - a name here is the setup's name, not a `BlockInfo` guarantee.
+class BackupScriptLink {
+  /// The alias, as the document writes it (`lux`).
+  final String name;
+
+  /// The field reference, as the document writes it (`@Lux.value`, or `@12.2` by number).
+  final String target;
+
+  const BackupScriptLink({required this.name, required this.target});
+
+  Map<String, dynamic> toJson() => {'name': name, 'target': target};
+
+  static BackupScriptLink fromJson(Map<String, dynamic> json) =>
+      BackupScriptLink(
+        name: json['name'] as String? ?? '',
+        target: json['target'] as String? ?? '',
       );
 }
 
@@ -372,6 +457,26 @@ class BackupScript {
   final int slot; // SCR file id (0..4095), or -1 when unknown
   final String functionName;
   final List<String> properties;
+
+  /// The document this script IS: the text a restore compiles
+  /// (`Docs/Services/Script Language.md:1`). Null in an archive written before the text form,
+  /// whose [inputs]..[lines] are then what a restore compiles.
+  final String? text;
+
+  /// The sha256 of [text]'s UTF-8 bytes, as the archive recorded it. An archive whose text does
+  /// not hash to this is refused ([textFault], [ScriptArchiveFaults.textHash]).
+  final String? textSha256;
+
+  /// The Register links the document declares, by the names it writes ([BackupScriptLink]).
+  final List<BackupScriptLink> links;
+
+  /// The named kind a text archive is refused by, or null when the text is intact (or there is
+  /// none). Set by [fromJson]: a text that no longer hashes to the recorded digest, or one whose
+  /// digest was not recorded, is not silently restored as if it were the saved script.
+  final String? textFault;
+
+  /// The old structured form. Read only when [text] is null: a text archive carries no lines,
+  /// declarations or function table (`Docs/App/Backup.md` "Script Entry").
   final List<BackupScriptValue> inputs;
   final List<BackupScriptValue> outputs;
   final List<BackupScriptValue> variables;
@@ -399,57 +504,217 @@ class BackupScript {
     required this.lines,
     this.functions = const [],
     this.functionReservations = const [],
+    this.text,
+    this.textSha256,
+    this.links = const [],
+    this.textFault,
   });
 
-  Map<String, dynamic> toJson() => {
-    'slot': slot,
-    'function': functionName,
-    'properties': properties,
-    'inputs': [for (final v in inputs) v.toJson()],
-    'outputs': [for (final v in outputs) v.toJson()],
-    'variables': [for (final v in variables) v.toJson()],
-    'constants': [for (final v in constants) v.toJson()],
-    'lines': [for (final l in lines) l.toJson()],
-    if (functions.isNotEmpty)
-      'functions': [for (final f in functions) f.toJson()],
-    if (functionReservations.isNotEmpty)
-      'functionReservations': [
-        for (final r in functionReservations) r.toJson(),
-      ],
-  };
-
-  static BackupScript fromJson(Map<String, dynamic> json) => BackupScript(
-    slot: (json['slot'] as num?)?.toInt() ?? -1,
-    functionName: json['function'] as String? ?? '',
-    properties: (json['properties'] as List?)?.cast<String>() ?? const [],
-    inputs: _values(json['inputs']),
-    outputs: _values(json['outputs']),
-    variables: _values(json['variables']),
-    constants: _values(json['constants']),
-    lines: (json['lines'] as List? ?? [])
-        .map((e) => BackupLine.fromJson(e as Map<String, dynamic>))
-        .toList(),
-    functions: (json['functions'] as List? ?? [])
-        .map((e) => BackupFunction.fromJson(e as Map<String, dynamic>))
-        .toList(),
-    functionReservations: (json['functionReservations'] as List? ?? [])
-        .map(
-          (e) => BackupFunctionReservation.fromJson(e as Map<String, dynamic>),
-        )
-        .toList(),
+  /// The archive's text form for [text]: the document plus the facts it cannot state.
+  factory BackupScript.fromText(
+    int slot,
+    String text, {
+    String functionName = '',
+    List<String> properties = const [],
+    List<BackupScriptLink> links = const [],
+  }) => BackupScript(
+    slot: slot,
+    functionName: functionName,
+    properties: properties,
+    inputs: const [],
+    outputs: const [],
+    variables: const [],
+    constants: const [],
+    lines: const [],
+    text: text,
+    textSha256: sha256OfText(text),
+    links: links,
   );
+
+  /// Whether this entry still carries the previous generation's structured model. A script
+  /// captured today carries the text and nothing else.
+  bool get hasStructuredForm =>
+      inputs.isNotEmpty ||
+      outputs.isNotEmpty ||
+      variables.isNotEmpty ||
+      constants.isNotEmpty ||
+      lines.isNotEmpty ||
+      functions.isNotEmpty ||
+      functionReservations.isNotEmpty;
+
+  /// The header Properties word: the words this entry carries plus the slot in bits 8-15.
+  int get propertiesWord {
+    var props = 0;
+    for (var i = 0; i < _propertyWords.length; i++) {
+      if (properties.contains(_propertyWords[i])) props |= _propertyBits[i];
+    }
+    // The boot load reads the slot from the Properties word; without it every file declares slot 0
+    // and they collide.
+    if (slot >= 0) props = scriptPropertiesWithSlot(props, slot);
+    return props;
+  }
+
+  Map<String, dynamic> toJson() {
+    final text = this.text;
+    if (text != null) {
+      // The document and the facts outside it. No image, no lines, no declaration tables: the
+      // body is the compiler's to rebuild (`Docs/App/Backup.md` "Script Entry").
+      return {
+        'slot': slot,
+        'function': functionName,
+        'properties': properties,
+        'text': text,
+        'textSha256': textSha256 ?? sha256OfText(text),
+        if (links.isNotEmpty) 'links': [for (final l in links) l.toJson()],
+      };
+    }
+    return {
+      'slot': slot,
+      'function': functionName,
+      'properties': properties,
+      'inputs': [for (final v in inputs) v.toJson()],
+      'outputs': [for (final v in outputs) v.toJson()],
+      'variables': [for (final v in variables) v.toJson()],
+      'constants': [for (final v in constants) v.toJson()],
+      'lines': [for (final l in lines) l.toJson()],
+      if (functions.isNotEmpty)
+        'functions': [for (final f in functions) f.toJson()],
+      if (functionReservations.isNotEmpty)
+        'functionReservations': [
+          for (final r in functionReservations) r.toJson(),
+        ],
+    };
+  }
+
+  static BackupScript fromJson(Map<String, dynamic> json) {
+    final slot = (json['slot'] as num?)?.toInt() ?? -1;
+    final functionName = json['function'] as String? ?? '';
+    final properties = (json['properties'] as List?)?.cast<String>() ?? const [];
+    final rawText = json['text'];
+    if (rawText is String) {
+      // A text entry: everything else is the document or a fact outside it.
+      final recorded = json['textSha256'];
+      final actual = sha256OfText(rawText);
+      final String? fault;
+      if (recorded is! String) {
+        fault = ScriptArchiveFaults.textHash;
+      } else if (recorded.toLowerCase() != actual) {
+        fault = ScriptArchiveFaults.textHash;
+      } else {
+        fault = null;
+      }
+      return BackupScript(
+        slot: slot,
+        functionName: functionName,
+        properties: properties,
+        inputs: const [],
+        outputs: const [],
+        variables: const [],
+        constants: const [],
+        lines: const [],
+        text: rawText,
+        textSha256: recorded is String ? recorded : null,
+        textFault: fault,
+        links: (json['links'] as List? ?? [])
+            .map((e) => BackupScriptLink.fromJson(e as Map<String, dynamic>))
+            .toList(),
+      );
+    }
+    return BackupScript(
+      slot: slot,
+      functionName: functionName,
+      properties: properties,
+      inputs: _values(json['inputs']),
+      outputs: _values(json['outputs']),
+      variables: _values(json['variables']),
+      constants: _values(json['constants']),
+      lines: (json['lines'] as List? ?? [])
+          .map((e) => BackupLine.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      functions: (json['functions'] as List? ?? [])
+          .map((e) => BackupFunction.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      functionReservations: (json['functionReservations'] as List? ?? [])
+          .map(
+            (e) => BackupFunctionReservation.fromJson(e as Map<String, dynamic>),
+          )
+          .toList(),
+    );
+  }
+
+  /// Why a text archive is refused, in the app's `NAME: sentence` form, or null when it is not.
+  String? get textFaultText {
+    final fault = textFault;
+    if (fault == null) return null;
+    final recorded = textSha256;
+    return recorded == null
+        ? '$fault: the archive carries this script\'s text but not the sha256 it was saved with, '
+              'so a text edited in the archive cannot be told from the saved one'
+        : '$fault: the archived text no longer hashes to the digest the archive recorded '
+              '($recorded), so it was edited in the archive after it was saved';
+  }
+
+  /// The text one writing of this script: the document an archive predates, converted once
+  /// (`toDraft` -> paren source). Throws a [ScriptDocumentRefusal] when the structured form holds
+  /// something the language cannot state; a caller that must not lose such a script falls back to
+  /// [toDraft]'s own compile.
+  String convertedText({List<HexTruncation>? warnings}) =>
+      printScriptDraft(toDraft(warnings: warnings));
 
   static List<BackupScriptValue> _values(Object? raw) => (raw as List? ?? [])
       .map((e) => BackupScriptValue.fromJson(e as Map<String, dynamic>))
       .toList();
 
-  /// Decodes a raw `SCR_XXX` image into the semantic form.
-  static BackupScript fromImage(int slot, List<int> image) {
-    final file = ScriptFileData.parse(image);
-    final draft = ScriptDraft.fromFile(file);
-    return fromDraft(slot, draft);
+  /// Decodes a raw `SCR_XXX` image into the entry: the document when the language can state the
+  /// program, otherwise the structured model.
+  static BackupScript fromImage(int slot, List<int> image) =>
+      fromDocument(slot, ScriptDraft.fromFile(ScriptFileData.parse(image)));
+
+  /// The archive entry [draft] is captured as: its DOCUMENT (`printScriptDraft`) when the language
+  /// can state the program, and the structured model when it cannot.
+  ///
+  /// A program the language has no statement for (a field read into a variable, a `wait until`, a
+  /// raw jump or call) keeps the model, and so does a draft whose function table or reservations
+  /// would be lost: the text states a signature the draft does not carry (`noSignature`), and a
+  /// reservation record is a file part the text has no place for, so writing the document would
+  /// archive a different file.
+  static BackupScript fromDocument(int slot, ScriptDraft draft) {
+    if (draft.functions.isNotEmpty || draft.functionReservations.isNotEmpty) {
+      return fromDraft(slot, draft);
+    }
+    final structured = fromDraft(slot, draft);
+    final String text;
+    try {
+      text = printScriptDraft(draft);
+    } on ScriptDocumentRefusal {
+      return structured; // the language cannot state this program: keep the model
+    }
+    if (text.isEmpty) return structured; // an empty program is not a document
+    return BackupScript(
+      slot: slot,
+      functionName: draft.functionName,
+      properties: structured.properties,
+      inputs: const [],
+      outputs: const [],
+      variables: const [],
+      constants: const [],
+      lines: const [],
+      text: text,
+      textSha256: sha256OfText(text),
+      links: [
+        for (final v in [...draft.inputs, ...draft.outputs])
+          if (v.binding != null)
+            BackupScriptLink(
+              name: writeScriptName(v.name),
+              target: _fieldReference(v.binding!.target),
+            ),
+      ],
+    );
   }
 
+  /// The structured model of [draft]: the previous generation's form, which an archive written
+  /// before the text form carries and which stays the fallback for a program the language cannot
+  /// state. Never the form a capture prefers - [fromDocument] is.
   static BackupScript fromDraft(int slot, ScriptDraft draft) {
     BackupScriptValue value(ScriptDraftValue v, {required bool isInput}) =>
         BackupScriptValue(
@@ -466,6 +731,7 @@ class BackupScript {
                   options: v.spec.options,
                 )
               : null,
+          binding: v.binding?.copy(),
         );
     return BackupScript(
       slot: slot,
@@ -498,6 +764,12 @@ class BackupScript {
   /// write path passes a list and reports what it collected; a caller that is only re-encoding or
   /// comparing images passes nothing and pays nothing.
   ScriptDraft toDraft({List<HexTruncation>? warnings}) {
+    if (text != null && !hasStructuredForm) {
+      throw StateError(
+        'this archive carries the script\'s text, not the structured form: compile the text '
+        '(`compileArchivedScript` in backup_restore.dart)',
+      );
+    }
     ScriptDraftValue value(
       BackupScriptValue v,
       String section, {
@@ -530,16 +802,11 @@ class BackupScript {
                 step: v.ui!.step,
                 options: v.ui!.options,
               ),
+        binding: v.binding?.copy(),
       );
     }
 
-    var props = 0;
-    for (var i = 0; i < _propertyWords.length; i++) {
-      if (properties.contains(_propertyWords[i])) props |= _propertyBits[i];
-    }
-    // The Properties word also declares the slot (bits 8-15). The boot load reads it to know
-    // where an on-boot file goes; without it every file declares slot 0 and they collide.
-    if (slot >= 0) props = scriptPropertiesWithSlot(props, slot);
+    final props = propertiesWord;
     // A draft never carries a literal a predefine can carry (`script_literals.dart`), so the
     // archive's semantic form and the image rebuilt from it agree on the constant table.
     final literals = convertScriptLiterals(
@@ -562,6 +829,10 @@ class BackupScript {
     );
   }
 }
+
+/// `@Block.Field` by the metadata's own indices, the reference a converted document writes
+/// (`Script Language.md:89`, `script_document.dart`'s own `_fieldText`).
+String _fieldReference(int info) => '@${(info >> 22) & 0x3FF}.${(info >> 8) & 0xFF}';
 
 int _uiStyle(String style) {
   for (final v in [

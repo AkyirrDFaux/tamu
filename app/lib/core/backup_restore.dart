@@ -982,10 +982,20 @@ class RestorePlan {
           // The archive's script is COMPILED here, so an entry the compile cannot turn into a v3
           // body is refused by name before the plan can offer it: the row stays unticked, the file
           // sweep keeps the files an archive script needs, and the apply never asks the storage for
-          // a write. `compileArchivedScript` states what an archive cannot express (a declared
-          // input/output has no binding record) and the compile names the offending item.
+          // a write. The compile runs on the archive's TEXT with the TARGET's field metadata
+          // (`scriptFieldsForLive`), and names what it refused: a parse or check diagnostic, a
+          // field the target does not carry, a text whose sha256 does not match the archive's.
           try {
-            item.compiledScript = compileArchivedScript(item.script!.toDraft());
+            final compile = compileArchivedScript(
+              item.script!,
+              fields: scriptFieldsForLive(target),
+            );
+            final compiled = compile.compiled;
+            if (compiled != null) {
+              item.compiledScript = compiled;
+            } else {
+              item.issue = 'Cannot compile: ${compile.refusalText}';
+            }
           } on ScriptCompileRefused catch (refusal) {
             item.issue = 'Cannot compile: ${refusal.text}';
           } on ScriptEmitRefused catch (refusal) {
@@ -2906,21 +2916,142 @@ class ScriptChanges {
       _links[targetId] ?? const {};
 }
 
-/// Compiles the draft an ARCHIVED script rebuilds to: the v3 body a restore writes.
+/// The text one archive entry IS: the document it carries, or the one-time conversion of an entry
+/// written before the text form (`toDraft` -> paren source). Null when the old structured form holds
+/// something the language cannot state, so the caller keeps the form's own compile rather than
+/// losing the script.
+String? archivedScriptText(BackupScript script, {List<HexTruncation>? warnings}) {
+  final text = script.text;
+  if (text != null) return text;
+  try {
+    final converted = script.convertedText(warnings: warnings);
+    return converted.isEmpty ? null : converted;
+  } on ScriptDocumentRefusal {
+    return null;
+  } on FormatException {
+    return null;
+  }
+}
+
+/// The Register fields a text compile resolves a document's `@Block.Field` against, from the
+/// TARGET device's own snapshot: its static and dynamic blocks with the `ValueInfo` each field
+/// was read with.
 ///
-/// The input is [BackupScript.toDraft]'s draft - the setup archive's semantic script, not the
-/// editor's working copy - and it goes through the same `compileScript` -> [ScriptEmitter] steps an
-/// authored save does. The restore needs the image itself (to compare it with what the device holds
-/// and to record what it wrote), which is why this is the compile half on its own; the write half is
-/// `writeScriptDraft`.
+/// `Script Language.md:83` makes the device's metadata the only authority a field reference may be
+/// resolved against, and a restore is a reader of the target, so this is the map a restored script
+/// compiles with. A field the target does not carry stays out, and the compile refuses the
+/// document by name instead of guessing a `BlockInfo`. Both written forms are keys - `@12.2` for a
+/// numeric reference and `Block.Field` (stored names, folded) for a named one - so a document is
+/// compiled the same way whichever form it writes.
+Map<String, ScriptFieldBinding> scriptFieldsForLive(LiveDevice device) {
+  final out = <String, ScriptFieldBinding>{};
+  final byName = <String>{};
+  for (final block in device.blocks) {
+    for (final entry in block.entries) {
+      final name = '${block.name}.${entry.fieldName}';
+      // One entry per field: a multi-key field's keys are that field's cells, and the compile
+      // takes the lowest key for a name (`_resolveField`).
+      if (!byName.add(name)) continue;
+      final binding = ScriptFieldBinding(
+        target: makeBlockInfo(
+          block.type,
+          block.instance,
+          entry.field,
+          entry.key,
+        ),
+        name: entry.fieldName,
+        type: entry.meta.type,
+        size: entry.meta.size,
+        readOnly: entry.meta.readOnly,
+      );
+      out[name] = binding;
+      out['@${block.type}.${entry.field}'] = binding;
+    }
+  }
+  return out;
+}
+
+/// Compiles an ARCHIVED script: its text, through the app's one compile door
+/// (`compileScriptDocument`), never the previous generation's encoder and never the image.
 ///
-/// An archive carries no binding records: its per-script form holds a declaration's name, type and
-/// size, never the block field it mirrors. A script that declares an input or output is therefore
-/// refused by name ([ScriptCompileFault.unresolvedBinding]) rather than written with a binding
-/// nobody stated, and a `Call` naming a global function is refused for the reason
-/// `scriptCompileFunctions` gives. The caller reports the refusal; nothing is written.
-ScriptCompiled compileArchivedScript(ScriptDraft draft) =>
-    compileScript(draft, functions: scriptCompileFunctions(draft));
+/// The input is the setup archive's own document ([BackupScript.text]), compiled with the target
+/// device's field metadata ([scriptFieldsForLive]) and the Properties word the archive records. An
+/// archive written before the text form is converted once ([archivedScriptText]); when the language
+/// cannot state that program the old structured form is compiled exactly as it always was, so an
+/// old archive never becomes unreadable.
+///
+/// The result carries the image the restore writes and its report. A refusal is the DOCUMENT's own
+/// named kind ([ScriptDocumentCompile.refusalText]) - a parse or check diagnostic, a layout fault,
+/// a text whose sha256 does not match the archive's, or a program the language cannot state - so a
+/// caller reports one kind and writes nothing.
+ScriptDocumentCompile compileArchivedScript(
+  BackupScript script, {
+  Map<String, ScriptFieldBinding> fields = const {},
+  List<HexTruncation>? warnings,
+}) {
+  final fault = script.textFaultText;
+  if (fault != null) {
+    return ScriptDocumentCompile(
+      text: script.text ?? '',
+      refusal: ScriptDocumentRefusal(
+        name: ScriptArchiveFaults.textHash,
+        line: 0,
+        message: fault.substring(fault.indexOf(': ') + 2),
+      ),
+    );
+  }
+  final text = archivedScriptText(script, warnings: warnings);
+  if (text != null) {
+    return compileScriptDocument(
+      text,
+      fields: fields,
+      properties: script.propertiesWord,
+    );
+  }
+  // The old structured form's own compile, for a program the language cannot state. [toDraft]
+  // rebuilds the draft; `compileScript` is the draft compile the restore has always used.
+  try {
+    final draft = script.toDraft(warnings: warnings);
+    final compiled = compileScript(
+      draft,
+      functions: scriptCompileFunctions(draft),
+    );
+    return ScriptDocumentCompile(text: '', compiled: compiled);
+  } on ScriptCompileRefused catch (refusal) {
+    return ScriptDocumentCompile(
+      text: '',
+      refusal: ScriptDocumentRefusal(
+        name: refusal.fault.name,
+        line: 0,
+        // The old form's refusal text without its leading name: the kind is the refusal's own
+        // `name`, and the item is what tells two refusals of one kind apart.
+        message:
+            '(${refusal.codeName}/${refusal.fault.refusalCode}) item ${refusal.item}: '
+            '${refusal.problem}',
+      ),
+    );
+  } on ScriptEmitRefused catch (refusal) {
+    return ScriptDocumentCompile(
+      text: '',
+      refusal: ScriptDocumentRefusal(
+        name: refusal.codeName,
+        line: 0,
+        message: '(${refusal.code}) with item ${refusal.item} - ${refusal.problem}',
+      ),
+    );
+  }
+}
+
+/// The source THIS archive entry would record for a restored script, or null when it carries only
+/// the text: a `ScriptSourceRecord` is draft-shaped (`script_source_store.dart`), and a text archive
+/// has no draft. The restore logs the skip rather than inventing one.
+ScriptDraft? archivedScriptSourceDraft(
+  BackupScript script, {
+  List<HexTruncation>? warnings,
+}) {
+  if (!script.hasStructuredForm) return null;
+  return script.toDraft(warnings: warnings);
+}
 
 /// Whether [held] already IS the body a restore writes for [script], byte for byte; null when the
 /// archive's script cannot be compiled at all (the plan reports that as the row's own issue, so
@@ -2928,29 +3059,25 @@ ScriptCompiled compileArchivedScript(ScriptDraft draft) =>
 ///
 /// The comparison is [what the restore writes][compileArchivedScript] - the compiled v3 image -
 /// against the bytes the device holds, never the previous generation's encoder on either side. The
-/// emitter is deterministic, so one script always compiles to one image: a device body equal to it
-/// is a file the write would not change, and anything else (a previous-generation file, a body with
-/// a different operand, a padded copy the write would shorten) is a difference this restore leaves
-/// behind. A script that is written again is reloaded, so classifying it "the same" when the write
-/// does change bytes would under-report a real disturbance.
+/// emitter is deterministic, so one document always compiles to one image: a device body equal to
+/// it is a file the write would not change, and anything else (a previous-generation file, a body
+/// with a different operand, a padded copy the write would shorten) is a difference this restore
+/// leaves behind. A script that is written again is reloaded, so classifying it "the same" when the
+/// write does change bytes would under-report a real disturbance.
 bool? sameScript(
   BackupScript script,
   List<int> held, {
   ScriptCompiled? compiled,
+  Map<String, ScriptFieldBinding> fields = const {},
 }) {
   final List<int> archive;
   if (compiled != null) {
     archive = compiled.image;
   } else {
-    try {
-      archive = compileArchivedScript(script.toDraft()).image;
-    } on ScriptCompileRefused {
-      return null;
-    } on ScriptEmitRefused {
-      return null;
-    } on FormatException {
-      return null;
-    }
+    final compile = compileArchivedScript(script, fields: fields);
+    final image = compile.image;
+    if (image == null) return null;
+    archive = image;
   }
   return sameBytes(held, archive);
 }
@@ -4650,27 +4777,43 @@ Future<RestoreReport> applyRestorePlan(
         final name = scriptFileName(slot);
         try {
           final scriptWarnings = <HexTruncation>[];
-          final draft = item.script!.toDraft(warnings: scriptWarnings);
+          // The BODY is the image the PLAN compiled from the archive's text
+          // (`compileArchivedScript`), so what this write uploads is exactly what the plan
+          // compared with the device's file - never a second compile that could disagree. A plan
+          // applied without being resolved has no image yet; the same door compiles it here, before
+          // the device is read or written, and a refusal reports the named kind and stops.
+          final List<int> image;
+          final script = item.script!;
+          final planned = item.compiledScript?.image;
+          if (planned != null) {
+            image = planned;
+          } else {
+            final compile = compileArchivedScript(
+              script,
+              fields: scriptFieldsForLive(target),
+              warnings: scriptWarnings,
+            );
+            final compiled = compile.image;
+            if (compiled == null) {
+              failItem(
+                item,
+                'the archived script cannot be compiled, so nothing was written '
+                'and the device keeps the file it held',
+                clientReason: compile.refusalText,
+              );
+              break;
+            }
+            image = compiled;
+          }
           // A script value read with a hex digit left over still becomes the bytes it always did
           // (the import stays lenient), and the dropped digit is now a report line naming this
           // script's slot and the value - the same treatment the SNDB serial gets below.
-          //
-          // The BODY is the compiled v3 image, written through the app's one write-side path:
-          // `writeScriptDraft` compiles the archive's draft before its writer runs, so a refusal
-          // stops here with nothing read from the device and nothing written to it.
-          List<int>? held;
-          final result = await writeScriptDraft(
-            draft,
-            write: (image) async {
-              // Measure BEFORE the write, so "changed" is a fact about this device rather than an
-              // assumption about restores: what it held now against what is about to be written.
-              held = await store.readFile(name);
-              store.trace.clear();
-              return store.writeFile(name, image);
-            },
-          );
-          runWarnings.addAll(scriptWarnings);
-          if (!result.written) {
+          // Measure BEFORE the write, so "changed" is a fact about this device rather than an
+          // assumption about restores: what it held now against what is about to be written.
+          final held = await store.readFile(name);
+          store.trace.clear();
+          final written = await store.writeFile(name, image);
+          if (!written) {
             failItem(
               item,
               'the script file could not be written, so the device does not '
@@ -4679,19 +4822,30 @@ Future<RestoreReport> applyRestorePlan(
             );
             break;
           }
-          final image = result.image;
-          // The archive's draft is the source this body was compiled from, so recording it is
-          // what lets the editor reopen the restored script instead of refusing the app's own
-          // v3 body by name. Recorded only now, after the storage write accepted the image: the
-          // hash kept is the one of the bytes the device holds, so a later reopen can tell
-          // whether the source still describes them (`script_source_store.dart`).
-          if (sourceStore != null && slot >= 0) {
+          // A DRAFT-SHAPED source record is what lets the editor reopen a restored script instead
+          // of refusing the app's own v3 body by name. A text archive carries no draft to record:
+          // the skip is logged, never a fabricated empty draft. Recorded only after the storage
+          // write accepted the image, so the hash kept is the one of the bytes the device holds.
+          final sourceDraft = archivedScriptSourceDraft(
+            script,
+            warnings: scriptWarnings,
+          );
+          // Collected after every pass that can add one (the compile above, and the archive's own
+          // hex decode), so a warning is reported once and not dropped.
+          runWarnings.addAll(scriptWarnings);
+          if (sourceStore != null && slot >= 0 && sourceDraft != null) {
             await _rememberRestoredSource(
               sourceStore,
               target,
               name,
-              draft,
+              sourceDraft,
               image,
+            );
+          } else if (sourceStore != null && slot >= 0) {
+            AppDiagnostics.log(
+              'backup',
+              'the archive carries the text of $name: no draft-shaped source to '
+                  'record, so reopening it falls back to the by-name refusal',
             );
           }
           if (slot >= 0) {

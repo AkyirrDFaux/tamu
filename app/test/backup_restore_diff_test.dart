@@ -118,8 +118,7 @@ BackupScript _script(int slot, String name, {int lines = 0}) => BackupScript(
 
 /// The body a restore WRITES for [script]: the compiled v3 image, which is what the device holds
 /// after a restore and what the classification compares against.
-List<int> _image(BackupScript script) =>
-    compileArchivedScript(script.toDraft()).image;
+List<int> _image(BackupScript script) => compileArchivedScript(script).image!;
 
 /// [data] (the archive's file) with [size] bytes' worth of the device's own storage padding
 /// appended: the same script, stored in a longer file.
