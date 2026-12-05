@@ -153,12 +153,6 @@ ScriptDiagnostic _tripWarning(int line, int column, String loop) =>
           'written (Script Language.md:119)',
     );
 
-/// A written block or field name as the device stores it: every `_` stands for a space, because
-/// an identifier holds none (`Script Language.md:79`). The fold is literal and collapses nothing,
-/// so `a__b` is `a  b`; it is the same fold the binding's own lookup uses, so a name that exists
-/// only in the script is still recoverable from the image.
-String scriptStoredName(String written) => written.replaceAll('_', ' ');
-
 /// One declared value's cells as the lowering places them, or a named constant's data words.
 ///
 /// [base] is an absolute cell index for every body (a function's frame base is added when the
@@ -283,6 +277,20 @@ class _ProgramFrontEnd {
   final ScriptProgram program;
   final Map<String, ScriptFieldBinding> fields;
   final int properties;
+
+  /// The written field keys grouped by the name they fold to (`foldScriptName`): the comparison
+  /// `Register.md` states for names. One key in a group is the field a reference names; two are an
+  /// ambiguity the reference is refused for, never resolved to a pick.
+  late final Map<String, List<String>> fieldKeysByFold = () {
+    final out = <String, List<String>>{};
+    for (final key in fields.keys) {
+      out.putIfAbsent(foldScriptName(key), () => <String>[]).add(key);
+    }
+    for (final keys in out.values) {
+      keys.sort();
+    }
+    return out;
+  }();
 
   final Map<String, ScriptStructDecl> structs = {};
   final Map<String, int> functionIndex = {};
@@ -679,10 +687,10 @@ class _ProgramFrontEnd {
       cells: cells,
       fieldName: alias.field.byNumber
           ? field.name
-          : scriptStoredName(alias.field.field!),
+          : foldScriptName(alias.field.field!),
       blockName: alias.field.byNumber
           ? ''
-          : scriptStoredName(alias.field.block!),
+          : foldScriptName(alias.field.block!),
     );
   }
 
@@ -827,17 +835,20 @@ class _ProgramFrontEnd {
       cells: cells,
       fieldName: store.field.byNumber
           ? field.name
-          : scriptStoredName(store.field.field!),
+          : foldScriptName(store.field.field!),
       blockName: store.field.byNumber
           ? ''
-          : scriptStoredName(store.field.block!),
+          : foldScriptName(store.field.block!),
     );
   }
 
   /// The device field [ref] names, or the named refusal when the metadata holds none.
   ///
-  /// A written name is the key the caller's map holds. A number is the block type's index and the
-  /// field's index inside the field's `BlockInfo` word, which the app resolves exactly as it
+  /// A written name is compared by `foldScriptName`: every `_` is the space the stored name holds,
+  /// and nothing is collapsed, so `Lux_value` names a stored `Lux value` while `a__b` names only a
+  /// stored `a  b` (`Register.md`, names of blocks and fields). Two keys that fold alike are an
+  /// ambiguity and the reference is refused, naming both. A number is the block type's index and
+  /// the field's index inside the field's `BlockInfo` word, which the app resolves exactly as it
   /// resolves a name (`Script Language.md:91`); a multi-key field resolves to its lowest key,
   /// because the field is one record and its keys are that record's cells.
   ScriptFieldBinding _resolveField(ScriptFieldRef ref, int line, String what) {
@@ -852,7 +863,17 @@ class _ProgramFrontEnd {
         }
       }
     } else {
-      found = fields[ref.text];
+      final keys = fieldKeysByFold[foldScriptName(ref.text)];
+      if (keys != null && keys.length > 1) {
+        throw ScriptCompileRefused(
+          ScriptCompileFault.ambiguousName,
+          line,
+          '$what, ${ref.atText}, names two stored fields, "${keys[0]}" and "${keys[1]}", which '
+          'become one written name when every underscore stands for a space (Register.md, names '
+          'of blocks and fields): the reference is refused rather than resolved to a pick',
+        );
+      }
+      if (keys != null) found = fields[keys.single];
     }
     if (found == null) {
       throw ScriptCompileRefused(

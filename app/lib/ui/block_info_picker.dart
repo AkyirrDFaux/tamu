@@ -5,6 +5,7 @@ library;
 
 import 'package:flutter/material.dart';
 
+import '../core/name_fold.dart';
 import '../core/script_draft.dart';
 import '../core/types.dart';
 import 'subscriptions_dialog.dart'
@@ -56,6 +57,12 @@ class PickedField {
   String get label => key == 0
       ? '${block.name} · $name'
       : '${block.name} · $name [$key]';
+
+  /// The name a script writes for this field: `@Block.Field`, every space in either stored name
+  /// written `_` by the one normaliser (`core/name_fold.dart`), so a name this picker offers and a
+  /// reference the text holds cannot disagree. The label above stays the stored spelling.
+  String get scriptName =>
+      '@${writeScriptName(block.name)}.${writeScriptName(name)}';
 
   /// This field as a binding the draft carries (`ScriptDraftValue.binding`): its `BlockInfo`, its
   /// label and the metadata the record must state.
@@ -113,6 +120,10 @@ class _BlockInfoDialogState extends State<_BlockInfoDialog> {
   FieldSelection? _field;
   int _key = 0;
 
+  /// Why this block's names cannot be offered: two stored names fold to one written name
+  /// (`core/name_fold.dart`), so a script could not say which one it meant.
+  String? _nameRefusal;
+
   @override
   void initState() {
     super.initState();
@@ -155,11 +166,29 @@ class _BlockInfoDialogState extends State<_BlockInfoDialog> {
   Future<void> _loadFields(BlockSelection block, [int? select]) async {
     final fields = await fetchFieldSelections(widget.deviceId, block);
     if (!mounted) return;
+    // The names this block's fields are offered under, keyed by the one normaliser: two stored
+    // names that fold to one written name cannot both be offered, so the block is refused by name
+    // here rather than resolved to a guess at compile time.
+    final Map<String, FieldSelection> offered;
+    try {
+      offered = scriptNameTable<FieldSelection>([
+        for (final field in fields)
+          ScriptNameEntry(block: block.name, field: field.name, value: field),
+      ]);
+    } on ScriptNameClash catch (clash) {
+      setState(() {
+        _fields = [];
+        _field = null;
+        _nameRefusal = clash.text;
+      });
+      return;
+    }
     setState(() {
-      _fields = fields;
+      _fields = offered.values.toList(growable: false);
+      _nameRefusal = null;
       _field =
-          fields.where((e) => e.field == select).firstOrNull ??
-          fields.firstOrNull;
+          _fields.where((e) => e.field == select).firstOrNull ??
+          _fields.firstOrNull;
     });
   }
 
@@ -181,6 +210,8 @@ class _BlockInfoDialogState extends State<_BlockInfoDialog> {
           )
         : _error != null
         ? Text('Could not load blocks: $_error')
+        : _nameRefusal != null
+        ? Text('This block cannot offer its field names: $_nameRefusal')
         : Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -195,6 +226,7 @@ class _BlockInfoDialogState extends State<_BlockInfoDialog> {
                     _block = b;
                     _fields = [];
                     _field = null;
+                    _nameRefusal = null;
                   });
                   _loadFields(b);
                 },

@@ -51,6 +51,7 @@ library;
 
 import 'dart:typed_data';
 
+import 'name_fold.dart';
 import 'script_analysis.dart' show ScriptBlockKeys;
 import 'script_ast.dart';
 import 'script_description.dart';
@@ -87,6 +88,10 @@ enum ScriptCompileFault {
 
   /// A declared input or output has no binding record, so its field never reaches its cells.
   unresolvedBinding(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_NO_BINDING'),
+
+  /// A written name matches two stored names once every `_` reads as a space, so the compile
+  /// cannot tell which field the reference means (`Register.md`, names of blocks and fields).
+  ambiguousName(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_AMBIGUOUS_NAME'),
 
   /// A binding's declared type or size disagrees with the field's metadata, which the device
   /// compares with its own copy at load (`Script.md:317`).
@@ -1006,7 +1011,7 @@ class _Compiler {
           blockInfo: b.target,
           count: slot.cells,
           name: b.name,
-          fieldName: field == null ? '' : scriptStoredName(field.name),
+          fieldName: field == null ? '' : foldScriptName(field.name),
         ),
       );
     }
