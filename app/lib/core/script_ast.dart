@@ -24,17 +24,24 @@ abstract class ScriptNode {
   final int column;
 }
 
-/// What a [ScriptType] names (`Script Language.md` "Grammar" `type`, `scalar-type`).
+/// What a [ScriptType] names (`Script Language.md` "Grammar" `type`, `scalar-type`, `matrix-type`).
 ///
 /// The `index` cell type is spelled `indexCell` because `Enum` already has an `index` member.
-enum ScriptTypeKind { number, indexCell, bool, colour, vector, named }
+enum ScriptTypeKind { number, indexCell, bool, colour, vector, matrix, named }
 
-/// A written type: one of the five scalar types, `vector<n>`, or the name of a declared struct.
+/// A written type: one of the five scalar types, `vector<n>`, `matrix<r, c>`, or the name of a
+/// declared struct.
 ///
 /// `Script Language.md:75`: "A struct's fields are the five scalar types, so no struct holds
 /// another", so a [ScriptTypeKind.named] type is a body-level type only.
 class ScriptType {
-  const ScriptType._(this.kind, {this.vectorLength, this.name});
+  const ScriptType._(
+    this.kind, {
+    this.vectorLength,
+    this.matrixRows,
+    this.matrixColumns,
+    this.name,
+  });
 
   /// `number`.
   const ScriptType.number() : this._(ScriptTypeKind.number);
@@ -51,6 +58,14 @@ class ScriptType {
   /// `vector<n>`, n elements of `number`.
   const ScriptType.vector(int length) : this._(ScriptTypeKind.vector, vectorLength: length);
 
+  /// `matrix<r, c>`, r rows of c `number` cells, row-major (`Script Language.md:81,125-128`).
+  const ScriptType.matrix(int rows, int columns)
+    : this._(
+        ScriptTypeKind.matrix,
+        matrixRows: rows,
+        matrixColumns: columns,
+      );
+
   /// The name of a declared `struct`.
   const ScriptType.named(String name) : this._(ScriptTypeKind.named, name: name);
 
@@ -59,12 +74,24 @@ class ScriptType {
   /// The element count of a `vector<n>`, and null for every other kind.
   final int? vectorLength;
 
+  /// The row count of a `matrix<r, c>`, and null for every other kind.
+  final int? matrixRows;
+
+  /// The column count of a `matrix<r, c>`, and null for every other kind.
+  final int? matrixColumns;
+
   /// The struct's name for a [ScriptTypeKind.named] type, and null otherwise.
   final String? name;
 
   /// Whether the type is one of the five scalar types (so a `struct` field may hold it).
   bool get isScalar =>
-      kind != ScriptTypeKind.vector && kind != ScriptTypeKind.named;
+      kind != ScriptTypeKind.vector &&
+      kind != ScriptTypeKind.matrix &&
+      kind != ScriptTypeKind.named;
+
+  /// Whether the type is a container of cells: a vector or a matrix.
+  bool get isCompound =>
+      kind == ScriptTypeKind.vector || kind == ScriptTypeKind.matrix;
 
   /// The type as the language writes it.
   String get text => switch (kind) {
@@ -73,6 +100,7 @@ class ScriptType {
     ScriptTypeKind.bool => 'bool',
     ScriptTypeKind.colour => 'colour',
     ScriptTypeKind.vector => 'vector<$vectorLength>',
+    ScriptTypeKind.matrix => 'matrix<$matrixRows, $matrixColumns>',
     ScriptTypeKind.named => name!,
   };
 
@@ -81,10 +109,13 @@ class ScriptType {
       other is ScriptType &&
       other.kind == kind &&
       other.vectorLength == vectorLength &&
+      other.matrixRows == matrixRows &&
+      other.matrixColumns == matrixColumns &&
       other.name == name;
 
   @override
-  int get hashCode => Object.hash(kind, vectorLength, name);
+  int get hashCode =>
+      Object.hash(kind, vectorLength, matrixRows, matrixColumns, name);
 
   @override
   String toString() => text;
@@ -497,7 +528,7 @@ final class ScriptDiscard extends ScriptTarget {
   const ScriptDiscard(super.line, super.column);
 }
 
-/// `qualified ( "[" NUMBER "]" )?` (`Script Language.md:36`).
+/// `qualified ( "[" NUMBER ("," NUMBER)? "]" )?` (`Script Language.md:36,59`).
 final class ScriptLvalue extends ScriptTarget {
   const ScriptLvalue(
     super.line,
@@ -505,6 +536,8 @@ final class ScriptLvalue extends ScriptTarget {
     required this.name,
     this.index,
     this.indexSource,
+    this.secondIndex,
+    this.secondIndexSource,
   });
 
   /// The name stored into, with its optional member (`s.field`).
@@ -515,6 +548,15 @@ final class ScriptLvalue extends ScriptTarget {
 
   /// The subscript as written, kept for the printer.
   final String? indexSource;
+
+  /// The column of a `matrix<r, c>` store, and null for a one-index subscript.
+  final int? secondIndex;
+
+  /// The second index as written, kept for the printer.
+  final String? secondIndexSource;
+
+  /// Whether the store names a matrix element (`m[1, 0] = 3`).
+  bool get isMatrixElement => secondIndex != null;
 }
 
 /// Every expression production (`Script Language.md:45-59`).
@@ -558,6 +600,33 @@ class ScriptBracket extends ScriptExpression {
   final List<ScriptExpression> elements;
 }
 
+/// One `field-init = IDENT ":" expression` of a struct literal (`Script Language.md:66-67`).
+class ScriptFieldInit extends ScriptNode {
+  const ScriptFieldInit(
+    super.line,
+    super.column, {
+    required this.name,
+    required this.value,
+  });
+
+  /// The struct field the entry fills, by name.
+  final String name;
+
+  final ScriptExpression value;
+}
+
+/// `struct-literal = "{" field-init ( "," field-init )* "}"` (`Script Language.md:66,121-124`).
+///
+/// The literal fills a struct's fields by name and "the order carries no meaning" (`:122`), so the
+/// entries are kept in the order they were written and the lowering lays them out in the struct's
+/// declaration order. Braces appear only here: "a block is indentation and never a brace, and a
+/// brace anywhere else is refused" (`:124`).
+class ScriptStructLiteral extends ScriptExpression {
+  const ScriptStructLiteral(super.line, super.column, this.fields);
+
+  final List<ScriptFieldInit> fields;
+}
+
 /// `qualified`: `IDENT ( "." IDENT )?` (`Script Language.md:57`).
 class ScriptNameRef extends ScriptExpression {
   const ScriptNameRef(super.line, super.column, this.name, {this.member});
@@ -579,10 +648,12 @@ class ScriptCall extends ScriptExpression {
   final List<ScriptExpression> arguments;
 }
 
-/// `postfix`: one or more `"[" NUMBER "]"` (`Script Language.md:53`).
+/// `postfix`: one or more `"[" NUMBER ("," NUMBER)? "]"` (`Script Language.md:53,59`).
 ///
 /// `Script Language.md:117`: "A subscript's index is a number written in the text rather than a
-/// computed value", so the index is a literal and never an expression.
+/// computed value", so the index is a literal and never an expression. A matrix takes its row
+/// first and its column second (`:126`); a second index on a vector is a shape refusal, never a
+/// second form of element access.
 class ScriptIndex extends ScriptExpression {
   const ScriptIndex(
     super.line,
@@ -590,6 +661,8 @@ class ScriptIndex extends ScriptExpression {
     required this.target,
     required this.index,
     required this.indexSource,
+    this.secondIndex,
+    this.secondIndexSource,
   });
 
   final ScriptExpression target;
@@ -597,6 +670,15 @@ class ScriptIndex extends ScriptExpression {
 
   /// The index as written, kept for the printer.
   final String indexSource;
+
+  /// The column of a `matrix<r, c>` subscript, and null for a one-index subscript.
+  final int? secondIndex;
+
+  /// The second index as written, kept for the printer.
+  final String? secondIndexSource;
+
+  /// Whether the subscript names a matrix element (`m[1, 0]`).
+  bool get isMatrixElement => secondIndex != null;
 }
 
 /// The two prefix operators (`Script Language.md:52`).
@@ -619,7 +701,13 @@ class ScriptUnary extends ScriptExpression {
 /// The binary operators, in the order `Script Language.md:85-93` binds them.
 enum ScriptBinaryOp {
   multiply,
+
+  /// `.*` multiplies element by element on two operands of one shape (`:115-120`).
+  multiplyElementwise,
   divide,
+
+  /// `./` divides element by element on two operands of one shape (`:115-120`).
+  divideElementwise,
   add,
   subtract,
   less,
@@ -650,7 +738,9 @@ class ScriptBinary extends ScriptExpression {
   /// The operator as the language writes it.
   String get opText => switch (op) {
     ScriptBinaryOp.multiply => '*',
+    ScriptBinaryOp.multiplyElementwise => '.*',
     ScriptBinaryOp.divide => '/',
+    ScriptBinaryOp.divideElementwise => './',
     ScriptBinaryOp.add => '+',
     ScriptBinaryOp.subtract => '-',
     ScriptBinaryOp.less => '<',
@@ -672,6 +762,12 @@ class ScriptBinary extends ScriptExpression {
     ScriptBinaryOp.greaterEqual ||
     ScriptBinaryOp.equal ||
     ScriptBinaryOp.notEqual => true,
+    _ => false,
+  };
+
+  /// Whether the operator is `.*` or `./`, the element-wise pair (`Script Language.md:115-120`).
+  bool get isElementwise => switch (op) {
+    ScriptBinaryOp.multiplyElementwise || ScriptBinaryOp.divideElementwise => true,
     _ => false,
   };
 }

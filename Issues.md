@@ -2951,7 +2951,7 @@ Known gaps this card leaves, for the next one:
   visible effect is a frame of delay; a persistent field written by a script is saved only by a
   Save All.
 
-## The editor's write path is the text; three constructs it states are not lowered yet (2026-12-05, card t_cf47465e)
+## The editor's write path is the text; a draft the language cannot state refuses to save (2026-12-05, cards t_cf47465e and t_9863935f)
 
 The editor's Upload/Check/Update now compile the DOCUMENT (`lib/core/script_write.dart`
 `compileScriptDocument`): a picker edit is printed as the language's text
@@ -2966,10 +2966,25 @@ same script written either way is the same bytes. Two consequences the owner sho
   language's `fn` states them) are refused with `SCRIPT_DOCUMENT_*` and the line. Such a script
   cannot be saved from the picker until its card lands; nothing is written, so the device keeps the
   file it has.
-- **Three constructs the document settles are not lowered by the front end yet**: a struct literal
-  (`:121-124`), `matrix<r, c>` with `.*`/`./` (`:115-120`, `:125-128`), and a member call
-  (`v.size()`, `v.sum()`, `a.dot(b)`, `n.floor()` - `:129-136`). They are refused with
-  `SCRIPT_PARSE_NOT_LOWERED` and the line, never misread as something else. The rest of the
-  document now goes through: `switch` (one comparison and a branch per case, default last),
-  `i++`/`i--`, `_` as a result position, multi-result calls, `for`/`while`/`if`, aliases,
+- **The three constructs that were pinned `SCRIPT_PARSE_NOT_LOWERED` are lowered** (card
+  t_9863935f): a struct literal (`:121-124`) fills a struct's cells by name in declaration order
+  (a field the struct does not have, one left out, and one named twice are each
+  `SCRIPT_COMPILE_STRUCT_FIELDS` with the line); `matrix<r, c>` (`:125-128`) is a row-major cell
+  grid with bracketed row literals and `m[row, column]`, and `.*`/`./` are element by element on
+  two operands of one shape (`MulV`/`DivV`; one vector instruction per matrix row), while `*`/`/`
+  between two compounds is refused with `SCRIPT_COMPILE_COMPOUND_PRODUCT` (`:118`); and a member
+  call (`v.size()`, `v.sum()`, `a.dot(b)`, `n.floor()`, `:129-136`) lowers onto the existing
+  instruction set. Shape and type mismatches are named refusals with their line:
+  `SCRIPT_COMPILE_ELEMENTWISE_SHAPE`, `SCRIPT_COMPILE_DOT_SHAPE`, `SCRIPT_COMPILE_SUBSCRIPT_SHAPE`,
+  `SCRIPT_COMPILE_NO_MEMBER`, `SCRIPT_COMPILE_MEMBER_SUBJECT`, `SCRIPT_COMPILE_INDEX_RANGE`.
+- Known limits of that lowering, for the next card: `floor`/`ceil`/`round` are computed exactly
+  from `Modulo`/`Add`/`Subtract`/`Negate` (`floor(x) = x - frac`), and a tie in `round` rounds up,
+  which is the one choice `:134` leaves open; a struct literal is lowered as a declaration, an
+  initializer or a constant, not as a function argument; a bracketed literal still fills a struct's
+  fields in order because the document's own corpus writes it (`:75` vs `:121-124`); and
+  `printScriptDraft` prints a matrix and `.*`/`./` (the draft's `Set` `*` on two compounds is
+  printed `.*`), but it cannot print a struct literal because a draft holds no struct declarations -
+  `printScript` (the tree printer) is what round-trips that one.
+- The rest of the document goes through: `switch` (one comparison and a branch per case, default
+  last), `i++`/`i--`, `_` as a result position, multi-result calls, `for`/`while`/`if`, aliases,
   vector/struct brackets and the builtins.

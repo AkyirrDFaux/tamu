@@ -185,7 +185,7 @@ class _DraftPrinter {
         continue;
       }
       _lines.add(
-        'const ${_typeName(c.type, c.size)} ${_name[(ScriptValueCategory.constant, i)]} = '
+        'const ${_typeName(c.type, c.size, c.value)} ${_name[(ScriptValueCategory.constant, i)]} = '
         '${_valueText(c.type, c.value)}',
       );
     }
@@ -194,7 +194,7 @@ class _DraftPrinter {
     for (var i = 0; i < draft.variables.length; i++) {
       final v = draft.variables[i];
       final name = _name[(ScriptValueCategory.variable, i)];
-      final type = _typeName(v.type, v.size);
+      final type = _typeName(v.type, v.size, v.value);
       _lines.add(
         v.value.isEmpty ? '$type $name' : '$type $name = ${_valueText(v.type, v.value)}',
       );
@@ -389,7 +389,7 @@ class _DraftPrinter {
         message: 'the line carries no value where the language needs one',
       );
     }
-    return _ExpressionReader(tokens, at, _symbolText).read().print();
+    return _ExpressionReader(tokens, at, _symbolText, _symbolCompound).read().print();
   }
 
   /// A condition: the header's own parentheses are the group, so the root operator needs none.
@@ -401,8 +401,38 @@ class _DraftPrinter {
         message: 'a branch needs a condition',
       );
     }
-    return _ExpressionReader(tokens, at, _symbolText).read().printBare();
+    return _ExpressionReader(tokens, at, _symbolText, _symbolCompound)
+        .read()
+        .printBare();
   }
+
+  /// Whether [symbol] holds a container - a vector or a matrix.
+  ///
+  /// The draft's `Set` line is one instruction whether its operands are scalars or containers
+  /// (`script_instructions.dart`, `Set`: "scalar/vector/matrix, element-wise with scalar
+  /// broadcast"), so the printer needs the operand's declared type to write the element-wise
+  /// operator (`Script Language.md:115-120`) rather than a product the language refuses.
+  bool _symbolCompound(ScriptSymbol symbol) {
+    switch (symbol.type) {
+      case symInput:
+        return _isCompound(_declaredType(draft.inputs, symbol.value));
+      case symOutput:
+        return _isCompound(_declaredType(draft.outputs, symbol.value));
+      case symVariable:
+        return _isCompound(_declaredType(draft.variables, symbol.value));
+      case symConstant:
+        return _isCompound(_declaredType(draft.constants, symbol.value));
+      case symPredefine:
+        return false;
+    }
+    return false;
+  }
+
+  static DataType? _declaredType(List<ScriptDraftValue> values, int index) =>
+      index >= 0 && index < values.length ? values[index].type : null;
+
+  static bool _isCompound(DataType? type) =>
+      type == DataType.vector || type == DataType.matrix;
 
   String _arguments(List<ScriptSymbol> tokens, int at) =>
       [for (final symbol in tokens) _symbolText(symbol, at)].join(', ');
@@ -482,6 +512,26 @@ class _DraftPrinter {
         return '[${[
           for (var i = 0; i < cells; i++) scriptQ16Text(_int32(bytes, i * 4)),
         ].join(', ')}]';
+      case DataType.matrix:
+        final shape = _matrixShape(bytes.length, bytes);
+        if (shape == null) {
+          throw ScriptDocumentRefusal(
+            name: ScriptDocumentFaults.noText,
+            line: 0,
+            message:
+                'the draft holds a ${bytes.length}-byte matrix value with no row and column '
+                'count, and a matrix literal is bracketed rows of the declared shape '
+                '(Script Language.md:128)',
+          );
+        }
+        final (rows, columns) = shape;
+        return '[${[
+          for (var row = 0; row < rows; row++)
+            '[${[
+              for (var column = 0; column < columns; column++)
+                scriptQ16Text(_int32(bytes, 4 + (row * columns + column) * 4)),
+            ].join(', ')}]',
+        ].join(', ')}]';
       default:
         throw ScriptDocumentRefusal(
           name: ScriptDocumentFaults.noText,
@@ -493,7 +543,7 @@ class _DraftPrinter {
     }
   }
 
-  String _typeName(DataType type, int sizeBytes) {
+  String _typeName(DataType type, int sizeBytes, [Uint8List? value]) {
     switch (type) {
       case DataType.number:
         return 'number';
@@ -506,6 +556,23 @@ class _DraftPrinter {
         return 'colour';
       case DataType.vector:
         return 'vector<${sizeBytes ~/ 4}>';
+      case DataType.matrix:
+        // A matrix states its shape, and the draft's value carries it as the wire does: u16 rows,
+        // u16 columns, then the numbers row-major. A value-less matrix is the wire's own default,
+        // 2 x 3 (`script_file.dart`, `defaultSizeForType`); anything else states no shape and is
+        // refused rather than guessed.
+        final shape = _matrixShape(sizeBytes, value ?? Uint8List(0));
+        if (shape == null) {
+          throw ScriptDocumentRefusal(
+            name: ScriptDocumentFaults.noText,
+            line: 0,
+            message:
+                'the draft declares a $sizeBytes-byte matrix, and a matrix states its rows and '
+                'columns (Script Language.md:125-128): a cell count alone does not say the shape, '
+                'so the declaration cannot be written as text',
+          );
+        }
+        return 'matrix<${shape.$1}, ${shape.$2}>';
       default:
         throw ScriptDocumentRefusal(
           name: ScriptDocumentFaults.noText,
@@ -515,6 +582,24 @@ class _DraftPrinter {
               'declared struct (Script Language.md:24-26); a ${type.name} has no spelling',
         );
     }
+  }
+
+  /// The rows and columns a draft's matrix value states, or null when it states none.
+  ///
+  /// A matrix value's wire form is `u16 rows | u16 columns` and then `rows x columns` Q16.16
+  /// words, row-major (`script_file.dart`). A value-less matrix keeps the wire's default, 2 x 3.
+  static (int, int)? _matrixShape(int sizeBytes, Uint8List bytes) {
+    if (bytes.length >= 4) {
+      final rows = bytes[0] | (bytes[1] << 8);
+      final columns = bytes[2] | (bytes[3] << 8);
+      if (rows > 0 &&
+          columns > 0 &&
+          bytes.length >= 4 + rows * columns * 4) {
+        return (rows, columns);
+      }
+    }
+    if (bytes.isEmpty && sizeBytes == 28) return (2, 3);
+    return null;
   }
 
   static int _int32(Uint8List bytes, [int offset = 0]) {
@@ -527,11 +612,12 @@ class _DraftPrinter {
 /// The flat operand list a line carries, read left to right exactly as the compiler's own
 /// `_parseExpression` reads it (`script_compiler.dart`), so the text states the same tree.
 class _ExpressionReader {
-  _ExpressionReader(this.tokens, this.at, this.symbolText);
+  _ExpressionReader(this.tokens, this.at, this.symbolText, this.symbolCompound);
 
   final List<ScriptSymbol> tokens;
   final int at;
   final String Function(ScriptSymbol, int) symbolText;
+  final bool Function(ScriptSymbol) symbolCompound;
   int _index = 0;
 
   _ExpressionNode read() {
@@ -552,7 +638,12 @@ class _ExpressionReader {
       final op = tokens[_index].value;
       _index++;
       final right = _unary();
-      left = _ExpressionNode(op: op, left: left, right: right);
+      left = _ExpressionNode(
+        op: op,
+        left: left,
+        right: right,
+        compound: left.compound || right.compound,
+      );
     }
     return left;
   }
@@ -593,7 +684,10 @@ class _ExpressionReader {
       );
     }
     _index++;
-    return _ExpressionNode(text: symbolText(token, at));
+    return _ExpressionNode(
+      text: symbolText(token, at),
+      compound: symbolCompound(token),
+    );
   }
 
   static bool _isOperator(ScriptSymbol symbol) =>
@@ -607,12 +701,21 @@ class _ExpressionReader {
 
 /// One node of the expression a line carries: a value, or an operator over its operands.
 class _ExpressionNode {
-  _ExpressionNode({this.text, this.op, this.left, this.right});
+  _ExpressionNode({
+    this.text,
+    this.op,
+    this.left,
+    this.right,
+    this.compound = false,
+  });
 
   final String? text;
   final int? op;
   final _ExpressionNode? left;
   final _ExpressionNode? right;
+
+  /// Whether the value is a container: a vector or a matrix.
+  final bool compound;
 
   /// The node as the language writes it.
   ///
@@ -636,11 +739,22 @@ class _ExpressionNode {
     final op = this.op!;
     final left = this.left!.print();
     final right = this.right;
+    final elementwise =
+        right != null &&
+        (op == _opMultiply || op == _opDivide) &&
+        this.left!.compound &&
+        right.compound;
+    final operatorText = elementwise
+        ? (op == _opMultiply ? '.*' : './')
+        : _operatorText(op);
     final body = right == null
-        ? '${_operatorText(op)}$left'
-        : '$left ${_operatorText(op)} ${right.print()}';
+        ? '$operatorText$left'
+        : '$left $operatorText ${right.print()}';
     return outside ? '($body)' : body;
   }
+
+  static const int _opMultiply = 2;
+  static const int _opDivide = 3;
 
   static String _operatorText(int op) => switch (op) {
     0 => '+',

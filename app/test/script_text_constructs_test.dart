@@ -3,17 +3,28 @@
 /// `compileScriptDocument` (`lib/core/script_write.dart`) - so each construct either reaches an
 /// image or is refused with its NAMED kind and the line it came from.
 ///
-/// Three of them are constructs the document states and this app's front end does not lower yet
-/// (a struct literal, `matrix<r, c>` with `.*`, and a member call). Their tests pin
-/// `SCRIPT_PARSE_NOT_LOWERED` and the line, which is the honest answer until the lowering lands:
-/// the failure that would be worst is a positional stand-in that silently runs another program.
+/// The three constructs the document states that this card lowers are here with the instruction
+/// listing each lowering produces (a struct literal, `matrix<r, c>` with `.*`/`./`, and a member
+/// call), plus a printer round trip per construct: the text printed back re-reads as the same
+/// program and compiles to the same sha256.
 library;
+
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tamuapp/core/script_draft.dart' show ScriptFieldBinding;
-import 'package:tamuapp/core/script_document.dart' show ScriptDocumentFaults;
+import 'package:tamuapp/core/script_document.dart'
+    show ScriptDocumentFaults, printScriptDraft;
+import 'package:tamuapp/core/script_draft.dart'
+    show ScriptDraft, ScriptDraftValue, ScriptFieldBinding;
+import 'package:tamuapp/core/script_frontend.dart' show parseScriptText;
+import 'package:tamuapp/core/script_instructions.dart'
+    show ScriptLine, ScriptSymbol, catFlow, catMath, preMathOp;
+import 'package:tamuapp/core/script_printer.dart' show printScript;
 import 'package:tamuapp/core/script_write.dart';
+import 'package:tamuapp/core/types.dart' show DataType;
+
+import 'support/sha256.dart';
 
 /// `BlockInfo`: type 10 bits, instance 6, field 8, key 8 (`Script.md:315`).
 int blockInfo(int type, int instance, int field, [int key = 0]) =>
@@ -45,6 +56,26 @@ List<String> mnemonics(ScriptDocumentCompile compile) => [
   for (final instruction in compile.compiled!.instructions)
     instruction.label,
 ];
+
+/// `Mnemonic parameter` for each instruction: the stream the lowering decides.
+List<String> stream(ScriptDocumentCompile compile) => [
+  for (final instruction in compile.compiled!.instructions)
+    '${instruction.label} ${instruction.parameter}',
+];
+
+/// The picker's model, spelled the way the editor builds it.
+ScriptSymbol _op(int op) => ScriptSymbol.predefine(preMathOp, op);
+ScriptSymbol _var(int i) => ScriptSymbol.variable(i);
+
+ScriptLine _set(List<int> to, int instruction, List<ScriptSymbol> operands) =>
+    ScriptLine(
+      destinations: [for (final index in to) ScriptSymbol.variable(index)],
+      instruction: ScriptSymbol.instruction(catMath, instruction),
+      operands: operands,
+    );
+
+ScriptLine _halt() =>
+    ScriptLine(instruction: ScriptSymbol.instruction(catFlow, 6));
 
 void main() {
   group('switch', () {
@@ -180,40 +211,330 @@ void main() {
   });
 
   group('struct literal', () {
-    test('is refused by name and line: the document states it, this front end does not lower it',
-        () {
-      const text = 'struct pair:\n'
-          '\tnumber x\n'
-          '\tnumber y\n'
-          'pair p = {x: 0, y: 1}\n';
+    const text = 'struct pair:\n'
+        '\tnumber x\n'
+        '\tnumber y\n'
+        'pair p = {y: 1, x: 0}\n'
+        'number out = p.y\n';
+
+    test('fills the cells by name, in declaration order, as one record', () {
       final result = compile(text);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      final listing = stream(result);
+      debugPrint('struct literal listing: ${listing.join(' | ')}');
+      // `{y: 1, x: 0}` names y first and x second, and the record is still x then y: "the order
+      // carries no meaning" (`Script Language.md:122`).
+      expect(listing.sublist(0, 4), [
+        'PushImm 0',
+        'Store 0',
+        'PushConst 0',
+        'Store 1',
+      ]);
+      expect(result.compiled!.source.constants, [65536]);
+      expect(listing, isNot(contains('Call 0')));
+    });
+
+    test('a field the struct does not have refuses with its name and line', () {
+      const bad = 'struct pair:\n'
+          '\tnumber x\n'
+          'pair p = {x: 0, z: 1}\n';
+      final result = compile(bad);
       expect(result.ok, isFalse);
       debugPrint('refusal: ${result.refusalText}');
-      expect(result.errors.single.name, 'SCRIPT_PARSE_NOT_LOWERED');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_STRUCT_FIELDS');
+      expect(result.errors.single.line, 3);
+    });
+
+    test('a field the literal leaves out refuses with its name and line', () {
+      const bad = 'struct pair:\n'
+          '\tnumber x\n'
+          '\tnumber y\n'
+          'pair p = {x: 0}\n';
+      final result = compile(bad);
+      expect(result.ok, isFalse);
+      debugPrint('refusal: ${result.refusalText}');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_STRUCT_FIELDS');
       expect(result.errors.single.line, 4);
-      expect(result.errors.single.message, contains('Script Language.md:121-124'));
+    });
+
+    test('the printer states it back, and both texts compile to one image', () {
+      final printed = printScript(parseScriptText(text).program!);
+      debugPrint('struct literal printed: ${printed.replaceAll('\n', ' | ')}');
+      expect(printed, contains('{y: 1, x: 0}'));
+      final fromText = compile(text);
+      final fromPrinted = compile(printed);
+      expect(fromPrinted.ok, isTrue, reason: fromPrinted.refusalText);
+      expect(sha256Hex(fromPrinted.image!), sha256Hex(fromText.image!));
     });
   });
 
   group('matrix', () {
-    test('a matrix type is refused by name and line', () {
-      const text = 'matrix<2, 2> m = [[1, 2], [3, 4]]\n'
-          'number a = m[1, 0]\n';
+    const text = 'matrix<2, 2> m = [[1, 2], [3, 4]]\n'
+        'number a = m[1, 0]\n'
+        'index rows = m.rows()\n'
+        'index cols = m.cols()\n';
+
+    test('a literal fills the cells row-major and `m[r, c]` reads one cell', () {
       final result = compile(text);
-      expect(result.ok, isFalse);
-      debugPrint('refusal: ${result.refusalText}');
-      expect(result.errors.first.name, 'SCRIPT_PARSE_NOT_LOWERED');
-      expect(result.errors.first.line, 1);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      final listing = stream(result);
+      debugPrint('matrix listing: ${listing.join(' | ')}');
+      expect(listing.sublist(0, 3), [
+        'PushImm 0',
+        'PushImm 0',
+        'CopyFromConst 4',
+      ]);
+      expect(result.compiled!.source.constants, [
+        65536,
+        131072,
+        196608,
+        262144,
+      ]);
+      // Row 1, column 0 is cell 1 * 2 + 0 = 2 (`Script Language.md:126,128`).
+      expect(listing, contains('Push 2'));
+      expect(listing.where((line) => line == 'PushImm 2'), hasLength(2),
+          reason: 'rows() and cols() are the two folded 2s');
     });
 
-    test('`.*` is refused by name and line', () {
+    test('`.*` on two matrices is one vector multiply per row, and no call', () {
+      const product = 'matrix<2, 3> a = [[1, 2, 3], [4, 5, 6]]\n'
+          'matrix<2, 3> b = [[1, 1, 1], [1, 1, 1]]\n'
+          'matrix<2, 3> c = a .* b\n';
+      final result = compile(product);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      final listing = stream(result);
+      debugPrint('matrix product listing: ${listing.join(' | ')}');
+      expect(listing.where((line) => line == 'MulV 3'), hasLength(2),
+          reason: 'a matrix operation is one vector instruction per row (`Script.md`)');
+      expect(listing, isNot(contains('Multiply 3')));
+      expect(listing, isNot(contains('Call 0')));
+    });
+
+    test('`./` on two matrices is one `DivV` per row', () {
+      const quotient = 'matrix<2, 2> a = [[4, 6], [8, 10]]\n'
+          'matrix<2, 2> b = [[2, 3], [4, 5]]\n'
+          'matrix<2, 2> c = a ./ b\n';
+      final result = compile(quotient);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      final listing = stream(result);
+      debugPrint('matrix quotient listing: ${listing.join(' | ')}');
+      expect(listing.where((line) => line == 'DivV 2'), hasLength(2));
+    });
+
+    test('two matrices of different shapes refuse with their name and line', () {
+      const bad = 'matrix<2, 2> a = [[1, 2], [3, 4]]\n'
+          'matrix<2, 3> b = [[1, 2, 3], [4, 5, 6]]\n'
+          'matrix<2, 2> c = a .* b\n';
+      final result = compile(bad);
+      expect(result.ok, isFalse);
+      debugPrint('refusal: ${result.refusalText}');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_ELEMENTWISE_SHAPE');
+      expect(result.errors.single.line, 3);
+    });
+
+    test('an element outside r x c refuses with its name and line', () {
+      const bad = 'matrix<2, 2> m = [[1, 2], [3, 4]]\n'
+          'number x = m[2, 0]\n';
+      final result = compile(bad);
+      expect(result.ok, isFalse);
+      debugPrint('refusal: ${result.refusalText}');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_INDEX_RANGE');
+      expect(result.errors.single.line, 2);
+    });
+
+    test('a matrix element takes a row and a column, never one index', () {
+      const bad = 'matrix<2, 2> m = [[1, 2], [3, 4]]\n'
+          'number x = m[0]\n';
+      final result = compile(bad);
+      expect(result.ok, isFalse);
+      debugPrint('refusal: ${result.refusalText}');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_SUBSCRIPT_SHAPE');
+      expect(result.errors.single.line, 2);
+    });
+
+    test('a draft prints the matrix, and both sources compile to one image', () {
+      final draft = ScriptDraft(
+        variables: [
+          ScriptDraftValue(
+            name: 'm',
+            type: DataType.matrix,
+            value: Uint8List.fromList(const [
+              2, 0, 2, 0, // rows, columns
+              0, 0, 1, 0, // 1.0 in Q16.16, little endian
+              0, 0, 2, 0,
+              0, 0, 3, 0,
+              0, 0, 4, 0,
+            ]),
+          ),
+        ],
+        lines: [_halt()],
+      );
+      final printed = printScriptDraft(draft);
+      debugPrint('matrix draft printed: ${printed.replaceAll('\n', ' | ')}');
+      expect(printed, contains('matrix<2, 2> m = [[1, 2], [3, 4]]'));
+      const hand = 'matrix<2, 2> m = [[1, 2], [3, 4]]\nend\n';
+      final fromDraft = compile(printed);
+      final fromHand = compile(hand);
+      expect(fromDraft.ok, isTrue, reason: fromDraft.refusalText);
+      debugPrint(
+        'matrix draft sha256: ${sha256Hex(fromDraft.image!)} '
+        '(${fromDraft.image!.length} B)',
+      );
+      expect(sha256Hex(fromDraft.image!), sha256Hex(fromHand.image!));
+    });
+  });
+
+  group('element-wise `.*`/`./`', () {
+    test('`a .* b` on two `vector<2>` is one vector multiply and no call', () {
       const text = 'vector<2> a = [1, 2]\n'
           'vector<2> b = [3, 4]\n'
           'vector<2> c = a .* b\n';
       final result = compile(text);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      final listing = stream(result);
+      debugPrint('element-wise listing: ${listing.join(' | ')}');
+      expect(listing.where((line) => line == 'MulV 2'), hasLength(1));
+      expect(listing, isNot(contains('Multiply 2')));
+      expect(listing, isNot(contains('Call 0')));
+    });
+
+    test('`a ./ b` is one `DivV` over both vectors', () {
+      const text = 'vector<2> a = [4, 6]\n'
+          'vector<2> b = [2, 3]\n'
+          'vector<2> c = a ./ b\n';
+      final result = compile(text);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      debugPrint('element-wise divide listing: ${stream(result).join(' | ')}');
+      expect(stream(result), contains('DivV 2'));
+    });
+
+    test('`*` between two vectors is refused, and `.*` is named', () {
+      const text = 'vector<2> a = [1, 2]\n'
+          'vector<2> b = [3, 4]\n'
+          'vector<2> c = a * b\n';
+      final result = compile(text);
       expect(result.ok, isFalse);
       debugPrint('refusal: ${result.refusalText}');
-      expect(result.errors.single.name, 'SCRIPT_PARSE_NOT_LOWERED');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_COMPOUND_PRODUCT');
+      expect(result.errors.single.line, 3);
+    });
+
+    test('two vectors of different lengths refuse with their name and line', () {
+      const text = 'vector<3> a = [1, 2, 3]\n'
+          'vector<2> b = [3, 4]\n'
+          'vector<3> c = a .* b\n';
+      final result = compile(text);
+      expect(result.ok, isFalse);
+      debugPrint('refusal: ${result.refusalText}');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_ELEMENTWISE_SHAPE');
+      expect(result.errors.single.line, 3);
+    });
+
+    test('a draft `*` on two vectors prints `.*`, and both compile to one image', () {
+      final draft = ScriptDraft(
+        variables: [
+          ScriptDraftValue(name: 'a', type: DataType.vector, size: 8),
+          ScriptDraftValue(name: 'b', type: DataType.vector, size: 8),
+          ScriptDraftValue(name: 'c', type: DataType.vector, size: 8),
+        ],
+        lines: [
+          _set([2], 0, [_var(0), _op(2), _var(1)]),
+          _halt(),
+        ],
+      );
+      final printed = printScriptDraft(draft);
+      debugPrint('element-wise draft printed: ${printed.replaceAll('\n', ' | ')}');
+      expect(printed, contains('(a .* b)'));
+      const hand = 'vector<2> a\n'
+          'vector<2> b\n'
+          'vector<2> c\n'
+          'c = (a .* b)\n'
+          'end\n';
+      final fromDraft = compile(printed);
+      final fromHand = compile(hand);
+      expect(fromDraft.ok, isTrue, reason: fromDraft.refusalText);
+      debugPrint(
+        'element-wise draft sha256: ${sha256Hex(fromDraft.image!)} '
+        '(${fromDraft.image!.length} B)',
+      );
+      expect(sha256Hex(fromDraft.image!), sha256Hex(fromHand.image!));
+    });
+  });
+
+  group('member call', () {
+    test('`v.size()` folds to the vector length and emits no call', () {
+      const text = 'vector<3> v = [1, 2, 3]\n'
+          'index n = v.size()\n';
+      final result = compile(text);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      debugPrint('size listing: ${stream(result).join(' | ')}');
+      expect(stream(result), contains('PushImm 3'));
+      expect(stream(result), isNot(contains('Call 0')));
+    });
+
+    test('`v.sum()` is one n-ary Add over the elements', () {
+      const text = 'vector<3> v = [1, 2, 3]\n'
+          'number s = v.sum()\n';
+      final result = compile(text);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      debugPrint('sum listing: ${stream(result).join(' | ')}');
+      expect(stream(result), contains('Add 3'));
+      expect(stream(result), isNot(contains('Call 0')));
+    });
+
+    test('`a.dot(b)` is a multiply-and-accumulate over the elements', () {
+      const text = 'vector<2> a = [1, 2]\n'
+          'vector<2> b = [3, 4]\n'
+          'number d = a.dot(b)\n';
+      final result = compile(text);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      final listing = stream(result);
+      debugPrint('dot listing: ${listing.join(' | ')}');
+      expect(listing.where((line) => line == 'Multiply 2'), hasLength(2));
+      expect(listing, contains('Add 2'));
+      expect(listing, isNot(contains('Call 0')));
+    });
+
+    test('`n.floor()` is the whole number below, from Modulo and Subtract', () {
+      const text = 'number n = 1.5\n'
+          'number f = n.floor()\n';
+      final result = compile(text);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      final listing = stream(result);
+      debugPrint('floor listing: ${listing.join(' | ')}');
+      expect(listing.where((line) => line.startsWith('Modulo')), hasLength(2));
+      expect(listing, contains('Subtract 2'));
+      expect(listing, isNot(contains('Call 0')));
+    });
+
+    test('a member the language does not state refuses with its name and line', () {
+      const text = 'number n = 1\n'
+          'number m = n.nope()\n';
+      final result = compile(text);
+      expect(result.ok, isFalse);
+      debugPrint('refusal: ${result.refusalText}');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_NO_MEMBER');
+      expect(result.errors.single.line, 2);
+    });
+
+    test('a member written on the wrong kind of value refuses with its line', () {
+      const text = 'number n = 1\n'
+          'index m = n.size()\n';
+      final result = compile(text);
+      expect(result.ok, isFalse);
+      debugPrint('refusal: ${result.refusalText}');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_MEMBER_SUBJECT');
+      expect(result.errors.single.line, 2);
+    });
+
+    test('`dot` on two different lengths refuses with its name and line', () {
+      const text = 'vector<2> a = [1, 2]\n'
+          'vector<3> b = [1, 2, 3]\n'
+          'number d = a.dot(b)\n';
+      final result = compile(text);
+      expect(result.ok, isFalse);
+      debugPrint('refusal: ${result.refusalText}');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_DOT_SHAPE');
       expect(result.errors.single.line, 3);
     });
   });
@@ -231,18 +552,6 @@ void main() {
       expect(listing, contains('ReadField'));
       expect(listing, contains('WriteField'));
       expect(result.links, 2);
-    });
-  });
-
-  group('member call', () {
-    test('is refused by name and line: the builtins hang off their value', () {
-      const text = 'vector<3> v = [1, 2, 3]\n'
-          'index n = v.size()\n';
-      final result = compile(text);
-      expect(result.ok, isFalse);
-      debugPrint('refusal: ${result.refusalText}');
-      expect(result.errors.single.name, 'SCRIPT_PARSE_NOT_LOWERED');
-      expect(result.errors.single.line, 2);
     });
   });
 

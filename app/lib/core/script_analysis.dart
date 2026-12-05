@@ -263,6 +263,10 @@ class _Analyzer {
             : const ScriptType.number();
       case ScriptBracket():
         return null;
+      case ScriptStructLiteral():
+        // A struct literal takes its type from the declaration it fills
+        // (`Script Language.md:121-124`), so the literal itself names none.
+        return null;
       case ScriptNameRef name:
         final base = _lookup(name.name);
         if (name.member == null) return base;
@@ -273,12 +277,16 @@ class _Analyzer {
         }
         return null;
       case ScriptCall call:
+        if (call.callee.member != null) return _memberType(call.callee.member!);
         return _signatureOf(call.callee)?.resultType;
       case ScriptIndex index:
         final target = _typeOf(index.target);
-        return target?.kind == ScriptTypeKind.vector
-            ? const ScriptType.number()
-            : null;
+        if (target == null) return null;
+        if (target.kind == ScriptTypeKind.vector ||
+            target.kind == ScriptTypeKind.matrix) {
+          return const ScriptType.number();
+        }
+        return null;
       case ScriptUnary unary:
         return unary.op == ScriptUnaryOp.not
             ? const ScriptType.bool()
@@ -290,13 +298,37 @@ class _Analyzer {
           return const ScriptType.bool();
         }
         final left = _typeOf(binary.left);
-        if (left?.kind == ScriptTypeKind.vector) return left;
+        if (left?.isCompound ?? false) return left;
         final right = _typeOf(binary.right);
-        if (right?.kind == ScriptTypeKind.vector) return right;
+        if (right?.isCompound ?? false) return right;
+        if (binary.op == ScriptBinaryOp.multiply ||
+            binary.op == ScriptBinaryOp.divide ||
+            binary.op == ScriptBinaryOp.multiplyElementwise ||
+            binary.op == ScriptBinaryOp.divideElementwise) {
+          return const ScriptType.number();
+        }
         return const ScriptType.number();
     }
     // Unreachable for a node the switch knows; the class is open so the analyzer asks.
     return null;
+  }
+
+  /// The type a member call yields (`Script Language.md:129-136`).
+  ///
+  /// `v.size()`, `m.rows()` and `m.cols()` are compile-time counts, `v.sum()`, `a.dot(b)` and the
+  /// three rounding members are numbers.
+  ScriptType? _memberType(String member) => switch (member) {
+    'size' || 'rows' || 'cols' => const ScriptType.index(),
+    'sum' || 'dot' || 'floor' || 'ceil' || 'round' => const ScriptType.number(),
+    _ => null,
+  };
+
+  /// Whether [name] is a declaration this program holds.
+  bool _isDeclared(String name) {
+    for (final scope in _scopes.reversed) {
+      if (scope.containsKey(name)) return true;
+    }
+    return _aliases.containsKey(name) || _constants.containsKey(name);
   }
 
   _Signature? _signatureOf(ScriptNameRef callee) {
@@ -482,10 +514,53 @@ class _Analyzer {
       );
       return;
     }
-    final type = _lvalueType(target);
+    final declared = _typeOf(target.name);
     final index = target.index;
-    if (type != null && index != null && type.kind == ScriptTypeKind.vector) {
-      final length = type.vectorLength ?? 0;
+    if (target.secondIndex != null) {
+      if (declared == null || declared.kind != ScriptTypeKind.matrix) {
+        _error(
+          ScriptDiagnostics.subscriptShape,
+          target.line,
+          target.column,
+          'a second subscript names a matrix column, and `$name` is '
+          '${declared == null ? 'no matrix' : '`${declared.text}`'} (Script Language.md:126)',
+        );
+        return;
+      }
+      final rows = declared.matrixRows ?? 0;
+      final columns = declared.matrixColumns ?? 0;
+      if (index! < 0 || index >= rows) {
+        _error(
+          ScriptDiagnostics.indexRange,
+          target.line,
+          target.column,
+          'the row $index is outside `${declared.text}` (Script Language.md:117,126)',
+        );
+      }
+      if (target.secondIndex! < 0 || target.secondIndex! >= columns) {
+        _error(
+          ScriptDiagnostics.indexRange,
+          target.line,
+          target.column,
+          'the column ${target.secondIndexSource} is outside `${declared.text}` '
+          '(Script Language.md:117,126)',
+        );
+      }
+      return;
+    }
+    if (declared == null || index == null) return;
+    if (declared.kind == ScriptTypeKind.matrix) {
+      _error(
+        ScriptDiagnostics.subscriptShape,
+        target.line,
+        target.column,
+        '`${declared.text}` takes a row and a column, `m[1, 0] = 3` (Script Language.md:126), and '
+        'this store names one index',
+      );
+      return;
+    }
+    if (declared.kind == ScriptTypeKind.vector) {
+      final length = declared.vectorLength ?? 0;
       if (index < 0 || index >= length) {
         _error(
           ScriptDiagnostics.indexRange,
@@ -513,8 +588,9 @@ class _Analyzer {
     return null;
   }
 
-  ScriptType? _elementOf(ScriptType type) =>
-      type.kind == ScriptTypeKind.vector ? const ScriptType.number() : null;
+  ScriptType? _elementOf(ScriptType type) => type.isCompound
+      ? const ScriptType.number()
+      : null;
 
   /// `Script Language.md:111-113`: a results-assignment takes one target per result.
   void _checkResults(ScriptResultAssign assignment) {
@@ -620,15 +696,30 @@ class _Analyzer {
         for (final element in bracket.elements) {
           _expression(element);
         }
+      case ScriptStructLiteral literal:
+        for (final field in literal.fields) {
+          _expression(field.value);
+        }
       case ScriptUnary unary:
         _expression(unary.operand);
       case ScriptBinary binary:
         _expression(binary.left);
         _expression(binary.right);
+        _checkElementwise(binary);
       case ScriptIndex index:
         _expression(index.target);
         final type = _typeOf(index.target);
         if (type != null && type.kind == ScriptTypeKind.vector) {
+          if (index.secondIndex != null) {
+            _error(
+              ScriptDiagnostics.subscriptShape,
+              index.line,
+              index.column,
+              '`${type.text}` takes one subscript, and this one names a row and '
+              'a column: a matrix is `matrix<r, c>` (Script Language.md:59,126)',
+            );
+            break;
+          }
           final length = type.vectorLength ?? 0;
           if (index.index < 0 || index.index >= length) {
             _error(
@@ -637,6 +728,36 @@ class _Analyzer {
               index.column,
               'the subscript ${index.indexSource} is outside `vector<$length>`: an index at or '
               'above n is an error, and nothing is written (Script Language.md:117)',
+            );
+          }
+        } else if (type != null && type.kind == ScriptTypeKind.matrix) {
+          if (index.secondIndex == null) {
+            _error(
+              ScriptDiagnostics.subscriptShape,
+              index.line,
+              index.column,
+              '`${type.text}` takes a row and a column, `m[1, 0]` (Script Language.md:126), and '
+              'this subscript names one index',
+            );
+            break;
+          }
+          final rows = type.matrixRows ?? 0;
+          final columns = type.matrixColumns ?? 0;
+          if (index.index < 0 || index.index >= rows) {
+            _error(
+              ScriptDiagnostics.indexRange,
+              index.line,
+              index.column,
+              'the row ${index.indexSource} is outside `${type.text}` (Script Language.md:117,126)',
+            );
+          }
+          if (index.secondIndex! < 0 || index.secondIndex! >= columns) {
+            _error(
+              ScriptDiagnostics.indexRange,
+              index.line,
+              index.column,
+              'the column ${index.secondIndexSource} is outside `${type.text}` '
+              '(Script Language.md:117,126)',
             );
           }
         }
@@ -648,17 +769,46 @@ class _Analyzer {
     }
   }
 
+  /// `Script Language.md:115-120`: `.*`/`./` are element by element on two operands of one shape,
+  /// and `*`/`/` between two compounds are refused because the product of two vectors is no vector.
+  void _checkElementwise(ScriptBinary binary) {
+    final left = _typeOf(binary.left);
+    final right = _typeOf(binary.right);
+    if (binary.op == ScriptBinaryOp.multiply ||
+        binary.op == ScriptBinaryOp.divide) {
+      if (left != null &&
+          right != null &&
+          left.isCompound &&
+          right.isCompound) {
+        _error(
+          ScriptDiagnostics.compoundProduct,
+          binary.line,
+          binary.column,
+          '`${binary.opText}` between `${left.text}` and `${right.text}` is refused, because the '
+          'product of two vectors is no vector; `.*` and `./` are the element-by-element pair '
+          '(Script Language.md:118)',
+        );
+      }
+      return;
+    }
+    if (!binary.isElementwise) return;
+    if (left == null || right == null) return;
+    if (!left.isCompound || !right.isCompound || left != right) {
+      _error(
+        ScriptDiagnostics.elementwiseShape,
+        binary.line,
+        binary.column,
+        '`${binary.opText}` acts on two operands of one shape - two `vector<n>` of one n, or two '
+        '`matrix<r, c>` of one r and one c - and this pair is `${left.text}` and `${right.text}` '
+        '(Script Language.md:116)',
+      );
+    }
+  }
+
   void _checkCall(ScriptCall call) {
     final callee = call.callee;
     if (callee.member != null) {
-      _error(
-        ScriptDiagnostics.notLowered,
-        callee.line,
-        callee.column,
-        '`${callee.text}` is a member call, and every value builtin hangs off its value that way '
-        '(Script Language.md:129-136: `v.size()`, `v.sum()`, `a.dot(b)`, `n.floor()`); this '
-        "app's front end does not lower one yet, so the call is refused by name",
-      );
+      _checkMemberCall(call);
       return;
     }
     final signature = _signatureOf(callee);
@@ -690,6 +840,84 @@ class _Analyzer {
     }
   }
 
+  /// `Script Language.md:129-136`: every builtin that acts on a value hangs off the value it acts
+  /// on, and "a name that is no member is refused where it stands, because the list above is the
+  /// whole of them".
+  void _checkMemberCall(ScriptCall call) {
+    final callee = call.callee;
+    final member = callee.member!;
+    if (!_isDeclared(callee.name)) {
+      _error(
+        ScriptDiagnostics.noFunction,
+        callee.line,
+        callee.column,
+        '`${callee.name}` is not declared, and a member call takes the value to its left as its '
+        'subject (Script Language.md:136)',
+      );
+      return;
+    }
+    const members = {'size', 'sum', 'dot', 'rows', 'cols', 'floor', 'ceil', 'round'};
+    if (!members.contains(member)) {
+      _error(
+        ScriptDiagnostics.noMember,
+        callee.line,
+        callee.column,
+        '`$member` is no member: `size`, `sum`, `dot`, `rows`, `cols`, `floor`, `ceil` and '
+        '`round` are the whole of them (Script Language.md:130-136)',
+      );
+      return;
+    }
+    final arity = member == 'dot' ? 1 : 0;
+    if (call.arguments.length != arity) {
+      _error(
+        ScriptDiagnostics.callArity,
+        callee.line,
+        callee.column,
+        '`${callee.text}` takes $arity argument(s), and this call passes '
+        '${call.arguments.length} (Script Language.md:130-136)',
+      );
+    }
+    final required = switch (member) {
+      'size' || 'sum' || 'dot' => ScriptTypeKind.vector,
+      'rows' || 'cols' => ScriptTypeKind.matrix,
+      _ => ScriptTypeKind.number,
+    };
+    final subject = _typeOf(
+      ScriptNameRef(callee.line, callee.column, callee.name),
+    );
+    if (subject != null && subject.kind != required) {
+      final what = switch (required) {
+        ScriptTypeKind.vector => 'a vector',
+        ScriptTypeKind.matrix => 'a matrix',
+        _ => 'a number',
+      };
+      _error(
+        ScriptDiagnostics.memberSubject,
+        callee.line,
+        callee.column,
+        '`$member` acts on $what, and `${callee.name}` is `${subject.text}` '
+        '(Script Language.md:130-136)',
+      );
+      return;
+    }
+    if (member == 'dot' && call.arguments.length == 1) {
+      final argument = call.arguments.first;
+      final argumentType = _typeOf(argument);
+      if (subject != null && argumentType != null) {
+        if (argumentType.kind != ScriptTypeKind.vector ||
+            argumentType.vectorLength != subject.vectorLength) {
+          _error(
+            ScriptDiagnostics.dotShape,
+            argument.line,
+            argument.column,
+            '`dot` takes a `vector<n>` of the subject\'s own n, and this pair is '
+            '`${subject.text}` and `${argumentType.text}` (Script Language.md:133)',
+          );
+        }
+      }
+    }
+  }
+
   /// `Script Language.md:75`: a bracketed literal fills a vector's elements or a struct's fields,
   /// and its count must agree with the declaration.
   void _checkShape(
@@ -698,6 +926,54 @@ class _Analyzer {
     int line,
     int column,
   ) {
+    if (value is ScriptStructLiteral) {
+      if (declared.kind != ScriptTypeKind.named) {
+        _error(
+          ScriptDiagnostics.structFields,
+          line,
+          column,
+          'braces fill a struct\'s fields by name, and `${declared.text}` is no struct '
+          '(Script Language.md:121-124)',
+        );
+        return;
+      }
+      final struct = _structs[declared.name];
+      if (struct == null) return;
+      final written = <String>{};
+      for (final field in value.fields) {
+        if (!struct.fields.any((candidate) => candidate.name == field.name)) {
+          _error(
+            ScriptDiagnostics.structFields,
+            field.line,
+            field.column,
+            '`${declared.text}` has no field `${field.name}`, so the literal names one the struct '
+            'does not have (Script Language.md:124)',
+          );
+        }
+        if (!written.add(field.name)) {
+          _error(
+            ScriptDiagnostics.structFields,
+            field.line,
+            field.column,
+            'the literal names `${field.name}` twice, and every field of the struct is named once '
+            '(Script Language.md:122)',
+          );
+        }
+      }
+      for (final field in struct.fields) {
+        if (!written.contains(field.name)) {
+          _error(
+            ScriptDiagnostics.structFields,
+            line,
+            column,
+            '`${declared.text}` states ${struct.fields.length} field(s) and this literal leaves '
+            'out `${field.name}`: every field of the struct is named in it '
+            '(Script Language.md:122,124)',
+          );
+        }
+      }
+      return;
+    }
     if (value is! ScriptBracket) return;
     switch (declared.kind) {
       case ScriptTypeKind.vector:
@@ -710,6 +986,40 @@ class _Analyzer {
             '`${declared.text}` holds $length element(s), and this literal writes '
             '${value.elements.length} (Script Language.md:75)',
           );
+        }
+      case ScriptTypeKind.matrix:
+        final rows = declared.matrixRows ?? 0;
+        final columns = declared.matrixColumns ?? 0;
+        if (value.elements.length != rows) {
+          _error(
+            ScriptDiagnostics.vectorLength,
+            line,
+            column,
+            '`${declared.text}` holds $rows row(s), and this literal writes '
+            '${value.elements.length} (Script Language.md:86,128)',
+          );
+          return;
+        }
+        for (final row in value.elements) {
+          if (row is! ScriptBracket) {
+            _error(
+              ScriptDiagnostics.vectorLength,
+              row.line,
+              row.column,
+              'a `${declared.text}` literal is bracketed rows, `[[1, 2, 3], [4, 5, 6]]`, and this '
+              'row is no bracketed list (Script Language.md:128)',
+            );
+            continue;
+          }
+          if (row.elements.length != columns) {
+            _error(
+              ScriptDiagnostics.vectorLength,
+              row.line,
+              row.column,
+              '`${declared.text}` holds $columns column(s) per row, and this row writes '
+              '${row.elements.length} (Script Language.md:86,128)',
+            );
+          }
         }
       case ScriptTypeKind.named:
         final struct = _structs[declared.name];
@@ -1064,6 +1374,10 @@ class _Analyzer {
       case ScriptBracket bracket:
         for (final element in bracket.elements) {
           _callsInExpression(element, calls);
+        }
+      case ScriptStructLiteral literal:
+        for (final field in literal.fields) {
+          _callsInExpression(field.value, calls);
         }
       case ScriptUnary unary:
         _callsInExpression(unary.operand, calls);

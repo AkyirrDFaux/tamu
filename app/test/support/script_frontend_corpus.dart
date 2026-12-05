@@ -84,6 +84,41 @@ const List<ScriptSnippet> scriptValidCorpus = [
         'number x = s.x\n',
   ),
   ScriptSnippet(
+    'struct: a named literal fills the fields by name, in any order',
+    'struct Sample:\n'
+        '\tnumber x\n'
+        '\tnumber y\n'
+        '\tnumber z\n'
+        'Sample s = {z: 1, x: 2, y: 3}\n'
+        's.y = 5\n',
+  ),
+  ScriptSnippet(
+    'matrix: a typed grid, bracketed rows, a row and a column, and its members',
+    'matrix<2, 3> m = [[1, 2, 3], [4, 5, 6]]\n'
+        'number e = m[1, 2]\n'
+        'index rows = m.rows()\n'
+        'index cols = m.cols()\n'
+        'm[0, 0] = 7\n',
+  ),
+  ScriptSnippet(
+    'element-wise: `.*` and `./` on two vectors of one length',
+    'vector<3> a = [1, 2, 3]\n'
+        'vector<3> b = [2, 4, 6]\n'
+        'vector<3> c = a .* b\n'
+        'c = a ./ b\n',
+  ),
+  ScriptSnippet(
+    'members: size, sum, dot and the rounding members',
+    'vector<3> v = [1, 2, 3]\n'
+        'vector<3> w = [4, 5, 6]\n'
+        'index n = v.size()\n'
+        'number s = v.sum()\n'
+        'number d = v.dot(w)\n'
+        'number f = d.floor()\n'
+        'number c = d.ceil()\n'
+        'number r = d.round()\n',
+  ),
+  ScriptSnippet(
     'function: results first, a parameter, and a function with no results',
     '(number lo, number hi) fn ends(vector<3> v):\n'
         '\treturn v[0], v[1]\n'
@@ -344,11 +379,9 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 2,
   ),
   ScriptRefusalCase(
-    // `Script Language.md:129-136` states member calls; this app's front end does not lower one
-    // yet, so it is refused by name rather than read as a plain call.
-    name: 'call: a member call the front end does not lower yet',
-    text: 'number n = 1\nnumber m = n.floor()\n',
-    diagnostic: ScriptDiagnostics.notLowered,
+    name: 'call: a member the language does not state',
+    text: 'number n = 1\nnumber m = n.nope()\n',
+    diagnostic: ScriptDiagnostics.noMember,
     line: 2,
   ),
   ScriptRefusalCase(
@@ -439,12 +472,12 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 3,
   ),
   ScriptRefusalCase(
-    // `Script Language.md:121-124` states the literal by field name; this app's front end does not
-    // lower it yet, so it is refused by name and never read as a positional list.
-    name: 'expression: a struct literal the front end does not lower yet',
-    text: 'struct Sample:\n\tnumber x\n\nSample s = {x: 0}\n',
-    diagnostic: ScriptDiagnostics.notLowered,
-    line: 4,
+    // `Script Language.md:121-124`: a field the struct has that the literal leaves out is refused
+    // with `SCRIPT_COMPILE_STRUCT_FIELDS` and the declaration.
+    name: 'expression: a struct literal that leaves a field out',
+    text: 'struct Sample:\n\tnumber x\n\tnumber y\n\nSample s = {x: 1}\n',
+    diagnostic: ScriptDiagnostics.structFields,
+    line: 5,
   ),
   ScriptRefusalCase(
     // `switch` is a statement (`Script Language.md:42,145`); its block holds `case` and `default`
@@ -455,17 +488,19 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 3,
   ),
   ScriptRefusalCase(
-    // `.*` is element-wise multiplication (`Script Language.md:115-120`); this app's front end does
-    // not lower it yet, so it is refused by name rather than read as a product.
-    name: 'operator: `.*` the front end does not lower yet',
-    text: 'vector<3> a = [1, 2, 3]\nvector<3> b = [1, 2, 3]\nvector<3> c = a .* b\n',
-    diagnostic: ScriptDiagnostics.notLowered,
+    // `Script Language.md:116`: `.*` acts on two operands of one shape, so a pair that is not one
+    // shape is refused by name rather than lowered to a different program.
+    name: 'operator: `.*` on two vectors of different lengths',
+    text: 'vector<3> a = [1, 2, 3]\nvector<2> b = [1, 2]\nvector<3> c = a .* b\n',
+    diagnostic: ScriptDiagnostics.elementwiseShape,
     line: 3,
   ),
   ScriptRefusalCase(
-    name: 'subscript: a subscript takes one number, not a row and a column',
+    // `Script Language.md:126,59`: a subscript takes one number, and a second one names a matrix
+    // column; on a vector that pair is a shape refusal, not a second element form.
+    name: 'subscript: a row and a column on a vector',
     text: 'vector<3> v = [1, 2, 3]\nnumber n = v[0, 1]\n',
-    diagnostic: ScriptDiagnostics.unexpectedToken,
+    diagnostic: ScriptDiagnostics.subscriptShape,
     line: 2,
   ),
 ];

@@ -75,7 +75,7 @@ String shape(Object? node) {
   if (node is ScriptCallStmt) return 'callStmt(${shape(node.call)})';
   if (node is ScriptDiscard) return 'discard';
   if (node is ScriptLvalue) {
-    return 'lvalue(${node.name.text},${node.index})';
+    return 'lvalue(${node.name.text},${node.index},${node.secondIndex})';
   }
   if (node is ScriptLiteral) {
     if (node.kind == ScriptLiteralKind.boolean) {
@@ -84,6 +84,12 @@ String shape(Object? node) {
     return 'literal(${(node.number! * 65536).round()})';
   }
   if (node is ScriptBracket) return 'bracket(${shape(node.elements)})';
+  if (node is ScriptFieldInit) {
+    return 'fieldInit(${node.name},${shape(node.value)})';
+  }
+  if (node is ScriptStructLiteral) {
+    return 'structLiteral(${shape(node.fields)})';
+  }
   if (node is ScriptNameRef) return 'name(${node.text})';
   if (node is ScriptCall) {
     return 'call(${node.callee.text};${shape(node.arguments)})';
@@ -180,8 +186,15 @@ void main() {
               reason: 'the leading run is tabs only: "$line"',
             );
             expect(line, isNot(contains(';')), reason: 'no semicolon: "$line"');
-            expect(line, isNot(contains('{')), reason: 'no brace: "$line"');
-            expect(line, isNot(contains('}')), reason: 'no brace: "$line"');
+            // A brace appears only in a struct literal (`Script Language.md:124`); everywhere
+            // else a block is indentation.
+            if (line.contains('{') || line.contains('}')) {
+              expect(
+                line,
+                matches(RegExp(r'^\t*[^\{\}]*= \{[^\{\}]*\}$')),
+                reason: 'braces only in a struct literal: "$line"',
+              );
+            }
           }
         }
       },

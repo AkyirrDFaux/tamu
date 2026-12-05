@@ -1082,23 +1082,25 @@ class _ScriptParser {
 
   ScriptExpression _multiplicative(_Line cursor) {
     var left = _unary(cursor);
-    while (cursor.at('*') || cursor.at('/') || cursor.at('.*') || cursor.at('./')) {
+    while (cursor.at('*') ||
+        cursor.at('/') ||
+        cursor.at('.*') ||
+        cursor.at('./')) {
       final token = cursor.take()!;
-      if (token.isSymbol('.*') || token.isSymbol('./')) {
-        _fail(
-          ScriptDiagnostics.notLowered,
-          token,
-          '`${token.text}` multiplies or divides element by element, on two operands of one shape '
-          '(Script Language.md:115-120); this app\'s front end does not lower it yet, so the '
-          'operator is refused by name',
-        );
-      }
+      // `.*` and `./` are element-wise on two operands of one shape
+      // (`Script Language.md:115-120`); the difference from `*`/`/` is the operator, so the tree
+      // keeps it and the lowering refuses `*`/`/` between two compounds rather than reading them
+      // as a product.
+      final op = switch (token.text) {
+        '*' => ScriptBinaryOp.multiply,
+        '.*' => ScriptBinaryOp.multiplyElementwise,
+        '/' => ScriptBinaryOp.divide,
+        _ => ScriptBinaryOp.divideElementwise,
+      };
       left = ScriptBinary(
         token.line,
         token.column,
-        op: token.isSymbol('*')
-            ? ScriptBinaryOp.multiply
-            : ScriptBinaryOp.divide,
+        op: op,
         left: left,
         right: _unary(cursor),
       );
@@ -1120,34 +1122,63 @@ class _ScriptParser {
     return _postfix(cursor);
   }
 
-  /// `postfix = primary ( "[" NUMBER "]" )*`.
+  /// `postfix = primary ( "[" NUMBER ("," NUMBER)? "]" )*` (`Script Language.md:53,59`).
   ScriptExpression _postfix(_Line cursor) {
     var expression = _primary(cursor);
     while (true) {
       final open = cursor.peek();
       if (open == null || !open.isSymbol('[')) return expression;
       cursor.take();
-      final index = cursor.peek();
-      if (index == null ||
-          (index.kind != ScriptTokenKind.decimal &&
-              index.kind != ScriptTokenKind.hex)) {
-        _fail(
-          ScriptDiagnostics.unexpectedToken,
-          index ?? open,
-          'a subscript\'s index is a number written in the text, not a computed value '
-          '(Script Language.md:117)',
-        );
-      }
-      cursor.take();
-      _expectSymbol(cursor, ']', '`]` after the index');
+      final subscript = _subscript(cursor);
       expression = ScriptIndex(
         open.line,
         open.column,
         target: expression,
-        index: scriptIntValue(index),
-        indexSource: index.text,
+        index: subscript.$1,
+        indexSource: subscript.$2,
+        secondIndex: subscript.$3,
+        secondIndexSource: subscript.$4,
       );
     }
+  }
+
+  /// `subscript = "[" NUMBER ("," NUMBER)? "]"` (`Script Language.md:40,59`).
+  ///
+  /// Both indices are written numbers, because "a vector element and a matrix element are
+  /// compile-time cells" (`:176`); the matrix's row comes first and its column second (`:126`).
+  (int, String, int?, String?) _subscript(_Line cursor) {
+    final index = cursor.peek();
+    if (index == null ||
+        (index.kind != ScriptTokenKind.decimal &&
+            index.kind != ScriptTokenKind.hex)) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        index ?? _lineEnd(cursor),
+        'a subscript\'s index is a number written in the text, not a computed value '
+        '(Script Language.md:117)',
+      );
+    }
+    cursor.take();
+    int? second;
+    String? secondSource;
+    if (cursor.match(',')) {
+      final column = cursor.peek();
+      if (column == null ||
+          (column.kind != ScriptTokenKind.decimal &&
+              column.kind != ScriptTokenKind.hex)) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          column ?? _lineEnd(cursor),
+          'a matrix subscript takes its row first and its column second, each a number '
+          'written in the text (Script Language.md:126)',
+        );
+      }
+      cursor.take();
+      second = scriptIntValue(column);
+      secondSource = column.text;
+    }
+    _expectSymbol(cursor, ']', '`]` after the index');
+    return (scriptIntValue(index), index.text, second, secondSource);
   }
 
   ScriptExpression _primary(_Line cursor) {
@@ -1206,20 +1237,42 @@ class _ScriptParser {
       return expression;
     }
     if (token.isSymbol('[')) return _bracket(cursor);
-    if (token.isSymbol('{')) {
-      _fail(
-        ScriptDiagnostics.notLowered,
-        token,
-        'a struct literal is `{x: 0, y: 0}` and fills the fields by name (Script Language.md:121-124); '
-        "this app's front end does not lower one yet, so the text is refused by name rather than "
-        'read as a positional list',
-      );
-    }
+    if (token.isSymbol('{')) return _structLiteral(cursor);
     _fail(
       ScriptDiagnostics.unexpectedToken,
       token,
       '`${token.text}` cannot start an expression (Script Language.md:54)',
     );
+  }
+
+  /// `struct-literal = "{" field-init ( "," field-init )* "}"` with
+  /// `field-init = IDENT ":" expression` (`Script Language.md:66-67,121-124`).
+  ///
+  /// Braces appear only in a struct literal (`:124`), so this is the one place a `{` is read.
+  ScriptStructLiteral _structLiteral(_Line cursor) {
+    final open = cursor.take()!;
+    final fields = <ScriptFieldInit>[];
+    if (!cursor.match('}')) {
+      do {
+        final name = _name(cursor, 'the field a struct literal fills');
+        _expectSymbol(
+          cursor,
+          ':',
+          '`:` between a field name and its value (Script Language.md:67)',
+        );
+        final value = _expression(cursor);
+        fields.add(
+          ScriptFieldInit(
+            name.line,
+            name.column,
+            name: name.text,
+            value: value,
+          ),
+        );
+      } while (cursor.match(','));
+      _expectSymbol(cursor, '}', '`,` or `}` in the struct literal');
+    }
+    return ScriptStructLiteral(open.line, open.column, List.unmodifiable(fields));
   }
 
   /// `bracketed = "[" expression ( "," expression )* "]"`.
@@ -1286,26 +1339,19 @@ class _ScriptParser {
     return _lvalue(cursor);
   }
 
-  /// `lvalue = qualified ( "[" NUMBER "]" )?`.
+  /// `lvalue = qualified ( "[" NUMBER ("," NUMBER)? "]" )?` (`Script Language.md:36,59`).
   ScriptLvalue _lvalue(_Line cursor) {
     final name = _nameRef(cursor);
     int? index;
     String? indexSource;
+    int? secondIndex;
+    String? secondIndexSource;
     if (cursor.match('[')) {
-      final token = cursor.peek();
-      if (token == null ||
-          (token.kind != ScriptTokenKind.decimal &&
-              token.kind != ScriptTokenKind.hex)) {
-        _fail(
-          ScriptDiagnostics.unexpectedToken,
-          token ?? _lineEnd(cursor),
-          'a subscript\'s index is a number written in the text (Script Language.md:117)',
-        );
-      }
-      cursor.take();
-      _expectSymbol(cursor, ']', '`]` after the index');
-      index = scriptIntValue(token);
-      indexSource = token.text;
+      final subscript = _subscript(cursor);
+      index = subscript.$1;
+      indexSource = subscript.$2;
+      secondIndex = subscript.$3;
+      secondIndexSource = subscript.$4;
     }
     return ScriptLvalue(
       name.line,
@@ -1313,6 +1359,8 @@ class _ScriptParser {
       name: name,
       index: index,
       indexSource: indexSource,
+      secondIndex: secondIndex,
+      secondIndexSource: secondIndexSource,
     );
   }
 
@@ -1345,21 +1393,54 @@ class _ScriptParser {
       _expectSymbol(cursor, '>', '`>` after the vector\'s length');
       return ScriptType.vector(scriptIntValue(length));
     }
-    final type = scriptTypeNamed(token.text, _structNames);
-    if (type == null) {
-      if (token.text == 'matrix') {
+    if (token.text == 'matrix') {
+      _expectSymbol(cursor, '<', '`<` after `matrix`');
+      final rows = cursor.peek();
+      if (rows == null || rows.kind != ScriptTokenKind.decimal) {
         _fail(
-          ScriptDiagnostics.notLowered,
-          token,
-          'a matrix is `matrix<r, c>` of r rows and c columns (Script Language.md:125-128); this '
-          "app's front end does not lower one yet, so the type is refused by name",
+          ScriptDiagnostics.unexpectedToken,
+          rows ?? token,
+          '`matrix` takes a row count and a column count: `matrix<2, 3>` '
+          '(Script Language.md:26,125-128)',
         );
       }
+      cursor.take();
+      _expectSymbol(
+        cursor,
+        ',',
+        '`,` between the rows and the columns of a matrix (Script Language.md:26)',
+      );
+      final columns = cursor.peek();
+      if (columns == null || columns.kind != ScriptTokenKind.decimal) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          columns ?? token,
+          '`matrix<r, c>` takes a decimal column count after the row count '
+          '(Script Language.md:26,125-128)',
+        );
+      }
+      cursor.take();
+      _expectSymbol(cursor, '>', '`>` after the columns of a matrix');
+      final r = scriptIntValue(rows);
+      final c = scriptIntValue(columns);
+      if (r < 1 || c < 1) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          rows,
+          'a matrix is `matrix<r, c>` of r rows and c columns, and neither is zero '
+          '(Script Language.md:125)',
+        );
+      }
+      return ScriptType.matrix(r, c);
+    }
+    final type = scriptTypeNamed(token.text, _structNames);
+    if (type == null) {
       _fail(
         ScriptDiagnostics.unknownType,
         token,
         '`${token.text}` is not a type: the scalar types are number, index, bool, colour and '
-        'vector<n>, and a declared struct is the only other (Script Language.md:25-26)',
+        'vector<n>, matrix<r, c> is the grid, and a declared struct is the only other '
+        '(Script Language.md:25-26)',
       );
     }
     if (scalarOnly && !type.isScalar) {
@@ -1517,12 +1598,20 @@ class _ScriptParser {
       at += 2;
     }
     if (at < tokens.length && tokens[at].isSymbol('[')) {
-      if (at + 2 >= tokens.length ||
-          tokens[at + 1].kind != ScriptTokenKind.decimal ||
-          !tokens[at + 2].isSymbol(']')) {
+      if (at + 2 < tokens.length &&
+          tokens[at + 1].kind == ScriptTokenKind.decimal &&
+          tokens[at + 2].isSymbol(']')) {
+        at += 3;
+      } else if (at + 4 < tokens.length &&
+          tokens[at + 1].kind == ScriptTokenKind.decimal &&
+          tokens[at + 2].isSymbol(',') &&
+          tokens[at + 3].kind == ScriptTokenKind.decimal &&
+          tokens[at + 4].isSymbol(']')) {
+        // `m[1, 0] = 3` (`Script Language.md:40,126`).
+        at += 5;
+      } else {
         return false;
       }
-      at += 3;
     }
     return at < tokens.length && tokens[at].isSymbol('=');
   }

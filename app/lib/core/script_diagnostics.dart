@@ -154,6 +154,32 @@ abstract final class ScriptDiagnostics {
   /// "that its trip count cannot be proven" without naming a code.
   static const tripCount = 'SCRIPT_COMPILE_TRIP_COUNT';
 
+  /// `Script Language.md:116`: "`.*` and `./` multiply and divide element by element, on two
+  /// operands of one shape: two `vector<n>` of one n, or two `matrix<r, c>` of one r and one c."
+  /// A pair that is not one shape is refused here rather than lowered to a different program.
+  static const elementwiseShape = 'SCRIPT_COMPILE_ELEMENTWISE_SHAPE';
+
+  /// `Script Language.md:118`: "`*` and `/` between two compounds are refused, because the
+  /// product of two vectors is no vector."
+  static const compoundProduct = 'SCRIPT_COMPILE_COMPOUND_PRODUCT';
+
+  /// `Script Language.md:126`: "`m[1, 0]` is one element of it, the row first and the column
+  /// second." A second subscript on anything but a matrix is a shape refusal.
+  static const subscriptShape = 'SCRIPT_COMPILE_SUBSCRIPT_SHAPE';
+
+  /// `Script Language.md:133`: "`a.dot(b)` is the dot product of two `vector<n>` of one n, and a
+  /// pair of other lengths is refused."
+  static const dotShape = 'SCRIPT_COMPILE_DOT_SHAPE';
+
+  /// `Script Language.md:136`: "A name that is no member is refused where it stands, because the
+  /// list above is the whole of them."
+  static const noMember = 'SCRIPT_COMPILE_NO_MEMBER';
+
+  /// `Script Language.md:130-136`: a member acts on the kind of value it is written for - `size`,
+  /// `sum` and `dot` on a vector, `rows` and `cols` on a matrix, `floor`/`ceil`/`round` on a
+  /// number - and a member written on another kind is refused.
+  static const memberSubject = 'SCRIPT_COMPILE_MEMBER_SUBJECT';
+
   /// `Script Language.md:75`: a bracketed literal fills a struct's fields in order, so its count
   /// must equal the field count. The document names a code only for the vector case.
   static const structFields = 'SCRIPT_COMPILE_STRUCT_FIELDS';

@@ -6,9 +6,9 @@
 /// parentheses, so `if (true):` prints as the document writes it.
 ///
 /// What the text keeps, and what it does not:
-///  * a bracketed literal prints `[a, b, c]`. `Script Language.md:58` has no `{...}` form and no
-///    named-field form, so a vector's elements and a struct's fields both print in list order, and
-///    `Script Language.md:75` is what makes that list a field order;
+///  * a bracketed literal prints `[a, b, c]`, a matrix literal prints its bracketed rows,
+///    `[[1, 2, 3], [4, 5, 6]]`, and a struct literal prints its named entries, `{x: 0, y: 1}`
+///    (`Script Language.md:58,66-67,128`);
 ///  * a number prints in the shortest form that re-reads as the same Q16.16 word
 ///    (`Script Language.md:66,73`): `1.50` prints `1.5`, and a hex literal prints in decimal
 ///    because decimal is always the shorter of the two (`0xFF` prints `255`). The tree's
@@ -265,7 +265,10 @@ class _ScriptPrinter {
 
   String _lvalue(ScriptLvalue lvalue) {
     final index = lvalue.index;
-    return index == null ? lvalue.name.text : '${lvalue.name.text}[$index]';
+    if (index == null) return lvalue.name.text;
+    final second = lvalue.secondIndex;
+    final subscript = second == null ? '$index' : '$index, $second';
+    return '${lvalue.name.text}[$subscript]';
   }
 
   String _target(ScriptTarget target) {
@@ -306,7 +309,10 @@ class _ScriptPrinter {
     ScriptBinaryOp.greater ||
     ScriptBinaryOp.greaterEqual => _precRelational,
     ScriptBinaryOp.add || ScriptBinaryOp.subtract => _precAdditive,
-    ScriptBinaryOp.multiply || ScriptBinaryOp.divide => _precMultiplicative,
+    ScriptBinaryOp.multiply ||
+    ScriptBinaryOp.multiplyElementwise ||
+    ScriptBinaryOp.divide ||
+    ScriptBinaryOp.divideElementwise => _precMultiplicative,
   };
 
   String _bare(ScriptExpression expression) {
@@ -323,13 +329,23 @@ class _ScriptPrinter {
         expression.target,
         parentPrecedence: _precPostfix,
       );
-      return '$target[${expression.index}]';
+      final second = expression.secondIndex;
+      final subscript = second == null
+          ? '${expression.index}'
+          : '${expression.index}, $second';
+      return '$target[$subscript]';
     }
     if (expression is ScriptBracket) {
       final elements = expression.elements
           .map((element) => _expression(element))
           .join(', ');
       return '[$elements]';
+    }
+    if (expression is ScriptStructLiteral) {
+      final fields = expression.fields
+          .map((field) => '${field.name}: ${_expression(field.value)}')
+          .join(', ');
+      return '{$fields}';
     }
     if (expression is ScriptUnary) {
       final operand = expression.operand;

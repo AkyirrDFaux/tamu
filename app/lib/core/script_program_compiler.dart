@@ -601,6 +601,13 @@ class _ProgramFrontEnd {
         return 1;
       case ScriptTypeKind.vector:
         return type.vectorLength ?? 0;
+      case ScriptTypeKind.matrix:
+        final rows = type.matrixRows ?? 0;
+        final columns = type.matrixColumns ?? 0;
+        if (rows < 1 || columns < 1) {
+          malformed(line, '${type.text} holds no cells');
+        }
+        return rows * columns;
       case ScriptTypeKind.named:
         final struct = structs[type.name];
         if (struct == null) {
@@ -915,11 +922,51 @@ class _ProgramFrontEnd {
   List<int> _constantWords(ScriptType type, ScriptExpression value, int line) {
     final cells = cellsOfType(type, line);
     if (cells == 1) return [_wordOf(type, value, line)];
+    if (value is ScriptStructLiteral) {
+      final struct = type.kind == ScriptTypeKind.named
+          ? structs[type.name]
+          : null;
+      if (struct == null) {
+        malformed(
+          line,
+          'braces fill a struct literal, and a ${type.text} constant is no struct '
+          '(Script Language.md:121-124)',
+        );
+      }
+      final byName = <String, ScriptFieldInit>{
+        for (final field in value.fields) field.name: field,
+      };
+      if (byName.length != value.fields.length) {
+        malformed(line, 'the literal names a struct field twice');
+      }
+      final words = <int>[];
+      for (final field in struct.fields) {
+        final init = byName.remove(field.name);
+        if (init == null) {
+          malformed(
+            line,
+            '${type.text} states ${struct.fields.length} field(s) and this literal leaves out '
+            '"${field.name}" (Script Language.md:122,124)',
+          );
+        }
+        words.add(_wordOf(field.type, init.value, line));
+      }
+      if (byName.isNotEmpty) {
+        malformed(
+          line,
+          '${type.text} has no field "${byName.keys.first}" (Script Language.md:124)',
+        );
+      }
+      return words;
+    }
     if (value is! ScriptBracket) {
       malformed(
         line,
         'a ${type.text} constant takes a bracketed literal of $cells element(s)',
       );
+    }
+    if (type.kind == ScriptTypeKind.matrix) {
+      return _matrixWords(type, value, line);
     }
     if (value.elements.length != cells) {
       malformed(
@@ -938,6 +985,39 @@ class _ProgramFrontEnd {
           line,
         ),
     ];
+  }
+
+  /// A `matrix<r, c>` literal's rows, row-major (`Script Language.md:86,128`).
+  List<int> _matrixWords(ScriptType type, ScriptBracket value, int line) {
+    final rows = type.matrixRows ?? 0;
+    final columns = type.matrixColumns ?? 0;
+    if (value.elements.length != rows) {
+      malformed(
+        line,
+        'the literal writes ${value.elements.length} row(s) and ${type.text} holds $rows '
+        '(Script Language.md:86,128)',
+      );
+    }
+    final words = <int>[];
+    for (final row in value.elements) {
+      if (row is! ScriptBracket) {
+        malformed(
+          row.line,
+          'a ${type.text} literal is bracketed rows, [[1, 2], [3, 4]] (Script Language.md:128)',
+        );
+      }
+      if (row.elements.length != columns) {
+        malformed(
+          row.line,
+          'this row writes ${row.elements.length} element(s) and ${type.text} holds $columns '
+          'column(s) (Script Language.md:86,128)',
+        );
+      }
+      for (final element in row.elements) {
+        words.add(_wordOf(const ScriptType.number(), element, row.line));
+      }
+    }
+    return words;
   }
 
   int _wordOf(ScriptType type, ScriptExpression value, int line) {
@@ -1043,6 +1123,7 @@ DataType _programDataType(ScriptType type) => switch (type.kind) {
   ScriptTypeKind.bool => DataType.bool_,
   ScriptTypeKind.colour => DataType.colour,
   ScriptTypeKind.vector => DataType.vector,
+  ScriptTypeKind.matrix => DataType.vector,
   ScriptTypeKind.named => DataType.vector,
 };
 
@@ -1228,6 +1309,56 @@ class _ProgramEmitter {
       return struct.fields[index].type;
     }
     return const ScriptType.number();
+  }
+
+  /// The cell offset a written subscript names (`Script Language.md:117,126,176`).
+  ///
+  /// A `matrix<r, c>` takes its row first and its column second and lays its cells out row-major,
+  /// so `m[1, 0]` is cell `1 * c + 0`; a vector (or a struct's fields, positionally) takes one
+  /// index. A second index on anything but a matrix, a single index on a matrix, and an index at
+  /// or above the shape are each a named refusal with the line, never a silent wrap.
+  int _subscriptOffset(
+    _ProgramSlot slot,
+    int? first,
+    int? second,
+    int line,
+  ) {
+    final type = slot.type;
+    if (second != null) {
+      if (type.kind != ScriptTypeKind.matrix) {
+        _refuse(
+          line,
+          'a second subscript names a matrix column, and "${slot.name}" is ${type.text} '
+          '(Script Language.md:126)',
+        );
+      }
+      final rows = type.matrixRows ?? 0;
+      final columns = type.matrixColumns ?? 0;
+      if (first! < 0 || first >= rows || second < 0 || second >= columns) {
+        _refuse(
+          line,
+          'the element [$first, $second] is outside "${slot.name}", a ${type.text}: an index at '
+          'or above r or c is an error, and nothing is written (Script Language.md:117,126)',
+        );
+      }
+      return first * columns + second;
+    }
+    if (type.kind == ScriptTypeKind.matrix) {
+      _refuse(
+        line,
+        '"${slot.name}" is ${type.text}, and its element takes a row and a column: `m[1, 0]` '
+        '(Script Language.md:126)',
+      );
+    }
+    final at = first!;
+    if (at < 0 || at >= slot.cells) {
+      _refuse(
+        line,
+        'the subscript $at is outside "${slot.name}", which holds ${slot.cells} element(s) '
+        '(Script Language.md:117)',
+      );
+    }
+    return at;
   }
 
   // -- bodies ---------------------------------------------------------------------------------
@@ -1834,16 +1965,15 @@ class _ProgramEmitter {
         _coerce(_programDataType(slot.type), want, expression.line);
       case ScriptIndex index:
         final slot = _containerSlot(index.target, ctx);
-        if (index.index < 0 || index.index >= slot.cells) {
-          _refuse(
-            expression.line,
-            'the subscript ${index.index} is outside "${slot.name}", '
-            'which holds ${slot.cells} element(s)',
-          );
-        }
-        _load(slot, index.index);
+        final at = _subscriptOffset(
+          slot,
+          index.index,
+          index.secondIndex,
+          expression.line,
+        );
+        _load(slot, at);
         _coerce(
-          _programDataType(_elementTypeOf(slot, index.index)),
+          _programDataType(_elementTypeOf(slot, at)),
           want,
           expression.line,
         );
@@ -1863,6 +1993,11 @@ class _ProgramEmitter {
         _refuse(
           expression.line,
           'a bracketed literal is a whole container value, not one cell',
+        );
+      case ScriptStructLiteral():
+        _refuse(
+          expression.line,
+          'a struct literal is a whole struct value, not one cell (Script Language.md:121-124)',
         );
     }
   }
@@ -1974,7 +2109,13 @@ class _ProgramEmitter {
         return _programDataType(_named(name, ctx).type);
       case ScriptIndex index:
         final slot = _containerSlot(index.target, ctx);
-        return _programDataType(_elementTypeOf(slot, index.index));
+        final at = _subscriptOffset(
+          slot,
+          index.index,
+          index.secondIndex,
+          index.line,
+        );
+        return _programDataType(_elementTypeOf(slot, at));
       case ScriptUnary unary:
         return unary.op == ScriptUnaryOp.not
             ? DataType.bool_
@@ -2000,6 +2141,8 @@ class _ProgramEmitter {
         final type = _callType(call, ctx);
         return type == null ? null : _programDataType(type);
       case ScriptBracket():
+        return DataType.vector;
+      case ScriptStructLiteral():
         return DataType.vector;
     }
     return null;
@@ -2040,16 +2183,13 @@ class _ProgramEmitter {
     }
     if (expression is ScriptIndex) {
       final base = _containerSlot(expression.target, ctx);
-      if (expression.index < 0 || expression.index >= base.cells) {
-        _refuse(
-          expression.line,
-          'the subscript ${expression.index} is outside "${base.name}"',
-        );
-      }
-      return base.element(
+      final at = _subscriptOffset(
+        base,
         expression.index,
-        _elementTypeOf(base, expression.index),
+        expression.secondIndex,
+        expression.line,
       );
+      return base.element(at, _elementTypeOf(base, at));
     }
     _refuse(
       expression.line,
@@ -2065,10 +2205,13 @@ class _ProgramEmitter {
     if (expression is ScriptIndex) {
       final base = _maybeContainer(expression.target, ctx);
       if (base == null) return null;
-      return base.element(
+      final at = _subscriptOffset(
+        base,
         expression.index,
-        _elementTypeOf(base, expression.index),
+        expression.secondIndex,
+        expression.line,
       );
+      return base.element(at, _elementTypeOf(base, at));
     }
     return null;
   }
@@ -2092,14 +2235,13 @@ class _ProgramEmitter {
         '"${base.name}" holds one cell and cannot take a subscript',
       );
     }
-    if (target.index! < 0 || target.index! >= base.cells) {
-      _refuse(
-        target.line,
-        'the subscript ${target.index} is outside "${base.name}", '
-        'which holds ${base.cells} element(s)',
-      );
-    }
-    return base.element(target.index!, _elementTypeOf(base, target.index!));
+    final at = _subscriptOffset(
+      base,
+      target.index,
+      target.secondIndex,
+      target.line,
+    );
+    return base.element(at, _elementTypeOf(base, at));
   }
 
   // -- assignment -----------------------------------------------------------------------------
@@ -2157,6 +2299,14 @@ class _ProgramEmitter {
       return;
     }
     if (value is ScriptBracket) {
+      if (destination.type.kind == ScriptTypeKind.matrix) {
+        _writeLiteralWords(
+          destination,
+          _matrixLiteralWords(destination, value),
+          value.line,
+        );
+        return;
+      }
       if (value.elements.length != cells) {
         _refuse(
           value.line,
@@ -2169,20 +2319,11 @@ class _ProgramEmitter {
         final type = _elementTypeOf(destination, at);
         words.add(_wordFor(type, value.elements[at], value.line));
       }
-      if (destination.alias != null) {
-        // A field takes the literal's cells straight onto the stack and one
-        // `WriteField` moves them: the field has no cell range to copy into.
-        for (final word in words) {
-          _pushLiteral(word);
-        }
-        _storeContainer(destination);
-        return;
-      }
-      final offset = compiler._data.length;
-      compiler._data.addAll(words);
-      _pushLiteral(offset);
-      _pushLiteral(destination.base);
-      _emit('CopyFromConst', literalParameter: cells);
+      _writeLiteralWords(destination, words, value.line);
+      return;
+    }
+    if (value is ScriptStructLiteral) {
+      _structLiteralAssign(destination, value, ctx);
       return;
     }
     if (value is ScriptBinary && _isElementwise(value.op)) {
@@ -2206,6 +2347,140 @@ class _ProgramEmitter {
     );
   }
 
+  /// Pops nothing and writes [words] into [destination] as one container value.
+  ///
+  /// A field takes the literal's cells straight onto the stack and one `WriteField` moves them -
+  /// the field has no cell range to copy into. A body cell run is one data run and one
+  /// `CopyFromConst`, so the literal costs one instruction however wide it is.
+  void _writeLiteralWords(
+    _ProgramSlot destination,
+    List<int> words,
+    int line,
+  ) {
+    if (destination.alias != null) {
+      for (final word in words) {
+        _pushLiteral(word);
+      }
+      _storeContainer(destination);
+      return;
+    }
+    final offset = compiler._data.length;
+    compiler._data.addAll(words);
+    _pushLiteral(offset);
+    _pushLiteral(destination.base);
+    _emit('CopyFromConst', literalParameter: words.length);
+  }
+
+  /// A `matrix<r, c>` literal's words, row-major (`Script Language.md:86,128`).
+  ///
+  /// "the elements are laid out row by row: row 0's cells come first, then row 1's" (`:128`), and
+  /// a row count or a column count other than r and c is the same refusal the vector count is
+  /// (`:86`).
+  List<int> _matrixLiteralWords(
+    _ProgramSlot destination,
+    ScriptBracket value,
+  ) {
+    final type = destination.type;
+    final rows = type.matrixRows ?? 0;
+    final columns = type.matrixColumns ?? 0;
+    if (value.elements.length != rows) {
+      _refuse(
+        value.line,
+        'the literal writes ${value.elements.length} row(s) and "${destination.name}" is '
+        '${type.text}, which holds $rows (Script Language.md:86,128)',
+      );
+    }
+    final words = <int>[];
+    for (final row in value.elements) {
+      if (row is! ScriptBracket) {
+        _refuse(
+          row.line,
+          'a ${type.text} literal is bracketed rows, [[1, 2], [3, 4]] (Script Language.md:128)',
+        );
+      }
+      if (row.elements.length != columns) {
+        _refuse(
+          row.line,
+          'this row writes ${row.elements.length} element(s) and ${type.text} holds $columns '
+          'column(s) (Script Language.md:86,128)',
+        );
+      }
+      for (final element in row.elements) {
+        words.add(_wordFor(const ScriptType.number(), element, row.line));
+      }
+    }
+    return words;
+  }
+
+  /// `{x: 0, y: 1}` into a struct's cells, in the struct's declaration order
+  /// (`Script Language.md:121-124`).
+  ///
+  /// "The order carries no meaning, so the same record is written in any order and the literal is
+  /// not a positional list" (`:122`), so each entry is resolved by name and a field the struct does
+  /// not have, one it leaves out, and one named twice are each refused. Each entry is an
+  /// expression, so the cells are stored one at a time in field order; a field takes its cells in
+  /// one `WriteField` because the field has no cell range.
+  void _structLiteralAssign(
+    _ProgramSlot destination,
+    ScriptStructLiteral value,
+    _Ctx ctx,
+  ) {
+    final struct = destination.struct ??
+        (destination.type.kind == ScriptTypeKind.named
+            ? front.structs[destination.type.name]
+            : null);
+    if (struct == null) {
+      _refuse(
+        value.line,
+        'braces fill a struct literal, and "${destination.name}" is '
+        '${destination.type.text} (Script Language.md:121-124)',
+      );
+    }
+    final byName = <String, ScriptFieldInit>{
+      for (final field in value.fields) field.name: field,
+    };
+    if (byName.length != value.fields.length) {
+      _refuse(value.line, 'the literal names a struct field twice');
+    }
+    final ordered = <ScriptFieldInit>[];
+    for (final field in struct.fields) {
+      final init = byName.remove(field.name);
+      if (init == null) {
+        _refuse(
+          value.line,
+          '"${struct.name}" states ${struct.fields.length} field(s) and this literal leaves out '
+          '"${field.name}" (Script Language.md:122,124)',
+        );
+      }
+      ordered.add(init);
+    }
+    if (byName.isNotEmpty) {
+      _refuse(
+        value.line,
+        '"${struct.name}" has no field "${byName.keys.first}" (Script Language.md:124)',
+      );
+    }
+    if (destination.alias != null) {
+      for (var at = 0; at < struct.fields.length; at++) {
+        _value(
+          ordered[at].value,
+          ctx,
+          want: _programDataType(struct.fields[at].type),
+        );
+      }
+      _storeContainer(destination);
+      return;
+    }
+    for (var at = 0; at < struct.fields.length; at++) {
+      _value(
+        ordered[at].value,
+        ctx,
+        want: _programDataType(struct.fields[at].type),
+      );
+      _store(destination, at);
+    }
+  }
+
   int _wordFor(ScriptType type, ScriptExpression value, int line) {
     final number = _literalNumberOf(value);
     if (number == null) {
@@ -2225,6 +2500,8 @@ class _ProgramEmitter {
     ScriptBinaryOp.subtract ||
     ScriptBinaryOp.multiply ||
     ScriptBinaryOp.divide ||
+    ScriptBinaryOp.multiplyElementwise ||
+    ScriptBinaryOp.divideElementwise ||
     ScriptBinaryOp.and ||
     ScriptBinaryOp.or => true,
     _ => false,
@@ -2239,34 +2516,33 @@ class _ProgramEmitter {
     final leftSlot = _maybeContainer(expression.left, ctx);
     final rightSlot = _maybeContainer(expression.right, ctx);
     if (leftSlot != null && rightSlot != null) {
-      if (leftSlot.cells != cells || rightSlot.cells != cells) {
+      // `*` and `/` between two compounds are refused, because "the product of two vectors is no
+      // vector" (`Script Language.md:118`); `.*`/`./` are the operators that mean element by
+      // element.
+      if (expression.op == ScriptBinaryOp.multiply ||
+          expression.op == ScriptBinaryOp.divide) {
         _refuse(
           expression.line,
-          'an element-wise operation needs two vectors of $cells element(s)',
+          '`${expression.opText}` between "${leftSlot.name}" and "${rightSlot.name}" is refused, '
+          'because the product of two compounds is no compound: `.*` and `./` are the '
+          'element-by-element pair (Script Language.md:118)',
         );
       }
-      final vector = _vectorMnemonicOf(expression.op);
-      if (vector != null) {
-        for (var at = 0; at < cells; at++) {
-          _loadElement(leftSlot, at, DataType.number, expression.line);
-        }
-        for (var at = 0; at < cells; at++) {
-          _loadElement(rightSlot, at, DataType.number, expression.line);
-        }
-        _emit(vector, literalParameter: cells);
-        for (var at = cells - 1; at >= 0; at--) {
-          _store(destination, at);
-        }
+      if (leftSlot.cells != cells ||
+          rightSlot.cells != cells ||
+          leftSlot.type != rightSlot.type) {
+        _refuse(
+          expression.line,
+          '`${expression.opText}` acts on two operands of one shape and "${destination.name}" is '
+          '${destination.type.text}; "${leftSlot.name}" is ${leftSlot.type.text} and '
+          '"${rightSlot.name}" is ${rightSlot.type.text} (Script Language.md:116)',
+        );
+      }
+      if (destination.type.kind == ScriptTypeKind.matrix) {
+        _matrixElementwise(destination, expression, leftSlot, rightSlot);
         return;
       }
-      // No vector logical operation exists (`Script.md:189`): one scalar `And`/`Or` per element.
-      final logic = expression.op == ScriptBinaryOp.and ? 'And' : 'Or';
-      for (var at = 0; at < cells; at++) {
-        _loadElement(leftSlot, at, DataType.bool_, expression.line);
-        _loadElement(rightSlot, at, DataType.bool_, expression.line);
-        _emit(logic, literalParameter: 2);
-        _store(destination, at);
-      }
+      _vectorElementwise(destination, expression, leftSlot, rightSlot, cells);
       return;
     }
     if (leftSlot == null && rightSlot == null) {
@@ -2276,9 +2552,17 @@ class _ProgramEmitter {
         '"${destination.name}" is a container',
       );
     }
-    // One container and one scalar: the scalar scales every element (`Script Language.md:97`).
-    final logic = expression.op == ScriptBinaryOp.and ||
-        expression.op == ScriptBinaryOp.or;
+    if (expression.isElementwise) {
+      _refuse(
+        expression.line,
+        '`${expression.opText}` acts on two operands of one shape - two `vector<n>` of one n, or '
+        'two `matrix<r, c>` of one r and one c - and the other operand is a scalar '
+        '(Script Language.md:116)',
+      );
+    }
+    // One container and one scalar: the scalar applies to every element (`Script Language.md:110`).
+    final logic =
+        expression.op == ScriptBinaryOp.and || expression.op == ScriptBinaryOp.or;
     final DataType wanted = logic ? DataType.bool_ : DataType.number;
     final mnemonic = logic
         ? (expression.op == ScriptBinaryOp.and ? 'And' : 'Or')
@@ -2288,6 +2572,74 @@ class _ProgramEmitter {
       _loadOperand(expression.right, rightSlot, at, wanted, ctx, expression.line);
       _emit(mnemonic, literalParameter: 2);
       _store(destination, at);
+    }
+  }
+
+  /// One vector instruction over both operands for `+`, `-`, `.*` and `./`; one scalar `And`/`Or`
+  /// per element for `&&`/`||`, because "no vector logical operation exists" (`Script.md:189`).
+  void _vectorElementwise(
+    _ProgramSlot destination,
+    ScriptBinary expression,
+    _ProgramSlot left,
+    _ProgramSlot right,
+    int cells,
+  ) {
+    final vector = _vectorMnemonicOf(expression.op);
+    if (vector != null) {
+      for (var at = 0; at < cells; at++) {
+        _loadElement(left, at, DataType.number, expression.line);
+      }
+      for (var at = 0; at < cells; at++) {
+        _loadElement(right, at, DataType.number, expression.line);
+      }
+      _emit(vector, literalParameter: cells);
+      for (var at = cells - 1; at >= 0; at--) {
+        _store(destination, at);
+      }
+      return;
+    }
+    final logic = expression.op == ScriptBinaryOp.and ? 'And' : 'Or';
+    for (var at = 0; at < cells; at++) {
+      _loadElement(left, at, DataType.bool_, expression.line);
+      _loadElement(right, at, DataType.bool_, expression.line);
+      _emit(logic, literalParameter: 2);
+      _store(destination, at);
+    }
+  }
+
+  /// "A matrix arithmetic operation is one vector instruction per row, emitted by the app"
+  /// (`Script.md` "Instruction Set"), so a row-major matrix is [rows] row-sized instructions.
+  void _matrixElementwise(
+    _ProgramSlot destination,
+    ScriptBinary expression,
+    _ProgramSlot left,
+    _ProgramSlot right,
+  ) {
+    final rows = destination.type.matrixRows ?? 0;
+    final columns = destination.type.matrixColumns ?? 0;
+    final vector = _vectorMnemonicOf(expression.op);
+    for (var row = 0; row < rows; row++) {
+      final base = row * columns;
+      if (vector != null) {
+        for (var column = 0; column < columns; column++) {
+          _loadElement(left, base + column, DataType.number, expression.line);
+        }
+        for (var column = 0; column < columns; column++) {
+          _loadElement(right, base + column, DataType.number, expression.line);
+        }
+        _emit(vector, literalParameter: columns);
+        for (var column = columns - 1; column >= 0; column--) {
+          _store(destination, base + column);
+        }
+        continue;
+      }
+      final logic = expression.op == ScriptBinaryOp.and ? 'And' : 'Or';
+      for (var column = 0; column < columns; column++) {
+        _loadElement(left, base + column, DataType.bool_, expression.line);
+        _loadElement(right, base + column, DataType.bool_, expression.line);
+        _emit(logic, literalParameter: 2);
+        _store(destination, base + column);
+      }
     }
   }
 
@@ -2323,17 +2675,172 @@ class _ProgramEmitter {
   String? _vectorMnemonicOf(ScriptBinaryOp op) => switch (op) {
     ScriptBinaryOp.add => 'AddV',
     ScriptBinaryOp.subtract => 'SubV',
-    ScriptBinaryOp.multiply => 'MulV',
-    ScriptBinaryOp.divide => 'DivV',
+    ScriptBinaryOp.multiplyElementwise => 'MulV',
+    ScriptBinaryOp.divideElementwise => 'DivV',
     _ => null,
   };
 
   // -- calls ----------------------------------------------------------------------------------
 
+  /// The members `Script Language.md:130-136` states, and no others: "a name that is no member is
+  /// refused where it stands, because the list above is the whole of them."
+  static const Set<String> _members = {
+    'size',
+    'sum',
+    'dot',
+    'rows',
+    'cols',
+    'floor',
+    'ceil',
+    'round',
+  };
+
+  /// A member call's value, on the instruction set that exists.
+  ///
+  /// `size`, `rows` and `cols` fold to a literal because a shape is a compile-time constant
+  /// (`Script Language.md:131`); `sum` is one n-ary `Add` over the elements (`:132`); `dot` is a
+  /// multiply-and-accumulate over the elements (`:133`); and `floor`/`ceil`/`round` are the whole
+  /// numbers below, above and nearest, computed exactly from `Modulo`/`Add`/`Subtract`/`Negate`
+  /// because Q16.16's fractional word is its own remainder (`:134`).
+  void _memberValue(ScriptCall call, _Ctx ctx, {DataType? want}) {
+    final callee = call.callee;
+    final member = callee.member!;
+    if (!_members.contains(member)) {
+      _refuse(
+        call.line,
+        '"$member" is no member: size, sum, dot, rows, cols, floor, ceil and round are the whole '
+        'of them (Script Language.md:130-136)',
+      );
+    }
+    final subject = ctx.scope.lookup(callee.name);
+    if (subject == null) {
+      _refuse(
+        call.line,
+        '"${callee.name}" is not declared, and a member call takes the value to its left as its '
+        'subject (Script Language.md:136)',
+      );
+    }
+    final expected = member == 'dot' ? 1 : 0;
+    if (call.arguments.length != expected) {
+      _refuse(
+        call.line,
+        '"${callee.text}" takes $expected argument(s), and this call passes '
+        '${call.arguments.length}',
+      );
+    }
+    switch (member) {
+      case 'size':
+        _requireMemberSubject(subject, ScriptTypeKind.vector, call.line);
+        _pushLiteral(subject.type.vectorLength ?? 0);
+        _coerce(DataType.integer, want, call.line);
+        return;
+      case 'rows':
+        _requireMemberSubject(subject, ScriptTypeKind.matrix, call.line);
+        _pushLiteral(subject.type.matrixRows ?? 0);
+        _coerce(DataType.integer, want, call.line);
+        return;
+      case 'cols':
+        _requireMemberSubject(subject, ScriptTypeKind.matrix, call.line);
+        _pushLiteral(subject.type.matrixColumns ?? 0);
+        _coerce(DataType.integer, want, call.line);
+        return;
+      case 'sum':
+        _requireMemberSubject(subject, ScriptTypeKind.vector, call.line);
+        final cells = subject.cells;
+        for (var at = 0; at < cells; at++) {
+          _loadElement(subject, at, DataType.number, call.line);
+        }
+        if (cells > 1) _emit('Add', literalParameter: cells);
+        _coerce(DataType.number, want, call.line);
+        return;
+      case 'dot':
+        _requireMemberSubject(subject, ScriptTypeKind.vector, call.line);
+        final argument = call.arguments.first;
+        final other = _containerSlot(argument, ctx);
+        if (other.type.kind != ScriptTypeKind.vector ||
+            other.cells != subject.cells) {
+          _refuse(
+            argument.line,
+            '"${other.name}" is ${other.type.text} and "dot" takes a vector of the subject\'s own '
+            'n, ${subject.type.text} (Script Language.md:133)',
+          );
+        }
+        for (var at = 0; at < subject.cells; at++) {
+          _loadElement(subject, at, DataType.number, call.line);
+          _loadElement(other, at, DataType.number, call.line);
+          _emit('Multiply', literalParameter: 2);
+        }
+        if (subject.cells > 1) {
+          _emit('Add', literalParameter: subject.cells);
+        }
+        _coerce(DataType.number, want, call.line);
+        return;
+      case 'floor':
+      case 'ceil':
+      case 'round':
+        _requireMemberSubject(subject, ScriptTypeKind.number, call.line);
+        _roundingValue(subject, member, call.line);
+        _coerce(DataType.number, want, call.line);
+        return;
+    }
+  }
+
+  void _requireMemberSubject(
+    _ProgramSlot subject,
+    ScriptTypeKind kind,
+    int line,
+  ) {
+    if (subject.type.kind == kind) return;
+    final what = switch (kind) {
+      ScriptTypeKind.vector => 'a vector',
+      ScriptTypeKind.matrix => 'a matrix',
+      _ => 'a number',
+    };
+    _refuse(
+      line,
+      'this member acts on $what, and "${subject.name}" is ${subject.type.text} '
+      '(Script Language.md:130-136)',
+    );
+  }
+
+  /// `floor`, `ceil` and `round` of a scalar cell (`Script Language.md:134`).
+  ///
+  /// A Q16.16 word is a whole number of 1/65536, so its fractional part is `x Modulo 2^16`,
+  /// shifted into `[0, 2^16)` and subtracted: `floor(x) = x - frac`. `ceil(x) = -floor(-x)` and
+  /// `round(x) = floor(x + 0.5)`; a tie rounds up, which is the one choice the document leaves
+  /// open. Every operand is a Q16.16 word, so no conversion is inserted.
+  void _roundingValue(_ProgramSlot subject, String member, int line) {
+    void pushNumber() => _loadElement(subject, 0, DataType.number, line);
+    void pushFloorInput() {
+      if (member == 'round') {
+        pushNumber();
+        _pushLiteral(32768); // 0.5 in Q16.16
+        _emit('Add', literalParameter: 2);
+        return;
+      }
+      pushNumber();
+      if (member == 'ceil') _emit('Negate');
+    }
+
+    // [x, x, 2^16] -> [x, frac] -> [x, frac + 2^16] -> [x, frac in [0, 2^16)] -> [x - frac]
+    pushFloorInput();
+    pushFloorInput();
+    _pushLiteral(65536);
+    _emit('Modulo');
+    _pushLiteral(65536);
+    _emit('Add', literalParameter: 2);
+    _pushLiteral(65536);
+    _emit('Modulo');
+    _emit('Subtract', literalParameter: 2);
+    if (member == 'ceil') _emit('Negate');
+  }
+
   void _callStatement(ScriptCall call, _Ctx ctx) {
     final name = call.callee.name;
     if (call.callee.member != null) {
-      _refuse(call.line, '"${call.callee.text}" is a member, and the language has no method');
+      _memberValue(call, ctx);
+      _emit('Drop');
+      return;
     }
     if (name == 'delay') {
       if (call.arguments.length != 1) {
@@ -2473,7 +2980,8 @@ class _ProgramEmitter {
   void _callValue(ScriptCall call, _Ctx ctx, {DataType? want}) {
     final name = call.callee.name;
     if (call.callee.member != null) {
-      _refuse(call.line, '"${call.callee.text}" is a member, and the language has no method');
+      _memberValue(call, ctx, want: want);
+      return;
     }
     switch (name) {
       case 'time':
@@ -2566,6 +3074,14 @@ class _ProgramEmitter {
   }
 
   ScriptType? _callType(ScriptCall call, _Ctx ctx) {
+    final member = call.callee.member;
+    if (member != null) {
+      return switch (member) {
+        'size' || 'rows' || 'cols' => const ScriptType.index(),
+        'sum' || 'dot' || 'floor' || 'ceil' || 'round' => const ScriptType.number(),
+        _ => null,
+      };
+    }
     final function = front.functionIndex[call.callee.name];
     if (function != null) {
       final results = front.bodies[function]!.results;
@@ -2599,7 +3115,13 @@ class _ProgramEmitter {
         return _named(name, ctx).type;
       case ScriptIndex index:
         final slot = _containerSlot(index.target, ctx);
-        return _elementTypeOf(slot, index.index);
+        final at = _subscriptOffset(
+          slot,
+          index.index,
+          index.secondIndex,
+          index.line,
+        );
+        return _elementTypeOf(slot, at);
       case ScriptUnary unary:
         return unary.op == ScriptUnaryOp.not
             ? const ScriptType.bool()
@@ -2623,6 +3145,10 @@ class _ProgramEmitter {
         return _callType(call, ctx) ?? const ScriptType.number();
       case ScriptBracket bracket:
         return ScriptType.vector(bracket.elements.length);
+      case ScriptStructLiteral():
+        // A struct literal takes its type from the declaration it fills; the compile reads the
+        // destination's cells, not an inferred one (`Script Language.md:121-124`).
+        return const ScriptType.number();
     }
     return const ScriptType.number();
   }
