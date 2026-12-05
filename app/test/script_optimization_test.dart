@@ -277,10 +277,11 @@ void main() {
         'PushImm imm 0 | Store cell 1 | Push cell 0 | IntToNumber | PushConst const 0 | '
         'PushConst const 1 | Add count 2 | Add count 2 | Store cell 1 | Halt',
       );
+      // `number z = 0` is dead as well - `z` is overwritten by the sum before anything reads
+      // it - so the initialisation is gone and the body is the sum and its store.
       expect(
         _listing(optimised),
-        'PushImm imm 0 | Store cell 1 | Push cell 0 | IntToNumber | PushConst const 2 | '
-        'Add count 2 | Store cell 1 | Halt',
+        'Push cell 0 | IntToNumber | PushConst const 2 | Add count 2 | Store cell 1 | Halt',
       );
     });
 

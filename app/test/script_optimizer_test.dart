@@ -310,6 +310,122 @@ void main() {
     });
   });
 
+  group('dead store elimination', () {
+    test('a store overwritten before any read goes with its value', () {
+      expect(
+        _optimised([
+          _i('PushImm', 1),
+          _i('Store', 0),
+          _i('PushImm', 2),
+          _i('Store', 0),
+          _i('Halt'),
+        ]),
+        ['PushImm 2', 'Store 0', 'Halt 0'],
+      );
+    });
+
+    test('a dead store right after the body entry still goes', () {
+      // Instruction 0 is the body's entry, so it is a branch target - but an arrival there would
+      // push a value and drop it again, which is nothing, so the pair may still be removed and
+      // the entry simply becomes the next instruction.
+      expect(
+        _optimised(
+          [
+            _i('PushImm', 1),
+            _i('Store', 0),
+            _i('PushImm', 2),
+            _i('Store', 0),
+            _i('Halt'),
+          ],
+          targets: {0},
+        ),
+        ['PushImm 2', 'Store 0', 'Halt 0'],
+      );
+    });
+
+    test('a store a branch lands on is kept, as a pop', () {
+      // Instruction 1 is a target: an arrival there pops a value, so the store cannot disappear -
+      // it becomes a `Drop`, and its (dead) value's push stays with it.
+      expect(
+        _optimised(
+          [
+            _i('PushImm', 1),
+            _i('Store', 0),
+            _i('PushImm', 2),
+            _i('Store', 0),
+            _i('Halt'),
+          ],
+          targets: {0, 1},
+        ),
+        ['PushImm 1', 'Drop 0', 'PushImm 2', 'Store 0', 'Halt 0'],
+      );
+    });
+
+    test('a branch landing on a store still kills the store it overwrites', () {
+      // Instruction 3 is a target; a branch that lands on it overwrites cell 0 without reading
+      // it, so the store at 1 is dead on every path.
+      expect(
+        _optimised(
+          [
+            _i('PushImm', 1),
+            _i('Store', 0),
+            _i('PushImm', 2),
+            _i('Store', 0),
+            _i('Halt'),
+          ],
+          targets: {0, 3},
+        ),
+        ['PushImm 2', 'Store 0', 'Halt 0'],
+      );
+    });
+
+    test('a read between the two stores keeps both', () {
+      expect(
+        _optimised([
+          _i('PushImm', 1),
+          _i('Store', 0),
+          _i('Push', 0),
+          _i('Drop'),
+          _i('PushImm', 2),
+          _i('Store', 0),
+        ]),
+        ['PushImm 1', 'Store 0', 'Push 0', 'Drop 0', 'PushImm 2', 'Store 0'],
+      );
+    });
+
+    test('a value that can fault is kept even when the store is dead', () {
+      // IntToNumber faults TYPE beyond +-32767, so the expression stays; only the store becomes
+      // a pop.
+      expect(
+        _optimised([
+          _i('Push', 3),
+          _i('IntToNumber'),
+          _i('Store', 0),
+          _i('PushImm', 2),
+          _i('Store', 0),
+        ]),
+        ['Push 3', 'IntToNumber 0', 'Drop 0', 'PushImm 2', 'Store 0'],
+      );
+    });
+
+    test('a block write is never a dead store', () {
+      // Two writes to one field: the first is overwritten as a value, but each write has an
+      // effect on the device (and can fire its trigger), so neither is dropped.
+      expect(
+        _optimised(
+          [
+            _i('PushImm', 1),
+            _i('WriteField', 0x0101),
+            _i('PushImm', 2),
+            _i('WriteField', 0x0101),
+          ],
+          fieldCells: const [0, 1],
+        ),
+        ['PushImm 1', 'WriteField 257', 'PushImm 2', 'WriteField 257'],
+      );
+    });
+  });
+
   group('unreachable code', () {
     test('a statement after a Return is removed', () {
       expect(

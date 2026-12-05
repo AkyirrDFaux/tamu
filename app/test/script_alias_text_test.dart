@@ -225,7 +225,10 @@ void main() {
       debugPrint('readable lines: $text');
       expect(named.mode, ScriptReadableMode.named);
       expect(text, contains('read @Panel.Lux → 1 value'));
-      expect(text, contains('write @Panel.Sample ← [c0]'));
+      // The value written reaches the field straight from the read: the cell the compile used
+      // to hold it is dead (nothing reads it again), and the peephole drops the store and the
+      // reload, so the readable view names the read as the source.
+      expect(text, contains('write @Panel.Sample ← [@Panel.Lux[0]]'));
       expect(text, contains('write @Panel.Brightness ← [#0]'));
       expect(named.nameOfField(luxInfo), '@Panel.Lux');
       expect(named.nameOfField(sampleInfo), '@Panel.Sample');

@@ -43,8 +43,18 @@ abstract final class ScriptOptPass {
   /// branch over nothing, and a store whose value is pushed straight back and never read again.
   static const String peephole = 'peephole';
 
+  /// A store to a script cell that is overwritten before any read is dropped.
+  static const String deadStore = 'dead-store';
+
   /// Every pass, in the order they run.
-  static const Set<String> all = {propagate, fold, strength, peephole, unreachable};
+  static const Set<String> all = {
+    propagate,
+    fold,
+    strength,
+    peephole,
+    deadStore,
+    unreachable,
+  };
 }
 
 /// One row an optimisation can see: the instruction, the cells a field operation moves, where it
@@ -140,6 +150,9 @@ ScriptOptResult optimizeScriptStream(
     }
     if (passes.contains(ScriptOptPass.peephole)) {
       changed = stream.peephole(counts) || changed;
+    }
+    if (passes.contains(ScriptOptPass.deadStore)) {
+      changed = stream.deadStore(counts) || changed;
     }
     if (passes.contains(ScriptOptPass.unreachable)) {
       // Last, so it removes what the folds left behind rather than instructions a later fold
@@ -331,6 +344,168 @@ class _Stream {
       }
     }
     return changed;
+  }
+
+  /// Drops a store to a script cell that is overwritten before any read.
+  ///
+  /// The scan walks a basic block (a target, a branch, a call, a `Yield`/`Delay` or a stack
+  /// address breaks the block) keeping the cell each `Store` wrote since its last read. A second
+  /// `Store` to the same cell with no `Push` of it between makes the first store dead: its value is
+  /// never read. The store is then removed with the pure expression that produced its value
+  /// (`_dropValue`), or replaced by a `Drop` when that expression can fault or has an effect, so
+  /// the stack stays balanced either way.
+  ///
+  /// Only `Store` (a script cell) is ever considered. A field write is a `WriteField`, which this
+  /// pass never touches: a block write has an effect on the device - it can fire a trigger and a
+  /// later write cannot undo it - so the same shape through an alias is not dead at all.
+  bool deadStore(Map<String, int> counts) {
+    var changed = false;
+    var at = 0;
+    final pending = <int, int>{};
+    while (at < rows.length) {
+      final row = rows[at];
+      // A target does NOT end the block on its own: a branch that lands on a `Store` still
+      // overwrites the cell, so the store it kills is dead on every path. The removal itself is
+      // what checks the target (a store a branch lands on becomes a pop, never nothing), and a
+      // target between the two stores only makes the answer more conservative, because the
+      // intervening rows are scanned in order whatever the control flow does.
+      switch (row.mnemonic) {
+        case 'Store':
+          final cell = row.instruction.parameter;
+          final before = pending[cell];
+          if (before != null) {
+            // The earlier store's value is overwritten before anything reads it.
+            _dropValue(before);
+            counts[ScriptOptPass.deadStore] =
+                (counts[ScriptOptPass.deadStore] ?? 0) + _dropValueRemoved;
+            changed = true;
+            pending.clear();
+            at = 0;
+            continue;
+          }
+          pending[cell] = at;
+        case 'Push':
+          pending.remove(row.instruction.parameter);
+        case 'PushN':
+        case 'PullN':
+        case 'Copy':
+        case 'CopyFromConst':
+        case 'Yield':
+        case 'Delay':
+        case 'Call':
+        case 'CallLib':
+        case 'Return':
+        case 'Halt':
+        case 'Error':
+        case 'Jump':
+        case 'If':
+        case 'While':
+        case 'WaitUntil':
+        case 'Start':
+        case 'Stop':
+        case 'Pause':
+        case 'Resume':
+        case 'LoadScript':
+        case 'UnloadScript':
+          pending.clear();
+        default:
+          break;
+      }
+      at++;
+    }
+    return changed;
+  }
+
+  /// How many rows the last successful [_dropValue] removed.
+  int _dropValueRemoved = 0;
+
+  /// Removes the instruction at [store] - a `Store` whose value is dead - together with the pure
+  /// instructions that produced the value, or turns it into a `Drop` when they cannot go.
+  ///
+  /// The walk is backwards over the stack the store consumed: `Push`/`PushImm`/`PushConst` push one
+  /// cell and consume none, a pure arithmetic instruction consumes its count and pushes one, and a
+  /// conversion consumes one and pushes one. Anything else - a load, a call, an instruction that can
+  /// fault (`Divide`, `Modulo`, `Power`, `Multiply`'s TYPE), or a row a branch lands on - stops the
+  /// walk, and then only the store itself is replaced by a `Drop`.
+  bool _dropValue(int store) {
+    _dropValueRemoved = 0;
+    var need = 1;
+    var at = store - 1;
+    var start = store;
+    while (need > 0 && at >= 0) {
+      final row = rows[at];
+      if (row.isTarget) break;
+      final effect = _pureEffect(row.mnemonic, row.instruction.parameter);
+      if (effect == null || effect.$2 != 1) break;
+      need = need - 1 + effect.$1;
+      start = at;
+      at--;
+    }
+    if (need == 0) {
+      final removed = store - start + 1;
+      rows.removeRange(start, store + 1);
+      _dropValueRemoved = removed;
+      return true;
+    }
+    // The walk stopped (a target, or an instruction that can fault). A single plain push right
+    // before the store is still removable on its own: pushing a value and dropping it again is
+    // nothing, and it cannot fault. The PUSH may be a branch target - an arrival at it would push
+    // and drop, which is where the arrival now lands - but the store may not be, because an
+    // arrival there would pop a value the removed push no longer supplied.
+    if (store >= 1 && !rows[store].isTarget) {
+      final push = _pureEffect(
+        rows[store - 1].mnemonic,
+        rows[store - 1].instruction.parameter,
+      );
+      if (push != null && push.$1 == 0 && push.$2 == 1) {
+        rows.removeRange(store - 1, store + 1);
+        _dropValueRemoved = 2;
+        return true;
+      }
+    }
+    rows[store].instruction = ScriptSourceInstruction.named('Drop');
+    rows[store].fieldCells = 0;
+    _dropValueRemoved = 1;
+    return false;
+  }
+
+  /// The `(pops, pushes)` of [mnemonic] when it is pure and cannot fault at run time, else null.
+  ///
+  /// `Multiply` is deliberately absent: a Q16.16 product outside the cell is a TYPE fault, so an
+  /// expression containing one is not removable even when its result is thrown away. So are
+  /// `IntToNumber` (TYPE beyond +-32767) and `Absolute` (TYPE at INT32_MIN): a script that would
+  /// have faulted must still fault, and removing the instruction that faults is the one way this
+  /// pass could change behaviour.
+  (int, int)? _pureEffect(String mnemonic, int parameter) {
+    switch (mnemonic) {
+      case 'Push':
+      case 'PushImm':
+      case 'PushConst':
+        return (0, 1);
+      case 'Add':
+      case 'Subtract':
+      case 'Minimum':
+      case 'Maximum':
+      case 'And':
+      case 'Or':
+        return (parameter, 1);
+      case 'Negate':
+      case 'Not':
+      case 'NumberToInt':
+      case 'ToBool':
+        return (1, 1);
+      case 'Xor':
+      case 'Equal':
+      case 'NotEqual':
+      case 'Less':
+      case 'LessOrEqual':
+      case 'Greater':
+      case 'GreaterOrEqual':
+        return (2, 1);
+      case 'Limit':
+        return (3, 1);
+    }
+    return null;
   }
 
   /// The local shapes of the emitted stream, each proved on its own sequence.
