@@ -410,4 +410,52 @@ void main() {
     expect(fields[4].type, const ScriptType.vector(2));
     expect(DataType.number.value, 6);
   });
+
+  // The lexer's `decimal` kind spells a fraction too, and the type reader used to run
+  // `int.parse` on a `vector<n>`/`matrix<r, c>` length. The editor asks on every caret move, so
+  // these documents must answer with a result at every offset - never an exception.
+  group('a fractional length or subscript never ends the front end', () {
+    const documents = [
+      'vector<1.5> v = [1, 2]\nnumber s = v',
+      'matrix<2, 1.5> m = [[1, 2], [3, 4]]\nnumber e = m',
+      'vector<1. v = [1, 2]\nnumber s = v',
+      'vector<3> v = [1, 2, 3]\nnumber s = v[1.5]',
+    ];
+
+    test('every caret of such a document answers with a result', () {
+      for (final document in documents) {
+        for (var caret = 0; caret <= document.length; caret++) {
+          expect(
+            () => scriptCompletionAt(document, caret, setup: _setup),
+            returnsNormally,
+            reason: 'caret $caret in\n$document',
+          );
+        }
+      }
+    });
+
+    test('a type site whose length is a fraction is no type site at all', () {
+      const marked = 'vector<1.5>| v = [1, 2]\nnumber s = 0\n';
+      final result = scriptCompletionAt(
+        marked.replaceFirst('|', ''),
+        marked.indexOf('|'),
+        setup: _setup,
+      );
+      // The fraction makes `scriptTypeAt` answer "no type here", so the caret is not offered the
+      // five scalar type names (and nothing throws on the way).
+      expect(result.site, isNot(ScriptCompletionSite.type));
+      expect(result.labels, ['true', 'false']);
+    });
+
+    test('a member site on a name the fractional length failed to declare says so', () {
+      const marked = 'vector<1.5> v = [1, 2]\nnumber s = v.|\n';
+      final result = scriptCompletionAt(
+        marked.replaceFirst('|', ''),
+        marked.indexOf('|'),
+        setup: _setup,
+      );
+      expect(result.items, isEmpty);
+      expect(result.note, ScriptCompletionNotes.unknownSubject);
+    });
+  });
 }

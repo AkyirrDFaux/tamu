@@ -323,7 +323,15 @@ List<ScriptCorrection> scriptCorrections(
   return List.unmodifiable(out);
 }
 
-/// Offers the out-of-range refused index of a vector or a matrix, with the bound in the sentence.
+/// Offers the refused index of a vector or a matrix, with the bound in the sentence.
+///
+/// A fraction is not an index and no rewrite may narrow one (`Script Language.md:177`), so the
+/// literal's own whole part is offered as [ScriptCorrectionNames.indexWhole] - a member call hangs
+/// off a name, never a literal (`:136`), which is why `.floor()` is only named for a computed
+/// value. A whole literal at or above the bound is [ScriptCorrectionNames.indexRange] with no
+/// replacement. The fractional case is guarded by [scriptIsWholeDecimal] before [scriptIntValue]
+/// reads it: the lexer's `decimal` kind spells `1.5`, and a caret inside `v[1.` must not end the
+/// pane in an exception.
 void _offerRange({
   required void Function(
     String name,
@@ -337,6 +345,31 @@ void _offerRange({
   required int bound,
   required String what,
 }) {
+  if (!scriptIsWholeDecimal(literal)) {
+    final wholeText = literal.text.split('.').first;
+    final whole = int.tryParse(wholeText);
+    if (whole == null) return;
+    if (whole >= bound) {
+      offer(
+        ScriptCorrectionNames.indexRange,
+        literal,
+        '$what ${literal.text} is a fraction, and its whole part $whole is outside '
+        '`${type.text}`: the last index is ${bound - 1}, and an index at or above the count is an '
+        'error (Script Language.md, "Compile-Time Checks"). Nothing is written until it is in '
+        'range.',
+      );
+      return;
+    }
+    offer(
+      ScriptCorrectionNames.indexWhole,
+      literal,
+      'an index is a whole count, and ${literal.text} is a fraction. $wholeText is the whole '
+      'number below it - a computed number states the same thing with the member `.floor()` - and '
+      'nothing narrows a fraction into an index (Script Language.md, "Compile-Time Checks").',
+      replacement: wholeText,
+    );
+    return;
+  }
   if (scriptIntValue(literal) < bound) return;
   offer(
     ScriptCorrectionNames.indexRange,

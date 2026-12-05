@@ -472,9 +472,23 @@ bool _isNamePart(String char) => _isNameStart(char) || _isDigit(char);
 
 /// The integer value of a decimal or hex token. A subscript's index and a `vector<n>` length are
 /// whole numbers, so this is the reader for them.
+///
+/// It throws on a fractional decimal (`1.5`), which the lexer's `decimal` kind also spells, so a
+/// caller that has not checked [scriptIsWholeDecimal] first is a caller that can end the front end
+/// in an exception. Ask that predicate before reading the value.
 int scriptIntValue(ScriptToken token) => token.kind == ScriptTokenKind.hex
     ? int.parse(token.text.substring(2), radix: 16)
     : int.parse(token.text);
+
+/// Whether [token] is a decimal literal that spells a whole number, with no `.`.
+///
+/// The lexer's `decimal` kind also spells a fraction (`1.5`), and [scriptIntValue] runs
+/// `int.parse` on the token's text, which throws on one - so every caller that reads an integer
+/// asks this first. A `vector<n>`/`matrix<r, c>` length and a literal subscript are whole-number
+/// positions, and a fraction at either is not a value the language has: the answer there is "no
+/// integer", never an exception out of the completion or the correction.
+bool scriptIsWholeDecimal(ScriptToken token) =>
+    token.kind == ScriptTokenKind.decimal && !token.text.contains('.');
 
 /// The value of a decimal or hex token, fraction included, so `1.5` stays a `number`.
 num scriptNumberValue(ScriptToken token) {

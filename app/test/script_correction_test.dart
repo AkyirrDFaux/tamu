@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/script_ast.dart';
 import 'package:tamuapp/core/script_correction.dart';
 import 'package:tamuapp/core/script_diagnostics.dart';
+import 'package:tamuapp/core/script_lexer.dart';
 import 'package:tamuapp/core/script_scope.dart';
 import 'package:tamuapp/core/script_write.dart';
 
@@ -144,6 +145,32 @@ void main() {
       expect(correction.reason, contains('the last index is 1'));
     });
 
+    test('a fractional subscript takes its whole part, and the result compiles', () {
+      const text = 'vector<3> v = [1, 2, 3]\nnumber s = v[1.5]\n';
+      final correction = _only(text, ScriptCorrectionNames.indexWhole);
+      expect(correction.replacement, '1');
+      expect(text.substring(correction.start, correction.end), '1.5');
+      expect(
+        correction.applied(text),
+        'vector<3> v = [1, 2, 3]\nnumber s = v[1]\n',
+      );
+      expect(correction.reason, contains('an index is a whole count'));
+      expect(correction.reason, contains('1.5 is a fraction'));
+      expect(correction.reason, contains('.floor()'));
+      // The rewrite is not a guess: the compiler accepts the document it produces.
+      final compile = compileScriptDocument(correction.applied(text));
+      expect(compile.ok, isTrue, reason: compile.refusalText);
+    });
+
+    test('a fractional subscript past the bound is refused with the bound, not rewritten', () {
+      const text = 'vector<3> v = [1, 2, 3]\nnumber s = v[3.5]\n';
+      final correction = _only(text, ScriptCorrectionNames.indexRange);
+      expect(correction.applies, isFalse);
+      expect(correction.replacement, isNull);
+      expect(correction.reason, contains('a fraction'));
+      expect(correction.reason, contains('the last index is 2'));
+    });
+
     test('a name one keystroke from a declared one is suggested, never replaced', () {
       const text = 'number count = 0\ncount = cuont + 1\n';
       final correction = _only(text, ScriptCorrectionNames.nearName);
@@ -204,6 +231,40 @@ void main() {
           'const number gain = 2\nnumber total = 0\nlux := @Panel.Frame\n'
           'total = gain * 2\nif (total > 0):\n\ttotal = total - 1\n';
       expect(scriptCorrections(text, setup: _setup), isEmpty);
+    });
+  });
+
+  // The lexer's `decimal` kind also spells a fraction, and `scriptIntValue` throws on one. The
+  // editor calls these functions on every caret move from an unguarded listener, so a fractional
+  // length or subscript must answer with a result - never an exception.
+  group('a fractional length or subscript never ends the front end', () {
+    const documents = [
+      'vector<1.5> v = [1, 2]\nnumber s = v[0]\n',
+      'matrix<2, 1.5> m = [[1, 2], [3, 4]]\nnumber e = m[0, 0]\n',
+      'vector<1. v = [1, 2]\nnumber s = v[0]\n',
+      'vector<3> v = [1, 2, 3]\nnumber s = v[1.5]\n',
+      'vector<3> v = [1, 2, 3]\nnumber s = v[3.5]\n',
+    ];
+
+    test('scriptCorrections answers each document with a list', () {
+      for (final text in documents) {
+        expect(
+          () => scriptCorrections(text, setup: _setup),
+          returnsNormally,
+          reason: text,
+        );
+        expect(scriptCorrections(text, setup: _setup), isA<List<ScriptCorrection>>());
+      }
+    });
+
+    test('scriptTypeAt reads a fractional length as no type at all', () {
+      final vector = lexScript('vector<1.5> v = [1, 2]\n');
+      expect(scriptTypeAt(vector.lines.first.tokens, 0), isNull);
+      final matrix = lexScript('matrix<2, 1.5> m = [[1, 2], [3, 4]]\n');
+      expect(scriptTypeAt(matrix.lines.first.tokens, 0), isNull);
+      // The whole-number form is still a type: the guard narrows nothing legal.
+      final whole = lexScript('vector<2> v = [1, 2]\n');
+      expect(scriptTypeAt(whole.lines.first.tokens, 0)?.type, const ScriptType.vector(2));
     });
   });
 }

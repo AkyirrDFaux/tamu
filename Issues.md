@@ -3000,3 +3000,10 @@ same script written either way is the same bytes. Two consequences the owner sho
   diagnostic the message at `Script Language.md:117` already carries for a computed index. Not
   fixed on this card: the parser is another card's area, and the completion never offers a
   fraction (the index site offers `0`..`n-1` only).
+  The same fraction reached two completion/correction call sites, and **those are fixed** (review
+  round 1 of t_c989232a): `script_scope.dart`'s `scriptTypeAt` read a `vector<n>`/`matrix<r, c>`
+  length with `scriptIntValue` and `script_correction.dart`'s `_offerRange` read a literal
+  subscript the same way, so typing `1.` inside either crashed the pane. Both now ask
+  `scriptIsWholeDecimal` first: a fractional length is no type (the site answers nothing) and a
+  fractional subscript is offered as its whole part, or refused with the bound when that whole
+  part is itself outside the type. The parser's `_type`/`_subscript` calls remain the open item.

@@ -136,7 +136,10 @@ class ScriptDeclaredName {
     case 'vector':
       if (at + 3 >= tokens.length) return null;
       if (!tokens[at + 1].isSymbol('<')) return null;
-      if (tokens[at + 2].kind != ScriptTokenKind.decimal) return null;
+      // A length is a whole decimal (`Script Language.md:26`). A fractional one is no type the
+      // language has, so the answer here is "nothing", not an exception ([scriptIntValue] would
+      // throw on `1.5`, and the type site is asked on every caret move in the editor).
+      if (!scriptIsWholeDecimal(tokens[at + 2])) return null;
       if (!tokens[at + 3].isSymbol('>')) return null;
       return (
         type: ScriptType.vector(scriptIntValue(tokens[at + 2])),
@@ -145,9 +148,9 @@ class ScriptDeclaredName {
     case 'matrix':
       if (at + 5 >= tokens.length) return null;
       if (!tokens[at + 1].isSymbol('<')) return null;
-      if (tokens[at + 2].kind != ScriptTokenKind.decimal) return null;
+      if (!scriptIsWholeDecimal(tokens[at + 2])) return null;
       if (!tokens[at + 3].isSymbol(',')) return null;
-      if (tokens[at + 4].kind != ScriptTokenKind.decimal) return null;
+      if (!scriptIsWholeDecimal(tokens[at + 4])) return null;
       if (!tokens[at + 5].isSymbol('>')) return null;
       return (
         type: ScriptType.matrix(
