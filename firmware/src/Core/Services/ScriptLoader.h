@@ -382,8 +382,11 @@ inline ScrBodyError ScrCheckAccesses(ScrReader &R, uint32_t CodeOffset, uint32_t
         const uint16_t Index = ScrAccessLink(Param);
         const uint8_t Cells = ScrAccessCells(Param);
         if (Index >= LinkCount) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
-        // "count larger than the stack has room for": a count of 0 has nothing to move at all.
-        if (Cells == 0 || (uint32_t)Cells + 1u > StackDepth) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
+        // "count larger than the stack has room for": a count of 0 has nothing to move at all, and a
+        // count EQUAL to StackDepth fits - the +1 this check used to add was the copy model's
+        // status word, which a ReadField no longer pushes, and the interpreter's own guard
+        // (`StackTop + Cells > StackDepth`) allows equality.
+        if (Cells == 0 || (uint32_t)Cells > StackDepth) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
         uint8_t Buf[SCR_LINK_DESC_SIZE];
         if (!R.Copy(LinkOffset + (uint32_t)Index * SCR_LINK_DESC_SIZE, Buf, SCR_LINK_DESC_SIZE))
             return ScrBodyFail(SCR_REFUSE_HEADER, FileId);
