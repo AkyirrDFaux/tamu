@@ -9,6 +9,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -28,6 +29,7 @@ import '../core/script_highlight.dart';
 import '../core/script_instructions.dart';
 import '../core/script_readable.dart';
 import '../core/script_source_store.dart';
+import '../core/script_symbolic.dart';
 import '../core/script_write.dart';
 import '../core/storage_client.dart';
 import '../core/types.dart';
@@ -37,6 +39,7 @@ import 'formatters.dart';
 import 'script_instruction_picker.dart';
 import 'script_readable_view.dart';
 import 'script_symbol_picker.dart';
+import 'script_symbolic_view.dart';
 import 'script_text_editor.dart';
 import 'script_value_dialog.dart';
 import 'script_widgets.dart';
@@ -130,6 +133,45 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
 
   bool _textEdited = false;
 
+  // ---------------------------------------------------------------------------
+  // The symbolic view of the same document
+  // ---------------------------------------------------------------------------
+
+  /// Whether the symbolic rows are shown above the text. The row list is kept in the tree when
+  /// it is hidden ([Offstage] in `_textCard`), so a switch back finds its scroll where it was.
+  bool _showSymbolic = true;
+
+  /// The symbolic row list's scroll position; the page owns it so a rebuild after an edit (and a
+  /// view switch) does not send the reader back to the first row.
+  final ScrollController _symbolicScroll = ScrollController();
+
+  /// The projection of the document the pane holds, cached by its text: every build re-uses it
+  /// and an edit replaces it, so the symbolic view is always the tree of what stands in the pane.
+  String? _symbolicSource;
+  ScriptSymbolicDocument? _symbolicDocument;
+
+  /// One history for both views (`Script Language.md:1`: one text). It holds DOCUMENTS, so a
+  /// symbolic edit is one step and undo/redo replays exactly what stood before.
+  final ScriptDocumentHistory _documentHistory = ScriptDocumentHistory();
+
+  /// The document the symbolic view projects: the text the pane holds, either typed or printed.
+  ScriptSymbolicDocument _symbolicViewOf(String text) {
+    if (_symbolicSource == text && _symbolicDocument != null) {
+      return _symbolicDocument!;
+    }
+    final document = ScriptSymbolicDocument.parse(text);
+    _symbolicSource = text;
+    _symbolicDocument = document;
+    return document;
+  }
+
+  /// The field names the symbolic view offers beside the document's own: every field the page
+  /// resolved for this script, written the way the language writes it (`Display.Frame`, `12.2`).
+  List<String> get _scriptFieldChoices => [
+    for (final key in _fields.keys)
+      if (key.startsWith('@')) key.substring(1),
+  ];
+
   /// Which program the instructions card is editing: null = the main program, otherwise an
   /// index into [ScriptDraft.functions]. A local/macro function's body is edited like the main
   /// program; the app lays it out at assembly.
@@ -189,6 +231,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   @override
   void dispose() {
     _documentDebounce?.cancel();
+    _symbolicScroll.dispose();
     _textController.dispose();
     super.dispose();
   }
@@ -204,6 +247,9 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       _loading = true;
       _loadError = null;
       _wait = WaitProgress('Reading the file table');
+      // A script is opened: its history starts at the document this load lands on, so undo can
+      // never step into another script's text.
+      _documentHistory.reset(null);
     });
     try {
       // The shared whole-table reader keeps the three cases apart: a table that could not be read
@@ -405,7 +451,11 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     final document = _document(draft);
     final text = document.text;
     if (text == null) return;
-    if (_textController.text != text) _textController.text = text;
+    if (_textController.text != text) {
+      _textController.text = text;
+      // A card edit changed the document the pane holds, so it is a step of the same history.
+      _documentHistory.record(text);
+    }
   }
 
   /// A keystroke in the pane: the text is the document now, and a compile follows when typing
@@ -417,10 +467,93 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       _dirty = true;
     });
     _documentDebounce?.cancel();
-    _documentDebounce = Timer(
-      const Duration(milliseconds: 300),
-      () => _compileDocumentText(text),
+    _documentDebounce = Timer(const Duration(milliseconds: 300), () {
+      if (!mounted) return;
+      // One burst of typing is one step of the history and one compile, not one per keystroke.
+      _documentHistory.record(text);
+      _compileDocumentText(text);
+      setState(() {});
+    });
+  }
+
+  /// Applies a symbolic edit to the SAME document the pane holds.
+  ///
+  /// The edit is a range replacement ([ScriptTextEdit]), so everything outside it is untouched;
+  /// the pane's caret moves by the edit's own delta ([scriptShiftOffset]) rather than jumping, and
+  /// the text is recorded once, so undo takes back the whole symbolic change in one step. Both
+  /// views then read the new text: the symbolic rows are re-parsed from it, and the compile that
+  /// places diagnostics runs on it.
+  void _applySymbolicEdit(ScriptTextEdit edit) {
+    final before = _textController.text;
+    final text = edit.apply(before);
+    final selection = _textController.selection;
+    final after = !selection.isValid
+        ? TextSelection.collapsed(
+            offset: edit.start + edit.replacement.length,
+          )
+        : TextSelection(
+            baseOffset: scriptShiftOffset(selection.baseOffset, edit),
+            extentOffset: scriptShiftOffset(selection.extentOffset, edit),
+          );
+    _textController.value = TextEditingValue(
+      text: text,
+      selection: after,
+      composing: TextRange.empty,
     );
+    setState(() {
+      _documentText = text;
+      _textEdited = true;
+      _dirty = true;
+    });
+    _documentHistory.record(text);
+    _compileDocumentText(text);
+  }
+
+  /// Undo/redo over the one history both views share.
+  void _undoDocument() {
+    final previous = _documentHistory.undo();
+    if (previous == null) {
+      showNotice('Nothing to undo');
+      return;
+    }
+    _restoreDocument(previous);
+    showNotice('Undone');
+  }
+
+  void _redoDocument() {
+    final next = _documentHistory.redo();
+    if (next == null) {
+      showNotice('Nothing to redo');
+      return;
+    }
+    _restoreDocument(next);
+    showNotice('Redone');
+  }
+
+  /// Shows [text] as the document without recording a new step: the history already holds it.
+  void _restoreDocument(String text) {
+    final selection = _textController.selection;
+    final caret = selection.isValid
+        ? math.min(selection.baseOffset, text.length)
+        : text.length;
+    _textController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: caret),
+      composing: TextRange.empty,
+    );
+    setState(() {
+      _documentText = text;
+      _textEdited = true;
+      _dirty = true;
+    });
+    _compileDocumentText(text);
+  }
+
+  /// Puts the caret on a symbolic row's first line, so a row and its text are one place.
+  void _selectSymbolicRow(ScriptSymbolicRow row) {
+    final offset =
+        _symbolicViewOf(_textController.text).offsetOf(row.lineStart, 1) ?? 0;
+    _textController.selection = TextSelection.collapsed(offset: offset);
   }
 
   /// Compiles the document's text for the pane's diagnostics.
@@ -842,6 +975,20 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         title:
             'Edit ${draft?.functionName.isNotEmpty == true ? draft!.functionName : widget.name}',
         actions: [
+          IconButton(
+            tooltip: 'Undo (both views)',
+            icon: const Icon(Icons.undo),
+            onPressed: draft == null || !_documentHistory.canUndo
+                ? null
+                : _undoDocument,
+          ),
+          IconButton(
+            tooltip: 'Redo (both views)',
+            icon: const Icon(Icons.redo),
+            onPressed: draft == null || !_documentHistory.canRedo
+                ? null
+                : _redoDocument,
+          ),
           IconButton(
             tooltip: 'Check validity',
             icon: const Icon(Icons.rule),

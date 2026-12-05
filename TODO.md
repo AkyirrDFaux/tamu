@@ -459,15 +459,19 @@ Still open:
 - **The Valu's script flash headroom** - its 16-slot registry costs ~9 KB flash to restore the tick
   path (32 788 -> 42 176, 93.6 %), parked. See `Issues.md` E29.
 - **The text editor's document is the text, but the source store is still draft-shaped**
-  (`app/lib/ui/script_editor_page.dart`, 2026-12-05, card t_60aa6258): the editor's Text card holds
-  the document and Upload compiles exactly that text (`_document`), highlighted from the parser's
-  own lexer spans (`lib/core/script_highlight.dart`). What is NOT yet text-shaped is
-  `ScriptSourceRecord`: it describes a draft, so an upload from a typed text keeps no record and
-  reopening that file falls back to the by-name refusal (logged, and stated in the card). The
-  symbolic-view card (t_b2cfa41a) is where the store learns to keep text; until it lands the picker
-  cards below the pane still edit the draft the text was printed from, and the Text card says so.
-  Its own gate needs a device: the card's composition has no off-device widget test, only the span
-  test, the golden of its widgets (`test/script_text_editor_golden_test.dart`) and the smoke test.
+  (`app/lib/ui/script_editor_page.dart`, 2026-12-05, cards t_60aa6258 and t_b2cfa41a): the editor's
+  Text card holds the document and Upload compiles exactly that text (`_document`), highlighted
+  from the parser's own lexer spans (`lib/core/script_highlight.dart`). The **symbolic view**
+  (`lib/core/script_symbolic.dart` + `lib/ui/script_symbolic_view.dart`) sits above the pane and is
+  a projection of that same text: its rows are the parsed statements, and each control (literal,
+  field choice, insert, delete, reorder) produces the smallest range edit of the text, so both
+  views re-parse one document and undo walks one history. What is NOT yet text-shaped is
+  `ScriptSourceRecord`: it describes a draft, so an upload from a typed text (or from a text a
+  symbolic edit produced) keeps no record and reopening that file falls back to the by-name
+  refusal (logged, and stated in the card). The picker cards below the pane still edit the draft
+  the text was printed from. The page's `_textCard` composition has no off-device widget test (it
+  needs a device-loaded draft); the symbolic view itself has a widget test at 360x640 and 800x360
+  and a golden (`test/goldens/script_symbolic_view.png`).
 - **Whether the editor pre-checks a script** against the device's free memory and slot count before
   upload, and how a memory-bound load failure surfaces (reporting belongs with the catalogue above).
 - **The two setups still store their small literals as constants** - the app encoder now emits a

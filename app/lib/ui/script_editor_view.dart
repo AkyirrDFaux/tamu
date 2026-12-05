@@ -34,18 +34,29 @@ extension on _ScriptEditorPageState {
     final text = document.text;
     final edited = _documentText != null;
     final lines = text == null ? 0 : '\n'.allMatches(text).length + 1;
+    final symbolic = text == null ? null : _symbolicViewOf(text);
     return _editorCard([
       ScriptCardHeading(
         'Text',
         icon: Icons.code,
         count: text == null ? null : '${text.length} chars · $lines lines',
+        action: IconButton(
+          visualDensity: VisualDensity.compact,
+          tooltip: _showSymbolic
+              ? 'Hide the symbolic view (the text keeps its scroll and caret)'
+              : 'Show the symbolic view',
+          icon: Icon(
+            _showSymbolic ? Icons.account_tree : Icons.account_tree_outlined,
+            size: IconSize.md,
+          ),
+          onPressed: () => _rebuild(() => _showSymbolic = !_showSymbolic),
+        ),
       ),
       Text(
         'The document this editor compiles. The highlighting is the parser\'s own lexing, and a '
         'diagnostic is underlined where it happens, with the compiler\'s name for it.',
         style: theme.textTheme.bodySmall,
       ),
-      const SizedBox(height: Spacing.sm),
       if (refusal != null)
         // The draft cannot be written as the language's text at all (an input with no field, an
         // instruction with no statement). That refusal is named, and nothing is invented here.
@@ -59,11 +70,35 @@ extension on _ScriptEditorPageState {
       else ...[
         if (edited)
           Padding(
-            padding: const EdgeInsets.only(bottom: Spacing.sm),
+            padding: const EdgeInsets.only(top: Spacing.sm),
             child: Text(
               'You have typed into this text, so it is the document: Upload compiles exactly what '
-              'stands here, and the cards below still edit the draft it was printed from.',
+              'stands here. The rows below are its parsed statements, and a control in them '
+              'rewrites this text.',
               style: theme.textTheme.bodySmall?.copyWith(color: kOrange),
+            ),
+          ),
+        // The symbolic view sits ABOVE the text it is a projection of. It is kept in the tree
+        // while hidden, so hiding and showing it does not rebuild the text field (its scroll and
+        // caret survive the switch) and the row list keeps the position the page's controller
+        // holds.
+        if (symbolic != null)
+          Offstage(
+            offstage: !_showSymbolic,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const SizedBox(height: Spacing.sm),
+                ScriptSymbolicView(
+                  document: symbolic,
+                  fieldChoices: _scriptFieldChoices,
+                  onApplied: _applySymbolicEdit,
+                  onSelectRow: _selectSymbolicRow,
+                  scrollController: _symbolicScroll,
+                  enabled: !_busy,
+                ),
+                if (symbolic.ok) const SizedBox(height: Spacing.md),
+              ],
             ),
           ),
         ScriptTextEditor(
