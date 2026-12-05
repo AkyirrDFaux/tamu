@@ -15,6 +15,7 @@ import 'package:flutter/material.dart';
 import '../core/script_draft.dart';
 import '../core/script_file.dart';
 import '../core/types.dart';
+import 'block_info_picker.dart';
 import 'dialogs.dart';
 import 'formatters.dart';
 import 'theme.dart';
@@ -62,6 +63,10 @@ class _ScriptValueDialogState extends State<ScriptValueDialog> {
     spec: widget.initial.spec,
   );
 
+  /// The Register field an input or output mirrors. It is part of the declaration, so editing a
+  /// value never drops it.
+  ScriptFieldBinding? _binding;
+
   /// Custom enum option labels (the values stay the plain 0..N-1 indexes).
   late final List<TextEditingController> _options = [
     for (final o in widget.initial.spec.options) TextEditingController(text: o),
@@ -69,6 +74,12 @@ class _ScriptValueDialogState extends State<ScriptValueDialog> {
 
   bool get _isInput => widget.category == ScriptValueCategory.input;
   bool get _isConstant => widget.category == ScriptValueCategory.constant;
+
+  /// Inputs and outputs are the declarations that mirror a Register field
+  /// (`Docs/Services/Script.md` "Binding Record"); variables and constants are internal.
+  bool get _bindable =>
+      widget.category == ScriptValueCategory.input ||
+      widget.category == ScriptValueCategory.output;
 
   /// Inputs carry a default and constants carry a value; outputs/variables have none.
   bool get _editableValue => _isInput || _isConstant;
@@ -79,6 +90,7 @@ class _ScriptValueDialogState extends State<ScriptValueDialog> {
   @override
   void initState() {
     super.initState();
+    _binding = widget.initial.binding;
     // Value-bearing entries always present bytes; seed zeroed defaults when the file had none.
     if (_editableValue && _draft.value.isEmpty) {
       _draft.setValue(
@@ -136,7 +148,80 @@ class _ScriptValueDialogState extends State<ScriptValueDialog> {
         size: _editableValue ? null : widget.initial.size,
         value: _editableValue ? Uint8List.fromList(_draft.value) : null,
         spec: spec,
+        binding: _bindable ? _binding : null,
       ),
+    );
+  }
+
+  /// Picks the Register field this input or output mirrors, or clears it.
+  Future<void> _pickField() async {
+    final picked = await pickBindingField(
+      context,
+      widget.deviceId,
+      current: _binding?.target ?? 0,
+    );
+    if (picked == null || !mounted) return;
+    setState(() => _binding = picked.toFieldBinding());
+  }
+
+  /// Why the picked field cannot carry this declaration, or null when it can. The compile refuses
+  /// the same disagreement by name; showing it here is so the author fixes it before an upload.
+  String? get _bindingProblem {
+    final field = _binding;
+    if (field == null || !_bindable) return null;
+    if (field.type != _draft.type.value || field.size != _draft.size) {
+      return 'The field is ${dataTypeWord(DataType.fromValue(field.type))}, '
+          '${field.size} B; this declaration is ${dataTypeWord(_draft.type)}, '
+          '${_draft.size} B. The upload will refuse it.';
+    }
+    if (field.readOnly && widget.category == ScriptValueCategory.output) {
+      return 'The field is read-only, so an output cannot write it.';
+    }
+    return null;
+  }
+
+  /// The binding row: which Register field the declaration mirrors, with the pick and clear
+  /// actions and the reason a picked field cannot carry it.
+  Widget _bindingRow() {
+    final theme = Theme.of(context);
+    final field = _binding;
+    final problem = _bindingProblem;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                field == null
+                    ? 'No Register field bound'
+                    : 'Field: ${field.name}${field.readOnly ? ' (read-only)' : ''}',
+                style: theme.textTheme.bodyMedium,
+              ),
+              if (problem != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: Spacing.hairline),
+                  child: Text(
+                    problem,
+                    style: theme.textTheme.bodySmall?.copyWith(color: kError),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        TextButton(
+          onPressed: _pickField,
+          child: Text(field == null ? 'Bind field…' : 'Change'),
+        ),
+        if (field != null)
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: 'Clear the binding',
+            icon: const Icon(Icons.clear, size: IconSize.md),
+            onPressed: () => setState(() => _binding = null),
+          ),
+      ],
     );
   }
 
@@ -185,6 +270,10 @@ class _ScriptValueDialogState extends State<ScriptValueDialog> {
             ),
             onChanged: _changeType,
           ),
+          if (_bindable) ...[
+            const SizedBox(height: Spacing.md),
+            _bindingRow(),
+          ],
           if (_isInput) ...[
             const SizedBox(height: Spacing.md),
             DropdownButtonFormField<int>(

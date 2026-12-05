@@ -14,6 +14,52 @@ import 'script_instructions.dart';
 import 'script_literals.dart';
 import 'types.dart';
 
+/// The Register field a declared input or output mirrors (`Docs/Services/Script.md:306`, "Binding
+/// Record"): the field's `BlockInfo` word plus the metadata the Register reports for it.
+///
+/// The metadata travels with the declaration because it is what the record's `ValueInfo` must
+/// hold: the device compares it with its own copy at load (`Script.md:317`), so a declaration whose
+/// type or range disagrees with the field is refused by the compile instead of being uploaded to be
+/// refused as `SCRIPT_REFUSE_BINDING_TYPE`.
+class ScriptFieldBinding {
+  const ScriptFieldBinding({
+    required this.target,
+    required this.name,
+    required this.type,
+    required this.size,
+    this.readOnly = false,
+  });
+
+  /// The field's `BlockInfo` word: type 10 bits, instance 6, field 8, key 8.
+  final int target;
+
+  /// The field's name as the Register shows it. The file carries no name binding
+  /// (`Script.md:317`), so this label lives in the draft only.
+  final String name;
+
+  /// The field's `DataType` (`ValueInfo.type`).
+  final int type;
+
+  /// The field's value length in bytes (`ValueInfo.size`).
+  final int size;
+
+  /// The Register's read-only flag: a write binding to this field cannot succeed.
+  final bool readOnly;
+
+  /// The same field, as the source record stores it.
+  ScriptFieldBinding copy() => ScriptFieldBinding(
+    target: target,
+    name: name,
+    type: type,
+    size: size,
+    readOnly: readOnly,
+  );
+
+  @override
+  String toString() => '$name (${dataTypeWord(DataType.fromValue(type))}, '
+      '${size}B${readOnly ? ', read-only' : ''})';
+}
+
 class ScriptDraftValue {
   String name;
   DataType type;
@@ -28,12 +74,19 @@ class ScriptDraftValue {
   /// UI specification (inputs only).
   ScriptInputSpec spec;
 
+  /// The Register field this input or output mirrors, or null when the declaration names none.
+  ///
+  /// The compile writes one binding record per bound declaration and refuses an unbound input or
+  /// output by name; variables and constants have no field to bind.
+  ScriptFieldBinding? binding;
+
   ScriptDraftValue({
     this.name = '',
     this.type = DataType.number,
     int? size,
     Uint8List? value,
     this.spec = const ScriptInputSpec(),
+    this.binding,
   }) : value = value ?? Uint8List(0),
        _declaredSize = 0 {
     _declaredSize = size ?? defaultSizeForType(type);
@@ -318,9 +371,10 @@ class ScriptDraft {
   /// program with the file's function name and properties and its declared inputs, outputs,
   /// variables and constants (`Docs/Services/Script.md` "File Format").
   ///
-  /// No declaration carries a field address, so a create that declares an input or an output is
-  /// refused by the compile (fault `unresolvedBinding`) instead of being written with a binding it
-  /// does not have - the create path never falls back to a body without bindings.
+  /// An input or output the dialog bound to a Register field carries that field
+  /// ([ScriptFieldBinding]); one left unbound carries none, and the compile refuses it by name
+  /// ([ScriptCompileFault.unresolvedBinding]) instead of writing a binding it does not have - the
+  /// create path never falls back to a body without bindings.
   factory ScriptDraft.fromDeclarations({
     String functionName = '',
     int properties = 0,
@@ -328,29 +382,48 @@ class ScriptDraft {
     List<ValueInfo> outputs = const [],
     List<ValueInfo> variables = const [],
     List<ValueInfo> constants = const [],
+    List<ScriptFieldBinding?> inputBindings = const [],
+    List<ScriptFieldBinding?> outputBindings = const [],
   }) {
-    ScriptDraftValue declared(ValueInfo info, String prefix, int index) =>
-        ScriptDraftValue(
-          name: '$prefix ${index + 1}',
-          type: info.dataType,
-          size: info.size,
-        );
+    ScriptDraftValue declared(
+      ValueInfo info,
+      String prefix,
+      int index,
+      ScriptFieldBinding? binding,
+    ) => ScriptDraftValue(
+      name: '$prefix ${index + 1}',
+      type: info.dataType,
+      size: info.size,
+      binding: binding,
+    );
     return ScriptDraft(
       functionName: functionName,
       properties: properties,
       inputs: [
-        for (var i = 0; i < inputs.length; i++) declared(inputs[i], 'Input', i),
+        for (var i = 0; i < inputs.length; i++)
+          declared(
+            inputs[i],
+            'Input',
+            i,
+            i < inputBindings.length ? inputBindings[i] : null,
+          ),
       ],
       outputs: [
-        for (var i = 0; i < outputs.length; i++) declared(outputs[i], 'Output', i),
+        for (var i = 0; i < outputs.length; i++)
+          declared(
+            outputs[i],
+            'Output',
+            i,
+            i < outputBindings.length ? outputBindings[i] : null,
+          ),
       ],
       variables: [
         for (var i = 0; i < variables.length; i++)
-          declared(variables[i], 'Variable', i),
+          declared(variables[i], 'Variable', i, null),
       ],
       constants: [
         for (var i = 0; i < constants.length; i++)
-          declared(constants[i], 'Constant', i),
+          declared(constants[i], 'Constant', i, null),
       ],
     );
   }

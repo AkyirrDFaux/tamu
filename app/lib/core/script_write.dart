@@ -72,8 +72,9 @@ void _refuseGlobalCalls(List<ScriptLine> lines, String where, ScriptDraft draft)
 
 /// Compiles [draft] and hands the proven v3 body to [write].
 ///
-/// [bindings] resolves the draft's declared inputs and outputs to fields; the editor's declarations
-/// carry no field address, so a draft with an input or output and no binding is refused with
+/// [bindings] resolves the draft's declared inputs and outputs to fields. Omitted, it is
+/// [scriptDraftBindings] of the draft itself - the fields the editor recorded on the declarations -
+/// so a draft with an input or output and no binding is refused with
 /// [ScriptCompileFault.unresolvedBinding] naming it. [fieldTypes] and [fieldCells] describe the
 /// field a constant names, for the read/write conversions; a constant with no entry is `Number`,
 /// one cell.
@@ -83,7 +84,7 @@ void _refuseGlobalCalls(List<ScriptLine> lines, String where, ScriptDraft draft)
 Future<ScriptWrite> writeScriptDraft(
   ScriptDraft draft, {
   required Future<bool> Function(Uint8List image) write,
-  List<ScriptCompileBinding> bindings = const [],
+  List<ScriptCompileBinding>? bindings,
   Map<int, DataType> fieldTypes = const {},
   Map<int, int> fieldCells = const {},
 }) async {

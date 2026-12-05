@@ -221,13 +221,18 @@ extension on _ScriptEditorPageState {
   ) {
     final theme = Theme.of(context);
     final liveText = live != null && index < live.length ? live[index] : null;
+    final field = v.binding;
+    final bindable =
+        category == ScriptValueCategory.input ||
+        category == ScriptValueCategory.output;
     return ListTile(
       dense: true,
       contentPadding: EdgeInsets.zero,
       title: Text(v.name.isEmpty ? '#$index' : v.name),
       subtitle: Text(
         '${dataTypeLabel(v.type)} · ${v.size}B'
-        '${category == ScriptValueCategory.input ? ' · ${ScriptUiType.label(v.spec.uiType)}' : ''}',
+        '${category == ScriptValueCategory.input ? ' · ${ScriptUiType.label(v.spec.uiType)}' : ''}'
+        '${bindable ? (field == null ? ' · no field' : ' · ${field.name}') : ''}',
         style: theme.textTheme.bodySmall,
       ),
       trailing: Row(

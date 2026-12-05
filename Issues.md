@@ -2808,6 +2808,18 @@ recognised with `ScriptDisassembler.tryReadHeader` and decoded by the v3 reader 
 through the previous-generation parser, which used to throw "lengths exceed the file size" for a
 file the app itself had written.
 
+A declared input or output is bound to a Register field where it is declared (the editor's value
+dialog and the New-script dialog both pick one): `ScriptDraftValue.binding` holds the field's
+`BlockInfo` plus the metadata the Register reports, `scriptDraftBindings(draft)` is the list the
+compile writes, and the record's `ValueInfo` is the FIELD's type and byte size (`Script.md:317`) -
+not the declaration's cell count, which is what the device would compare and refuse. An unbound
+declaration is still refused by name; a declaration whose type or size disagrees with the field
+(`SCRIPT_COMPILE_BINDING_TYPE`) and a write binding to a read-only field
+(`SCRIPT_COMPILE_READ_ONLY_BINDING`) are refused before the write, so the load-side
+`SCRIPT_REFUSE_BINDING_TYPE` is never what a saved script runs into. The load-side check itself is
+UNVERIFIED on hardware: the xmas rig's core predates v3 (gap 3), so no binding record has been
+offered to a v3 loader yet (`firmware/test` has a host loader test for the same rule).
+
 The compile's stack proof follows the call graph, not the body order (card `t_146bb15c`): a callee is proved
 before its caller, so a call site adds the callee's peak above the caller's depth whatever order the
 functions are declared in, and every frame reports its own peak plus its peak along its calls

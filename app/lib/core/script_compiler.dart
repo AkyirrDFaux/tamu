@@ -74,6 +74,13 @@ enum ScriptCompileFault {
   /// A declared input or output has no binding record, so its field never reaches its cells.
   unresolvedBinding(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_NO_BINDING'),
 
+  /// A binding's declared type or size disagrees with the field's metadata, which the device
+  /// compares with its own copy at load (`Script.md:317`).
+  bindingType(ScriptRefusalCode.bindingType, 'SCRIPT_COMPILE_BINDING_TYPE'),
+
+  /// A write binding names a read-only field, so the write cannot succeed (`Script.md:317`).
+  readOnlyBinding(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_READ_ONLY_BINDING'),
+
   /// A symbol names a constant the draft does not hold.
   missingConstant(ScriptRefusalCode.operand, 'SCRIPT_COMPILE_NO_CONSTANT'),
 
@@ -125,13 +132,21 @@ class ScriptCompileRefused implements Exception {
 /// One binding the compile lays into the file: the field a declared input or output mirrors.
 ///
 /// `Script.md:8`, `:306-317`: a binding is one block field and the cell range that mirrors it.
-/// The app's I/O declarations do not carry a field address, so the caller declares the pairs and
-/// a declared value with no binding is refused ([ScriptCompileFault.unresolvedBinding]).
+/// The caller declares the pairs and a declared value with no binding is refused
+/// ([ScriptCompileFault.unresolvedBinding]).
+///
+/// [type] and [size] are the field's own metadata (`ValueInfo.type`, `ValueInfo.size` in bytes),
+/// which the record carries and the device compares with its copy at load (`Script.md:317`). A
+/// declaration that disagrees with them is refused ([ScriptCompileFault.bindingType]); when they
+/// are omitted the declaration's own type and byte size are what the record states.
 class ScriptCompileBinding {
   const ScriptCompileBinding({
     required this.name,
     required this.target,
     this.kind = ScriptBindingKind.read,
+    this.type,
+    this.size,
+    this.readOnly = false,
   });
 
   /// The name of the input or output declaration this binding mirrors.
@@ -142,6 +157,17 @@ class ScriptCompileBinding {
 
   /// Read (the field into the cells) or write (the cells into the field).
   final ScriptBindingKind kind;
+
+  /// The field's `DataType` as the Register reports it, or null when the caller states only the
+  /// declaration.
+  final int? type;
+
+  /// The field's value length in bytes as the Register reports it, or null.
+  final int? size;
+
+  /// Whether the Register's metadata marks the field read-only: a write binding to one cannot
+  /// succeed (`Script.md:317`).
+  final bool readOnly;
 }
 
 /// A function the compile lays out: its body, the cells its frame needs and its calling
@@ -284,25 +310,56 @@ class ScriptCompiled {
 /// Compiles [draft] to a v3 image, or throws [ScriptCompileRefused].
 ///
 /// [bindings] resolves the draft's declared inputs and outputs to fields; a declared value with
-/// no binding is refused. [functions] declares the bodies a `Call` line may name; the function
-/// table is written in declaration order for the bodies reachable from the main program.
+/// no binding is refused. Omitted, it is [scriptDraftBindings] of the draft itself - the fields the
+/// editor recorded on the declarations. [functions] declares the bodies a `Call` line may name; the
+/// function table is written in declaration order for the bodies reachable from the main program.
 /// [fieldTypes] gives the declared `DataType` of the field each constant names, which is what a
 /// read's result and a write's value are converted to; [fieldCells] its cell length when it is
 /// more than the type's default.
 ScriptCompiled compileScript(
   ScriptDraft draft, {
-  List<ScriptCompileBinding> bindings = const [],
+  List<ScriptCompileBinding>? bindings,
   List<ScriptCompileFunction> functions = const [],
   Map<int, DataType> fieldTypes = const {},
   Map<int, int> fieldCells = const {},
 }) =>
     _Compiler(
       draft: draft,
-      bindings: bindings,
+      bindings: bindings ?? scriptDraftBindings(draft),
       functions: functions,
       fieldTypes: fieldTypes,
       fieldCells: fieldCells,
     ).run();
+
+/// The bindings [draft]'s declarations carry: one read record per input bound to a field and one
+/// write record per output bound to one (`Script.md` "Binding Refresh": a read binding copies the
+/// field into the cells before the dispatch, a write binding copies them into the field after it).
+///
+/// A declaration with no field is absent here, so the compile refuses it by name
+/// ([ScriptCompileFault.unresolvedBinding]) rather than writing a record it does not have.
+List<ScriptCompileBinding> scriptDraftBindings(ScriptDraft draft) {
+  ScriptCompileBinding binding(
+    ScriptDraftValue value,
+    ScriptBindingKind kind,
+  ) {
+    final field = value.binding!;
+    return ScriptCompileBinding(
+      name: value.name,
+      target: field.target,
+      kind: kind,
+      type: field.type,
+      size: field.size,
+      readOnly: field.readOnly,
+    );
+  }
+
+  return [
+    for (final v in draft.inputs)
+      if (v.binding != null) binding(v, ScriptBindingKind.read),
+    for (final v in draft.outputs)
+      if (v.binding != null) binding(v, ScriptBindingKind.write),
+  ];
+}
 
 /// Cells a declared value occupies (`Script.md:16-31`).
 int scriptCellsOf(DataType type, int sizeBytes) => switch (type) {
@@ -666,21 +723,62 @@ class _Compiler {
         'would never reach cell ${slot.base}',
       );
     }
+    for (final b in matches) {
+      _checkBindingMetadata(value, index, kind, slot, b);
+    }
+  }
+
+  /// The record's declared type and size are the compile-time view the device compares with the
+  /// field's own metadata at load (`Script.md:317`), so a declaration that disagrees with the field
+  /// is refused here, by name, instead of being uploaded to be refused as
+  /// `SCRIPT_REFUSE_BINDING_TYPE`.
+  void _checkBindingMetadata(
+    ScriptDraftValue value,
+    int index,
+    ScriptBindingKind kind,
+    _Slot slot,
+    ScriptCompileBinding binding,
+  ) {
+    if (binding.type == null && binding.size == null) return; // declaration-only binding
+    final fieldType = DataType.fromValue(binding.type ?? value.type.value);
+    final fieldBytes = binding.size ?? value.size;
+    if (fieldType != value.type || fieldBytes != value.size) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.bindingType,
+        index,
+        'the ${kind == ScriptBindingKind.read ? 'input' : 'output'} "${value.name}" declares '
+        '${dataTypeWord(value.type)}, ${value.size} B in ${slot.cells} cell(s), but the field '
+        'it binds is ${dataTypeWord(fieldType)}, $fieldBytes B in '
+        '${scriptCellsOf(fieldType, fieldBytes)} cell(s)',
+      );
+    }
+    if (kind == ScriptBindingKind.write && binding.readOnly) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.readOnlyBinding,
+        index,
+        'the output "${value.name}" writes the field its binding names, and that field is '
+        'read-only: the write cannot succeed',
+      );
+    }
   }
 
   List<ScriptSourceBinding> _sourceBindings() {
     final out = <ScriptSourceBinding>[];
     for (final b in bindings) {
-      final slot = b.kind == ScriptBindingKind.read
-          ? _inputs.where((s) => s.name == b.name).firstOrNull
-          : _outputs.where((s) => s.name == b.name).firstOrNull;
-      if (slot == null) continue; // a binding for an undeclared value resolves to nothing
+      final values = b.kind == ScriptBindingKind.read
+          ? draft.inputs
+          : draft.outputs;
+      final index = values.indexWhere((v) => v.name == b.name);
+      if (index < 0) continue; // a binding for an undeclared value resolves to nothing
+      final slot = b.kind == ScriptBindingKind.read ? _inputs[index] : _outputs[index];
       out.add(
         ScriptSourceBinding(
           target: b.target,
           cell: slot.base,
-          type: slot.type.value,
-          size: slot.cells,
+          // The record states the field's own metadata (`Script.md:317`); without it, the
+          // declaration's type and byte length.
+          type: b.type ?? slot.type.value,
+          size: b.size ?? values[index].size,
           kind: b.kind,
         ),
       );

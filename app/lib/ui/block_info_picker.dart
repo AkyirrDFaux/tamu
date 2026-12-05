@@ -5,6 +5,7 @@ library;
 
 import 'package:flutter/material.dart';
 
+import '../core/script_draft.dart';
 import '../core/types.dart';
 import 'subscriptions_dialog.dart'
     show
@@ -17,13 +18,77 @@ import 'subscriptions_dialog.dart'
         fetchFieldSelections;
 import 'dialogs.dart';
 
+/// A Register field picked for a script binding: its `BlockInfo` word and the metadata the
+/// Register reports for it (`ValueInfo`: type, length in bytes, flags including read-only).
+///
+/// A binding record carries the field's metadata (`Docs/Services/Script.md` "Binding Record"), so
+/// the picker keeps it: the compile compares it with the declaration and writes it into the record.
+class PickedField {
+  const PickedField({
+    required this.target,
+    required this.name,
+    required this.meta,
+    required this.block,
+    required this.field,
+    required this.key,
+  });
+
+  /// The field's `BlockInfo` word: type 10 bits, instance 6, field 8, key 8.
+  final int target;
+
+  /// The field's name as the Register's schema shows it.
+  final String name;
+
+  /// The field's live metadata.
+  final ValueInfo meta;
+
+  /// The block the field belongs to.
+  final BlockSelection block;
+
+  /// The field's index in that block.
+  final int field;
+
+  /// The key picked for a keyed field (0 otherwise).
+  final int key;
+
+  /// The label a binding list shows: the block and the field, plus the key when the field is
+  /// keyed, because one keyed field is many bindable values.
+  String get label => key == 0
+      ? '${block.name} · $name'
+      : '${block.name} · $name [$key]';
+
+  /// This field as a binding the draft carries (`ScriptDraftValue.binding`): its `BlockInfo`, its
+  /// label and the metadata the record must state.
+  ScriptFieldBinding toFieldBinding() => ScriptFieldBinding(
+    target: target,
+    name: label,
+    type: meta.type,
+    size: meta.size,
+    readOnly: meta.readOnly,
+  );
+}
+
 /// Shows the tiered BlockInfo picker and returns the 4-byte value, or null when cancelled.
 Future<List<int>?> pickBlockInfo(
   BuildContext context,
   int deviceId, {
   List<int> current = const [],
+}) async {
+  final picked = await pickBindingField(
+    context,
+    deviceId,
+    current: current.isEmpty ? 0 : uint32FromBytes(current),
+  );
+  return picked == null ? null : uint32ToBytes(picked.target);
+}
+
+/// Shows the tiered picker and returns the field with its metadata, or null when cancelled.
+Future<PickedField?> pickBindingField(
+  BuildContext context,
+  int deviceId, {
+  int current = 0,
 }) {
-  return showDialog<List<int>>(
+  return showDialog<PickedField>(
     context: context,
     builder: (_) => _BlockInfoDialog(deviceId: deviceId, current: current),
   );
@@ -31,7 +96,7 @@ Future<List<int>?> pickBlockInfo(
 
 class _BlockInfoDialog extends StatefulWidget {
   final int deviceId;
-  final List<int> current;
+  final int current;
 
   const _BlockInfoDialog({required this.deviceId, required this.current});
 
@@ -54,8 +119,7 @@ class _BlockInfoDialogState extends State<_BlockInfoDialog> {
     _load();
   }
 
-  int get _bi =>
-      widget.current.length >= 4 ? uint32FromBytes(widget.current) : 0;
+  int get _bi => widget.current;
 
   Future<void> _load() async {
     try {
@@ -99,6 +163,15 @@ class _BlockInfoDialogState extends State<_BlockInfoDialog> {
     });
   }
 
+  PickedField get _picked => PickedField(
+    target: makeBlockInfo(_block!.type, _block!.inst, _field!.field, _key),
+    name: _field!.name,
+    meta: _field!.meta,
+    block: _block!,
+    field: _field!.field,
+    key: _key,
+  );
+
   @override
   Widget build(BuildContext context) {
     final body = _loading
@@ -140,6 +213,15 @@ class _BlockInfoDialogState extends State<_BlockInfoDialog> {
                 keys: _field?.keys ?? const [],
                 onChanged: (k) => setState(() => _key = k),
               ),
+              if (_field != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    '${dataTypeWord(_field!.meta.dataType)}, ${_field!.meta.size}B'
+                    '${_field!.meta.readOnly ? ' · read-only' : ''}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
             ],
           );
     return PickerShell(
@@ -149,17 +231,7 @@ class _BlockInfoDialogState extends State<_BlockInfoDialog> {
         FilledButton(
           onPressed: _block == null || _field == null
               ? null
-              : () => Navigator.pop(
-                  context,
-                  uint32ToBytes(
-                    makeBlockInfo(
-                      _block!.type,
-                      _block!.inst,
-                      _field!.field,
-                      _key,
-                    ),
-                  ),
-                ),
+              : () => Navigator.pop(context, _picked),
           child: const Text('OK'),
         ),
       ],

@@ -451,13 +451,18 @@ class _ScriptsPageState extends State<ScriptsPage>
       showNotice('No free script id');
       return;
     }
-    final result = await showNewScriptDialog(context, freeSlots: free);
+    final result = await showNewScriptDialog(
+      context,
+      freeSlots: free,
+      deviceId: widget.deviceId,
+    );
     if (result == null || !mounted) return;
 
     // Write the file only - the new script is intentionally NOT loaded. The body is COMPILED from
     // the dialog's declarations (`script_write.dart`), so the file is the v3 body a current loader
-    // accepts; a declaration the compile cannot prove (an input or output has no field binding)
-    // refuses by name and nothing is written, never the previous generation as a fallback.
+    // accepts; a declaration the compile cannot prove (an input or output has no field binding, or
+    // one whose field metadata disagrees with the declaration) refuses by name and nothing is
+    // written, never the previous generation as a fallback.
     final draft = ScriptDraft.fromDeclarations(
       functionName: result.name,
       properties: result.properties,
@@ -465,6 +470,8 @@ class _ScriptsPageState extends State<ScriptsPage>
       outputs: result.outputs,
       variables: result.variables,
       constants: result.constants,
+      inputBindings: result.inputBindings,
+      outputBindings: result.outputBindings,
     );
     final fileName = scriptFileName(result.fileId);
     final ScriptWrite write;

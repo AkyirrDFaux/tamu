@@ -1,12 +1,18 @@
 /// "New script" dialog (Docs/App/Service views/Script.md): defines a fresh `SCR_XXX` file's
 /// function name, properties, and its input/output/variable/constant skeleton. The file is
 /// only written to storage - it is never loaded automatically.
+///
+/// An input or output may be bound to a Register field while it is declared: the binding is part
+/// of the declaration (`ScriptFieldBinding`), and a declaration left unbound makes the create
+/// compile refuse the script by name.
 library;
 
 import 'package:flutter/material.dart';
 
+import '../core/script_draft.dart';
 import '../core/script_file.dart';
 import '../core/types.dart';
+import 'block_info_picker.dart';
 import 'dialogs.dart';
 import 'theme.dart';
 import 'script_widgets.dart';
@@ -21,6 +27,10 @@ class NewScriptResult {
   final List<ValueInfo> variables;
   final List<ValueInfo> constants;
 
+  /// The Register field each input/output declaration mirrors, or null for an unbound one.
+  final List<ScriptFieldBinding?> inputBindings;
+  final List<ScriptFieldBinding?> outputBindings;
+
   const NewScriptResult({
     required this.name,
     required this.fileId,
@@ -29,28 +39,36 @@ class NewScriptResult {
     required this.outputs,
     required this.variables,
     required this.constants,
+    this.inputBindings = const [],
+    this.outputBindings = const [],
   });
 }
 
 Future<NewScriptResult?> showNewScriptDialog(
   BuildContext context, {
   required List<int> freeSlots,
+  required int deviceId,
 }) {
   return showTamuPicker<NewScriptResult>(
     context,
-    _NewScriptDialog(freeSlots: freeSlots),
+    _NewScriptDialog(freeSlots: freeSlots, deviceId: deviceId),
   );
 }
 
 class _EntryDraft {
   DataType type;
+
+  /// The Register field this input/output mirrors; null while it is unbound.
+  ScriptFieldBinding? binding;
+
   _EntryDraft(this.type);
 }
 
 class _NewScriptDialog extends StatefulWidget {
   final List<int> freeSlots;
+  final int deviceId;
 
-  const _NewScriptDialog({required this.freeSlots});
+  const _NewScriptDialog({required this.freeSlots, required this.deviceId});
 
   @override
   State<_NewScriptDialog> createState() => _NewScriptDialogState();
@@ -108,9 +126,24 @@ class _NewScriptDialogState extends State<_NewScriptDialog> {
     setState(() => e.type = type);
   }
 
+  /// Binds one input/output declaration to a Register field (or changes/clears it).
+  Future<void> _pickField(_EntryDraft e) async {
+    final picked = await pickBindingField(
+      context,
+      widget.deviceId,
+      current: e.binding?.target ?? 0,
+    );
+    if (picked == null || !mounted) return;
+    setState(() => e.binding = picked.toFieldBinding());
+  }
+
   List<ValueInfo> _collect(List<_EntryDraft> drafts) => [
     for (final e in drafts)
       ValueInfo(type: e.type.value, size: defaultSizeForType(e.type)),
+  ];
+
+  List<ScriptFieldBinding?> _collectBindings(List<_EntryDraft> drafts) => [
+    for (final e in drafts) e.binding,
   ];
 
   void _submit() {
@@ -134,6 +167,8 @@ class _NewScriptDialogState extends State<_NewScriptDialog> {
         outputs: _collect(_outputs),
         variables: _collect(_variables),
         constants: _collect(_constants),
+        inputBindings: _collectBindings(_inputs),
+        outputBindings: _collectBindings(_outputs),
       ),
     );
   }
@@ -198,8 +233,8 @@ class _NewScriptDialogState extends State<_NewScriptDialog> {
                 ),
               ),
             const Divider(),
-            _section('Inputs', _inputs),
-            _section('Outputs', _outputs),
+            _section('Inputs', _inputs, bindable: true),
+            _section('Outputs', _outputs, bindable: true),
             _section('Variables', _variables),
             _section('Constants', _constants),
             const SizedBox(height: Spacing.md),
@@ -218,7 +253,11 @@ class _NewScriptDialogState extends State<_NewScriptDialog> {
     );
   }
 
-  Widget _section(String title, List<_EntryDraft> list) {
+  Widget _section(
+    String title,
+    List<_EntryDraft> list, {
+    bool bindable = false,
+  }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -234,49 +273,82 @@ class _NewScriptDialogState extends State<_NewScriptDialog> {
             ),
           ),
         ),
-        for (var i = 0; i < list.length; i++) _entryRow(i, list),
+        for (var i = 0; i < list.length; i++)
+          _entryRow(i, list, bindable: bindable),
       ],
     );
   }
 
-  Widget _entryRow(int index, List<_EntryDraft> list) {
+  Widget _entryRow(
+    int index,
+    List<_EntryDraft> list, {
+    bool bindable = false,
+  }) {
     final e = list[index];
     final theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: Spacing.hairline),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            '#$index',
-            style: theme.textTheme.labelSmall?.copyWith(color: kTextMuted),
+          Row(
+            children: [
+              Text(
+                '#$index',
+                style: theme.textTheme.labelSmall?.copyWith(color: kTextMuted),
+              ),
+              const SizedBox(width: Spacing.md),
+              Expanded(
+                child: DropdownButtonFormField<DataType>(
+                  initialValue: e.type,
+                  isDense: true,
+                  decoration: const InputDecoration(labelText: 'Type'),
+                  items: [
+                    for (final t in scriptValueTypes)
+                      DropdownMenuItem(
+                        value: t,
+                        child: Text(dataTypeWord(t)),
+                      ),
+                  ],
+                  onChanged: (t) => _changeType(e, t),
+                ),
+              ),
+              const SizedBox(width: Spacing.md),
+              Text(
+                '${defaultSizeForType(e.type)}B',
+                style: theme.textTheme.labelSmall?.copyWith(color: kTextDisabled),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(
+                  Icons.remove_circle_outline,
+                  size: IconSize.md,
+                  color: kError,
+                ),
+                onPressed: () => _removeEntry(list, index),
+              ),
+            ],
           ),
-          const SizedBox(width: Spacing.md),
-          Expanded(
-            child: DropdownButtonFormField<DataType>(
-              initialValue: e.type,
-              isDense: true,
-              decoration: const InputDecoration(labelText: 'Type'),
-              items: [
-                for (final t in scriptValueTypes)
-                  DropdownMenuItem(value: t, child: Text(dataTypeWord(t))),
-              ],
-              onChanged: (t) => _changeType(e, t),
+          // The Register field this declaration mirrors (`Script.md` "Binding Record"): an input
+          // reads it, an output writes it, and the field's metadata is what the record states.
+          if (bindable)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () => _pickField(e),
+                icon: Icon(
+                  e.binding == null ? Icons.link_off : Icons.link,
+                  size: IconSize.md,
+                  color: e.binding == null ? kTextMuted : null,
+                ),
+                label: Text(
+                  e.binding == null
+                      ? 'Bind a Register field'
+                      : 'Field: ${e.binding!.name}',
+                  style: theme.textTheme.bodySmall,
+                ),
+              ),
             ),
-          ),
-          const SizedBox(width: Spacing.md),
-          Text(
-            '${defaultSizeForType(e.type)}B',
-            style: theme.textTheme.labelSmall?.copyWith(color: kTextDisabled),
-          ),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            icon: const Icon(
-              Icons.remove_circle_outline,
-              size: IconSize.md,
-              color: kError,
-            ),
-            onPressed: () => _removeEntry(list, index),
-          ),
         ],
       ),
     );
