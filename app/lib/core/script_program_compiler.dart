@@ -1074,6 +1074,15 @@ class _ProgramFrontEnd {
         case ScriptForSelector loop:
           _scanCalls(loop.source, into);
           _collectCalls(loop.body, into);
+        // `switch (sel):` evaluates its selector once and lowers every arm in written order
+        // (`Script Language.md:145-160`), and an arm's body is statements, so the selector and
+        // each `case`/`default` body can name a function. An arm's value is a literal (`:43,158`),
+        // never an expression, so there is no third site to scan.
+        case ScriptSwitch selection:
+          _scanCalls(selection.selector, into);
+          for (final arm in selection.cases) {
+            _collectCalls(arm.body, into);
+          }
         case ScriptReturn returns:
           for (final value in returns.values) {
             _scanCalls(value, into);
