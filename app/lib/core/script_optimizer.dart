@@ -30,8 +30,11 @@ abstract final class ScriptOptPass {
   /// An expression of literals, or of literals and constants, is computed here.
   static const String fold = 'fold';
 
+  /// A `const` reference that carries a value the immediate can state becomes that immediate.
+  static const String propagate = 'propagate';
+
   /// Every pass, in the order they run.
-  static const Set<String> all = {fold};
+  static const Set<String> all = {propagate, fold};
 }
 
 /// One row an optimisation can see: the instruction, the cells a field operation moves, where it
@@ -116,6 +119,9 @@ ScriptOptResult optimizeScriptStream(
   // (a strength reduction leaves two literals adjacent), so the chain runs until it is quiet.
   for (var round = 0; round < 4; round++) {
     var changed = false;
+    if (passes.contains(ScriptOptPass.propagate)) {
+      changed = stream.propagate() || changed;
+    }
     if (passes.contains(ScriptOptPass.fold)) changed = stream.fold(counts) || changed;
     if (!changed) break;
   }
@@ -202,6 +208,28 @@ class _Stream {
       }
       if (folded) changed = true;
       i = folded ? i : i + 1;
+    }
+    return changed;
+  }
+
+  /// Replaces a `PushConst` of a word the 16-bit immediate can state with that immediate.
+  ///
+  /// `const index MAX = 1000` reaches the body as `PushConst` of the data word 1000; after this
+  /// pass the stream states `PushImm 1000`, which is the same cell value the data word held, so
+  /// nothing about the run changes - the value is simply in the instruction instead of one
+  /// indirection away. The 16-bit immediate is sign-extended into the cell, so a word is only
+  /// replaced when its own 32-bit value is exactly that sign extension: a Q16.16 whole number
+  /// (65,536 per unit) or a `BlockInfo` address never is, and stays a data word.
+  bool propagate() {
+    var changed = false;
+    for (final row in rows) {
+      if (row.mnemonic != 'PushConst') continue;
+      final at = row.instruction.parameter;
+      if (at < 0 || at >= data.length) continue;
+      final value = data[at].toSigned(32);
+      if (value < -0x8000 || value > 0x7FFF) continue;
+      row.instruction = ScriptSourceInstruction.named('PushImm', value & 0xFFFF);
+      changed = true;
     }
     return changed;
   }

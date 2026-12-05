@@ -79,6 +79,7 @@ const List<_Case> _cases = [
         'number y\n'
         'y = x + MAX * HALF\n',
   ),
+  _Case('a const reference', 'const index MAX = 1000\nindex y\ny = MAX\n'),
   _Case(
     'limit with a const',
     'const number MAX = 1000\n'
@@ -131,6 +132,24 @@ void main() {
     );
     expect(plain.report.instructionCount, greaterThan(0));
     expect(optimised.report.instructionCount, greaterThan(0));
+  });
+
+  group('constant propagation', () {
+    test('a const used as a value states the value in the body', () {
+      final (optimised, plain) = _measure(
+        'a const reference',
+        'const index MAX = 1000\nindex y\ny = MAX\n',
+      );
+      // The const is a data word in the lowering and an immediate after the pass: same one
+      // instruction, same value, and the body now states 1000 instead of pointing at it.
+      expect(_listing(plain), contains('PushConst const'));
+      expect(_listing(optimised), contains('PushImm imm 1000'));
+      expect(
+        optimised.report.instructionCount,
+        plain.report.instructionCount,
+        reason: 'propagation replaces a push, it does not remove one',
+      );
+    });
   });
 
   group('constant folding', () {

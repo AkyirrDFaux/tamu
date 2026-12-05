@@ -7,7 +7,6 @@
 library;
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tamuapp/core/script_disassembler.dart';
 import 'package:tamuapp/core/script_emitter.dart';
 import 'package:tamuapp/core/script_optimizer.dart';
 
@@ -141,6 +140,43 @@ void main() {
         ['PushConst 0'],
       );
       expect(data, [32768]);
+    });
+  });
+
+  group('constant propagation', () {
+    test('a const whose word the immediate states becomes that immediate', () {
+      final data = <int>[1000];
+      expect(
+        _optimised([_i('PushConst', 0), _i('Store', 0)], data: data),
+        ['PushImm 1000', 'Store 0'],
+      );
+    });
+
+    test('a negative word keeps its value through the sign extension', () {
+      final data = <int>[-3];
+      expect(_optimised([_i('PushConst', 0)], data: data), ['PushImm 65533']);
+    });
+
+    test('a Q16.16 whole number stays a data word: no immediate states it', () {
+      // 1.0 is 65,536, and the immediate sign-extends - replacing it would push a different cell.
+      final data = <int>[65536];
+      expect(_optimised([_i('PushConst', 0)], data: data), ['PushConst 0']);
+    });
+
+    test('a BlockInfo address stays a data word', () {
+      final data = <int>[0xFC000000];
+      expect(_optimised([_i('PushConst', 0)], data: data), ['PushConst 0']);
+    });
+
+    test('a const beside a literal folds once it is an immediate', () {
+      final data = <int>[6];
+      expect(
+        _optimised(
+          [_i('PushConst', 0), _i('PushImm', 4), _i('Add', 2)],
+          data: data,
+        ),
+        ['PushImm 10'],
+      );
     });
   });
 
