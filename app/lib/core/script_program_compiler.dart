@@ -1668,7 +1668,9 @@ class _ProgramEmitter {
         _pushLiteral(destination.base);
         _emit('CopyFromConst', literalParameter: cells);
       } else {
-        _emit('Push', literalParameter: source.base);
+        // `Copy` pops the source INDEX under the destination index (`Script.md:175`), so the
+        // source address is a literal, never the cell's value (`Push` at `:171` would push it).
+        _pushLiteral(source.base);
         _pushLiteral(destination.base);
         _emit('Copy', literalParameter: cells);
       }

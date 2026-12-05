@@ -213,9 +213,29 @@ void main() {
         'PushImm 0',
         'CopyFromConst 2',
       ]);
-      expect(stream.sublist(3, 6), ['Push 0', 'PushImm 2', 'Copy 2']);
+      expect(stream.sublist(3, 6), ['PushImm 0', 'PushImm 2', 'Copy 2']);
       // The data section is the literal's two Q16.16 words.
       expect(compiled.source.constants, [65536, 131072]);
+    });
+
+    test('a copy pushes the source address as a literal, not the cell\'s value', () {
+      // A pad cell in front moves the container off cell 0, and a's first element is 5.0
+      // (Q16.16 327,680): `Push cell 1` would copy from address 327,680 instead of address 1
+      // (`Script.md:175` - `Copy` pops the source index under the destination index).
+      const text = 'number pad\n'
+          'vector<2> a = [5, 7]\n'
+          'vector<2> b\n'
+          'b = a\n';
+      final stream = _stream(_compile(text).compiled!);
+      final copyAt = stream.indexOf('Copy 2');
+      expect(copyAt, greaterThan(1));
+      expect(stream.sublist(copyAt - 2, copyAt + 1), [
+        'PushImm 1',
+        'PushImm 3',
+        'Copy 2',
+      ]);
+      // Nothing in the stream reads a container through `Push`: only elements are ever loaded.
+      expect(stream, isNot(contains('Push 1')));
     });
 
     test('a vector element read and write use cell arithmetic', () {

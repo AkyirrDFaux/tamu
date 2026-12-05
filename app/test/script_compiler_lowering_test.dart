@@ -180,6 +180,34 @@ void main() {
         reason: 'the Index is a Number at each of the two elements',
       );
     });
+    test('a container copy pushes both addresses as literals', () {
+      // `Copy` pops the source index under the destination index (`Script.md:175`), so a copy is
+      // `PushImm` twice: `Push` would push the cell's VALUE (`:171`) and copy from that address.
+      // A pad cell in front puts the source off cell 0, which is where the mistake shows.
+      final compiled = compileScript(
+        _draft(
+          variables: [
+            _value('pad', DataType.number),
+            _value('a', DataType.vector, size: 8),
+            _value('b', DataType.vector, size: 8),
+          ],
+          lines: [
+            _set(_var(2), [_var(1)]),
+            _halt(),
+          ],
+        ),
+      );
+      final copy = compiled.instructions.singleWhere((i) => i.label == 'Copy');
+      final at = compiled.instructions.indexOf(copy);
+      expect(
+        compiled.instructions
+            .sublist(at - 2, at)
+            .map((i) => '${i.label} ${i.parameter}'),
+        ['PushImm 1', 'PushImm 3'],
+        reason: 'the source address 1 and the destination address 3, both literals',
+      );
+      expect(copy.parameter, 2);
+    });
   });
 
   group('element-wise logic', () {

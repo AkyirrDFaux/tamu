@@ -1272,8 +1272,10 @@ class _Compiler {
   void _emitContainerSet(_Expr expr, _Slot dest, int at) {
     if (expr is _SymExpr) {
       if (dest.cells > 0xFFFF) _malformed(at, 'a copy above 65,535 cells');
-      _emit('Push', literalParameter: _slotForSymbol(expr.symbol, at).base);
-      _emit('PushImm', literalParameter: dest.base);
+      // `Copy` pops the source INDEX under the destination index (`Script.md:175`): the address
+      // is a literal, not the cell's value (`Push` at `:171` would push that value).
+      _pushLiteral(_slotForSymbol(expr.symbol, at).base);
+      _pushLiteral(dest.base);
       _emit('Copy', literalParameter: dest.cells);
       return;
     }

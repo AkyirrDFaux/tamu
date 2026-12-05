@@ -20,6 +20,30 @@ import 'package:tamuapp/core/script_disassembler.dart';
 
 import 'support/frozen_corpus.dart';
 
+/// The firmware lane's own case list at `firmware/test/corpus/`, commit `452cdc7`.
+///
+/// The frozen copy under `test/fixtures/corpus/` carries eleven of these: `script_emitter_test.dart`
+/// compares a hand-written `ScriptSource` against every frozen case, and the four the firmware lane
+/// wrote after the copy was taken have no such source yet. They are named in [_cases] as not
+/// expressible rather than dropped, so the table covers the corpus and not ten of fifteen.
+const List<String> _firmwareCorpusCases = [
+  'add_nary',
+  'binding_read_status',
+  'binding_system',
+  'call_lib_bad_index',
+  'call_lib_bad_slot',
+  'call_lib_good',
+  'call_two_args',
+  'conversion',
+  'copy',
+  'div_zero',
+  'if_false',
+  'if_true',
+  'load_refused_target',
+  'loop_yield',
+  'vector_add',
+];
+
 /// One corpus case's text, written from the program's behaviour.
 class _Case {
   const _Case(this.name, this.text, {this.why = ''});
@@ -107,13 +131,40 @@ const List<_Case> _cases = [
   _Case(
     'binding_read_status',
     '',
-    why: 'not expressible: the language declares a binding, it has no `ReadField` instruction, so '
+    why: 'the language declares a binding, it has no `ReadField` instruction, so '
         'a program that reads two fields and keeps a status has no source form',
+  ),
+  _Case(
+    'binding_system',
+    '',
+    why: 'the case reads System field 0 with `ReadField` and checks the status it '
+        'answers (0 for the field, 6 alone for the absent target). `ReadField` is not one of the '
+        'builtins (`Script Language.md:181-192`), a read binding is refreshed by the loader and '
+        'read as its cell range, and the language has no status value',
+  ),
+  _Case(
+    'call_lib_good',
+    '',
+    why: '`Script Language.md:217` puts "a constant file and a function library '
+        'outside the language for now", so `CallLib` and the library table whose slot and function '
+        'index it carries have no source form',
+  ),
+  _Case(
+    'call_lib_bad_slot',
+    '',
+    why: 'the same library form (`Script Language.md:217`); this case is also a '
+        'deliberate load refusal (a slot past `LibraryCount`), which only the loader can raise',
+  ),
+  _Case(
+    'call_lib_bad_index',
+    '',
+    why: 'the same library form (`Script Language.md:217`); this case is also a '
+        'deliberate load refusal (a function index past the library\'s own `FunctionCount`)',
   ),
   _Case(
     'load_refused_target',
     '',
-    why: 'not expressible: the case is a deliberately bad branch target, and the language has no '
+    why: 'the case is a deliberately bad branch target, and the language has no '
         '`Jump`',
   ),
 ];
@@ -202,14 +253,17 @@ void main() {
   for (final c in _cases) {
     test('from text: ${c.name}', () {
       final frozen = corpus[c.name];
-      expect(frozen, isNotNull, reason: '${c.name} is not in the frozen corpus');
       if (c.text.isEmpty) {
         // The language has no form for this program; that is recorded, not compiled.
         expect(c.why, isNotEmpty);
         // ignore: avoid_print
-        print('${c.name.padRight(22)} not expressible - ${c.why}');
+        print(
+          '${c.name.padRight(22)} not expressible'
+          '${frozen == null ? ' (not in the frozen copy)' : ''} - ${c.why}',
+        );
         return;
       }
+      expect(frozen, isNotNull, reason: '${c.name} is not in the frozen corpus');
       final compile = compileScriptText(c.text);
       expect(
         compile.errors,
@@ -252,8 +306,10 @@ void main() {
           expect(code, 'none');
           expect(header, ['CellCount 9/12', 'LocalCellCount 9/12']);
         case 'copy':
-          // The source cell index: the compile pushes the cell, the hand case a literal.
-          expect(code, '0: Push cell 0 / PushImm imm 0');
+          // A copy's two addresses are literals (`Script.md:175`), the hand case's own encoding,
+          // so the code region is identical: only the compile's declared cells differ.
+          expect(code, 'none');
+          expect(header, ['CellCount 4/6', 'LocalCellCount 4/6']);
           expect(difference, 2);
         case 'conversion':
           // Only IntToNumber has a source form; a number at an index site is refused.
@@ -272,6 +328,26 @@ void main() {
       }
     });
   }
+
+  test('the table has a row for every case the frozen copy holds', () {
+    expect(
+      _cases.where((c) => corpus.containsKey(c.name)).map((c) => c.name).toSet(),
+      corpus.keys.toSet(),
+      reason:
+          'a re-synced case must get a row here: compiled from text, or not expressible with '
+          'the reason it cannot be',
+    );
+  });
+
+  test('the table names every case the firmware corpus holds', () {
+    expect(
+      _cases.map((c) => c.name).toSet(),
+      _firmwareCorpusCases.toSet(),
+      reason:
+          'the corpus is fifteen cases at firmware 452cdc7; a case the copy lacks is still a row, '
+          'named with why the language cannot express it',
+    );
+  });
 
   test('every expressible case round-trips through the disassembler', () {
     for (final c in _cases.where((c) => c.text.isNotEmpty)) {
