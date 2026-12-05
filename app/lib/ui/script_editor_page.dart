@@ -176,7 +176,10 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
           setState(() => _wait = WaitProgress('Decoding $_fileName'));
         }
         image = read.bytes;
-        draft = ScriptDraft.fromFile(ScriptFileData.parse(image!));
+        // A v3 image is a compiled body with no recoverable source; the factory names that
+        // refusal instead of the old parser reporting a bogus length, and a previous-generation
+        // file is decoded so its next save compiles it.
+        draft = ScriptDraft.fromStoredImage(image!, fileName: _fileName);
       }
       if (!mounted) return;
       setState(() {

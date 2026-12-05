@@ -547,6 +547,7 @@ class _Compiler {
       bindings: _sourceBindings(),
       loadOnBoot: draft.properties & 0x01 != 0,
       runOnLoad: draft.properties & 0x02 != 0,
+      functionLibrary: draft.properties & 0x04 != 0,
       slot: (draft.properties >> 8) & 0xFF,
     );
     final image = ScriptEmitter.emit(source);

@@ -2776,7 +2776,7 @@ through that path to 260 B, sha256
 `059a6318d4443d25e605b188086cef4b29ec3b343fa7ac6f8b733c5c5195aa1c` - byte-identical to the image
 proven on the device in t_f32a272a, frozen at `app/test/fixtures/xmas/SCR_xmas_v3.bin`.
 
-Three gaps remain. (1) The restore/backup lane still writes the previous generation:
+Four gaps remain. (1) The restore/backup lane still writes the previous generation:
 `backup_restore.dart` (`RestoreKind.script`) rebuilds `script.toDraft().toImage()`, and
 `sameScript`/`backup_capture.dart` rebuild and compare with the same encoder. `BackupScript`'s
 semantic form carries no binding records, no per-constant field type and no frame layout, so
@@ -2788,7 +2788,21 @@ compile does not write library reservation records; the editor can still author 
 that script cannot be uploaded (the old writer emitted a reservation record). (3) The core on the
 xmas rig is back on its pre-v3 generation (`2026.12.03 iter 5`) after t_db786278's authorised flash
 was undone, so a compiled body cannot be loaded there until the firmware lane deploys the v3
-loader - a firmware-lane step, not an app edit.
+loader - a firmware-lane step, not an app edit. (4) The editor cannot recover a source draft from a
+v3 image: `ScriptDraft.fromStoredImage` decides on the encoding bit and refuses one by name, because
+the compile stores neither the source lines nor an input specification, so a script the app has
+saved can be listed and decoded as bytecode but not reopened for editing. A stored source sidecar
+(or a v3-to-draft decoder) is its own card.
+
+Every reachable authoring write now compiles. The Scripts page's "New script" button builds its
+declarations with `ScriptDraft.fromDeclarations` and writes through `writeScriptDraft`, so an empty
+but valid create leaves as a 36 B v3 body (encoding bit set) and a create whose declared input or
+output has no field binding is refused by name (`SCRIPT_COMPILE_NO_BINDING`, the declaration's
+index) with nothing written. The compile carries the draft's Properties bit 2 (function library)
+into the header. The per-slot preview reads a stored file by its generation: a v3 image is
+recognised with `ScriptDisassembler.tryReadHeader` and decoded by the v3 reader instead of falling
+through the previous-generation parser, which used to throw "lengths exceed the file size" for a
+file the app itself had written.
 
 The compile's stack proof follows the call graph, not the body order (card `t_146bb15c`): a callee is proved
 before its caller, so a call site adds the callee's peak above the caller's depth whatever order the

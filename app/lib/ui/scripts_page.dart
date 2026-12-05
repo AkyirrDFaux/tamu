@@ -7,10 +7,16 @@ import 'package:flutter/material.dart';
 
 import '../core/connection.dart';
 import '../core/script_client.dart';
+import '../core/script_compiler.dart';
+import '../core/script_disassembler.dart';
+import '../core/script_draft.dart';
+import '../core/script_emitter.dart' show ScriptEmitRefused;
 import '../core/script_fault.dart';
 import '../core/script_file.dart';
+import '../core/script_write.dart';
 import '../core/storage_client.dart';
 import '../core/notice.dart';
+import 'dialogs.dart';
 import 'loading.dart';
 import 'script_editor_page.dart';
 import 'script_create_dialog.dart';
@@ -279,17 +285,26 @@ class _ScriptsPageState extends State<ScriptsPage>
             _wait.step(note: 'fragment $received of $total'),
       );
       if (read.ok) {
-        try {
-          final parsed = ScriptFileData.parse(read.bytes!);
-          specs = parsed.inputSpecs;
-          names = parsed.inputNames;
-          if (parsed.functionName.isNotEmpty) display = parsed.functionName;
-          // The record names the instruction and the error, never the operand: the register
-          // the faulted instruction addressed is read back from the file's own program.
-          fault = fileFault(report, parsed);
-        } on FormatException {
+        // The generation decides the reader: a v3 image is a compiled body (the format this app
+        // writes) and this compile stores no input specification or source name, so the row keeps
+        // the device's name and lists no inputs - but it is decoded as a script, never reported as
+        // a corrupt one. Only a previous-generation file goes through the old parser.
+        if (ScriptDisassembler.tryReadHeader(read.bytes!) != null) {
           specs = const [];
           names = const [];
+        } else {
+          try {
+            final parsed = ScriptFileData.parse(read.bytes!);
+            specs = parsed.inputSpecs;
+            names = parsed.inputNames;
+            if (parsed.functionName.isNotEmpty) display = parsed.functionName;
+            // The record names the instruction and the error, never the operand: the register
+            // the faulted instruction addressed is read back from the file's own program.
+            fault = fileFault(report, parsed);
+          } on FormatException {
+            specs = const [];
+            names = const [];
+          }
         }
       } else if (read.absent) {
         // The slot names a file the device does not hold: that IS a device state, and the row
@@ -439,21 +454,54 @@ class _ScriptsPageState extends State<ScriptsPage>
     final result = await showNewScriptDialog(context, freeSlots: free);
     if (result == null || !mounted) return;
 
-    // Write the file only - the new script is intentionally NOT loaded.
-    final image = ScriptFileBuilder(
+    // Write the file only - the new script is intentionally NOT loaded. The body is COMPILED from
+    // the dialog's declarations (`script_write.dart`), so the file is the v3 body a current loader
+    // accepts; a declaration the compile cannot prove (an input or output has no field binding)
+    // refuses by name and nothing is written, never the previous generation as a fallback.
+    final draft = ScriptDraft.fromDeclarations(
+      functionName: result.name,
       properties: result.properties,
       inputs: result.inputs,
       outputs: result.outputs,
       variables: result.variables,
       constants: result.constants,
-      functionName: result.name,
-    ).build();
+    );
     final fileName = scriptFileName(result.fileId);
-    final ok = await _storage.writeFile(fileName, image);
+    final ScriptWrite write;
+    try {
+      write = await writeScriptDraft(
+        draft,
+        write: (image) => _storage.writeFile(fileName, image),
+      );
+    } on ScriptCompileRefused catch (e) {
+      await _refuseCreate(e.text);
+      return;
+    } on ScriptEmitRefused catch (e) {
+      await _refuseCreate(e.text);
+      return;
+    }
     if (!mounted) return;
-    showNotice(ok ? 'Created $fileName (not loaded)' : 'Create failed');
+    showNotice(
+      write.written ? 'Created $fileName (not loaded)' : 'Create failed',
+    );
     setState(() => _showLoaded = false);
     await _loadAvailable();
+  }
+
+  /// Reports a create refused by the compile by name; the storage write never ran.
+  Future<void> _refuseCreate(String text) async {
+    if (!mounted) return;
+    await showTamuDialog<void>(
+      context,
+      title: 'Cannot create script',
+      body: Text(text),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('OK'),
+        ),
+      ],
+    );
   }
 
   Future<void> _deleteFile(FileRecord file) async {

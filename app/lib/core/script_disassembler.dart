@@ -1050,6 +1050,19 @@ abstract final class ScriptDisassembler {
   /// instruction format, or when a part the header declares runs past the end of the image.
   static ScriptImageHeader readHeader(List<int> image) => _layout(image);
 
+  /// [readHeader] without throwing: the v3 header, or null when [image] is not one.
+  ///
+  /// A caller that must tell the two generations apart (a page loading a stored file, an editor
+  /// deciding whether a body can become a draft) asks this instead of a length: a previous-
+  /// generation image can pass a length check and still be a body this format cannot decode.
+  static ScriptImageHeader? tryReadHeader(List<int> image) {
+    try {
+      return _layout(image);
+    } on ScriptImageRefused {
+      return null;
+    }
+  }
+
   /// Decodes [image] into its instructions.
   ///
   /// Throws [ScriptImageRefused] rather than decoding a short body: without the words the

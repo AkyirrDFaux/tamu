@@ -7,6 +7,7 @@ library;
 
 import 'dart:typed_data';
 
+import 'script_disassembler.dart';
 import 'script_file.dart';
 import 'script_functions.dart';
 import 'script_instructions.dart';
@@ -312,6 +313,67 @@ class ScriptDraft {
        functionReservations = functionReservations ?? [],
        functions = functions ?? [],
        lines = lines ?? [];
+
+  /// A fresh script's draft from the declarations a "new script" dialog collects: an empty
+  /// program with the file's function name and properties and its declared inputs, outputs,
+  /// variables and constants (`Docs/Services/Script.md` "File Format").
+  ///
+  /// No declaration carries a field address, so a create that declares an input or an output is
+  /// refused by the compile (fault `unresolvedBinding`) instead of being written with a binding it
+  /// does not have - the create path never falls back to a body without bindings.
+  factory ScriptDraft.fromDeclarations({
+    String functionName = '',
+    int properties = 0,
+    List<ValueInfo> inputs = const [],
+    List<ValueInfo> outputs = const [],
+    List<ValueInfo> variables = const [],
+    List<ValueInfo> constants = const [],
+  }) {
+    ScriptDraftValue declared(ValueInfo info, String prefix, int index) =>
+        ScriptDraftValue(
+          name: '$prefix ${index + 1}',
+          type: info.dataType,
+          size: info.size,
+        );
+    return ScriptDraft(
+      functionName: functionName,
+      properties: properties,
+      inputs: [
+        for (var i = 0; i < inputs.length; i++) declared(inputs[i], 'Input', i),
+      ],
+      outputs: [
+        for (var i = 0; i < outputs.length; i++) declared(outputs[i], 'Output', i),
+      ],
+      variables: [
+        for (var i = 0; i < variables.length; i++)
+          declared(variables[i], 'Variable', i),
+      ],
+      constants: [
+        for (var i = 0; i < constants.length; i++)
+          declared(constants[i], 'Constant', i),
+      ],
+    );
+  }
+
+  /// The draft a stored `SCR_XXX` file decodes to for editing.
+  ///
+  /// A v3 image (the format this app now writes, `Docs/Services/Script.md`) is a COMPILED body:
+  /// its source lines, function names and app-only UI spec do not survive the compile, so it is
+  /// refused by [fileName] instead of being half-read into a draft that a later save would
+  /// recompile into a different script. A previous-generation image is decoded with the old
+  /// parser; saving it compiles it to v3 (`lib/core/script_write.dart`).
+  factory ScriptDraft.fromStoredImage(List<int> image, {required String fileName}) {
+    // The generation is decided by the encoding bit, never by a length: an old-format body can
+    // pass every length the old parser checks and still be unreadable as a v3 image.
+    if (ScriptDisassembler.tryReadHeader(image) != null) {
+      throw FormatException(
+        '$fileName is a v3 script image (Properties bit 3 set). It is a compiled body, and the '
+        'editor cannot recover a source draft from one: its lines, function names and input '
+        'specification are not stored in the file. The Scripts page still decodes it as bytecode.',
+      );
+    }
+    return ScriptDraft.fromFile(ScriptFileData.parse(image));
+  }
 
   factory ScriptDraft.fromFile(ScriptFileData f) {
     final inputs = <ScriptDraftValue>[];

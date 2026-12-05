@@ -14,6 +14,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/script_compiler.dart';
+import 'package:tamuapp/core/script_disassembler.dart';
 import 'package:tamuapp/core/script_draft.dart';
 import 'package:tamuapp/core/script_file.dart';
 import 'package:tamuapp/core/script_instructions.dart';
@@ -160,6 +161,79 @@ void main() {
               .having((e) => e.fault.name, 'name', 'SCRIPT_COMPILE_NO_FUNCTION')
               .having((e) => e.item, 'item', 0)
               .having((e) => e.problem, 'problem', contains('"Smooth"')),
+        ),
+      );
+      expect(writer.calls, isEmpty, reason: 'nothing reached the storage write');
+    });
+  });
+
+  group('a new script is created through the same compiled write path', () {
+    test('an empty declaration set leaves as a v3 body, not the old header', () async {
+      final draft = ScriptDraft.fromDeclarations(
+        functionName: 'Mirror',
+        properties:
+            ScriptProperties.loadOnBoot | ScriptProperties.runOnLoad,
+      );
+      final writer = _RecordingWriter();
+      final result = await writeScriptDraft(draft, write: writer.call);
+      expect(writer.calls, hasLength(1), reason: 'one write, after one compile');
+      final sent = writer.calls.single;
+      // A header the v3 reader accepts is the whole point: the create button used to write a
+      // 35 B body whose encoding bit was clear, which a v3 loader refuses at load.
+      expect(sent, hasLength(36));
+      final header = ScriptDisassembler.readHeader(sent);
+      expect(header.properties & ScriptImageProperties.encoding, isNot(0));
+      expect(header.properties & ScriptImageProperties.loadOnBoot, isNot(0));
+      expect(header.instructionCount, 1);
+      expect(result.written, isTrue);
+      expect(
+        sent,
+        isNot(equals(draft.toImage())),
+        reason: 'the previous generation was not what the create wrote',
+      );
+    });
+
+    test('a declared variable and constant are laid out in the body', () async {
+      final draft = ScriptDraft.fromDeclarations(
+        variables: [ValueInfo(type: DataType.number.value, size: 4)],
+        constants: [ValueInfo(type: DataType.blockInfo.value, size: 4)],
+      );
+      final writer = _RecordingWriter();
+      final result = await writeScriptDraft(draft, write: writer.call);
+      final header = ScriptDisassembler.readHeader(writer.calls.single);
+      expect(header.cellCount, 1);
+      expect(header.dataCount, 1);
+      expect(result.report.cellCount, 1);
+      expect(result.report.dataWords, 1);
+    });
+
+    test('the function-library property survives the compile', () async {
+      final draft = ScriptDraft.fromDeclarations(
+        properties: ScriptProperties.functionLibrary,
+      );
+      final writer = _RecordingWriter();
+      await writeScriptDraft(draft, write: writer.call);
+      final header = ScriptDisassembler.readHeader(writer.calls.single);
+      expect(header.properties & ScriptImageProperties.functionLibrary, isNot(0));
+    });
+
+    test('a declared input has no binding: refused by name, nothing written', () async {
+      final draft = ScriptDraft.fromDeclarations(
+        inputs: [ValueInfo(type: DataType.number.value, size: 4)],
+      );
+      final writer = _RecordingWriter();
+      await expectLater(
+        () => writeScriptDraft(draft, write: writer.call),
+        throwsA(
+          isA<ScriptCompileRefused>()
+              .having(
+                (e) => e.fault,
+                'fault',
+                ScriptCompileFault.unresolvedBinding,
+              )
+              .having((e) => e.fault.name, 'name', 'SCRIPT_COMPILE_NO_BINDING')
+              .having((e) => e.item, 'item', 0)
+              .having((e) => e.problem, 'problem', contains('"Input 1"')),
         ),
       );
       expect(writer.calls, isEmpty, reason: 'nothing reached the storage write');
