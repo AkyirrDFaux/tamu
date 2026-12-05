@@ -180,6 +180,62 @@ void main() {
     });
   });
 
+  group('unreachable code', () {
+    test('a statement after a Return is removed', () {
+      expect(
+        _optimised([
+          _i('PushImm', 1),
+          _i('Return'),
+          _i('PushImm', 5),
+          _i('Store', 0),
+        ]),
+        ['PushImm 1', 'Return 0'],
+      );
+    });
+
+    test('a statement after a Halt is removed', () {
+      expect(
+        _optimised([_i('Halt'), _i('Delay', 250)]),
+        ['Halt 0'],
+      );
+    });
+
+    test('a branch still reaches its target, so the target stays', () {
+      expect(
+        _optimised([
+          _i('Push', 0),
+          _i('If', 3),
+          _i('Halt'),
+          _i('Delay', 250),
+        ]),
+        ['Push 0', 'If 3', 'Halt 0', 'Delay 250'],
+      );
+    });
+
+    test('a body is walked from its own entry, and never falls into the next', () {
+      // Body 0 halts at 1; instructions 2.. are a second body entered by a Call, so they must
+      // not be pruned as unreachable (nothing in body 0 leads to them).
+      final opt = optimizeScriptStream(
+        [
+          _i('Call', 3),
+          _i('Halt'),
+          _i('Halt'),
+          _i('PushImm', 7),
+          _i('Return'),
+          _i('PushImm', 9),
+        ],
+        bodies: const [0, 3],
+        targets: const {0, 3},
+      );
+      // Body 0 is `Call 3; Halt`, so the `Halt` at 2 is unreachable AND the second body is walked
+      // from its own entry: 3 and 4 stay, and 5 (after its Return) does not.
+      expect(
+        _listing(opt.instructions),
+        ['Call 3', 'Halt 0', 'PushImm 7', 'Return 0'],
+      );
+    });
+  });
+
   group('nothing that could fault is folded', () {
     test('a division by zero stays a division', () {
       expect(

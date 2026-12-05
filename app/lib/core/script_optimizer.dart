@@ -33,8 +33,11 @@ abstract final class ScriptOptPass {
   /// A `const` reference that carries a value the immediate can state becomes that immediate.
   static const String propagate = 'propagate';
 
+  /// Instructions no path from a body's entry reaches are removed.
+  static const String unreachable = 'unreachable';
+
   /// Every pass, in the order they run.
-  static const Set<String> all = {propagate, fold};
+  static const Set<String> all = {propagate, fold, unreachable};
 }
 
 /// One row an optimisation can see: the instruction, the cells a field operation moves, where it
@@ -95,13 +98,15 @@ class ScriptOptResult {
 /// [fieldCells] is the parallel list of field lengths (`ReadField`/`WriteField` carry theirs);
 /// [data] is the data section, which a fold may append a pooled word to (the caller's own list, so
 /// the image carries it); [targets] is every instruction index a branch, a `Call` or a body entry
-/// lands on, which no pass may remove. Omitted, nothing is treated as a target and no fold can
-/// pool a word - a caller that wants folding to place a wide result must pass its data section.
+/// lands on, which no pass may remove. [bodies] is every body's first instruction index, ascending
+/// and starting at 0 (main), so the reachability pass knows where a body ends: an instruction may
+/// not fall out of one body into the next.
 ScriptOptResult optimizeScriptStream(
   List<ScriptSourceInstruction> instructions, {
   List<int> fieldCells = const [],
   List<int>? data,
   Set<int> targets = const {},
+  List<int> bodies = const [0],
   Set<String> passes = ScriptOptPass.all,
 }) {
   final rows = <ScriptOptRow>[
@@ -113,7 +118,7 @@ ScriptOptResult optimizeScriptStream(
         isTarget: targets.contains(i),
       ),
   ];
-  final stream = _Stream(rows, data ?? <int>[]);
+  final stream = _Stream(rows, data ?? <int>[], instructions.length);
   final counts = <String, int>{};
   // A fold exposes another (the `1 + 2 * 3` case folds twice), and one pass can expose another
   // (a strength reduction leaves two literals adjacent), so the chain runs until it is quiet.
@@ -123,6 +128,11 @@ ScriptOptResult optimizeScriptStream(
       changed = stream.propagate() || changed;
     }
     if (passes.contains(ScriptOptPass.fold)) changed = stream.fold(counts) || changed;
+    if (passes.contains(ScriptOptPass.unreachable)) {
+      // Last, so it removes what the folds left behind rather than instructions a later fold
+      // would have deleted anyway (which would under-report the fold's own saving).
+      changed = stream.pruneUnreachable(bodies, counts) || changed;
+    }
     if (!changed) break;
   }
   return ScriptOptResult(
@@ -153,10 +163,14 @@ List<int> _indexMap(List<ScriptOptRow> rows, int oldLength) {
 
 /// The working copy a pass rewrites, with the data section a fold pools a wide result into.
 class _Stream {
-  _Stream(this.rows, this.data);
+  _Stream(this.rows, this.data, this.length);
 
   final List<ScriptOptRow> rows;
   final List<int> data;
+
+  /// The stream's instruction count before any pass: an old index, so a body's end stays the
+  /// boundary the caller described even after rows have been removed.
+  final int length;
 
   // -- constant folding -------------------------------------------------------------------------
 
@@ -232,6 +246,60 @@ class _Stream {
       changed = true;
     }
     return changed;
+  }
+
+  /// Removes every instruction no path from a body's entry reaches.
+  ///
+  /// A body's entry is reachable by definition (it is what a `Call` names), and the walk follows
+  /// the table's own successors: `Halt`/`Return`/`Error` end a path, `Jump` has its target alone,
+  /// `If`/`While`/`WaitUntil` have their target and their fall through, everything else falls
+  /// through. An instruction the walk never reaches cannot execute, so removing it changes
+  /// nothing about a run - and a statement written after `end` or `return` is exactly that.
+  bool pruneUnreachable(List<int> bodies, Map<String, int> counts) {
+    if (bodies.isEmpty) return false;
+    final byOrigin = <int, ScriptOptRow>{for (final row in rows) row.origin: row};
+    final live = <int>{};
+    for (var b = 0; b < bodies.length; b++) {
+      final start = bodies[b];
+      final end = b + 1 < bodies.length ? bodies[b + 1] : length;
+      if (start >= end) continue;
+      final stack = <int>[start];
+      while (stack.isNotEmpty) {
+        final at = stack.removeLast();
+        if (at < start || at >= end) continue;
+        if (!live.add(at)) continue;
+        final row = byOrigin[at];
+        if (row == null) {
+          // A row a fold removed: its instruction is gone and execution falls through where it
+          // stood, so the path continues at the next index.
+          stack.add(at + 1);
+          continue;
+        }
+        switch (row.mnemonic) {
+          case 'Halt':
+          case 'Return':
+          case 'Error':
+            break;
+          case 'Jump':
+            stack.add(row.instruction.parameter);
+          case 'If':
+          case 'While':
+          case 'WaitUntil':
+            stack.add(row.instruction.parameter);
+            stack.add(at + 1);
+          default:
+            stack.add(at + 1);
+        }
+      }
+    }
+    final before = rows.length;
+    rows.removeWhere((row) => !live.contains(row.origin));
+    final removed = before - rows.length;
+    if (removed > 0) {
+      counts[ScriptOptPass.unreachable] =
+          (counts[ScriptOptPass.unreachable] ?? 0) + removed;
+    }
+    return removed > 0;
   }
 
   /// The value a push row delivers, or null when the row is not a push of a constant.

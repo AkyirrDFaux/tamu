@@ -375,6 +375,8 @@ void main() {
     };
 
     test('a scalar alias and a four-cell struct alias are both recorded', () {
+      // Both aliases are USED: a declaration the body never reads or writes has no link, and an
+      // alias record with no link to name is not written (the pass at `_usedAliases`).
       const text = 'struct Sample:\n'
           '\tnumber x\n'
           '\tnumber y\n'
@@ -383,7 +385,8 @@ void main() {
           'lux := @Panel.Lux\n'
           's := @Panel.Sample\n'
           'number total\n'
-          'total = lux\n';
+          'total = lux\n'
+          's = s\n';
       final compiled = compileScriptText(text, fields: fields).compiled!;
       final block = ScriptDescription.read(compiled.image)!;
       expect(block.isVerified, isTrue, reason: block.refusal ?? '');
@@ -405,6 +408,30 @@ void main() {
       final folded = ScriptDescription.read(stored.image)!;
       expect(folded.fieldAliases[0x01820500]?.fieldName, 'Lux value');
       expect(folded.fieldAliases[0x01820500]?.atLabel, '@Panel.Lux value');
+    });
+
+    test('an alias the body never uses carries no description entry', () {
+      // `spare` is declared and never read or written: no link, no address entry, and no name
+      // invented for a field the script does not touch.
+      const text = 'lux := @Panel.Lux\n'
+          'spare := @Panel.Lux_value\n'
+          'number total\n'
+          'total = lux\n';
+      final compiled = compileScriptText(text, fields: fields).compiled!;
+      expect(compiled.source.bindings, hasLength(1), reason: 'one link, for the one use');
+      final block = ScriptDescription.read(compiled.image)!;
+      expect(block.fieldAliases[0x01820200]?.name, 'lux');
+      expect(block.fieldAliases[0x01820500], isNull);
+
+      // The same program with `spare` used records both, so the difference is the reference.
+      const used = 'lux := @Panel.Lux\n'
+          'spare := @Panel.Lux_value\n'
+          'number total\n'
+          'total = lux\n'
+          'total = spare\n';
+      final both = compileScriptText(used, fields: fields).compiled!;
+      final bothBlock = ScriptDescription.read(both.image)!;
+      expect(bothBlock.fieldAliases[0x01820500]?.name, 'spare');
     });
 
     test('a binding larger than the alias record can state is refused by name', () {

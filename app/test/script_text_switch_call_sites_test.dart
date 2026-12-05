@@ -122,10 +122,11 @@ void main() {
         'Push 2',
         'PushImm 0', // case 0
         'Equal 0',
-        'If 17', // no match: the default body
+        'If 16', // no match: the default body
         'Call 4', // one()
         'Return 0',
-        'Jump 19', // the arm ends here; no fall-through
+        // The arm's trailing `Jump` past the switch is written after a `Return`, so no path
+        // reaches it: the reachability pass removes it and the `If` lands on the default.
         'PushImm 0', // default: return 0
         'Return 0',
       ]);

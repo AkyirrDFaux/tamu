@@ -352,9 +352,11 @@ void main() {
           '\tfor (index j = 0, j < 2, j = j + 1):\n'
           '\t\tbreak\n';
       final stream = _stream(_compile(text).compiled!);
-      // Each unrolled body's `break` is one forward jump to the loop's exit, and the inner loop
-      // is unrolled twice inside each of the four outer iterations.
-      expect(stream.where((line) => line.startsWith('Jump ')), hasLength(8));
+      // Each unrolled body's `break` is one forward jump to the loop's exit. The inner loop is
+      // unrolled twice inside each of the four outer iterations, but the SECOND unrolled copy is
+      // written after the first copy's `break` - no path reaches it - so the reachability pass
+      // removes it and one jump per outer iteration is left.
+      expect(stream.where((line) => line.startsWith('Jump ')), hasLength(4));
     });
   });
 

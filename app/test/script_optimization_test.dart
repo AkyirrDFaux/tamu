@@ -97,6 +97,14 @@ const List<_Case> _cases = [
   _Case('dead store', 'index a\na = 1\na = 2\na = 3\n'),
   _Case('while over a false fact', 'index a\nwhile (1 == 0):\n\ta = a + 1\n'),
   _Case(
+    'dead after return',
+    '(number r) fn f(number a):\n'
+        '\treturn a + 1\n'
+        '\ta = 5\n'
+        '\n'
+        'number x\nx = f(2)\n',
+  ),
+  _Case(
     'a value reused in a block',
     'index a\n'
         'index b\n'
@@ -132,6 +140,25 @@ void main() {
     );
     expect(plain.report.instructionCount, greaterThan(0));
     expect(optimised.report.instructionCount, greaterThan(0));
+  });
+
+  group('unreachable code', () {
+    test('a statement after a Return costs nothing', () {
+      final (optimised, plain) = _measure(
+        'dead after return',
+        '(number r) fn f(number a):\n'
+            '\treturn a + 1\n'
+            '\ta = 5\n'
+            '\n'
+            'number x\nx = f(2)\n',
+      );
+      expect(
+        optimised.report.instructionCount,
+        lessThan(plain.report.instructionCount),
+      );
+      // The `a = 5` store is gone: it follows the body's Return and no path reaches it.
+      expect(_body(optimised).any((line) => line.startsWith('Store cell 1')), isFalse);
+    });
   });
 
   group('constant propagation', () {

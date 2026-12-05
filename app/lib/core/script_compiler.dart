@@ -591,6 +591,10 @@ class _Compiler {
 
   /// The link descriptions the image carries, in table order.
   final List<ScriptSourceBinding> _links = [];
+
+  /// The text compile's link table once the links no access names were dropped, or null when
+  /// nothing was dropped.
+  List<ScriptSourceBinding>? _linksAfterPrune;
   final Map<String, int> _linkOf = {};
 
   /// The link each field constant names, by constant index.
@@ -693,6 +697,7 @@ class _Compiler {
         fieldCells: _streamFieldCells,
         data: _data,
         targets: _streamTargets(),
+        bodies: _streamBodies(bodyStartBefore),
       );
       instructions = _retarget(opt, instructions.length);
       _streamFieldCells = opt.fieldCells;
@@ -748,7 +753,8 @@ class _Compiler {
     // access names a `BlockInfo`, and nothing else in the image says what the script called that
     // field, so a view would have to fall back to `block6.f2`. One entry per alias, both
     // directions together.
-    final aliases = _sourceAliases();
+    instructions = _pruneUnusedLinks(instructions);
+    final aliases = _usedAliases(_sourceAliases(), instructions);
     final entries = <ScriptDescriptionEntry>[
       ...aliases,
       for (final f in compiledFunctions)
@@ -1031,6 +1037,71 @@ class _Compiler {
   /// what the script called that field. The draft records the field's own name on each bound input
   /// and output, so the record carries the name as stored; the block's name is not in the draft at
   /// all, and it is decoration - the `BlockInfo` is the id (`script_description.dart:30`).
+  /// Drops the links no access names, and renumbers the ones that remain.
+  ///
+  /// A text compile plans one link per alias it declares; an alias the body never reads or writes
+  /// leaves a binding record describing a field the script does not touch. The record is an address
+  /// entry, so an unused one is dead - but the link INDEX is what an access parameter carries in its
+  /// high byte, so the surviving links are renumbered and every access is rewritten with them.
+  /// Only the text compile is compacted: the line model's input/output bindings are copies the
+  /// device performs before and after a dispatch, which no access instruction names.
+  List<ScriptSourceInstruction> _pruneUnusedLinks(
+    List<ScriptSourceInstruction> instructions,
+  ) {
+    if (program == null) return instructions;
+    final links = program!.bindings;
+    final used = <int>{};
+    for (final instruction in instructions) {
+      if (instruction.info?.parameterKind != ScriptParameterKind.access) continue;
+      used.add((instruction.parameter >> 8) & 0xFF);
+    }
+    if (used.length == links.length) return instructions;
+    final order = [
+      for (var i = 0; i < links.length; i++)
+        if (used.contains(i)) i,
+    ];
+    final moved = <int, int>{for (var n = 0; n < order.length; n++) order[n]: n};
+    _linksAfterPrune = [for (final i in order) links[i]];
+    return [
+      for (final instruction in instructions)
+        if (instruction.info?.parameterKind == ScriptParameterKind.access &&
+            moved.containsKey((instruction.parameter >> 8) & 0xFF))
+          ScriptSourceInstruction(
+            instruction.opcode,
+            (moved[(instruction.parameter >> 8) & 0xFF]! << 8) | (instruction.parameter & 0xFF),
+          )
+        else
+          instruction,
+    ];
+  }
+
+  /// The alias records a body actually needs: one per field an access reaches.
+  ///
+  /// A description entry is what lets a view name the field a link addresses, so an alias the
+  /// body never touches has nothing to describe - and no entry means no name invented for a link
+  /// that is not there. The link index comes from the access parameter (link in the high byte,
+  /// cell count in the low byte) and the field's `BlockInfo` from the binding record the link
+  /// index names, which is the same pair the emitter writes.
+  List<ScriptDescriptionEntry> _usedAliases(
+    List<ScriptDescriptionEntry> aliases,
+    List<ScriptSourceInstruction> instructions,
+  ) {
+    // The line model is left alone: its input/output bindings are copies the device performs
+    // around a dispatch, so a bound field is live even when no access instruction names it.
+    if (program == null || aliases.isEmpty) return aliases;
+    final links = _sourceBindings();
+    final used = <int>{};
+    for (final instruction in instructions) {
+      if (instruction.info?.parameterKind != ScriptParameterKind.access) continue;
+      final link = (instruction.parameter >> 8) & 0xFF;
+      if (link < links.length) used.add(links[link].target);
+    }
+    return [
+      for (final alias in aliases)
+        if (used.contains(alias.index)) alias,
+    ];
+  }
+
   List<ScriptDescriptionEntry> _sourceAliases() {
     if (program != null) return program!.aliases;
     final out = <ScriptDescriptionEntry>[];
@@ -1057,7 +1128,7 @@ class _Compiler {
   }
 
   List<ScriptSourceBinding> _sourceBindings() {
-    if (program != null) return program!.bindings;
+    if (program != null) return _linksAfterPrune ?? program!.bindings;
     // The link table is built while the layout is planned (`_planLinks`), so its
     // order is the order the access operands were handed out in.
     return _links;
@@ -2223,6 +2294,14 @@ class _Compiler {
       if (label != null && label.at >= 0) targets.add(label.at);
     }
     return targets;
+  }
+
+  /// Every body's first instruction, ascending: main at 0, then each laid-out function's entry.
+  /// The reachability pass needs the boundary, because an instruction may not fall out of one
+  /// body into the next.
+  List<int> _streamBodies(Map<int, int> bodyStart) {
+    final starts = <int>[0, for (final f in _laidOut) bodyStart[f]!]..sort();
+    return starts;
   }
 
   /// The optimised stream with every branch and `Call` parameter moved to where its target went.
