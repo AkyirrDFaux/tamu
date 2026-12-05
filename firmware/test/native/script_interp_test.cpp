@@ -32,12 +32,13 @@
 #include "Core/Services/ScriptInterp.h"
 
 // ---- A file in the spec's layout --------------------------------------------
+// A script states FunctionCount 0 and carries no entry table (a local function is compiled into
+// the body, and a Call names its instruction index), so this builder emits neither.
 struct Image {
     uint16_t Properties = SCR_PROP_ENCODING;
     uint16_t CellCount = 8;
     uint16_t LocalCellCount = 8;
     uint8_t StackDepth = 8;
-    std::vector<ScrFunction> Functions;
     std::vector<uint16_t> Words; // opcode word, parameter word, per instruction
     std::vector<uint32_t> Data;
     std::vector<ScrBinding> Bindings;
@@ -57,9 +58,9 @@ static std::vector<uint8_t> BuildFile(const Image &I) {
     Put16(B, I.CellCount);
     Put16(B, I.LocalCellCount);
     B.push_back(I.StackDepth);
-    B.push_back((uint8_t)I.Functions.size());
-    B.push_back((uint8_t)I.Functions.size()); // no libraries: local == total
-    B.push_back(0);                            // LibraryCount
+    B.push_back(0); // FunctionCount: a script carries no entry table
+    B.push_back(0); // Reserved (offset 8)
+    B.push_back(0); // LibraryCount
     B.push_back((uint8_t)I.Bindings.size());
     B.push_back(0); // Reserved
     // The header counts 4-byte instructions, then two reserved bytes (offset 14).
@@ -70,11 +71,6 @@ static std::vector<uint8_t> BuildFile(const Image &I) {
     Put32(B, 0);      // DescriptionLength
     Put32(B, 0);      // ConstantHash
     Put32(B, 0);      // Reserved32
-    for (const ScrFunction &F : I.Functions) {
-        Put16(B, F.Entry);
-        B.push_back(F.InCount);
-        B.push_back(F.OutCount);
-    }
     // The one 2-byte round-up the spec allows, before the code; every part behind the code is a
     // whole number of 4-byte units, so nothing after it needs aligning.
     while (B.size() % SCR_PART_ALIGN) Put16(B, 0x0000);
@@ -285,7 +281,7 @@ static void TestOpcodeCoverage() {
         CHECK_EQ(Accepted, Handled);
         if (Accepted) ++assigned;
     }
-    CHECK_EQ(assigned, 67); // the instruction table's 67 rows
+    CHECK_EQ(assigned, 68); // the instruction table's 68 rows (CallLib is the Flow row 0x47)
 }
 
 //---- 2. n-ary arithmetic -----------------------------------------------------
@@ -743,13 +739,12 @@ static void TestFlow() {
         CHECK(M.Tick(0) == ScrStop::Halted);
         CHECK_EQ(M.Cell(0), 3);
     }
-    // Call with two arguments and one result; the callee adds them.
+    // Call with two arguments and one result; the callee adds them. The parameter is the callee's
+    // instruction index: the function body sits behind the Halt, at instruction 5.
     {
         Prog P(6, 2);
-        P.push(0).push(1).op(ScrOpCall, 0).store(2).halt();
-        // The function body sits behind the Halt: instruction 5.
+        P.push(0).push(1).op(ScrOpCall, 5).store(2).halt();
         P.op(ScrOpAdd, 2).op(ScrOpReturn, 0);
-        P.I.Functions = {{5, 2, 1}};
         Machine M;
         CHECK(M.Load(P.I));
         M.SetCells({{0, 98304}, {1, 262144}}); // 1.5 + 4.0
@@ -757,6 +752,36 @@ static void TestFlow() {
         CHECK_EQ(M.Cell(2), 360448);
         CHECK_EQ(M.L->CallDepth, 0);
         CHECK_EQ(M.Top(), 0);
+    }
+    // CallLib executes the same way: the loader replaced the (slot, index) pair with the entry's
+    // instruction index before the slot ever ran, so the opcode is one jump to its parameter and
+    // the dispatcher needs no library table. The pair's resolution is the loader's to prove
+    // (script_loader_test.cpp); here the word is patched the way the loader leaves it - the file
+    // is loaded as a Call, then its opcode word becomes CallLib while the parameter stays.
+    {
+        Prog P(6, 2);
+        P.push(0).push(1).op(ScrOpCall, 5).store(2).halt();
+        P.op(ScrOpAdd, 2).op(ScrOpReturn, 0);
+        Machine M;
+        CHECK(M.Load(P.I));
+        M.L->Words[4] = (uint16_t)((uint16_t)ScrOpCallLib << 8); // instruction 2's opcode word
+        CHECK_EQ(ScrSlotOpcode(*M.L, 2), ScrOpCallLib);
+        CHECK_EQ(ScrSlotParam(*M.L, 2), 5); // what the loader's resolution leaves behind
+        M.SetCells({{0, 98304}, {1, 262144}});
+        CHECK(M.Tick(0) == ScrStop::Halted);
+        CHECK_EQ(M.Cell(2), 360448);
+        CHECK_EQ(M.L->CallDepth, 0);
+    }
+    // A Call beyond the loaded body is BOUNDS at execution (the loader checks the file's targets).
+    {
+        Prog P(4, 2);
+        P.op(ScrOpCall, 1).halt(); // a legal target when the file is loaded
+        Machine M;
+        CHECK(M.Load(P.I));
+        M.L->Words[1] = 99; // instruction 0's parameter, past the loaded instruction count
+        CHECK(M.Tick(0) == ScrStop::Faulted);
+        CHECK_EQ(M.Fault(), SCR_ERR_BOUNDS);
+        CHECK_EQ(M.FaultIp(), 0);
     }
     // Jump and Halt: the pointer lands on the Halt and the report names it.
     {
@@ -772,7 +797,6 @@ static void TestFlow() {
     {
         Prog P(4, 2);
         P.op(ScrOpReturn, 0).halt();
-        P.I.Functions = {{0, 0, 0}};
         Machine M;
         CHECK(M.Load(P.I));
         CHECK(M.Tick(0) == ScrStop::Faulted);
@@ -820,8 +844,7 @@ static void TestStackFaults() {
     // A ninth nested call: the body calls itself, so the ninth call finds the call stack full.
     {
         Prog P(4, 2);
-        P.op(ScrOpCall, 0).op(ScrOpReturn, 0);
-        P.I.Functions = {{0, 0, 0}};
+        P.op(ScrOpCall, 0).op(ScrOpReturn, 0); // Call 0 targets itself
         Machine M;
         CHECK(M.Load(P.I));
         CHECK(M.Tick(0) == ScrStop::Faulted);
@@ -1279,8 +1302,7 @@ static void PrintFaultTrace() {
     }
     {
         Prog P(4, 2); // a body that calls itself
-        P.op(ScrOpCall, 0).op(ScrOpReturn, 0);
-        P.I.Functions = {{0, 0, 0}};
+        P.op(ScrOpCall, 0).op(ScrOpReturn, 0); // Call 0 targets itself
         Machine M;
         CHECK(M.Load(P.I));
         M.Tick(0);

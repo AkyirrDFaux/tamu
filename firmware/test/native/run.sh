@@ -566,9 +566,12 @@ build_run "script" "script_test.cpp" -DUSE_SCRIPTS -DSCRIPT_HOST_TEST
 echo
 
 # t_67e8945c: the new script format's loader (Core/Services/ScriptLoader.h + ScriptFile.h). Every
-# refusal of Docs/Services/Script.md's load order, with its code and item; the accept path's body,
-# data and record copies; a previous-format file refused instead of decoded; a linked library body
-# appended and rebased. Every file is assembled in RAM, so there is no flash and no rig in it.
+# refusal of Docs/Services/Script.md's load order, with its code and item; the accept path's body
+# and data copies; a previous-format file refused instead of decoded; a linked library body
+# appended and rebased. t_c8c7c154: the link-call layout - a Call target is the callee's
+# instruction index, a CallLib pair (slot high 4 bits, index low 12) is checked against the
+# library's own count and replaced at load by the instruction index of its entry. Every file is
+# assembled in RAM, so there is no flash and no rig in it.
 echo "### native script loader tests (new format: refusals, accepted copy, library relink)"
 build_run "script_loader" "script_loader_test.cpp" -DUSE_SCRIPTS
 echo
@@ -655,8 +658,10 @@ echo
 
 # t_5fa3b72f: the golden corpus (firmware/test/corpus/) - hand-assembled SCR_XXX images with their
 # starting cells, fields and expected final cells/stack/state/log. This is the harness the app's
-# Dart test reads too; test/corpus/README.md states the schema.
-echo "### native script golden corpus (11 images through the real loader and interpreter)"
+# Dart test reads too; test/corpus/README.md states the schema. t_c8c7c154: 15 images, of which
+# three link a two-function library file (`libraries`) - one CallLib run, a bad slot and a bad
+# index, the last two refused at load with TARGET and the parameter word.
+echo "### native script golden corpus (15 images through the real loader and interpreter)"
 build_run "script_corpus" "script_corpus_test.cpp" -DUSE_SCRIPTS
 echo
 

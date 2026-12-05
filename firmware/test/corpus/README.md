@@ -11,6 +11,7 @@ Dart test reads the same files, so this schema is a contract between the two lan
   "name": "add_nary",
   "description": "one line of prose",
   "image": ["0x0008", "0x0008", "0x0000"],
+  "libraries": [{"id": "0x020", "image": ["0x000C", "0x0002"]}],
   "cells": {"0": 65536, "1": 131072},
   "stack_depth": 4,
   "fields": [
@@ -24,6 +25,7 @@ Dart test reads the same files, so this schema is a contract between the two lan
     "fault_ip": 2,
     "cells": {"4": 655360},
     "stack": [],
+    "words": {"1": 7},
     "log": [3],
     "refusal": 7,
     "item": 9
@@ -36,6 +38,7 @@ Dart test reads the same files, so this schema is a contract between the two lan
 | `name` | The case and its file name (`<name>.json`). |
 | `description` | One line saying what the program does. |
 | `image` | The **whole file** as 16-bit words in file order, each little endian: word `i` is bytes `2i` (low) and `2i+1` (high). This is the artefact - a compiler output can be compared with it word for word. |
+| `libraries` | Optional: the library files the script links, each with its own file `id` and word `image` in the same form. The script's own library table (its `LibraryCount` ids, right behind the header) names them, and a `CallLib` slot is an index into that table. |
 | `cells` | Initial cell contents after the load (`index` -> 32-bit value). Cells not named read 0. |
 | `stack_depth` | The `StackDepth` the header carries; the runner asserts the loaded slot agrees (so a case cannot silently disagree with its own image). |
 | `fields` | Optional block fields, by their `BlockInfo` target: the declared `type` (`DataType`), `size` in bytes, whether it is `writable`, the cell `value`s it holds, and the `status` a read or write answers (`0`, `6` REGISTER, `7` TIMEOUT). A binding's declared type and size must match its field or the load is refused, which is the loader's own rule. **This is the native runner's world.** A case may name a target the core's Register really has (`binding_system` names System field 0); then the values here are only the runner's stand-in and `expect` must assert what a device answers too - `binding_system` asserts statuses and a relation, never the build stamp. |
@@ -46,6 +49,7 @@ Dart test reads the same files, so this schema is a contract between the two lan
 | `expect.fault_ip` | Optional: the instruction index the fault names. |
 | `expect.cells` | Cells that must hold these values at the end. Cells not named are not compared. |
 | `expect.stack` | Optional: the `StackDepth`-cell operation stack, **deepest first**. Omitted means "do not compare". |
+| `expect.words` | Optional: the parameter word the **loaded** copy holds at an instruction index (`index` -> value). It is how a case pins what the loader did to a word: `call_lib_good` states `{"1": 7, "4": 10}`, the instruction indices the loader resolved two `CallLib` pairs to. |
 | `expect.log` | Optional: the log codes, in order. |
 | `expect.refusal` / `expect.item` | A loader-side case: instead of a run, the load must return this refusal code and item, and leave a `LoadFailed` slot. |
 
@@ -60,7 +64,10 @@ JSON number or as a hex string (`"0x00010000"`). Words in `image` are always `"0
 | `div_zero` | `Divide 2` with a zero divisor: `OPERAND` (3) at instruction 2, logged once. |
 | `if_true`, `if_false` | The same `If` with a non-zero and a zero condition: falls through, or jumps past the guarded region. |
 | `loop_yield` | A counted loop with `Yield` on its back edge: one iteration per dispatch, still `Running` after three dispatches. |
-| `call_two_args` | `Call` a function record with two arguments and one result. |
+| `call_two_args` | `Call` a local function by its instruction index (the file has no entry table): two arguments in, one result out. |
+| `call_lib_good` | Two `CallLib` calls into a two-function library: slot 0 index 0 adds 1.0, slot 0 index 1 doubles. The loaded copy's words show the pairs resolved to instructions 7 and 10. |
+| `call_lib_bad_slot` | `CallLib` naming slot 1 of a one-library file: refused `TARGET` (7) with the parameter word. |
+| `call_lib_bad_index` | `CallLib` naming function index 2 of a two-function library: refused `TARGET` (7) with the parameter word. |
 | `vector_add` | `AddV 3`: two 3-element vectors in (`2n`), one out (`n`), element 0 deepest. |
 | `conversion` | `IntToNumber` then `NumberToInt`. |
 | `copy` | `Copy 2` within the cell space, source index deeper than the destination. |

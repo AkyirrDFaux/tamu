@@ -13,6 +13,7 @@
 //     "name":        "add_nary",                     // the case, and its file name
 //     "description": "one line of prose",
 //     "image":       ["0x0008", ...],                // the WHOLE file as u16 words, little endian
+//     "libraries":   [{"id": "0x020", "image": [...]}],  // optional linked library files
 //     "cells":       {"0": 65536},                   // initial cell contents, index -> u32
 //     "stack_depth": 4,                              // the header's StackDepth, asserted against the image
 //     "fields":      [{"target": 257, "type": 6, "size": 4, "writable": false,
@@ -25,6 +26,7 @@
 //       "fault_ip": 2,                               // optional
 //       "cells":    {"4": 655360},                   // the cells that must hold these values
 //       "stack":    [],                              // optional: deepest first
+//       "words":    {"1": 7},                        // optional: parameter word by instruction index
 //       "log":      [3],                             // optional: log codes, in order
 //       "refusal":  7, "item": 9                     // a loader-side case instead of a run
 //     }
@@ -248,11 +250,24 @@ static uint8_t CorpusFieldWrite(void *Ctx, uint16_t, uint32_t Target, const uint
 static void CorpusLog(void *Ctx, uint32_t Code) { ((CorpusWorld *)Ctx)->Logs.push_back(Code); }
 
 // ---- The load's byte source ------------------------------------------------
+// The script is always file 0x010, and a case may carry the library files it links as
+// `"libraries": [{"id": "0x020", "image": [...]}]` - the script's own library table names them.
+struct CorpusLib {
+    uint16_t Id = 0;
+    std::vector<uint8_t> File;
+};
+
 struct CorpusStore {
     std::vector<uint8_t> File;
+    std::vector<CorpusLib> Libraries;
     CorpusWorld World;
 
-    const std::vector<uint8_t> *Find(uint16_t Id) const { return Id == 0x010 ? &File : nullptr; }
+    const std::vector<uint8_t> *Find(uint16_t Id) const {
+        if (Id == 0x010) return &File;
+        for (const CorpusLib &L : Libraries)
+            if (L.Id == Id) return &L.File;
+        return nullptr;
+    }
 };
 
 static bool CorpusSize(void *Ctx, uint16_t Id, uint32_t &Bytes) {
@@ -274,6 +289,18 @@ static bool CorpusResolve(void *Ctx, uint32_t Target, ValueInfo &Meta, bool &Wri
     Meta.Size = F->Size;
     Meta.Flags = 0;
     Writable = F->Writable;
+    return true;
+}
+
+// The whole file as 16-bit words, each little endian: word `i` is bytes `2i` (low), `2i+1` (high).
+static bool DecodeImage(const JVal &ImageJ, std::vector<uint8_t> &Out) {
+    if (ImageJ.K != JVal::KArr) return false;
+    Out.reserve(ImageJ.Arr.size() * 2);
+    for (const JVal &W : ImageJ.Arr) {
+        const uint16_t Word = (uint16_t)AsU32(W);
+        Out.push_back((uint8_t)(Word & 0xFF));
+        Out.push_back((uint8_t)(Word >> 8));
+    }
     return true;
 }
 
@@ -325,11 +352,22 @@ static bool RunCase(const std::string &Path) {
         return false;
     }
     CorpusStore Store;
-    Store.File.reserve(ImageJ->Arr.size() * 2);
-    for (const JVal &W : ImageJ->Arr) {
-        const uint16_t Word = (uint16_t)AsU32(W);
-        Store.File.push_back((uint8_t)(Word & 0xFF));
-        Store.File.push_back((uint8_t)(Word >> 8));
+    if (!DecodeImage(*ImageJ, Store.File)) {
+        Expect(false, Case, "the image is not a word array");
+        return false;
+    }
+    // The library files this case links, if any: the script's own library table names their ids.
+    if (const JVal *LibsJ = Root.Get("libraries")) {
+        for (const JVal &LJ : LibsJ->Arr) {
+            CorpusLib Lib;
+            Lib.Id = (uint16_t)AsU32(*LJ.Get("id"));
+            const JVal *LibImage = LJ.Get("image");
+            if (!LibImage || !DecodeImage(*LibImage, Lib.File)) {
+                Expect(false, Case, "a library has no word image");
+                continue;
+            }
+            Store.Libraries.push_back(std::move(Lib));
+        }
     }
 
     // The fields the case declares, for bindings and field instructions.
@@ -390,6 +428,21 @@ static bool RunCase(const std::string &Path) {
     // The case states the depth the header carries; a corpus image that disagrees is a broken case.
     if (const JVal *DepthJ = Root.Get("stack_depth"))
         ExpectEq(L.StackDepth, AsU32(*DepthJ), Case, "header StackDepth");
+
+    // The loaded copy's parameter words, by instruction index: this is where a CallLib pair shows
+    // that the loader replaced it with the instruction index of the entry it resolved.
+    if (const JVal *WordsJ = ExpectJ->Get("words")) {
+        for (const auto &P : WordsJ->Obj) {
+            const uint32_t Index = (uint32_t)strtoul(P.first.c_str(), nullptr, 0);
+            if (Index >= L.InstructionCount) {
+                Expect(false, Case, "an expected word index is outside the loaded body");
+                continue;
+            }
+            char What[64];
+            snprintf(What, sizeof(What), "param %u", Index);
+            ExpectEq(ScrSlotParam(L, Index), AsU32(P.second), Case, What);
+        }
+    }
 
     // Initial cells.
     if (const JVal *CellsJ = Root.Get("cells")) {

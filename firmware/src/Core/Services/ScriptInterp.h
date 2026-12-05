@@ -169,7 +169,7 @@ inline bool ScrOpHandled(uint8_t Op) {
         case ScrOpSelect: case ScrOpAnd: case ScrOpOr: case ScrOpXor: case ScrOpNot:
         case ScrOpEqual: case ScrOpNotEqual: case ScrOpLess: case ScrOpLessOrEqual:
         case ScrOpGreater: case ScrOpGreaterOrEqual:
-        case ScrOpIf: case ScrOpWhile: case ScrOpJump: case ScrOpCall:
+        case ScrOpIf: case ScrOpWhile: case ScrOpJump: case ScrOpCall: case ScrOpCallLib:
         case ScrOpReturn: case ScrOpHalt:
         case ScrOpDelay: case ScrOpWaitUntil: case ScrOpGetTime: case ScrOpYield:
         case ScrOpLog: case ScrOpReadField: case ScrOpWriteField: case ScrOpNop:
@@ -549,22 +549,22 @@ inline ScrStop ScrDispatch(ScrSlot &S, uint32_t NowMs, const ScrWorld &W) {
                 Ip = Param;
                 Advance = false;
                 break;
-            case ScrOpCall: {
-                if (Param >= S.FunctionCount || S.Functions == nullptr) {
-                    Err = SCR_ERR_OPERAND;
+            case ScrOpCall:
+            case ScrOpCallLib: {
+                // The parameter is the callee's instruction index in this body: a `Call` carries
+                // it (a local function is compiled in), and the loader replaced a `CallLib` pair
+                // with it, so both are one jump (spec "Instruction Set"). A target outside the
+                // loaded instruction-word part is BOUNDS, the fault the table names.
+                if (Param >= S.InstructionCount) {
+                    Err = SCR_ERR_BOUNDS;
                     break;
                 }
                 if (S.CallDepth >= SCR_CALL_DEPTH) {
                     Err = SCR_ERR_STACK; // "a ninth nested call faults"
                     break;
                 }
-                const uint16_t Entry = S.Functions[Param].Entry;
-                if (Entry >= S.InstructionCount) {
-                    Err = SCR_ERR_BOUNDS;
-                    break;
-                }
                 S.CallStack[S.CallDepth++] = (uint16_t)(Ip + 1); // the return word
-                Ip = Entry;
+                Ip = Param;
                 Advance = false;
                 break;
             }

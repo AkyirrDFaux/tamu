@@ -17,16 +17,23 @@
 //
 // ===== File layout (spec "Script File") =====
 //
-//   32 B header | library table | function records | code | data | bindings | desc
+//   32 B header | library table | entry table | code | data | bindings | desc
 //
-// Sizes: the library table is 2 B per file id, a function record 4 B, an instruction 4 B (an
-// opcode word and a parameter word), a data word 4 B, a binding record 12 B. The header, the
-// library table and the function records run together with no padding between them, so an odd
-// LibraryCount puts the function records at 2 mod 4 and the ONE 2-byte round-up lands once,
-// before the code. Every part behind the code is a whole number of 4-byte units, so nothing
-// follows one of them that needs aligning; the code starts at 32 + the library table + the
-// function records rounded up to 4 B, and the data section starts 4 x InstructionCount bytes
-// after the code's start.
+// Sizes: the library table is 2 B per file id, an entry 4 B, an instruction 4 B (an opcode word
+// and a parameter word), a data word 4 B, a binding record 12 B.
+//
+// The two tables are exclusive by kind, so the layout has one shape: a script states 0 in
+// `FunctionCount` and carries no entry table, a library states 0 in `LibraryCount` and carries no
+// library table. Either way the header, the tables and the code run together; with an odd
+// `LibraryCount` the code lands at 2 mod 4 and the ONE 2-byte round-up lands once, before the
+// code. A library's entry table therefore starts at offset 32, directly behind its header, and a
+// script's code starts at 32 + its library table rounded up to 4 B. Every part behind the code is
+// a whole number of 4-byte units, so nothing follows one of them that needs aligning, and the
+// data section starts 4 x InstructionCount bytes after the code's start.
+//
+// A script has no function-record part at all: a local function is compiled into the body and a
+// `Call` carries its instruction index (spec "Function Entries"). The entry table a library
+// carries is what a `CallLib` links to, and it is read at load - a loaded slot keeps no copy.
 
 #ifdef USE_SCRIPTS // the previous service's gate; the loader rides with it
 #ifndef SCR_FORMAT_H
@@ -41,7 +48,13 @@
 // ---- Sizes (spec "File Format") --------------------------------------------
 #define SCR_HEADER_SIZE 32
 #define SCR_LIBRARY_ENTRY_SIZE 2
+// One entry of a library's own table: entry (uint16), in_count (uint8), out_count (uint8).
 #define SCR_FUNCTION_SIZE 4
+// A `CallLib` carries the library slot in the high 4 bits, so a file names at most 16 libraries
+// (spec "Instruction Format", load order steps 2 and 8).
+#define SCR_MAX_LIBRARIES 16
+#define SCR_LIB_SLOT_SHIFT 12
+#define SCR_LIB_INDEX_MASK 0x0FFFu
 // One instruction is an opcode word and a parameter word, 2 B each and 4 B together: the file
 // sizes the code part as InstructionCount x 4 B, and the RAM copy holds the same two words.
 #define SCR_INSTRUCTION_SIZE 4
@@ -131,8 +144,9 @@ inline uint8_t ScrPropSlot(uint16_t Properties) { return (uint8_t)((Properties >
 //   STACK 5              the value that failed (StackDepth, CellCount, LocalCellCount, or a
 //                        library's StackDepth), or the binding cell index in a range refusal
 //   LIBRARY 6            the absent library file id
-//   TARGET 7             the branch target or record entry
-//   OPERAND 8            the cell index, constant offset, record index or slot
+//   TARGET 7             the branch target, the Call target, a library entry, or the CallLib
+//                        parameter word (a pair the named library cannot resolve)
+//   OPERAND 8            the cell index, constant offset or slot
 //   CONSTANT 9/10        the constant file id
 //   BINDING 12/13        the binding record index
 //   MEMORY 14            the bytes the load asked for, saturated to 0xFFFF
@@ -146,10 +160,11 @@ inline uint8_t ScrPropSlot(uint16_t Properties) { return (uint8_t)((Properties >
 //   2      2    CellCount
 //   4      2    LocalCellCount
 //   6      1    StackDepth            1-32
-//   7      1    FunctionCount
-//   8      1    LocalFunctionCount
-//   9      1    LibraryCount
-//   10     1    BindingCount
+//   7      1    FunctionCount         entries in this file's entry table: a library's own
+//                                      functions, 0 in a script
+//   8      1    Reserved              0
+//   9      1    LibraryCount          files in the library table, 0 in a library, at most 16
+//   10     1    BindingCount          records in the binding table
 //   11     1    Reserved              0
 //   12     2    InstructionCount      this file's own instructions, 4 B each, at most 65,535
 //   14     2    Reserved              0
@@ -164,7 +179,7 @@ struct ScrHeader {
     uint16_t LocalCellCount;
     uint8_t StackDepth;
     uint8_t FunctionCount;
-    uint8_t LocalFunctionCount;
+    uint8_t Reserved8;
     uint8_t LibraryCount;
     uint8_t BindingCount;
     uint8_t Reserved;
@@ -191,7 +206,7 @@ inline ScrHeader ScrReadHeader(const uint8_t *P) {
     H.LocalCellCount = ScrRd16(P + 4);
     H.StackDepth = P[6];
     H.FunctionCount = P[7];
-    H.LocalFunctionCount = P[8];
+    H.Reserved8 = P[8];
     H.LibraryCount = P[9];
     H.BindingCount = P[10];
     H.Reserved = P[11];
@@ -211,7 +226,7 @@ inline ScrHeader ScrReadHeader(const uint8_t *P) {
 // ---- The parts (spec "Script File") -----------------------------------------
 struct ScrParts {
     uint32_t LibraryOffset;
-    uint32_t FunctionOffset;
+    uint32_t EntryOffset; // this file's own entry table: a library's functions, absent in a script
     uint32_t CodeOffset;
     uint32_t DataOffset;
     uint32_t BindingOffset;
@@ -222,11 +237,15 @@ struct ScrParts {
 // The offsets the spec computes. A header whose counts imply a part past 4 GB cannot describe a
 // file, so the arithmetic saturates at 0xFFFFFFFF and the "parts inside the file" check then
 // refuses it - no 32-bit multiplication here can wrap into a small, plausible offset.
+//
+// The entry table belongs to a library and the library table to a script (load order step 2), so
+// only one of the two is ever non-empty and the same two sums describe both kinds: a library's
+// entries start at 32 behind its header, a script's code starts behind its library table.
 inline ScrParts ScrLayout(const ScrHeader &H) {
     const uint64_t Header = SCR_HEADER_SIZE;
     const uint64_t LibraryOffset = Header;
-    const uint64_t FunctionOffset = LibraryOffset + (uint64_t)H.LibraryCount * SCR_LIBRARY_ENTRY_SIZE;
-    const uint64_t CodeOffset = ScrAlign64(FunctionOffset + (uint64_t)H.FunctionCount * SCR_FUNCTION_SIZE);
+    const uint64_t EntryOffset = LibraryOffset + (uint64_t)H.LibraryCount * SCR_LIBRARY_ENTRY_SIZE;
+    const uint64_t CodeOffset = ScrAlign64(EntryOffset + (uint64_t)H.FunctionCount * SCR_FUNCTION_SIZE);
     // Every part behind the code is a whole number of 4-byte units, so the data section needs no
     // alignment of its own: it starts exactly InstructionCount x 4 B after the code's start.
     const uint64_t DataOffset = CodeOffset + (uint64_t)H.InstructionCount * SCR_INSTRUCTION_SIZE;
@@ -236,7 +255,7 @@ inline ScrParts ScrLayout(const ScrHeader &H) {
 
     ScrParts P;
     P.LibraryOffset = (uint32_t)LibraryOffset;
-    P.FunctionOffset = (uint32_t)(FunctionOffset > 0xFFFFFFFFu ? 0xFFFFFFFFu : FunctionOffset);
+    P.EntryOffset = (uint32_t)(EntryOffset > 0xFFFFFFFFu ? 0xFFFFFFFFu : EntryOffset);
     P.CodeOffset = (uint32_t)CodeOffset;
     P.DataOffset = (uint32_t)(DataOffset > 0xFFFFFFFFu ? 0xFFFFFFFFu : DataOffset);
     P.BindingOffset = (uint32_t)(BindingOffset > 0xFFFFFFFFu ? 0xFFFFFFFFu : BindingOffset);
@@ -245,14 +264,17 @@ inline ScrParts ScrLayout(const ScrHeader &H) {
     return P;
 }
 
-// ---- Function record (spec "Function Records") -----------------------------
-// entry: the instruction index of the body's first instruction, in its owner's array.
+// ---- A library entry (spec "Function Entries") ------------------------------
+// entry: the instruction index of the body's first instruction, in the library's own array.
+// in_count/out_count: the words the caller pushes and the callee leaves (spec "Function Entries").
+// Only a library file carries a table of these; a local function is compiled into the body and a
+// `Call` names its first instruction directly.
 struct ScrFunction {
     uint16_t Entry;
     uint8_t InCount;  // words the caller pushes before the call
     uint8_t OutCount; // words the callee leaves on the stack
 };
-static_assert(sizeof(ScrFunction) == SCR_FUNCTION_SIZE, "a function record is 4 bytes");
+static_assert(sizeof(ScrFunction) == SCR_FUNCTION_SIZE, "a library entry is 4 bytes");
 
 inline ScrFunction ScrReadFunction(const uint8_t *P) {
     ScrFunction F;
@@ -325,7 +347,7 @@ enum ScrOp : uint8_t {
     ScrOpGreater = 0x35, ScrOpGreaterOrEqual = 0x36,
 
     ScrOpIf = 0x40, ScrOpWhile = 0x41, ScrOpJump = 0x43, ScrOpCall = 0x44,
-    ScrOpReturn = 0x45, ScrOpHalt = 0x46,
+    ScrOpReturn = 0x45, ScrOpHalt = 0x46, ScrOpCallLib = 0x47,
 
     ScrOpDelay = 0x60, ScrOpWaitUntil = 0x61, ScrOpGetTime = 0x62, ScrOpYield = 0x63,
 
@@ -344,9 +366,15 @@ enum ScrOp : uint8_t {
 };
 
 // What a parameter word MEANS ("the opcode fixes its space and its width", spec "Instruction
-// Format"). The kind decides the load check and the relocation: a branch target is an
-// instruction index, a cell index is a cell in the body's own space, a constant offset is a
-// data-word offset in the body's own data section, and a record index is a function record.
+// Format"). The kind decides the load check and the relocation:
+//   - a branch target is an instruction index in this body;
+//   - a Call target is the callee's instruction index in this body (a local function is compiled
+//     into the body, so a Call is patched like a branch, spec "Function Entries");
+//   - a library reference is a CallLib pair - library slot in the high 4 bits, function index in
+//     the low 12 - which the loader resolves against the library's own entry table and replaces
+//     with the instruction index of the entry, so nothing after the load reads a pair;
+//   - a cell index is a cell in the body's own space, a constant offset a data-word offset in the
+//     body's own data section.
 //
 // A Count and a Literal carry no space to check: the count is bounded by the stack, and the
 // literal is the parameter word sign-extended into a 32-bit cell, so both are in range by
@@ -358,10 +386,20 @@ enum ScrParam : uint8_t {
     ScrParamCount,
     ScrParamLiteral,
     ScrParamBranch,
+    ScrParamCall,
+    ScrParamLib,
     ScrParamCell,
-    ScrParamConst,
-    ScrParamRecord
+    ScrParamConst
 };
+
+// A CallLib parameter word: the library slot is its high 4 bits and the function index its low 12
+// (spec "Instruction Format"). The app emits ScrLibOperand and the loader decodes it; nothing
+// else touches the pair's shape.
+inline uint8_t ScrLibSlot(uint16_t Param) { return (uint8_t)(Param >> SCR_LIB_SLOT_SHIFT); }
+inline uint16_t ScrLibIndex(uint16_t Param) { return (uint16_t)(Param & SCR_LIB_INDEX_MASK); }
+inline uint16_t ScrLibOperand(uint8_t Slot, uint16_t Index) {
+    return (uint16_t)(((uint16_t)(Slot & 0x0Fu) << SCR_LIB_SLOT_SHIFT) | (Index & SCR_LIB_INDEX_MASK));
+}
 
 // The parameter kind of an assigned opcode, or false when the opcode byte is retired, reserved
 // or unassigned - which is a load refusal (SCR_REFUSE_ENCODING) and never an execution.
@@ -401,9 +439,10 @@ inline bool ScrOpParamKind(uint8_t Op, ScrParam &Kind) {
         case ScrOpIf: Kind = ScrParamBranch; return true;
         case ScrOpWhile: Kind = ScrParamBranch; return true;
         case ScrOpJump: Kind = ScrParamBranch; return true;
-        case ScrOpCall: Kind = ScrParamRecord; return true;
-        case ScrOpReturn: Kind = ScrParamRecord; return true;
+        case ScrOpCall: Kind = ScrParamCall; return true;
+        case ScrOpReturn: Kind = ScrParamNone; return true;
         case ScrOpHalt: Kind = ScrParamNone; return true;
+        case ScrOpCallLib: Kind = ScrParamLib; return true;
 
         case ScrOpDelay: Kind = ScrParamLiteral; return true;
         case ScrOpWaitUntil: Kind = ScrParamBranch; return true;

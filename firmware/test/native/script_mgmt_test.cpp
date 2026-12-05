@@ -43,12 +43,13 @@
 DeviceStatusStruct DeviceStatus = {};
 
 // ---- A file in the spec's layout --------------------------------------------
+// A script states FunctionCount 0 and carries no entry table: a local function is compiled into the
+// body and a Call names its instruction index (spec "Function Entries").
 struct Image {
     uint16_t Properties = SCR_PROP_ENCODING;
     uint16_t CellCount = 8;
     uint16_t LocalCellCount = 8;
     uint8_t StackDepth = 8;
-    std::vector<ScrFunction> Functions;
     std::vector<uint16_t> Words; // opcode word, parameter word, per instruction
     std::vector<uint32_t> Data;
     std::vector<ScrBinding> Bindings;
@@ -68,9 +69,9 @@ static std::vector<uint8_t> BuildFile(const Image &I) {
     Put16(B, I.CellCount);
     Put16(B, I.LocalCellCount);
     B.push_back(I.StackDepth);
-    B.push_back((uint8_t)I.Functions.size());
-    B.push_back((uint8_t)I.Functions.size()); // no libraries: local == total
-    B.push_back(0);                            // LibraryCount
+    B.push_back(0); // FunctionCount: a script carries no entry table
+    B.push_back(0); // Reserved (offset 8)
+    B.push_back(0); // LibraryCount
     B.push_back((uint8_t)I.Bindings.size());
     B.push_back(0); // Reserved
     // t_77dc5388: the header counts 4-byte instructions, then two reserved bytes at offset 14.
@@ -81,11 +82,6 @@ static std::vector<uint8_t> BuildFile(const Image &I) {
     Put32(B, 0);      // DescriptionLength
     Put32(B, 0);      // ConstantHash
     Put32(B, 0);      // Reserved32
-    for (const ScrFunction &F : I.Functions) {
-        Put16(B, F.Entry);
-        B.push_back(F.InCount);
-        B.push_back(F.OutCount);
-    }
     // The one 2-byte round-up the spec allows, before the code; every part behind the code is a
     // whole number of 4-byte units, so nothing after it needs aligning.
     while (B.size() % SCR_PART_ALIGN) Put16(B, 0x0000);

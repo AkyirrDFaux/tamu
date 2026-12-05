@@ -32,9 +32,12 @@
 // ---- The builder ------------------------------------------------------------
 // An Image is a file in the spec's layout: header fields as given, every part written from the
 // vectors, and the one 2-byte round-up the spec allows (before the code, when an odd
-// LibraryCount leaves the function records at 2 mod 4). The counts in the header are DERIVED
-// from the vectors unless `GivenCounts` says otherwise, so a test only has to describe the
-// inconsistency it cares about.
+// LibraryCount puts the code at 2 mod 4). The counts in the header are DERIVED from the vectors
+// unless `GivenCounts` says otherwise, so a test only has to describe the inconsistency it cares
+// about.
+//
+// `Functions` is a LIBRARY's entry table (a script states FunctionCount 0 and carries none), and
+// `Libraries` is a script's library table (a library states LibraryCount 0 and carries none).
 struct Image {
     uint16_t Properties = SCR_PROP_ENCODING;
     uint16_t CellCount = 8;
@@ -42,6 +45,7 @@ struct Image {
     uint8_t StackDepth = 8;
     uint16_t ConstantFileId = 0xFFFF;
     uint32_t ConstantHash = 0;
+    uint8_t Reserved8 = 0;
     uint8_t Reserved = 0;
     uint16_t Reserved16 = 0;
     uint32_t Reserved32 = 0;
@@ -50,12 +54,11 @@ struct Image {
     uint16_t InstructionCount = 0;
     uint16_t DataCount = 0;
     uint8_t FunctionCount = 0;
-    uint8_t LocalFunctionCount = 0;
     uint8_t LibraryCount = 0;
     uint32_t DescriptionLength = 0;
 
     std::vector<uint16_t> Libraries;
-    std::vector<ScrFunction> Functions;
+    std::vector<ScrFunction> Functions; // a library's own entry table
     std::vector<uint16_t> Words; // opcode word, parameter word, in instruction order
     std::vector<uint32_t> Data;
     std::vector<ScrBinding> Bindings;
@@ -68,7 +71,6 @@ struct Image {
         InstructionCount = (uint16_t)(Words.size() / 2u);
         DataCount = (uint16_t)Data.size();
         FunctionCount = (uint8_t)Functions.size();
-        LocalFunctionCount = FunctionCount;
         LibraryCount = (uint8_t)Libraries.size();
         DescriptionLength = HasDescription ? (uint32_t)(SCR_DESCRIPTION_HASH_SIZE + Payload.size()) : 0u;
     }
@@ -90,7 +92,7 @@ static std::vector<uint8_t> Build(Image I) {
     Put16(B, I.LocalCellCount);
     B.push_back(I.StackDepth);
     B.push_back(I.FunctionCount);
-    B.push_back(I.LocalFunctionCount);
+    B.push_back(I.Reserved8);
     B.push_back(I.LibraryCount);
     B.push_back((uint8_t)I.Bindings.size());
     B.push_back(I.Reserved);
@@ -107,9 +109,9 @@ static std::vector<uint8_t> Build(Image I) {
         B.push_back(F.InCount);
         B.push_back(F.OutCount);
     }
-    // The ONE 2-byte round-up the spec allows: with an odd LibraryCount the function records end
-    // at 2 mod 4, so the code starts one halfword later. Nothing follows the code that would need
-    // aligning - an instruction, a data word and a record are all 4 bytes.
+    // The ONE 2-byte round-up the spec allows: with an odd LibraryCount the code starts at 2 mod
+    // 4, so it begins one halfword later. Nothing follows the code that would need aligning - an
+    // instruction, a data word and a binding record are all 4 bytes.
     while (B.size() % SCR_PART_ALIGN) Put16(B, 0x0000);
     for (uint16_t W : I.Words) Put16(B, W);
     for (uint32_t D : I.Data) Put32(B, D);
@@ -269,6 +271,15 @@ static void TestRefuseHeader() {
     CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
     CHECK_EQ(R.Item, 0x013);
 
+    // The byte at offset 8 is Reserved in this layout: it was a count before the link-call edit,
+    // and a file that still fills it is not this format either.
+    Image R8 = Base();
+    R8.Reserved8 = 1;
+    S.Add(0x018, Build(R8));
+    R = ScrLoad(Io, T, 0x018, 6);
+    CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
+    CHECK_EQ(R.Item, 0x018);
+
     // The uint16 Reserved at offset 14 is a reserved field of the same kind.
     Image Oz = Base();
     Oz.Reserved16 = 1;
@@ -276,6 +287,42 @@ static void TestRefuseHeader() {
     R = ScrLoad(Io, T, 0x015, 4);
     CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
     CHECK_EQ(R.Item, 0x015);
+
+    // A count that contradicts the file's kind: a script states 0 in FunctionCount (the entry
+    // table belongs to a library), and a library states 0 in LibraryCount (spec load order 2).
+    Image F = Base();
+    F.GivenCounts = true;
+    F.InstructionCount = (uint16_t)(F.Words.size() / 2u);
+    F.DataCount = (uint16_t)F.Data.size();
+    F.FunctionCount = 1; // no entry table behind the header, and a script carries none
+    S.Add(0x019, Build(F));
+    R = ScrLoad(Io, T, 0x019, 7);
+    CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
+    CHECK_EQ(R.Item, 0x019);
+
+    Image Lib = Base();
+    Lib.Properties = SCR_PROP_ENCODING | SCR_PROP_FUNCTION_LIBRARY;
+    Lib.GivenCounts = true;
+    Lib.InstructionCount = (uint16_t)(Lib.Words.size() / 2u);
+    Lib.DataCount = (uint16_t)Lib.Data.size();
+    Lib.LibraryCount = 1; // a library links nothing
+    Lib.Libraries = {0x042};
+    S.Add(0x01A, Build(Lib));
+    R = ScrLoad(Io, T, 0x01A, 8);
+    CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
+    CHECK_EQ(R.Item, 0x01A);
+
+    // More libraries than the 4-bit slot of a CallLib can name.
+    Image Many = Base();
+    Many.GivenCounts = true;
+    Many.InstructionCount = (uint16_t)(Many.Words.size() / 2u);
+    Many.DataCount = (uint16_t)Many.Data.size();
+    Many.LibraryCount = (uint8_t)(SCR_MAX_LIBRARIES + 1);
+    for (uint16_t k = 0; k <= SCR_MAX_LIBRARIES; ++k) Many.Libraries.push_back((uint16_t)(0x100 + k));
+    S.Add(0x01B, Build(Many));
+    R = ScrLoad(Io, T, 0x01B, 9);
+    CHECK_EQ(R.Code, SCR_REFUSE_HEADER);
+    CHECK_EQ(R.Item, 0x01B);
 
     // An InstructionCount whose code part runs past the end of the file: four instructions
     // declared over a body of three, so the data section (and therefore End) lies outside it.
@@ -414,7 +461,6 @@ static void TestRefuseLibraryAbsent() {
     Image I = Base();
     I.Libraries = {0x042};
     I.FunctionCount = 0;
-    I.LocalFunctionCount = 0;
     I.LibraryCount = 1;
     I.GivenCounts = true;
     I.InstructionCount = (uint16_t)(I.Words.size() / 2u);
@@ -439,13 +485,25 @@ static void TestRefuseTarget() {
     CHECK_EQ(R.Code, SCR_REFUSE_TARGET);
     CHECK_EQ(R.Item, 9);
 
-    // A local function record whose entry is outside the body.
-    Image F = Base();
-    F.Functions = {{5, 0, 1}};
-    S.Add(0x051, Build(F));
+    // A Call whose target is outside the body: the parameter is the callee's instruction index,
+    // patched like a branch target, so an index at or above InstructionCount is the same refusal.
+    Image C = Base();
+    C.Words[0] = 0x4400;
+    C.Words[1] = 5;
+    S.Add(0x051, Build(C));
     R = ScrLoad(Io, T, 0x051, 1);
     CHECK_EQ(R.Code, SCR_REFUSE_TARGET);
     CHECK_EQ(R.Item, 5);
+
+    // A CallLib whose slot is above the file's library table (there is none): the item is the
+    // parameter word, so the app can name the pair it wrote (spec "Refusal and Fault Codes").
+    Image L = Base();
+    L.Words[0] = 0x4700;
+    L.Words[1] = ScrLibOperand(1, 0);
+    S.Add(0x052, Build(L));
+    R = ScrLoad(Io, T, 0x052, 2);
+    CHECK_EQ(R.Code, SCR_REFUSE_TARGET);
+    CHECK_EQ(R.Item, ScrLibOperand(1, 0));
 }
 
 static void TestRefuseOperand() {
@@ -462,14 +520,16 @@ static void TestRefuseOperand() {
     CHECK_EQ(R.Code, SCR_REFUSE_OPERAND);
     CHECK_EQ(R.Item, 9);
 
-    // Call 1 with no records.
+    // A Call is a target, not a table index: an in-range index is not an operand refusal even
+    // with no function table in the file (the table belongs to a library now), so this case is
+    // the loader accepting a call into its own body.
     Image F = Base();
     F.Words[0] = 0x4400;
-    F.Words[1] = 1;
+    F.Words[1] = 3;
     S.Add(0x061, Build(F));
     R = ScrLoad(Io, T, 0x061, 1);
-    CHECK_EQ(R.Code, SCR_REFUSE_OPERAND);
-    CHECK_EQ(R.Item, 1);
+    CHECK_EQ(R.Code, SCR_REFUSE_NONE);
+    ScrUnload(Io, T, 1);
 
     // PushConst 2 with two data words (offsets 0 and 1).
     Image K = Base();
@@ -661,7 +721,7 @@ static void TestAccept() {
     CHECK_EQ(L.StackDepth, 8);
     CHECK_EQ(L.InstructionCount, 4);
     CHECK_EQ(L.DataCount, 2);
-    CHECK_EQ(L.FunctionCount, 0);
+    CHECK_EQ(L.LibraryCount, 0);
     CHECK_EQ(L.BindingCount, 0);
     CHECK(L.FaultCode == SCR_REFUSE_NONE);
     CHECK_EQ(L.FaultIp, SCR_NO_INSTRUCTION);
@@ -732,34 +792,33 @@ static void TestDescription() {
 }
 
 // ---- The library link -------------------------------------------------------
+// A script's CallLib is resolved at load: the pair (slot 0, index 0) becomes the instruction
+// index of the entry the library's own table holds, at the library's instruction base, and the
+// library body behind it is rebased (data, cell, branch). Its entries are read from the library
+// file and no copy of them is kept in the slot.
 static void TestLibraryLink() {
     Store S;
 
     // The library: PushConst 0; Push 0; If 0; Return 0 - each parameter in the library's own
-    // space, so every one of them has to move.
+    // space, so every one of them has to move. Two entries, the second at instruction 2.
     Image Lib;
+    Lib.Properties = SCR_PROP_ENCODING | SCR_PROP_FUNCTION_LIBRARY;
     Lib.CellCount = 4;
     Lib.LocalCellCount = 4;
     Lib.StackDepth = 3;
-    Lib.Words = {0xC300, 0, 0xC100, 0, 0x4000, 0, 0x4500, 0};
+    Lib.Words = {0xC300, 0, 0xC100, 0, 0x4500, 0, 0x4500, 0};
     Lib.Data = {0xBBBBBBBBu};
-    Lib.Functions = {{0, 0, 1}};
+    Lib.Functions = {{0, 0, 1}, {2, 0, 1}};
     S.Add(0x020, Build(Lib));
 
-    // The caller: PushImm 5; Call 1; Halt. Its one local record, then the library's record.
+    // The caller: PushImm 5; CallLib (slot 0, index 1); PushImm 1; CallLib (slot 0, index 0);
+    // Halt. Both pairs resolve to the library's base (5) plus the entry they name - 7 and 5.
     Image Main;
     Main.CellCount = 8;      // 4 of its own + 4 of the library's
     Main.LocalCellCount = 4;
     Main.StackDepth = 6;
     Main.Libraries = {0x020};
-    Main.Functions = {{0, 0, 1}, {0, 0, 1}};
-    Main.GivenCounts = true;
-    Main.InstructionCount = 3;
-    Main.DataCount = 1;
-    Main.FunctionCount = 2;
-    Main.LocalFunctionCount = 1;
-    Main.LibraryCount = 1;
-    Main.Words = {0xC400, 5, 0x4400, 1, 0x4600, 0};
+    Main.Words = {0xC400, 5, 0x4700, ScrLibOperand(0, 1), 0xC400, 1, 0x4700, ScrLibOperand(0, 0), 0x4600, 0};
     Main.Data = {0xAAAAAAAAu};
     S.Add(0x010, Build(Main));
 
@@ -771,30 +830,60 @@ static void TestLibraryLink() {
     if (!R.Slot) return;
 
     ScrSlot &L = *R.Slot;
-    CHECK_EQ(L.InstructionCount, 7);
+    CHECK_EQ(L.InstructionCount, 9); // 5 of its own + the library's 4
     CHECK_EQ(L.CellCount, 8);
     CHECK_EQ(L.LocalCellCount, 4);
     CHECK_EQ(L.DataCount, 2);
-    CHECK_EQ(L.FunctionCount, 2);
     CHECK_EQ(L.LibraryCount, 1);
 
-    // This file's own words first, untouched.
-    const uint16_t Expected[14] = {
-        0xC400, 5, 0x4400, 1, 0x4600, 0,          // caller, at instruction 0
-        0xC300, 1, 0xC100, 4, 0x4000, 3, 0x4500, 1 // library, rebased: data 0->1, cell 0->4,
-                                                   // branch 0->3, record 0->1
+    // This file's own words first, with both CallLib pairs replaced by an instruction index; then
+    // the library, rebased: data 0->1, cell 0->4, and its Returns carry no parameter.
+    const uint16_t Expected[18] = {
+        0xC400, 5, 0x4700, 7, 0xC400, 1, 0x4700, 5, 0x4600, 0, // caller, pairs resolved
+        0xC300, 1, 0xC100, 4, 0x4500, 0, 0x4500, 0             // library, rebased
     };
-    for (int i = 0; i < 14; i++) CHECK_EQ(L.Words[i], Expected[i]);
-    CHECK_EQ(ScrSlotOpcode(L, 3), 0xC3); // the appended body starts at instruction 3
-    CHECK_EQ(ScrSlotParam(L, 3), 1);
+    for (int i = 0; i < 18; i++) CHECK_EQ(L.Words[i], Expected[i]);
+    CHECK_EQ(ScrSlotOpcode(L, 1), 0x47); // the opcode still names the library call
+    CHECK_EQ(ScrSlotParam(L, 1), 7);     // base 5 + the entry index 1 holds
+    CHECK_EQ(ScrSlotParam(L, 3), 5);     // base 5 + the entry index 0 holds
+    CHECK_EQ(ScrSlotOpcode(L, 5), 0xC3); // the appended body starts at instruction 5
+    CHECK_EQ(ScrSlotParam(L, 5), 1);
 
     // The caller's data, then the library's.
     CHECK_EQ(L.Data[0], 0xAAAAAAAAu);
     CHECK_EQ(L.Data[1], 0xBBBBBBBBu);
+}
 
-    // The library record's entry moved by the instruction base; the local one did not.
-    CHECK_EQ(L.Functions[0].Entry, 0);
-    CHECK_EQ(L.Functions[1].Entry, 3);
+// A library body's own Call target is rebased like a branch target: a function may call another
+// function compiled into the same library.
+static void TestLibraryCallRebased() {
+    Store S;
+
+    Image Lib;
+    Lib.Properties = SCR_PROP_ENCODING | SCR_PROP_FUNCTION_LIBRARY;
+    Lib.CellCount = 4;
+    Lib.LocalCellCount = 4;
+    Lib.StackDepth = 3;
+    Lib.Words = {0x4400, 3, 0x4500, 0, 0x4500, 0, 0x4500, 0}; // Call 3; Return; Return; Return
+    Lib.Functions = {{0, 0, 1}};
+    S.Add(0x021, Build(Lib));
+
+    Image Main;
+    Main.CellCount = 8;
+    Main.LocalCellCount = 4;
+    Main.StackDepth = 6;
+    Main.Libraries = {0x021};
+    Main.Words = {0x4700, ScrLibOperand(0, 0), 0x4500, 0, 0x4600, 0};
+    S.Add(0x011, Build(Main));
+
+    ScrIo Io = MakeIo(S);
+    ScrSlotTable T = Fresh();
+    ScrResult R = ScrLoad(Io, T, 0x011, 0);
+    CHECK_EQ(R.Code, SCR_REFUSE_NONE);
+    if (!R.Slot) return;
+    // The script calls the entry at its base 3; the library's own Call 3 moves to 3 + 3 = 6.
+    CHECK_EQ(ScrSlotParam(*R.Slot, 0), 3);
+    CHECK_EQ(ScrSlotParam(*R.Slot, 3), 6);
 }
 
 // A library whose body does not decode is refused before it is appended, with the item naming
@@ -818,7 +907,6 @@ static void TestLibraryBodyRefused() {
     Main.InstructionCount = 1;
     Main.DataCount = 0;
     Main.FunctionCount = 0;
-    Main.LocalFunctionCount = 0;
     Main.LibraryCount = 1;
     Main.Words = {0x4600, 0};
     S.Add(0x011, Build(Main));
@@ -828,6 +916,62 @@ static void TestLibraryBodyRefused() {
     ScrResult R = ScrLoad(Io, T, 0x011, 0);
     CHECK_EQ(R.Code, SCR_REFUSE_OPERAND);
     CHECK_EQ(R.Item, 9);
+
+    // A library's entry table is checked against the library's own array: entry 6 of a
+    // two-instruction body is a TARGET refusal whose item is that entry.
+    Image BadEntry;
+    BadEntry.Properties = SCR_PROP_ENCODING | SCR_PROP_FUNCTION_LIBRARY;
+    BadEntry.CellCount = 4;
+    BadEntry.LocalCellCount = 4;
+    BadEntry.StackDepth = 3;
+    BadEntry.Words = {0x4600, 0, 0x4500, 0};
+    BadEntry.Functions = {{6, 0, 1}};
+    S.Add(0x026, Build(BadEntry));
+    Image M0 = Main;
+    M0.Libraries = {0x026};
+    S.Add(0x016, Build(M0));
+    R = ScrLoad(Io, T, 0x016, 5);
+    CHECK_EQ(R.Code, SCR_REFUSE_TARGET);
+    CHECK_EQ(R.Item, 6);
+
+    // A CallLib whose function index is at or above the library's own FunctionCount is refused
+    // at load with TARGET and the parameter word: the pair never reaches execution, and the app
+    // can resolve it against its copy of the file (index 1 of a one-entry library).
+    Image LibOne;
+    LibOne.Properties = SCR_PROP_ENCODING | SCR_PROP_FUNCTION_LIBRARY;
+    LibOne.CellCount = 4;
+    LibOne.LocalCellCount = 4;
+    LibOne.StackDepth = 3;
+    LibOne.Words = {0x4500, 0};
+    LibOne.Functions = {{0, 0, 1}};
+    S.Add(0x027, Build(LibOne));
+    Image BadIndex;
+    BadIndex.CellCount = 8;
+    BadIndex.LocalCellCount = 4;
+    BadIndex.StackDepth = 6;
+    BadIndex.Libraries = {0x027};
+    BadIndex.Words = {0x4700, ScrLibOperand(0, 1), 0x4600, 0};
+    S.Add(0x017, Build(BadIndex));
+    R = ScrLoad(Io, T, 0x017, 6);
+    CHECK_EQ(R.Code, SCR_REFUSE_TARGET);
+    CHECK_EQ(R.Item, ScrLibOperand(0, 1));
+
+    // A library body that carries a CallLib names a slot in the caller's table, which it does
+    // not have (a library states LibraryCount 0): refused at step 13, the item its parameter word.
+    Image LibCalls;
+    LibCalls.Properties = SCR_PROP_ENCODING | SCR_PROP_FUNCTION_LIBRARY;
+    LibCalls.CellCount = 4;
+    LibCalls.LocalCellCount = 4;
+    LibCalls.StackDepth = 3;
+    LibCalls.Words = {0x4700, ScrLibOperand(0, 0), 0x4500, 0};
+    LibCalls.Functions = {{0, 0, 1}};
+    S.Add(0x028, Build(LibCalls));
+    Image M6 = Main;
+    M6.Libraries = {0x028};
+    S.Add(0x018, Build(M6));
+    R = ScrLoad(Io, T, 0x018, 7);
+    CHECK_EQ(R.Code, SCR_REFUSE_TARGET);
+    CHECK_EQ(R.Item, ScrLibOperand(0, 0));
 
     // A retired opcode in the library is an encoding refusal whose item is the instruction index
     // inside that library's own body - instruction 1.
@@ -914,7 +1058,6 @@ static void TestLibraryHeaderRefused() {
     Main.InstructionCount = 1;
     Main.DataCount = 0;
     Main.FunctionCount = 0;
-    Main.LocalFunctionCount = 0;
     Main.LibraryCount = 1;
     Main.Words = {0x4600, 0};
     S.Add(0x016, Build(Main));
@@ -956,31 +1099,51 @@ static void TestLibraryHeaderRefused() {
 int main() {
     // The two hashes are CRC-32/ISO-HDLC. This is the variant's standard check value, so the app
     // and the device agree by definition and not by two implementations happening to match.
-    CHECK_EQ(Bootloader::Crc32((const uint8_t *)"123456789", 9), 0xCBF43926u);
+    CHECK_EQ(Bootloader::Crc32((const uint8_t *)"123456789", 9), 0xCBF43926U);
 
     // The parts the spec's table sizes.
-    static_assert(sizeof(ScrFunction) == 4, "a function record is 4 bytes");
+    static_assert(sizeof(ScrFunction) == 4, "a library entry is 4 bytes");
     static_assert(sizeof(ScrBinding) == 12, "a binding record is 12 bytes");
     static_assert(SCR_HEADER_SIZE == 32, "the header is 32 bytes");
 
-    // ScrLayout: the code starts at the end of the library table and the record table, rounded
-    // to 4 B, and the data section behind the code rounded the same way.
+    // ScrLayout: a library's entry table starts directly behind its header at 32, a script's code
+    // starts behind its library table rounded up to 4 B, and the data section sits behind the code
+    // with no further padding (spec "Script File").
     {
+        // A library: no library table, two entries, four instructions.
         ScrHeader H{};
-        H.LibraryCount = 1;     // odd, so the record table starts at 34 (2 mod 4)
+        H.LibraryCount = 0;
         H.FunctionCount = 2;
-        H.InstructionCount = 4; // four 4-byte instructions: the code ends 4-byte aligned
+        H.InstructionCount = 4;
         H.DataCount = 3;
         H.BindingCount = 1;
         H.DescriptionLength = 7;
         const ScrParts P = ScrLayout(H);
         CHECK_EQ(P.LibraryOffset, 32);
-        CHECK_EQ(P.FunctionOffset, 34);
-        CHECK_EQ(P.CodeOffset, 44); // 34 + 8 = 42, rounded to 44
-        CHECK_EQ(P.DataOffset, 60); // 44 + 16
-        CHECK_EQ(P.BindingOffset, 72);
-        CHECK_EQ(P.DescriptionOffset, 84);
-        CHECK_EQ(P.End, 91);
+        CHECK_EQ(P.EntryOffset, 32); // directly behind the header
+        CHECK_EQ(P.CodeOffset, 40);  // 32 + 8, already 4-byte aligned
+        CHECK_EQ(P.DataOffset, 56);  // 40 + 16
+        CHECK_EQ(P.BindingOffset, 68);
+        CHECK_EQ(P.DescriptionOffset, 80);
+        CHECK_EQ(P.End, 87);
+    }
+    {
+        // A script: one library id (so the code starts at 2 mod 4 and one halfword pads it), no
+        // entry table at all.
+        ScrHeader H{};
+        H.LibraryCount = 1;
+        H.FunctionCount = 0;
+        H.InstructionCount = 4;
+        H.DataCount = 3;
+        H.BindingCount = 1;
+        H.DescriptionLength = 7;
+        const ScrParts P = ScrLayout(H);
+        CHECK_EQ(P.EntryOffset, 34); // 32 + 2
+        CHECK_EQ(P.CodeOffset, 36);  // 34 rounded up to 36
+        CHECK_EQ(P.DataOffset, 52);
+        CHECK_EQ(P.BindingOffset, 64);
+        CHECK_EQ(P.DescriptionOffset, 76);
+        CHECK_EQ(P.End, 83);
     }
 
     TestRefuseId();
@@ -998,6 +1161,7 @@ int main() {
     TestAcceptRunOnLoad();
     TestDescription();
     TestLibraryLink();
+    TestLibraryCallRebased();
     TestLibraryBodyRefused();
     TestLibraryHeaderRefused();
 
