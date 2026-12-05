@@ -28,6 +28,11 @@
 /// It needs `libserialport.so`, which the app's Linux build leaves in
 /// `build/linux/<arch>/debug/bundle/lib`; the tool loads it from there itself. A system
 /// libserialport works too. `flutter build linux --debug` once if neither exists.
+///
+/// This is a PLAIN `dart run` program, not a Flutter one: nothing its imports reach may pull
+/// `dart:ui` (the Dart VM has no such library), or the tool dies before it reads an argument.
+/// `core/platform_caps.dart` therefore picks a `dart:io` implementation when `dart:ui` is absent;
+/// keep Flutter-only code out of this file's import graph. `tool/README.md` states the command.
 library;
 
 import 'dart:convert';

@@ -26,8 +26,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart';
-
 import 'platform_caps.dart';
 import 'script_description.dart';
 import 'script_disassembler.dart';
