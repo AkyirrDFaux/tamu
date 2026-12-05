@@ -246,11 +246,46 @@ class _Analyzer {
   /// business, and the app reads it from the Register. With the device's keys in hand the view is
   /// their count and type - one key is a scalar, several are that many number cells - and without
   /// them it is unknown, so no check may refuse on it.
+  ///
+  /// A KEYED alias (`@Block.Sample[1]`, card t_579e5b5e) is the view of THAT key, not of the field:
+  /// when the metadata states the key it is the key's own type, and when it does not (a computed
+  /// key the analysis cannot fold, or a key past the list it was given) the view is unknown, for the
+  /// same reason - a check must not refuse on a type the caller did not state.
   ScriptType? _aliasType(ScriptAliasDecl alias) {
     final keys = _blockKeys[alias.field.text];
     if (keys == null || keys.fields.isEmpty) return null;
+    if (alias.field.keyed) {
+      final index = _aliasKeyIndex(alias.field);
+      if (index == null || index < 0 || index >= keys.fields.length) return null;
+      return keys.fields[index].type;
+    }
     if (keys.fields.length == 1) return keys.fields.first.type;
     return ScriptType.vector(keys.fields.length);
+  }
+
+  /// The key a keyed alias writes, when the analysis can read it: a whole-number literal, or a
+  /// `const` the program declares with a literal. Anything else is null - the compile resolves it
+  /// against the device, and the analysis says nothing it cannot prove.
+  int? _aliasKeyIndex(ScriptFieldRef field) {
+    final key = field.key;
+    if (key is ScriptLiteral) {
+      final number = key.number;
+      if (number == null) return null;
+      if (number == number.roundToDouble()) return number.toInt();
+      return null;
+    }
+    if (key is ScriptNameRef && key.member == null) {
+      final constant = _constants[key.name];
+      if (constant == null) return null;
+      final value = constant.value;
+      if (value is ScriptLiteral) {
+        final number = value.number;
+        if (number == null) return null;
+        if (number == number.roundToDouble()) return number.toInt();
+        return null;
+      }
+    }
+    return null;
   }
 
   /// The type of [expression], or null where the front end cannot tell and therefore must not

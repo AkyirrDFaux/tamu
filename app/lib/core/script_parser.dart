@@ -214,11 +214,18 @@ class _ScriptParser {
     );
   }
 
-  /// `register = "@" IDENT "." IDENT | "@" NUMBER "." NUMBER` (`Script Language.md:89`).
+  /// `register = "@" IDENT "." IDENT | "@" NUMBER "." NUMBER` (`Script Language.md:89`), with an
+  /// optional key `"[" expression "]"` naming one key of a multi-key field (card t_579e5b5e).
   ///
   /// The lexical pass reads `12.2` as one decimal, because a decimal's fraction is part of the
   /// number (`Script Language.md:7`); the two indices are therefore one token here, and the parser
   /// splits it at the point rather than teaching the lexical pass a second number shape.
+  ///
+  /// The key is an EXPRESSION and not a number: `Script Language.md:117`'s "a subscript's index is
+  /// a number written in the text" is the rule for a container element, whose index the compile
+  /// unrolls; a register key is different in kind, because the key becomes part of the address the
+  /// link carries and the compile - which holds the device's block metadata - is what resolves it.
+  /// A key it cannot resolve to a whole number is refused by name there, never guessed here.
   ScriptFieldRef _field(_Line cursor) {
     final at = cursor.peek();
     if (at == null || !at.isSymbol('@')) {
@@ -245,16 +252,27 @@ class _ScriptParser {
         '`.` between the block and the field (Script Language.md:89)',
       );
       final field = _name(cursor, 'the field\'s name');
-      return ScriptFieldRef.named(at.line, at.column, first.text, field.text);
+      final key = _fieldKey(cursor);
+      return ScriptFieldRef.named(
+        at.line,
+        at.column,
+        first.text,
+        field.text,
+        key: key?.$1,
+        keySource: key?.$2,
+      );
     }
     if (first.kind == ScriptTokenKind.decimal && first.text.contains('.')) {
       cursor.take();
       final point = first.text.indexOf('.');
+      final key = _fieldKey(cursor);
       return ScriptFieldRef.numbered(
         at.line,
         at.column,
         int.parse(first.text.substring(0, point)),
         int.parse(first.text.substring(point + 1)),
+        key: key?.$1,
+        keySource: key?.$2,
       );
     }
     _fail(
@@ -262,6 +280,40 @@ class _ScriptParser {
       first,
       'a field is written `@Block.Field` or `@12.2` (Script Language.md:89)',
     );
+  }
+
+  /// `key = "[" expression "]"`: the key a register reference names, with the text it was written
+  /// as. Null when the reference names no key.
+  ///
+  /// The written text is rebuilt from the tokens' own columns, so the spacing inside a computed key
+  /// (`[1 + 2]`) survives exactly and the symbolic view's atom still matches the line it came from.
+  (ScriptExpression, String)? _fieldKey(_Line cursor) {
+    final open = cursor.peek();
+    if (open == null || !open.isSymbol('[')) return null;
+    cursor.take();
+    final start = cursor._at;
+    final key = _expression(cursor);
+    final close = cursor.peek();
+    if (close == null || !close.isSymbol(']')) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        close ?? _lineEnd(cursor),
+        'a key is written between `[` and `]`, and this one has no `]`',
+      );
+    }
+    cursor.take();
+    return (key, _writtenRun(cursor.tokens.sublist(start, cursor._at - 1)));
+  }
+
+  /// The tokens [run] as the line wrote them, spacing taken from their own columns.
+  String _writtenRun(List<ScriptToken> run) {
+    final out = StringBuffer(run.first.text);
+    for (var i = 1; i < run.length; i++) {
+      final gap = run[i].column - (run[i - 1].column + run[i - 1].text.length);
+      if (gap > 0) out.write(' ' * gap);
+      out.write(run[i].text);
+    }
+    return out.toString();
   }
 
   /// `field-store = register "=" expression` (`Script Language.md:89`): a store with no alias.

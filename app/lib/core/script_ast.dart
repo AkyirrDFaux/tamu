@@ -154,20 +154,34 @@ class ScriptProgram extends ScriptNode {
 /// Two spellings, one node: `@Block.Field`, a block's name and one of its fields' names, and
 /// `@12.2`, the block type's index and the field's index, which the app resolves against the block
 /// metadata exactly as it resolves a name (`Script Language.md:91`).
+///
+/// A **key** (`@Block.Field[k]`, card t_579e5b5e) names one key of a multi-key field. The key is an
+/// expression rather than a literal because it is resolved by the compile, not by the parser: a
+/// literal, a `const`, or a top-level name whose value is a literal all name a key, and the register
+/// resolves the one the text names at compile time. A key that survives that resolution unresolved
+/// is refused, never guessed: a link is a static address, so there is no run-time key.
 class ScriptFieldRef extends ScriptNode {
   /// `@Block.Field`.
-  const ScriptFieldRef.named(super.line, super.column, this.block, this.field)
-    : blockIndex = null,
-      fieldIndex = null;
+  const ScriptFieldRef.named(
+    super.line,
+    super.column,
+    this.block,
+    this.field, {
+    this.key,
+    this.keySource,
+  }) : blockIndex = null,
+       fieldIndex = null;
 
   /// `@12.2`.
   const ScriptFieldRef.numbered(
     super.line,
     super.column,
     this.blockIndex,
-    this.fieldIndex,
-  ) : block = null,
-      field = null;
+    this.fieldIndex, {
+    this.key,
+    this.keySource,
+  }) : block = null,
+       field = null;
 
   /// The block's name, as in `Block`, for a field named by name.
   final String? block;
@@ -181,14 +195,34 @@ class ScriptFieldRef extends ScriptNode {
   /// The field's index within its block, for a field named by number.
   final int? fieldIndex;
 
+  /// The key this reference names, or null when the text names the field itself.
+  final ScriptExpression? key;
+
+  /// The key as the text wrote it, kept so the printer and the symbolic view can reproduce the
+  /// line byte for byte.
+  final String? keySource;
+
   /// Whether the text named the field by number rather than by name.
   bool get byNumber => blockIndex != null;
 
-  /// `Block.Field`, or `12.2` for a field named by number.
+  /// Whether the text named one key of the field (`@Block.Field[k]`).
+  bool get keyed => key != null;
+
+  /// `Block.Field`, or `12.2` for a field named by number. The key is NOT part of it: this is the
+  /// name the field is looked up by, and a key is a second lookup under that name.
   String get text => byNumber ? '$blockIndex.$fieldIndex' : '$block.$field';
 
   /// `@Block.Field`, the form the language writes (`Script Language.md:89`).
   String get atText => '@$text';
+
+  /// `@Block.Field[k]` when the text named a key, otherwise [atText].
+  String get writtenAt =>
+      key == null ? atText : '$atText[${keySource ?? key.toString()}]';
+
+  /// The same reference without its key: the field the key belongs to.
+  ScriptFieldRef unkeyed() => byNumber
+      ? ScriptFieldRef.numbered(line, column, blockIndex, fieldIndex)
+      : ScriptFieldRef.named(line, column, block, field);
 }
 
 /// `IDENT ":=" register` (`Script Language.md:87`): a name linked to a field of the device's

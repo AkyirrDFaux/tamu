@@ -2991,3 +2991,19 @@ same script written either way is the same bytes. Two consequences the owner sho
 - The rest of the document goes through: `switch` (one comparison and a branch per case, default
   last), `i++`/`i--`, `_` as a result position, multi-result calls, `for`/`while`/`if`, aliases,
   vector/struct brackets and the builtins.
+- **The language document has no spelling for a key of a multi-key field, and the app now has one**
+  (2026-12-06, card `t_579e5b5e`). `Docs/Services/Script Language.md:89` states a field "is written
+  `@Block.Field` ... and it is reachable through no other form", and `:94` reads a field of several
+  keys through a struct. The app's text compile now accepts `@Block.Field[k]`: `k` is a whole
+  number the COMPILE resolves (a literal, a `const`, a top-level name whose value is a literal, or
+  `+`/`-`/`*` over those), and there is deliberately no run-time key - a link is one static
+  address and the ISA has no keyed access instruction, so a key the compile cannot fold is refused
+  with `SCRIPT_COMPILE_MALFORMED`. Two refusals stand beside it: `SCRIPT_COMPILE_NO_KEY` (the field
+  has keys, not this one; the message lists the keys it does have) and
+  `SCRIPT_COMPILE_SINGLE_VALUE_KEY` (a static block's one-value field, where a key is not an
+  address). A loaded script's own rows are addressable the same way - `Script_<slot>.Input[k]` /
+  `.Output[k]`, the register's `Script[2].f1.k5 (Input)` - from the device's own read where the
+  slot is loaded, and from the archive's script entry where it is not. Proposed document change
+  (the parent's to apply, with Akyirr's approval): add the keyed form to `register` at `:89`, state
+  that the key is resolved at compile time, and say at `:94` that the struct view is one way to
+  read a multi-key field rather than the only spelling.

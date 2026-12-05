@@ -171,6 +171,8 @@ bool _itemIsALine(ScriptCompileFault fault) => switch (fault) {
   ScriptCompileFault.bindingType ||
   ScriptCompileFault.bindingTooLarge ||
   ScriptCompileFault.readOnlyBinding ||
+  ScriptCompileFault.missingKey ||
+  ScriptCompileFault.keyOnSingleValue ||
   ScriptCompileFault.missingConstant ||
   ScriptCompileFault.loopWithoutBackEdge => true,
   _ => false,

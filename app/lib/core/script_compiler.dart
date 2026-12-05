@@ -106,6 +106,15 @@ enum ScriptCompileFault {
   /// A write binding names a read-only field, so the write cannot succeed (`Script.md:317`).
   readOnlyBinding(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_READ_ONLY_BINDING'),
 
+  /// A keyed register reference names a key the field does not have, so the address it asks for is
+  /// not one the device holds. Named with the key and the field rather than folding into
+  /// [unresolvedBinding]: the field is there and the key is what is wrong.
+  missingKey(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_NO_KEY'),
+
+  /// A keyed register reference names a key of a field that holds one value, so there is no key to
+  /// choose: the subscript the text wrote is meaningless and is refused rather than ignored.
+  keyOnSingleValue(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_SINGLE_VALUE_KEY'),
+
   /// A symbol names a constant the draft does not hold.
   missingConstant(ScriptRefusalCode.operand, 'SCRIPT_COMPILE_NO_CONSTANT'),
 

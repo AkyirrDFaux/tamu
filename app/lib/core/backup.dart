@@ -315,6 +315,61 @@ Future<DeviceWalk?> walkDeviceBlocks(RegisterClient reg) async {
   return (blocks: out, unreadTypes: read.unreadTypes);
 }
 
+/// The rows every loaded script slot exposes through the Register, read the same way a device
+/// block's rows are.
+///
+/// [walkDeviceBlocks] skips script blocks on purpose - a capture archives scripts semantically, not
+/// as rows - so this is the ONE read that answers for them, and it exists for the compile's field
+/// map: an input (field 1) and an output (field 2) of `Script.<slot>` are real Register rows
+/// (`Core/Services/ScriptProgram.h`, `GetIoPointer`), and a text that addresses one - its own
+/// storage, or another script's `Emote` input - has nothing else to resolve against.
+///
+/// [slots] are the loaded slots (the Script service's file ids, `ScriptClient.loadedScripts`). A
+/// slot the device does not answer for is left out rather than guessed at: the archive's own entry
+/// states its rows (`archivedScriptRowSites`), which is the half a target that has not loaded the
+/// slot yet can still compile against.
+Future<List<VisitedBlock>> readScriptBlocks(
+  RegisterClient reg, {
+  List<int> slots = const [],
+}) async {
+  final out = <VisitedBlock>[];
+  for (final slot in slots) {
+    final type = scriptTypeForIndex(slot);
+    final rows = await reg.enumerateFieldKeys(type, slot) ?? const <int>[];
+    final fields = <VisitedField>[];
+    for (final packed in rows) {
+      final field = packed >> 8;
+      final key = packed & 0xFF;
+      // A loaded script advertises a Header (field 0) and its Input/Output categories; only the
+      // I/O rows are register content, and only they are what a script addresses.
+      if (field != scriptInputField && field != scriptOutputField) continue;
+      final read = await reg.readBlockField(type, slot, field, key);
+      if (read == null) continue;
+      fields.add(
+        VisitedField(
+          field: field,
+          key: key,
+          fieldName: field == scriptInputField ? 'Input' : 'Output',
+          keyName: 'Key $key',
+          meta: read.meta,
+          value: read.value,
+        ),
+      );
+    }
+    if (fields.isEmpty) continue;
+    out.add(
+      VisitedBlock(
+        type: type,
+        instance: slot,
+        name: scriptRowBlockName(slot),
+        isDynamic: false,
+        fields: fields,
+      ),
+    );
+  }
+  return out;
+}
+
 /// Capture side of the shared walk: a walked block as the semantic backup model.
 ///
 /// Only PERSISTENT state is archived (Docs/Services/Register.md "System + Static Memory Blocks":

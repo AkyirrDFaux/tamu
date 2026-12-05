@@ -790,7 +790,11 @@ class _ProgramFrontEnd {
         dataType == DataType.bool_ ||
         dataType == DataType.colour ||
         dataType == DataType.vector ||
-        dataType == DataType.matrix;
+        dataType == DataType.matrix ||
+        // An `Enum` row is a 1-byte index in a cell by the same rule as a `bool`: one cell whose
+        // low byte is the value (`ScrCellSpan`). A cross-script link needs it - a script's `Emote`
+        // input is declared `Enum` - and the device's own `SetEntry` accepts the write.
+        dataType == DataType.enum_;
     if (!supported) {
       throw ScriptCompileRefused(
         ScriptCompileFault.bindingType,
@@ -800,23 +804,41 @@ class _ProgramFrontEnd {
         'against (Script Language.md:25-26)',
       );
     }
-    if (field.size < 4 || field.size % 4 != 0) {
-      throw ScriptCompileRefused(
-        ScriptCompileFault.bindingType,
-        alias.line,
-        'the alias "${alias.name}" names ${alias.field.atText}, whose size is ${field.size} B: '
-        'a field a script holds is a whole number of 4-byte cells (Script.md:317)',
-      );
-    }
-    final cells = field.size ~/ 4;
+    final cells = _cellsOfField(
+      field,
+      alias.line,
+      'the alias "${alias.name}" names ${alias.field.writtenAt}',
+    );
     if (cells > 1) return ScriptType.vector(cells);
     return switch (dataType) {
       DataType.number => const ScriptType.number(),
       DataType.integer => const ScriptType.index(),
       DataType.bool_ => const ScriptType.bool(),
       DataType.colour => const ScriptType.colour(),
+      DataType.enum_ => const ScriptType.index(),
       _ => ScriptType.vector(cells),
     };
+  }
+
+  /// The cells a field holds, from its byte size.
+  ///
+  /// `ScriptFile.h`'s `ScrCellSpan` is `(size + 3) / 4`: a cell is four bytes and a container has no
+  /// padding, so a one-byte `bool` row is ONE cell whose low byte is the value and a 28-byte matrix
+  /// is seven. The link keeps the field's own byte length, so the copy the interpreter makes is
+  /// `min(cells * 4, size)` bytes by construction (`ScrCellsFromBytes`/`ScrBytesFromCells` take the
+  /// link's length), which is what lets a cross-script link to a script's one-byte input row
+  /// (`Script_2.Input[2]`, a `bool`) name a real address instead of being refused as unaligned.
+  /// A field with no bytes holds nothing to read or write and is refused.
+  int _cellsOfField(ScriptFieldBinding field, int line, String what) {
+    if (field.size < 1) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.bindingType,
+        line,
+        '$what, whose size is ${field.size} B: a field a script holds has at least one cell '
+        '(Script.md:317)',
+      );
+    }
+    return (field.size + 3) ~/ 4;
   }
 
   /// Plans one inline store: the data word its field's `BlockInfo` occupies and the record with no
@@ -832,22 +854,20 @@ class _ProgramFrontEnd {
       'the field this store names',
     );
     final dataType = DataType.fromValue(field.type);
-    if (field.size < 4 || field.size % 4 != 0) {
-      throw ScriptCompileRefused(
-        ScriptCompileFault.bindingType,
-        store.line,
-        'the store names ${store.field.atText}, whose size is ${field.size} B: a field a script '
-        'holds is a whole number of 4-byte cells (Script.md:317)',
-      );
-    }
-    final cells = field.size ~/ 4;
+    final cells = _cellsOfField(
+      field,
+      store.line,
+      'the store names ${store.field.writtenAt}',
+    );
     final supported =
         dataType == DataType.number ||
         dataType == DataType.integer ||
         dataType == DataType.bool_ ||
         dataType == DataType.colour ||
         dataType == DataType.vector ||
-        dataType == DataType.matrix;
+        dataType == DataType.matrix ||
+        // One cell whose low byte is the value, exactly as a `bool` (see `_cellsOfField`).
+        dataType == DataType.enum_;
     if (!supported) {
       throw ScriptCompileRefused(
         ScriptCompileFault.bindingType,
@@ -890,8 +910,17 @@ class _ProgramFrontEnd {
   /// the field's index inside the field's `BlockInfo` word, which the app resolves exactly as it
   /// resolves a name (`Script Language.md:91`); a multi-key field resolves to its lowest key,
   /// because the field is one record and its keys are that record's cells.
+  ///
+  /// A KEYED reference (`@Block.Field[k]`) names one key of that record. The field is resolved
+  /// first, exactly as above - so a field the device does not have is still refused by
+  /// [ScriptCompileFault.unresolvedBinding] and an ambiguous name by
+  /// [ScriptCompileFault.ambiguousName] - and the key is then a second lookup in the same table
+  /// (`Name[key]`, built by `scriptFieldsFromSites`). The key's own `BlockInfo` carries the key
+  /// byte, so the access that follows is an ordinary link: one address, one length, one type.
   ScriptFieldBinding _resolveField(ScriptFieldRef ref, int line, String what) {
     ScriptFieldBinding? found;
+    // The stored name a keyed reference is looked up under, once the field itself resolved.
+    String? storedName;
     if (ref.byNumber) {
       for (final candidate in fields.values) {
         final info = candidate.target;
@@ -912,7 +941,10 @@ class _ProgramFrontEnd {
           'of blocks and fields): the reference is refused rather than resolved to a pick',
         );
       }
-      if (keys != null) found = fields[keys.single];
+      if (keys != null) {
+        storedName = keys.single;
+        found = fields[storedName];
+      }
     }
     if (found == null) {
       throw ScriptCompileRefused(
@@ -922,7 +954,126 @@ class _ProgramFrontEnd {
         'resolved to a guessed BlockInfo (Script Language.md:83)',
       );
     }
-    return found;
+    if (!ref.keyed) return found;
+    return _resolveKey(ref, line, what, storedName);
+  }
+
+  /// The binding of the key a keyed [ref] names, from the same table [field] resolved in.
+  ///
+  /// `what` and the field's own spelling are in every refusal, so a sentence names the field AND
+  /// the key it refused. The three outcomes are distinct by kind - a field that holds one value
+  /// cannot be keyed at all ([ScriptCompileFault.keyOnSingleValue]), a key the field does not have
+  /// is [ScriptCompileFault.missingKey], and a key the compile cannot resolve to a whole number is
+  /// [ScriptCompileFault.malformedSource] - because each is repaired differently.
+  ScriptFieldBinding _resolveKey(
+    ScriptFieldRef ref,
+    int line,
+    String what,
+    String? storedName,
+  ) {
+    final key = _keyOf(ref.key!, line, ref);
+    final base = ref.text;
+    final name = storedName ?? base;
+    final keyed = '${ref.byNumber ? base : name}[$key]';
+    final binding = fields[keyed];
+    if (binding != null) return binding;
+    // Which of the three: does ANY key of the field stand in the table? A field with keys has
+    // `Name[key]` entries; a field that holds one value has none, because a subscript on it is
+    // never a key.
+    final anyKey = fields.keys.any(
+      (k) => k.startsWith('${ref.byNumber ? base : name}[') && k.endsWith(']'),
+    );
+    if (!anyKey) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.keyOnSingleValue,
+        line,
+        '$what, ${ref.writtenAt}, names a key of ${ref.atText}, which holds one value: a key of a '
+        'field that has no keys is not an address, so the reference is refused rather than read '
+        'as the field itself',
+      );
+    }
+    final keys = <int>[];
+    for (final k in fields.keys) {
+      if (!k.startsWith('${ref.byNumber ? base : name}[') || !k.endsWith(']')) {
+        continue;
+      }
+      final parsed = int.tryParse(k.substring(k.lastIndexOf('[') + 1, k.length - 1));
+      if (parsed != null) keys.add(parsed);
+    }
+    keys.sort();
+    throw ScriptCompileRefused(
+      ScriptCompileFault.missingKey,
+      line,
+      '$what, ${ref.writtenAt}, names key $key of ${ref.atText}, and the field has '
+      '${keys.length} key(s) (${keys.join(', ')}): a key the register does not hold is not an '
+      'address, so the reference is refused',
+    );
+  }
+
+  /// The whole number a key expression names, resolved at compile time.
+  ///
+  /// A literal, a `const`, and a top-level name declared with a literal initializer that no body
+  /// stores into are all values the compile can read (`literalValues`); `+`, `-` and `*` over
+  /// those, and a bracketed expression, are folded here with `int` arithmetic. `Script
+  /// Language.md:117`'s "a subscript's index is a number written in the text" is the rule for a
+  /// container element; a register key is different in kind, because the key is part of the address
+  /// a LINK carries and a link is static - the ISA has no keyed access instruction - so a key the
+  /// compile cannot fold has no address to name and is refused.
+  int _keyOf(ScriptExpression key, int line, ScriptFieldRef ref) {
+    final value = _foldKey(key);
+    if (value == null) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.malformedSource,
+        line,
+        'line $line: the key of ${ref.writtenAt} is not a whole number the compile can resolve: a '
+        'key is a literal, a const, or a top-level name whose value is a literal, and a link '
+        'carries one address, so there is no run-time key',
+      );
+    }
+    if (value < 0) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.missingKey,
+        line,
+        'the key ${ref.keySource} of ${ref.atText} is negative, and a key is an index in '
+        '0..255 (Register.md, BlockInfo): the reference is refused',
+      );
+    }
+    return value;
+  }
+
+  /// [expression] as a whole number, or null when it is not one the compile can read.
+  int? _foldKey(ScriptExpression expression) {
+    if (expression is ScriptLiteral) {
+      final number = expression.number;
+      if (number == null) return null;
+      if (number is int) return number;
+      if (number == number.roundToDouble()) return number.toInt();
+      return null;
+    }
+    if (expression is ScriptNameRef && expression.member == null) {
+      final literal = literalValues[expression.name];
+      if (literal == null) return null;
+      final number = literal.number;
+      if (number is int) return number;
+      if (number != null && number == number.roundToDouble()) return number.toInt();
+      return null;
+    }
+    if (expression is ScriptUnary && expression.op == ScriptUnaryOp.negate) {
+      final inner = _foldKey(expression.operand);
+      return inner == null ? null : -inner;
+    }
+    if (expression is ScriptBinary) {
+      final left = _foldKey(expression.left);
+      final right = _foldKey(expression.right);
+      if (left == null || right == null) return null;
+      return switch (expression.op) {
+        ScriptBinaryOp.add => left + right,
+        ScriptBinaryOp.subtract => left - right,
+        ScriptBinaryOp.multiply => left * right,
+        _ => null,
+      };
+    }
+    return null;
   }
 
   void _planConstant(ScriptConstDecl constant) {
@@ -1260,8 +1411,17 @@ class _ProgramEmitter {
   /// The link covering one cell of [alias]'s field: 4 bytes at the element's
   /// offset, because an element access is a link of its own (settled
   /// 2026-12-05).
-  int _elementLink(_AliasCells alias, int element) =>
-      front.linkFor(alias.field, offset: element * 4, length: 4);
+  ///
+  /// The last cell of a field whose length is not a multiple of four carries only the bytes the
+  /// field has: a one-byte `bool` row or a script input declared `Bool` is ONE cell, and a link of
+  /// four bytes at offset 0 would reach past its value, which the device refuses at load
+  /// (`ScriptLoader.h`: `Offset + Length > Meta.Size`). The interpreter copies the link's length,
+  /// so a short link moves the low byte and nothing else (`ScrBytesFromCells`).
+  int _elementLink(_AliasCells alias, int element) {
+    final remaining = alias.field.size - element * 4;
+    final length = remaining >= 4 ? 4 : (remaining < 1 ? 1 : remaining);
+    return front.linkFor(alias.field, offset: element * 4, length: length);
+  }
 
   /// Pushes cell [element] of [slot]'s value: a `Push` for a body cell, a live
   /// `ReadField` for an alias, which has no cell to push.

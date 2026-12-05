@@ -722,7 +722,7 @@ class _Projection {
   void _fieldAtom(ScriptFieldRef field, int rowIndex) {
     final start = _offsetOf(field.line, field.column);
     if (start == null) return;
-    final written = field.atText;
+    final written = field.writtenAt;
     final end = start + written.length;
     if (end > text.length || text.substring(start, end) != written) return;
     atoms.add(

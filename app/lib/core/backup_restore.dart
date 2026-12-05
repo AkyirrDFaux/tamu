@@ -852,6 +852,16 @@ class RestorePlan {
   int get selectedCount => items.where((i) => i.selected && i.ready).length;
   int get issueCount => items.where((i) => i.issue != null).length;
 
+  /// Every script entry the plan carries, which is what states a script's own rows for a target
+  /// that has not loaded the slot yet (`scriptFieldsForLive`'s `scripts`).
+  ///
+  /// A script's inputs and outputs are RAM: they are real Register rows at run time
+  /// (`Script.<slot>` field 1/2 key K), but no device read can answer for a slot that is not
+  /// loaded, and the walk skips script blocks. The archive's declarations are the only statement of
+  /// those rows, and a cross-script link (`@Script_4.Input[0]`) needs one to compile.
+  List<BackupScript> get archivedScripts =>
+      items.map((item) => item.script).whereType<BackupScript>().toList(growable: false);
+
   /// Re-resolves every item against the current [deviceTargets], then re-classifies the whole
   /// plan against what those targets hold ([classify]).
   ///
@@ -988,7 +998,7 @@ class RestorePlan {
           try {
             final compile = compileArchivedScript(
               item.script!,
-              fields: scriptFieldsForLive(target),
+              fields: scriptFieldsForLive(target, scripts: archivedScripts),
             );
             final compiled = compile.compiled;
             if (compiled != null) {
@@ -2952,14 +2962,38 @@ typedef ScriptFieldSite = ({
 /// resolved against, so every caller builds the map from a device read, never from a table of
 /// known blocks. One entry per field name: a multi-key field's keys are that field's cells, and the
 /// compile takes the lowest key for a name (`_resolveField`).
+///
+/// A field that is a store of KEYED ROWS also carries one entry per key - `Name[key]` and
+/// `@T.F[key]`, each its own `BlockInfo` - so `@Block.Field[k]` (card t_579e5b5e) resolves to that
+/// key's address, byte length and type. A field holds keyed rows when its block is one of the two
+/// keyed-row stores (a dynamic block: every `(field, key)` is its own row with its own `ValueInfo`;
+/// a loaded script: `Script[2].f1.k5 (Input)`, one key per declared input or output), or when it
+/// answered more than one key. A single-value field of a static block - `Panel.Lux`, one record at
+/// key 0 - has NO keyed entry: the compile reads that absence as "there is no key to choose" and
+/// refuses the subscript (`ScriptCompileFault.keyOnSingleValue`) instead of quietly reading the
+/// field.
 Map<String, ScriptFieldBinding> scriptFieldsFromSites(
   Iterable<ScriptFieldSite> sites,
 ) {
+  final all = sites.toList(growable: false);
+  final keysByName = <String, Set<int>>{};
+  final keyedNames = <String>{};
+  for (final site in all) {
+    final name = '${site.blockName}.${site.fieldName}';
+    (keysByName[name] ??= <int>{}).add(site.key);
+    if (isDynamicType(site.blockType) || isScriptType(site.blockType)) {
+      keyedNames.add(name);
+    }
+  }
+  for (final entry in keysByName.entries) {
+    if (entry.value.length > 1) keyedNames.add(entry.key);
+  }
   final out = <String, ScriptFieldBinding>{};
   final byName = <String>{};
-  for (final site in sites) {
+  final byNumeric = <String>{};
+  for (final site in all) {
     final name = '${site.blockName}.${site.fieldName}';
-    if (!byName.add(name)) continue;
+    final numeric = '@${site.blockType}.${site.field}';
     final binding = ScriptFieldBinding(
       target: makeBlockInfo(
         site.blockType,
@@ -2972,11 +3006,115 @@ Map<String, ScriptFieldBinding> scriptFieldsFromSites(
       size: site.meta.size,
       readOnly: site.meta.readOnly,
     );
-    out[name] = binding;
-    out['@${site.blockType}.${site.field}'] = binding;
+    if (keyedNames.contains(name)) {
+      out.putIfAbsent('$name[${site.key}]', () => binding);
+      out.putIfAbsent('$numeric[${site.key}]', () => binding);
+    }
+    if (byName.add(name)) out[name] = binding;
+    if (byNumeric.add(numeric)) out[numeric] = binding;
   }
   return out;
 }
+
+/// One row a loaded script exposes through the Register: `Script_<slot>.Input[k]` (field 1) or
+/// `.Output[k]` (field 2), with the type and byte size the script declares for it.
+typedef ScriptRow = ({
+  int field,
+  int key,
+  String fieldName,
+  int type,
+  int size,
+  bool readOnly,
+});
+
+/// The Register field index of a loaded script's inputs and outputs
+/// (`Core/Services/ScriptDefs.h`, `SCRIPT_FIELD_INPUT`/`SCRIPT_FIELD_OUTPUT`; the app's
+/// `ScriptField`).
+const int scriptInputField = 1;
+const int scriptOutputField = 2;
+
+/// The written block name of a loaded script slot: `Script 2`, written `Script_2`.
+///
+/// The register addresses a script by its GLOBAL slot - `Script[2].f1.k5 (Input)`
+/// (`scriptRegisterLabel`) - and a loaded slot has no name of its own (the Script service owns the
+/// file↔slot map), so the name is built from the slot rather than from whatever the block meta
+/// answered. One name per slot is what makes a cross-script link addressable at all.
+String scriptRowBlockName(int slot) => 'Script $slot';
+
+/// One loaded script slot's rows as compile sites.
+///
+/// `Core/Services/ScriptProgram.h`'s `GetIoPointer`/`SetEntry` are what make these real Register
+/// rows: an input (field 1) is read and writable through `SetEntry`, an output (field 2) is read
+/// only, and each key is one declared input or output. Their metadata is the script's own
+/// declaration, so a link placed inside one carries that row's byte length.
+List<ScriptFieldSite> scriptRowSites(int slot, Iterable<ScriptRow> rows) => [
+  for (final row in rows)
+    (
+      blockType: scriptTypeForIndex(slot),
+      instance: scriptInstanceForIndex(slot),
+      blockName: scriptRowBlockName(slot),
+      field: row.field,
+      key: row.key,
+      fieldName: row.fieldName,
+      meta: ValueInfo(
+        type: row.type,
+        size: row.size,
+        flags: row.readOnly ? ValueFlags.readOnly : 0,
+      ),
+    ),
+];
+
+/// The rows a loaded script block ANSWERED for, as compile sites.
+///
+/// [blocks] are the script blocks a read of the register answered (`readScriptBlocks`), whose
+/// fields are already the Input/Output categories, one key per declared row.
+List<ScriptFieldSite> scriptBlockRowSites(Iterable<VisitedBlock> blocks) => [
+  for (final block in blocks)
+    for (final field in block.fields)
+      (
+        blockType: block.type,
+        instance: block.instance,
+        blockName: scriptRowBlockName(globalIndexFor(block.type, block.instance)),
+        field: field.field,
+        key: field.key,
+        fieldName: field.fieldName,
+        meta: field.meta,
+      ),
+];
+
+/// The rows an archive's own script entries state: input k is `Script_<slot>.Input[k]`, output k
+/// is `.Output[k]`.
+///
+/// A script's inputs and outputs are RAM, so no setup archive carries their rows and
+/// `walkDeviceBlocks` skips script blocks: the DECLARATIONS in the entry are the only statement of
+/// each row's type and size, and they are exactly what the device exposes for that slot once the
+/// file is loaded (`InMeta`/`OutMeta` come from the same declaration). That is why a restore
+/// compiles against the archive's own entries - the target cannot answer for a script it has not
+/// loaded yet - and why a cross-script link still has an address when the device's own map cannot
+/// carry it.
+List<ScriptFieldSite> archivedScriptRowSites(Iterable<BackupScript> scripts) => [
+  for (final script in scripts)
+    ...scriptRowSites(script.slot, [
+      for (var i = 0; i < script.inputs.length; i++)
+        (
+          field: scriptInputField,
+          key: i,
+          fieldName: 'Input',
+          type: dataTypeFromWord(script.inputs[i].type)?.value ?? DataType.none.value,
+          size: script.inputs[i].size,
+          readOnly: false,
+        ),
+      for (var i = 0; i < script.outputs.length; i++)
+        (
+          field: scriptOutputField,
+          key: i,
+          fieldName: 'Output',
+          type: dataTypeFromWord(script.outputs[i].type)?.value ?? DataType.none.value,
+          size: script.outputs[i].size,
+          readOnly: true,
+        ),
+    ]),
+];
 
 /// The Register fields a text compile resolves a document's `@Block.Field` against, from the
 /// TARGET device's own snapshot: its static and dynamic blocks with the `ValueInfo` each field
@@ -2984,20 +3122,27 @@ Map<String, ScriptFieldBinding> scriptFieldsFromSites(
 ///
 /// Both written forms are keys - `@12.2` for a numeric reference and `Block.Field` (stored names,
 /// folded) for a named one - so a document is compiled the same way whichever form it writes.
-Map<String, ScriptFieldBinding> scriptFieldsForLive(LiveDevice device) =>
-    scriptFieldsFromSites([
-      for (final block in device.blocks)
-        for (final entry in block.entries)
-          (
-            blockType: block.type,
-            instance: block.instance,
-            blockName: block.name,
-            field: entry.field,
-            key: entry.key,
-            fieldName: entry.fieldName,
-            meta: entry.meta,
-          ),
-    ]);
+///
+/// [scripts] are the archive's own script entries when a caller has them: they carry the rows a
+/// loaded script exposes (`Script_<slot>.Input[k]`/`.Output[k]`) that a device snapshot cannot,
+/// because the walk skips script blocks and because a target may not hold the slot yet.
+Map<String, ScriptFieldBinding> scriptFieldsForLive(
+  LiveDevice device, {
+  Iterable<BackupScript> scripts = const [],
+}) => scriptFieldsFromSites([
+  for (final block in device.blocks)
+    for (final entry in block.entries)
+      (
+        blockType: block.type,
+        instance: block.instance,
+        blockName: block.name,
+        field: entry.field,
+        key: entry.key,
+        fieldName: entry.fieldName,
+        meta: entry.meta,
+      ),
+  ...archivedScriptRowSites(scripts),
+]);
 
 /// The same map from a device WALK (`walkDeviceBlocks`), which is what a page has.
 ///
@@ -3005,20 +3150,27 @@ Map<String, ScriptFieldBinding> scriptFieldsForLive(LiveDevice device) =>
 /// declarations to read bindings from: it resolves the document's links against the device's
 /// metadata exactly as a restore does, through the one walk that decides which fields a device has
 /// and how they are named.
-Map<String, ScriptFieldBinding> scriptFieldsForWalk(DeviceWalk walk) =>
-    scriptFieldsFromSites([
-      for (final block in walk.blocks)
-        for (final field in block.fields)
-          (
-            blockType: block.type,
-            instance: block.instance,
-            blockName: block.name,
-            field: field.field,
-            key: field.key,
-            fieldName: field.fieldName,
-            meta: field.meta,
-          ),
-    ]);
+///
+/// [scriptBlocks] are the script blocks a page read beside the walk (`readScriptBlocks`): the walk
+/// itself skips them, and the rows they answer for are what makes `Script_<slot>.Input[k]` - a
+/// script's own storage and another script's - addressable from a text.
+Map<String, ScriptFieldBinding> scriptFieldsForWalk(
+  DeviceWalk walk, {
+  Iterable<VisitedBlock> scriptBlocks = const [],
+}) => scriptFieldsFromSites([
+  for (final block in walk.blocks)
+    for (final field in block.fields)
+      (
+        blockType: block.type,
+        instance: block.instance,
+        blockName: block.name,
+        field: field.field,
+        key: field.key,
+        fieldName: field.fieldName,
+        meta: field.meta,
+      ),
+  ...scriptBlockRowSites(scriptBlocks),
+]);
 
 /// Compiles an ARCHIVED script: its text, through the app's one compile door
 /// (`compileScriptDocument`), never the previous generation's encoder and never the image.
@@ -5005,7 +5157,7 @@ Future<RestoreReport> applyRestorePlan(
           } else {
             final compile = compileArchivedScript(
               script,
-              fields: scriptFieldsForLive(target),
+              fields: scriptFieldsForLive(target, scripts: plan.archivedScripts),
               warnings: scriptWarnings,
             );
             final compiled = compile.image;

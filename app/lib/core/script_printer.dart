@@ -118,7 +118,7 @@ class _ScriptPrinter {
 
   void _declaration(ScriptDeclaration declaration, int depth) {
     if (declaration is ScriptAliasDecl) {
-      _line(depth, '${declaration.name} := ${declaration.field.atText}');
+      _line(depth, '${declaration.name} := ${declaration.field.writtenAt}');
       return;
     }
     if (declaration is ScriptConstDecl) {
@@ -170,7 +170,7 @@ class _ScriptPrinter {
     if (statement is ScriptFieldStore) {
       _line(
         depth,
-        '${statement.field.atText} = ${_expression(statement.value)}',
+        '${statement.field.writtenAt} = ${_expression(statement.value)}',
       );
       return;
     }

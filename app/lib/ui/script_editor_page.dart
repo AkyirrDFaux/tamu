@@ -209,9 +209,13 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
 
   /// The field names the symbolic view offers beside the document's own: every field the page
   /// resolved for this script, written the way the language writes it (`Display.Frame`, `12.2`).
+  ///
+  /// A keyed row's numeric spelling (`@1012.1[2]`) is not offered: a banked block's `@T.F` form
+  /// cannot name which instance it means, so only the block's NAME can address a key without
+  /// ambiguity (`Script_2.Input[5]`), and the text writes that (card t_579e5b5e).
   List<String> get _scriptFieldChoices => [
     for (final key in _fields.keys)
-      if (key.startsWith('@')) key.substring(1),
+      if (key.startsWith('@') && !key.contains('[')) key.substring(1),
   ];
 
   /// Which program the instructions card is editing: null = the main program, otherwise an
@@ -958,14 +962,27 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   /// and Save resolves the same document against the same metadata. A device that does not answer
   /// leaves the map empty and the compile names the field it could not resolve - nothing guesses a
   /// `BlockInfo`.
+  ///
+  /// The walk skips script blocks by design, so the loaded slots are read beside it
+  /// (`readScriptBlocks`): a script's inputs and outputs ARE Register rows (`Script_<slot>.Input[k]`,
+  /// `.Output[k]`), and without them a text could not address its own storage or another script's
+  /// (`card t_579e5b5e`). The read is one field list and its rows per loaded slot, cached with the
+  /// walk for this open.
   Future<Map<String, ScriptFieldBinding>> _deviceFields() async {
     final cached = _deviceFieldMap;
     if (cached != null) return cached;
     try {
-      final walk = await walkDeviceBlocks(RegisterClient(deviceId: widget.deviceId));
+      final reg = RegisterClient(deviceId: widget.deviceId);
+      final walk = await walkDeviceBlocks(reg);
+      final scriptBlocks = walk == null
+          ? const <VisitedBlock>[]
+          : await readScriptBlocks(
+              reg,
+              slots: await ScriptClient(deviceId: widget.deviceId).loadedScripts(),
+            );
       final map = walk == null
           ? <String, ScriptFieldBinding>{}
-          : scriptFieldsForWalk(walk);
+          : scriptFieldsForWalk(walk, scriptBlocks: scriptBlocks);
       _deviceFieldMap = map;
       for (final binding in map.values) {
         _fieldsByInfo[binding.target] = binding;
