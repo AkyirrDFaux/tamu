@@ -12,6 +12,9 @@
 library;
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/script_compiler.dart'
+    show ScriptCompileFault, ScriptCompileRefused, compileScriptProgram;
+import 'package:tamuapp/core/script_frontend.dart' show lexScript, parseScriptLines;
 import 'package:tamuapp/core/script_write.dart';
 
 ScriptDocumentCompile compile(String text) => compileScriptDocument(text);
@@ -179,20 +182,41 @@ void main() {
 
     // A cycle through an arm is an edge like any other, so the call graph sees it: recursion is
     // refused by name, not as the "not proved before its caller" state the missing edge produced.
+    // The analysis names it first - its own list walks an arm's body too now (card t_1cbec59f) -
+    // and the compile's graph refuses the same tree when the checks are skipped, so a regression
+    // in `_collectCalls` cannot hide behind the analysis's earlier refusal.
     test('a call cycle through a switch arm is a recursion refusal', () {
-      final result = compile(
-        '(number r) fn f(number mode):\n'
-        '\tswitch (mode):\n'
-        '\t\tcase 0:\n'
-        '\t\t\treturn f(mode)\n'
-        '\t\tdefault:\n'
-        '\t\t\treturn 0\n'
-        'number n = f(0)\n',
-      );
+      const String text =
+          '(number r) fn f(number mode):\n'
+          '\tswitch (mode):\n'
+          '\t\tcase 0:\n'
+          '\t\t\treturn f(mode)\n'
+          '\t\tdefault:\n'
+          '\t\t\treturn 0\n'
+          'number n = f(0)\n';
+      final result = compile(text);
       expect(result.ok, isFalse);
-      expect(result.refusal!.name, 'SCRIPT_COMPILE_RECURSION');
-      expect(result.refusalText, 'SCRIPT_COMPILE_RECURSION: the call graph recurses (f -> f); '
-          'a frame is never live twice, so recursion is refused');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_RECURSION');
+      expect(result.errors.single.line, 1);
+      expect(result.errors.single.message, contains('f -> f'));
+
+      // The same tree with the checks skipped: the edges `_collectCalls` built still carry the
+      // arm's call, so the compile itself refuses the cycle.
+      final lexed = lexScript(text);
+      final tree = parseScriptLines(lines: lexed.lines, structNames: const {});
+      expect(
+        tree.program,
+        isNotNull,
+        reason: tree.diagnostics.map((diagnostic) => diagnostic.text).join('\n'),
+      );
+      expect(
+        () => compileScriptProgram(tree.program!),
+        throwsA(
+          isA<ScriptCompileRefused>()
+              .having((refusal) => refusal.fault, 'fault', ScriptCompileFault.recursion)
+              .having((refusal) => refusal.problem, 'problem', contains('f -> f')),
+        ),
+      );
     });
   });
 }

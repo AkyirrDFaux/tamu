@@ -1376,6 +1376,16 @@ class _Analyzer {
         for (final inner in loop.body) {
           _callsInStatement(inner, calls);
         }
+      // The selector is evaluated once and lowered before the arms, so a call written in it is an
+      // edge; an arm's body is statements, so a call written there is one too
+      // (`Script Language.md:145-160`). An arm's value is a literal (`:43`), never an expression.
+      case ScriptSwitch selection:
+        _callsInExpression(selection.selector, calls);
+        for (final arm in selection.cases) {
+          for (final inner in arm.body) {
+            _callsInStatement(inner, calls);
+          }
+        }
       case ScriptReturn returned:
         for (final value in returned.values) {
           _callsInExpression(value, calls);

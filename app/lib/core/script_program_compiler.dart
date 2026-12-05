@@ -483,6 +483,14 @@ class _ProgramFrontEnd {
             body(loop.body);
           case ScriptForSelector loop:
             body(loop.body);
+          // An arm's body is a statement list (`Script Language.md:158-160`), so a store written
+          // inside one is a store: the field it names is written whichever arm runs. Nothing else
+          // in a `switch` can hold one - the selector is an expression and an arm's value is a
+          // literal (`:43`).
+          case ScriptSwitch selection:
+            for (final arm in selection.cases) {
+              body(arm.body);
+            }
           default:
             break;
         }
