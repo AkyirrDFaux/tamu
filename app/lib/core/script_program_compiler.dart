@@ -1100,6 +1100,14 @@ class _ProgramFrontEnd {
         for (final element in bracket.elements) {
           _scanCalls(element, into);
         }
+      // A struct literal's field value is an `expression` (`Script Language.md:66`), and
+      // `_structLiteralAssign`/`_structLiteralArgument` lower it through `_value`, so a call there
+      // emits the `Call` a statement expression does. It has to be an edge here too, or the callee
+      // is laid out nowhere and `_resolve` reads `_laidOut` out of range instead of compiling.
+      case ScriptStructLiteral literal:
+        for (final field in literal.fields) {
+          _scanCalls(field.value, into);
+        }
       case ScriptUnary unary:
         _scanCalls(unary.operand, into);
       case ScriptBinary binary:
