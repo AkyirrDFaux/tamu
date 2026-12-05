@@ -1,17 +1,17 @@
 Use define `USE_SCRIPTS`.
 
-A script is a stored program run by a stack machine in the device's main loop, held in its own file `SCR_XXX` with a file id in 0x000-0xFFF and preloaded into RAM before it runs. The machine has a cell space of untyped 32-bit cells, a 32-cell stack, read and write bindings to block fields, and a data section of constants behind its code. Its types exist only in the app's metadata, and its values are reachable through its description block and binding records, never through [[Services/Register|Register]]. It has no runtime types: no instruction reads a type, converts by one or dispatches on one. It has no fields and no keys of its own; its outputs are writes to fields that [[Services/Register|Register]] already holds. It has no migration: the app recompiles stored scripts from the setup archive, and a file in the previous instruction format is refused at load. The source language that compiles to this format is [[Services/Script Language|Script Language]].
+A script is a stored program run by a stack machine in the device's main loop, held in its own file `SCR_XXX` with a file id in 0x000-0xFFF and preloaded into RAM before it runs. The machine has a cell space of untyped 32-bit cells, a 32-cell stack, links to block fields, and a data section of constants behind its code. Its types exist only in the app's metadata, and its values are reachable through its description block and the fields its links name, never through [[Services/Register|Register]]. It has no runtime types: no instruction reads a type, converts by one or dispatches on one. It has no fields and no keys of its own; its outputs are writes to fields that [[Services/Register|Register]] already holds. It has no migration: the app recompiles stored scripts from the setup archive, and a file in the previous instruction format is refused at load. The source language that compiles to this format is [[Services/Script Language|Script Language]].
 ### Model
-A script is a cell space, a stack, a set of bindings, a body and a data section.
+A script is a cell space, a stack, a set of links, a body and a data section.
 - A cell is 32 bits and carries no type on the device. `Number`, `Index`, `Bool`, `Colour` and the containers are compile-time views of the same cells ([[Data Formats]]).
 - The stack carries the operands and results of the instruction being executed. It holds no frame, and every value that outlives an instruction lives in a cell.
-- A binding is one block field and the cell range that mirrors it, of kind read or write ([[Services/Register|Register]]).
+- A link is one block field, named by a block index, a field index and key, a byte offset into the field and a byte length. It is a description of an address: a read moves the field's bytes onto the stack and a write moves cells into the field, so the field itself is what changes ([[Services/Register|Register]]).
 - The body is a run of 4-byte instructions, each an opcode word and a parameter word; the data section sits behind it, and the description block appended to the file carries the names, types and prose the app shows.
 
 The Scripts range is retired, and the addresses it held are absorbed into the dynamic range.
 ### Memory Layout
 #### Cell Space
-The cell space is `CellCount` cells of 4 bytes, little endian, indexed from 0 and 4-byte aligned by construction. A cell holds one scalar or one cell of a flattened container: a container occupies adjacent cells from its declared index, with no padding between elements. `CellCount` is a `uint16` and covers the cells of the script's own bodies and of every linked body; the loader checks it against the target's cell budget `SCR_CELL_BUDGET`, 4096 cells, and the app checks that total at compile time. The budget is a chosen limit, not a figure the format derives.
+The cell space is `CellCount` cells of 4 bytes, little endian, indexed from 0 and 4-byte aligned by construction. A cell holds one scalar or one cell of a flattened container: a container occupies adjacent cells from its declared index, with no padding between elements. `CellCount` is a `uint16` and covers the cells of the script's own bodies and of every linked body; a link occupies no cell, because it holds an address rather than a copy. The loader checks it against the target's cell budget `SCR_CELL_BUDGET`, 4096 cells, and the app checks that total at compile time. The budget is a chosen limit, not a figure the format derives.
 
 | Type | Cells | Note |
 | ---- | ----- | ---- |
@@ -49,7 +49,7 @@ An entry table is what a caller links to: `CallLib` names an entry by its librar
 
 An entry carries no argument or result address: with a stack, the arguments are where the calling convention puts them. Arguments are pushed left to right before the call, results are left on the stack left to right, and the callee pops its arguments in push order. A call site therefore pops `in_count` words and pushes `out_count`, fixed by the callee the app compiled in; a library's entry states the two numbers for it, and a local body's are the app's alone.
 #### Loaded Script
-A loaded slot holds the cell space, the `SCRIPT_STACK_CELLS` cells of the stack, the fault record and a copy of the body: this file's instructions, data words and binding records, sized as in the file, plus the instructions and data of every linked body. It is allocated once at load, as one block, and never resized or shared; a failed allocation is refused with `SCRIPT_REFUSE_MEMORY` and the byte count it asked for as its item. The appended bodies share this file's address spaces and each of those is 16 bits, so a file and its libraries above 65,535 instructions or 65,535 data words in total cannot be represented and are refused with `SCRIPT_REFUSE_MEMORY` and item `0xFFFF`.
+A loaded slot holds the cell space, the `SCRIPT_STACK_CELLS` cells of the stack, the fault record and a copy of the body: this file's instructions, data words and link descriptions, sized as in the file, plus the instructions and data of every linked body, and one resolved address and one writability flag per link, in the slot's own address table. It is allocated once at load, as one block, and never resized or shared; a failed allocation is refused with `SCRIPT_REFUSE_MEMORY` and the byte count it asked for as its item. The appended bodies share this file's address spaces and each of those is 16 bits, so a file and its libraries above 65,535 instructions or 65,535 data words in total cannot be represented and are refused with `SCRIPT_REFUSE_MEMORY` and item `0xFFFF`.
 
 The body is copied into RAM at load and the VM executes that copy. Rewriting the stored file under a running script cannot reach it.
 ### Execution Model
@@ -59,7 +59,7 @@ The body is copied into RAM at load and the VM executes that copy. Rewriting the
 | Stopped | 0 | At instruction 0, waiting to be started. |
 | Running | 1 | Executing instructions. |
 | Paused | 2 | Halted by a request, instruction pointer above 0. |
-| Waiting | 3 | Parked on a time, a condition or a field operation. |
+| Waiting | 3 | Parked on a time or a condition. |
 | Finished | 4 | Reached a `Halt`. |
 | Error | 5 | Stopped by a fault; the fault record names the instruction and the code. |
 | Reserved-but-not-ready | 6 | The slot exists and cannot run yet; it leaves by becoming Stopped or by being released. |
@@ -73,23 +73,19 @@ A dispatch runs instructions from the current one until the script reaches `Halt
 
 The backstop is a per-dispatch budget of 2,048 instructions, and the counter resets at the start of every dispatch. A dispatch that would run past it faults with `SCRIPT_ERR_BUDGET` rather than parking, so a loop the app failed to yield is visible instead of looking like smooth running.
 #### Slot Order
-Slot order decides what a script sees in a pass. A script's outputs reach their fields at the end of its own dispatch, so a lower slot's write is visible to a higher slot in the same pass and to a lower slot in the next pass. Two scripts writing one field resolve to the higher slot per pass, and the app flags the pair as a warning.
-#### Binding Refresh
-A read binding copies its field into the bound cells immediately before that script's dispatch, on every dispatch, never only when the field carries a new value or a changed stamp. A write binding copies the bound cells into the field immediately after it. Neither is a device-wide barrier, and neither runs for a slot that does not execute, so a script in `Waiting`, `Paused`, `Finished` or `Error` keeps the values it had and reads its inputs again only when it runs again.
-
-A read binding's cells are ordinary cells, and the script may write them. A field changes only through a write binding, so a script that clamps or corrects its input declares a read binding and a write binding on the same field.
+Slot order decides what a script sees in a pass. A write lands at the instruction that runs it, and each slot is dispatched once in order, so a lower slot's write is visible to a higher slot in the same pass and to a lower slot in the next pass. Two scripts writing one field resolve to the higher slot per pass, and the app flags the pair as a warning.
 #### Waiting
 `Delay` parks the script until a wake time and yields; each pass costs one comparison and, when due, the script returns to Running at the next word. A span of 0 parks the script until the next pass.
 
 `WaitUntil` pops its condition, and on a zero it parks the script with the instruction pointer at its target, so the condition is recomputed from the target on every pass; the first non-zero result returns the script to Running.
 
-A field read or write with no answer yet parks the script for the reply or a 500 ms deadline. On the deadline the operation completes with `SCRIPT_ERR_TIMEOUT` as its status word and the script resumes. An instruction that parks does no further work in that pass, and a parked slot costs what its check costs: one comparison for time, one condition for `WaitUntil`, one answer check for a field operation.
+A foreign field operation answers in its own dispatch with its status word, and that status carries `SCRIPT_ERR_TIMEOUT` when the reply does not come within 500 ms. An instruction that parks does no further work in that pass, and a parked slot costs what its check costs: one comparison for time, and one condition for `WaitUntil`.
 #### Faults
-A fault sets the state to Error, records the offending instruction and its code on the slot, writes one log entry through [[Services/Log Handler|Log Handler]], and stops the slot at the fault. A faulted dispatch writes no outputs, so a script that faults leaves the fields it binds as they were. `Start` clears the fault and restarts at instruction 0, and `Unload` discards the slot.
+A fault sets the state to Error, records the offending instruction and its code on the slot, writes one log entry through [[Services/Log Handler|Log Handler]], and stops the slot at the fault. The writes before the fault have landed and the ones after it never run, so a fault is not undone. `Start` clears the fault and restarts at instruction 0, and `Unload` discards the slot.
 
-An instruction that faces the outside world never faults: a field operation, a `Log` and a script verb carry their outcome as a status word, and only an internal failure sets Error.
+An instruction that faces the outside world reports its outcome as a status word and does not fault, with one exception: a local field access whose link no longer resolves faults with `SCRIPT_ERR_ACCESS`, because it has no value to give. Only an internal failure and that access set Error.
 #### Proven by the App
-Before the file is written, the app proves the stack depth at every instruction and that one depth reaches every branch target and every call, that no two live frames share a cell, that every cell index and constant offset exists, and that every body ends with `Return` and the main body with `Halt`. A file that fails these proofs is never written, so a load refusal means the device found something the app could not see. The device re-checks what the file makes cheap at load: index ranges, branch and call targets, library function indices, constant offsets, and every binding against the metadata [[Services/Register|Register]] holds. It trusts the depth the app computed and guards it with one comparison per push.
+Before the file is written, the app proves the stack depth at every instruction and that one depth reaches every branch target and every call, that no two live frames share a cell, that every cell index and constant offset exists, and that every body ends with `Return` and the main body with `Halt`. A file that fails these proofs is never written, so a load refusal means the device found something the app could not see. The device re-checks what the file makes cheap at load: index ranges, branch and call targets, library function indices, constant offsets, and every link against the metadata [[Services/Register|Register]] holds. It trusts the depth the app computed and guards it with one comparison per push.
 ### Instruction Encoding
 #### Instruction Format
 An instruction is exactly two words, 4 bytes: an opcode word and a parameter word, each 16 bits and little endian. The opcode word carries the opcode byte in bits 15-8 and 0 in bits 7-0. The parameter word carries the instruction's one parameter, and 0 where the opcode has none, so every instruction is 4 bytes and the instruction part is addressed by index.
@@ -102,8 +98,9 @@ A parameter carries no type tag: the opcode fixes its space and its width. The s
 - A literal is the parameter word, sign-extended into the 32-bit cell; a value outside -32,768 to 32,767 is a constant in the data section.
 - A transfer count is the parameter word, up to 65,535 cells; the instruction's stack effect fixes how many it moves.
 - An operand count is the parameter word, which allows up to 65,535; the stack bounds it far below that, since a vector operation needs `2n` cells of the 32-cell stack. It is `n` cells for a scalar operation whose fold is well defined and stated - `Subtract` and `Divide` fold left to right from the deepest cell - and `2n` for a vector operation, whose stack effects the instruction table carries.
+- A field access is the link index in the high byte and the cells to move in the low byte, so a file declares at most 255 links and one access moves at most 255 cells. The load bounds the count by the link's length and by `StackDepth`.
 
-A field operation's cell count is the field's own length, which [[Services/Register|Register]] holds and the load checks, so the number is not in the instruction and the effect at every site is static.
+A field access names a link and the cells it moves. The load checks that count against the link's own byte length, which [[Services/Register|Register]] holds, so no access moves more than its field and the effect at every site is static.
 ### Instruction Set
 An opcode is one byte, held in bits 15-8 of the opcode word: the category in bits 7-5 and the instruction number in bits 4-0, so the byte is `category << 5 | number`. A binary operation takes its left operand from the deeper cell and its right operand from the top of the stack; an operation that takes a count pops its operands in the same order, the first operand deepest.
 
@@ -154,8 +151,8 @@ An opcode number keeps its value reserved when it is retired and is never reused
 | Time | `GetTime` | 0x6200 | 0 | 0 | 1 | Pushes the millisecond counter as a signed 32-bit integer. | - |
 | Time | `Yield` | 0x6300 | 0 | 0 | 0 | Parks the script until the next pass and does no further work in this one. | - |
 | Service | `Log` | 0x8000 | 0 | 1 | 0 | Writes one log entry carrying the popped 32-bit code. | - |
-| Service | `ReadField` | 0x8100 | Constant offset | `count` | `count + 1` | Copies the field's cells onto the stack and pushes the status on top; `count` is the field's length. | - |
-| Service | `WriteField` | 0x8200 | Constant offset | `count` | 1 | Writes the cells into the field and pushes the status; `count` is the field's length. | - |
+| Service | `ReadField` | 0x8100 | Link, cells | 0 | `count` | Reads `count` cells through the link onto the stack, the first cell deepest. | `ACCESS` on a link with no address |
+| Service | `WriteField` | 0x8200 | Link, cells | `count` | 0 | Writes `count` cells through the link into the field, the first cell lowest. | `ACCESS` on a link with no address or on a field that is read-only |
 | Service | `Nop` | 0x8400 | 0 | 0 | 0 | Does nothing. | - |
 | Service | `ReadFieldForeign` | 0x8500 | Constant offset | `count + 1` | `count + 1` | Reads a field on another device and pushes the values then the status; the device address is the deepest of the `count + 1` words it pops. | - |
 | Service | `WriteFieldForeign` | 0x8600 | Constant offset | `count + 1` | 1 | Writes a field on another device and pushes the status; the device address is the deepest of the `count + 1` words it pops. | - |
@@ -192,13 +189,13 @@ A basic block is a run of instructions with one entry and one exit: a branch tar
 
 `GetTime` pushes a plain integer, and the app converts it where a `Number` is expected, refusing the conversion where the count would exceed a Q16.16 integer part of 32,767 s. `Delay`'s parameter word is the span, 0-65,535 ms.
 
-A field operation pushes the values it fetched and then its status, so the status is the first word an author reads and the values survive beneath it; an operation with no value of its own, a write or a script verb, pushes the status alone. A field operation that cannot complete pushes its full effect: the status word carries `SCRIPT_ERR_TIMEOUT` or `SCRIPT_ERR_REGISTER` and the value words are 0, so the stack effect is identical whichever path ran. A script verb that fails pushes its refusal code as the status word (see Refusal and Fault Codes).
+A local field access pushes the cells it read or consumes the cells it writes, and neither kind pushes a status: the load proved the link, so the instruction either runs or faults. The two foreign operations keep a status word and carry their values beneath it, so a read of another device's field pushes its values and then its status, and a write pushes the status alone. A foreign operation that cannot complete pushes its full effect: the status word carries `SCRIPT_ERR_TIMEOUT` or `SCRIPT_ERR_REGISTER` and the value words are 0, so the stack effect is identical whichever path ran. A script verb that fails pushes its refusal code as the status word (see Refusal and Fault Codes).
 
 `Error`'s parameter word holds the code, and its low 8 bits are the fault code, because the fault record's code is a `uint8`. Start, stop, pause and resume are separate verbs, not values of one instruction.
 
 `Push`, `PushN` and `PushConst` move cells onto the stack, `Store` and `PullN` move them back, and `PushImm` pushes a literal. An assignment is one of the pushes followed by a `Store`, and a value used twice is pushed twice.
 
-`Copy` and `CopyFromConst` are the two range copies, and pop 2 push 0 is why they are copies and not pushes: the destination index is on top of the stack and the source index or constant offset beneath it. A container store and a multi-value binding use `Copy`, and a copy whose source is a run of data words uses `CopyFromConst`. The count is the parameter word, so one copy moves up to 65,535 cells.
+`Copy` and `CopyFromConst` are the two range copies, and pop 2 push 0 is why they are copies and not pushes: the destination index is on top of the stack and the source index or constant offset beneath it. A container store and a move of several cells between cells use `Copy`, and a copy whose source is a run of data words uses `CopyFromConst`. The count is the parameter word, so one copy moves up to 65,535 cells.
 
 `Call` and `CallLib` both push the return word on the call stack and jump to a first instruction, and the parameter is the whole difference: `Call` carries the instruction index of a function compiled into this body, patched like a branch target, and `CallLib` carries the library slot in the high 4 bits and the function index in the low 12. The loader refuses a `CallLib` whose slot is at or above `LibraryCount` or whose index is at or above that library's `FunctionCount`, with `SCRIPT_REFUSE_TARGET` and the parameter word as its item, so a bad pair never reaches execution; it then replaces the pair with the instruction index of the resolved entry, so the call costs one jump whichever opcode names it.
 
@@ -224,7 +221,7 @@ These instructions are produced by the app rather than written by an author.
 - The `PushImm` of a zero for `Transform` when the transform has no skew, and the data section: one data word per constant, one data word per cell of a wide literal, and the offset each `PushConst` and `CopyFromConst` carries.
 ### File Format
 #### Script File
-A script file is a 32-byte header followed by its parts in the order below. The header and the library table run together with no padding between them, so an odd `LibraryCount` leaves the code at 2 mod 4 and the padding lands once, before the code. Instructions and data words are 4 bytes and a binding record is 12 bytes, so every part behind the code is a whole number of 4-byte units and no further padding falls between them. The description block alone is arbitrary bytes, and it is last, so nothing follows it that needs aligning.
+A script file is a 32-byte header followed by its parts in the order below. The header and the library table run together with no padding between them, so an odd `LibraryCount` leaves the code at 2 mod 4 and the padding lands once, before the code. Instructions and data words are 4 bytes and a binding record is 8 bytes, so every part behind the code is a whole number of 4-byte units and no further padding falls between them. The description block alone is arbitrary bytes, and it is last, so nothing follows it that needs aligning.
 
 | Part | Size | Note |
 | ---- | ---- | ---- |
@@ -232,7 +229,7 @@ A script file is a 32-byte header followed by its parts in the order below. The 
 | Library table | `LibraryCount` x 2 B | File ids, in link order. |
 | Code | `InstructionCount` x 4 B | The code: this file's instructions, an opcode word and a parameter word each. |
 | Data section | `DataCount` x 4 B | The constants, one data word each. |
-| Binding records | `BindingCount` x 12 B | Binding Record below. |
+| Binding records | `BindingCount` x 8 B | The link descriptions, Binding Record below. |
 | Description block | `DescriptionLength` B | Absent when the length is 0. |
 
 A library file carries no library table and no binding records, so its entry table of `FunctionCount` x 4 B entries starts at offset 32, directly behind its header, and its code follows it.
@@ -242,7 +239,7 @@ The code comes first and the data section directly behind it. The code starts at
 | Offset | Name                 | Size   | Note                                                                            |
 | ------ | -------------------- | ------ | ------------------------------------------------------------------------------- |
 | 0      | Properties           | uint16 | Below.                                                                          |
-| 2      | `CellCount`          | uint16 | Cells of the loaded cell space, this file's own bodies and every linked body.   |
+| 2      | `CellCount`          | uint16 | Cells of the loaded cell space, this file's own bodies and every linked body; a link occupies none. |
 | 4      | `LocalCellCount`     | uint16 | Cells of this file's own bodies.                                                |
 | 6      | `StackDepth`         | uint8  | Cells the app proved across the whole call graph, 1-32.                         |
 | 7      | `FunctionCount`      | uint8  | Entries in this file's entry table: a library's own functions, 0 in a script.   |
@@ -275,11 +272,11 @@ The instructions are the body, and the data section behind them is read from the
 
 A branch target, a `Call` target and a library entry are instruction indices, and every instruction is two words, so a target inside an instruction is impossible by arithmetic. The loader checks that a target lies inside the instruction-word part and nothing more.
 
-A body's addresses are checked against its own counts: this file's cell indices against `LocalCellCount` and its constant offsets against `DataCount`, a library's against that library's own `CellCount` and `DataCount`. A binding's range is checked against `CellCount`, because a binding mirrors a field into the whole loaded cell space and may name a linked body's cells.
+A body's addresses are checked against its own counts: this file's cell indices against `LocalCellCount` and its constant offsets against `DataCount`, a library's against that library's own `CellCount` and `DataCount`. A link is checked against the field instead, because it names no cell of the loaded space: its offset and length lie inside the field's value, which [[Services/Register|Register]] holds.
 
-A library body is linked, not copied into the file. At load the loader appends the library's instructions after the script's own, its data after the script's own data, and its cells after the script's own. The cell base of the first linked body is the header's `LocalCellCount`, and each later one is the previous library's cell base plus its `CellCount`; the data base of the first linked body is the file's `DataCount`, and each later one is the previous library's data base plus its `DataCount`. It then rebases the appended range in full: the instruction-word base is added to every branch target and every `Call` target; the data base is added to every constant offset a parameter carries; the cell base is added to every cell index a parameter carries, that is to every `Push` and `Store`; and each `CallLib` pair is replaced by that library's instruction-word base plus the `entry` its own table holds for it. An address the script forms on the stack - the source and destination of a `Copy`, the index of a `PushN` or `PullN`, the constant offset of a `CopyFromConst` - is a cell or data value rather than a parameter, so the loader neither rebases nor range-checks it and the app writes it against the whole loaded cell space; its range is a runtime `OPERAND` fault, and only a constant offset a parameter carries, in `PushConst` and the four field operations, is checked at load. A `CallLib` slot is checked against `LibraryCount` and every library the table names is checked for presence, so no call reaches a body that was not appended.
+A library body is linked, not copied into the file. At load the loader appends the library's instructions after the script's own, its data after the script's own data, and its cells after the script's own. The cell base of the first linked body is the header's `LocalCellCount`, and each later one is the previous library's cell base plus its `CellCount`; the data base of the first linked body is the file's `DataCount`, and each later one is the previous library's data base plus its `DataCount`. It then rebases the appended range in full: the instruction-word base is added to every branch target and every `Call` target; the data base is added to every constant offset a parameter carries; the cell base is added to every cell index a parameter carries, that is to every `Push` and `Store`; and each `CallLib` pair is replaced by that library's instruction-word base plus the `entry` its own table holds for it. An address the script forms on the stack - the source and destination of a `Copy`, the index of a `PushN` or `PullN`, the constant offset of a `CopyFromConst` - is a cell or data value rather than a parameter, so the loader neither rebases nor range-checks it and the app writes it against the whole loaded cell space; its range is a runtime `OPERAND` fault, and only a constant offset a parameter carries, in `PushConst` and the two foreign field operations, is checked at load. A `CallLib` slot is checked against `LibraryCount` and every library the table names is checked for presence, so no call reaches a body that was not appended.
 
-Linking is one level deep, a chosen limit rather than one the format derives: a library that names a library of its own, which is a `LibraryCount` above 0, or that declares binding records is refused with `SCRIPT_REFUSE_HEADER` and that library's file id. A binding is a script's own block I/O and the header has one `BindingCount` with no local counterpart, so a library's bindings could only be dropped.
+Linking is one level deep, a chosen limit rather than one the format derives: a library that names a library of its own, which is a `LibraryCount` above 0, or that declares binding records is refused with `SCRIPT_REFUSE_HEADER` and that library's file id. A link table is a script's own block I/O and the header has one `BindingCount` with no local counterpart, so a library's links could only be dropped.
 #### Description Block
 | Offset | Name | Size | Note |
 | ------ | ---- | ---- | ---- |
@@ -305,23 +302,26 @@ A load checks in this order and refuses at the first failure, naming the code an
 8. Every branch target, every `Call` target and every `CallLib` slot lies inside its space: a slot at or above `LibraryCount`, or a target outside the instruction-word part, refuses with `SCRIPT_REFUSE_TARGET` and the parameter word.
 9. Every instruction decodes: its opcode is assigned and its parameter lies inside its space.
 10. Every constant offset is below `DataCount`.
-11. Every binding's block field exists, its type and size match the field, and a write binding names a writable field.
+11. Every link resolves and every access names one: the block is registered, the block holds the field and key, the field's value covers the link's offset and length, and the access moves between 1 and the link's cells. A block that is not registered refuses with `SCRIPT_REFUSE_BINDING`, a block without that field or key with `SCRIPT_REFUSE_BINDING_FIELD`, a link that reaches past its field with `SCRIPT_REFUSE_BINDING_TYPE`, and a write through a read-only field with `SCRIPT_REFUSE_BINDING`; the item is the link index. A count of 0, above the link's cells or above `StackDepth` refuses with `SCRIPT_REFUSE_OPERAND` and the parameter word.
 12. Every library file's header is complete, the parts its counts imply are inside the file, its `LibraryCount` is 0, its own `StackDepth` does not exceed the calling file's `StackDepth`, its cells close this file's cell relation exactly, and its cells fit: a short header, a declared part outside the file, a library that names a library of its own or a library that declares binding records refuses with `SCRIPT_REFUSE_HEADER`; a `StackDepth` outside 1-32 or one above the calling file's, or a cell sum that does not equal `CellCount`, with `SCRIPT_REFUSE_STACK`.
 13. Every library file passes the body checks before it is appended: its words decode, every index is inside its own space, its branch targets lie inside its own instruction-word part, and every constant offset is inside its own data section; every `CallLib` into it names a function index below its `FunctionCount`, and the entry that index holds is resolved here. An unassigned opcode refuses with `SCRIPT_REFUSE_ENCODING`, an index or constant offset outside its space with `SCRIPT_REFUSE_OPERAND`, and a branch target outside its instruction-word part, or a `CallLib` pair that library cannot resolve, with `SCRIPT_REFUSE_TARGET`.
-14. The cells, the stack, the word copy and the data copy are allocated in one block, the body is copied, the linked bodies are appended and rebased - branch targets, `Call` targets, cell indices, constant offsets, and each `CallLib` pair replaced by the instruction index of its entry - and the slot becomes Stopped or Running.
+14. The cells, the stack, the word copy and the data copy are allocated in one block, the body is copied, the linked bodies are appended and rebased - branch targets, `Call` targets, cell indices, constant offsets, and each `CallLib` pair replaced by the instruction index of its entry - every link is resolved into the slot's address table with its writability flag, and the slot becomes Stopped or Running.
 15. A description block whose hash does not match the file is logged and the load proceeds.
 ### Binding Record
-A binding record is 12 bytes: its fields take 11 and one byte is reserved, so the `ValueInfo` word stays 4-byte aligned in a table read sequentially.
+A binding record is a link description: 8 bytes of four `uint16`, one per field region a script reaches, and the header's `BindingCount` sizes the table. A record carries no type, no cell and no kind - the block's own metadata supplies the type and the writability, and the instruction says whether it reads or writes.
 
 | Offset | Name | Size | Note |
 | ------ | ---- | ---- | ---- |
-| 0 | Target | uint32 | The field's `BlockInfo`: type 10bit, instance 6bit, field `uint8`, key `uint8`. |
-| 4 | Cell | uint16 | The first cell of the range. |
-| 6 | Kind | uint8 | 0 reads the field into the cells, 1 writes the cells into the field. |
-| 7 | Reserved | uint8 | 0. |
-| 8 | `ValueInfo` | uint32 | The declared type `uint16`, size `uint8`, flags 8bit; the size is the length of the range, at least 1. |
+| 0 | Block | uint16 | The block index: type 10bit, instance 6bit. |
+| 2 | Field | uint16 | The block table's field and key: field `uint8`, key `uint8`. |
+| 4 | Offset | uint16 | The byte offset into the field's value, 4 per cell. |
+| 6 | Length | uint16 | The bytes the link covers, 1 to the field's length. |
 
-The declared type and size are the compile-time view; the device compares them with the field's own metadata at load and never again. Every binding in a file resolves, or the load fails by item: the refusal names the binding's index and the code (`SCRIPT_REFUSE_BINDING`, `SCRIPT_REFUSE_BINDING_TYPE`). Every other binding rule is the app's: several scripts may read one field, no binding conflict is a device refusal, and a write binding to a read-only field is the one exception, because the write cannot succeed. A binding names a `BlockInfo`; there is no name binding and no file versioning. A script that binds no field still runs, and its values are reachable through the management CIDs.
+The block index and the field make the `BlockInfo` the Register speaks. A link is an address, not a copy: at load the loader resolves every record and puts the address of the field's value plus the record's offset in the slot's address table, one entry per link, with one flag byte that records whether that field is writable. An access carries the link index and the cells to move and uses that address, so a field is read or written at the instruction that names it and nothing is copied in or out around a dispatch. The description outlives resolution for the load check, for a fault that names its block and field, and for a link that resolves a second time.
+
+A static block's address cannot move, so its link resolves once and is never touched again. A dynamic block's link resolves again when the registry's structural generation moves - a block created or removed, a field added, removed or resized - once for every slot, before any slot is dispatched in that pass. A value written to a field moves no address and resolves nothing.
+
+Every link resolves, or the load fails with the link's index as its item, and the code says which part failed (see Refusals). Two scripts may link one field and nothing arbitrates between them; a link names a field by its block, field and key, and there is no name binding and no file versioning. A script that links no field still runs, and its values are reachable through the management CIDs.
 ### Refusal and Fault Codes
 A failure names its kind. A refusal is a load result of `uint8` where 0 is a loaded script, and its record carries the offending item as a `uint16`. Every refusal leaves the slot's `LoadFailed` record when the slot is empty, so the app reads the refusal back through CID 3; an occupied slot keeps its occupant and its record, and a slot at or above `MAX_SCRIPTS` has no record to leave.
 #### Refusals
@@ -335,14 +335,15 @@ A failure names its kind. A refusal is a load result of `uint8` where 0 is a loa
 | 5 | `SCRIPT_REFUSE_STACK` | `StackDepth` is 0 or above this target's limit, `CellCount` is above this target's cell budget, or the cell space cannot be allocated. |
 | 6 | `SCRIPT_REFUSE_LIBRARY` | A library file in the table is absent. |
 | 7 | `SCRIPT_REFUSE_TARGET` | A branch target, a `Call` target or a library entry lies outside the instruction-word part, or a `CallLib` pair names no function. |
-| 8 | `SCRIPT_REFUSE_OPERAND` | A cell index, constant offset or immediate lies outside its space. |
+| 8 | `SCRIPT_REFUSE_OPERAND` | A cell index, constant offset or immediate lies outside its space, or an access moves 0 cells, more than its link covers, or more than `StackDepth`. |
 | 9 | `SCRIPT_REFUSE_CONSTANT` | `ConstantFileId` names a constant file that is not present. |
 | 10 | `SCRIPT_REFUSE_CONSTANT_HASH` | The constant file is present and its bytes hash to a value other than `ConstantHash`. |
 | 11 | Reserved | Not used by this format; no load produces it. |
-| 12 | `SCRIPT_REFUSE_BINDING` | A binding's block field is absent, or a write binding names a read-only field. |
-| 13 | `SCRIPT_REFUSE_BINDING_TYPE` | A binding's declared type or size does not match its field. |
+| 12 | `SCRIPT_REFUSE_BINDING` | A link's block is not registered, or an access writes a link whose field is read-only. |
+| 13 | `SCRIPT_REFUSE_BINDING_TYPE` | A link's offset and length do not fit its field's value. |
 | 14 | `SCRIPT_REFUSE_MEMORY` | A loaded part cannot be allocated. |
-| 15-255 | Reserved | Not used by this format; no load produces it. |
+| 15 | `SCRIPT_REFUSE_BINDING_FIELD` | The block is registered and holds neither that field nor that key. |
+| 16-255 | Reserved | Not used by this format; no load produces it. |
 
 The item that travels with a refusal is the offending thing rather than a message, so the app resolves it against its own copy of the file.
 
@@ -354,9 +355,9 @@ The item that travels with a refusal is the offending thing rather than a messag
 | 5 | The value that failed: `StackDepth`, `CellCount`, `LocalCellCount` or a library's `StackDepth`. |
 | 6 | The absent library's file id. |
 | 7 | The branch target, `Call` target or `CallLib` parameter word. |
-| 8 | The cell index, constant offset or slot. |
+| 8 | The cell index, constant offset, slot or access parameter word. |
 | 9, 10 | The constant file id. |
-| 12, 13 | The binding record index. |
+| 12, 13, 15 | The link index. |
 | 14 | The bytes the load asked for, `0xFFFF` above 65,535. |
 
 | Code | Name | Note |
@@ -374,12 +375,13 @@ A fault is a code with the instruction that produced it, held in the slot's faul
 | 3 | `SCRIPT_ERR_OPERAND` | An operand outside its space: a zero divisor or modulus, a byte index above 3. |
 | 4 | `SCRIPT_ERR_BOUNDS` | An instruction, cell or branch target outside the loaded copy. |
 | 5 | `SCRIPT_ERR_STACK` | A push beyond `StackDepth`, a pop of an empty stack, or a ninth nested call. |
-| 6 | `SCRIPT_ERR_REGISTER` | The status of a field operation [[Services/Register|Register]] refused. |
-| 7 | `SCRIPT_ERR_TIMEOUT` | The status of a field operation that met its 500 ms deadline. |
+| 6 | `SCRIPT_ERR_REGISTER` | The status of a foreign field operation that [[Services/Register|Register]] refused. |
+| 7 | `SCRIPT_ERR_TIMEOUT` | The status of a foreign field operation that met its 500 ms deadline. |
 | 8 | `SCRIPT_ERR_NOT_IMPL` | An instruction the loader accepted and this build does not implement. |
 | 9 | `SCRIPT_ERR_BUDGET` | A dispatch ran past its 2,048-instruction budget, which no yielded loop reaches. |
+| 10 | `SCRIPT_ERR_ACCESS` | A local access whose link has no address - the block or field is gone, or the field no longer covers the link - or a write through a field that has become read-only. The record names the link, the block index and the field. |
 
-`SCRIPT_ERR_REGISTER` and `SCRIPT_ERR_TIMEOUT` reach a script as status words and never as faults, because an instruction that faces the outside world does not fault. Code 0 is universally no error, for a status and for a fault.
+`SCRIPT_ERR_REGISTER` and `SCRIPT_ERR_TIMEOUT` reach a script as status words and never as faults, because a foreign operation reports its outcome rather than faulting. `SCRIPT_ERR_ACCESS` is the one access failure that is a fault: a local access has no value to give and no status to push. Code 0 is universally no error, for a status and for a fault.
 ### Management Commands (050x)
 | Name | ID | Request | Response | Note |
 | ---- | -- | ------- | -------- | ---- |
@@ -390,7 +392,7 @@ A fault is a code with the instruction that produced it, held in the slot's faul
 | Set state | 4 | Script ID, action | Result code (uint8) | The action drives start, stop, pause and resume; start clears the fault. |
 | Read internal state | 5 | Script ID | Fragmentation, Cell space, Operation stack, Call stack (stream) | Editor debug; every buffer carries its depth. |
 | Move to instruction | 6 | Script ID, Instruction index (uint16) | Result code (uint8) | Editor debug; the index counts instructions, not words. |
-| Write Variable | 7 | Script ID, First cell index (uint16), Count (uint8), Cell values (uint32 each, stream) | Result code (uint8) | Editor debug; writes `count` cells, and a bound cell is overwritten by its next read binding, which is why the app uses it for debug. |
+| Write Variable | 7 | Script ID, First cell index (uint16), Count (uint8), Cell values (uint32 each, stream) | Result code (uint8) | Editor debug; writes `count` cells, which the script's next store overwrites, so the app uses it for debug only. |
 
 In CIDs 3-7 the script id is the loaded slot id. A slot holds one loaded script or nothing, and a file id and a slot are independent: slots run from 0 to `MAX_SCRIPTS` - 1, 256 on the core and 16 on the Valu, a per-target number the app queries.
 
