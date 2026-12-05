@@ -14,13 +14,17 @@ What is here is what the instruction set compiles, so the table below is where a
 | No `? :`; `select(c, a, b)` is the two-way choice. | `Select` is an instruction, and a ternary would be a second spelling of it. |
 | No bitwise operators, and `^` is not power; `pow(a, b)` names `Power`. | No instruction reads a cell as bits, and a cell is a number or an index. |
 | Assignment is a statement, never an expression. | `Store` pops the value and leaves nothing, so a store has no value to yield. |
+| No `++`, `--` or compound assignment (`+=`, `-=`, `*=`, `/=`). | A cell has no increment or update instruction, so `x = x + 1;` is the form and the doubled spelling has nothing extra to compile to. |
 | Every declaration is at the top level; a function's parameters are its only locals. | A name is one cell for the life of the script, and a block-scoped name would be a second view of the cell space that the picker has no row for. |
+| `const` is a compile-time value: its initialiser is one signed literal or one vector literal, and its name is not assignable. | Nothing evaluates an expression before the file is written, and a constant is a data word rather than a cell. |
 | No recursion; a call cycle is refused at compile. | Two frames share cells only when neither reaches the other, so a recursive frame would overwrite its caller's. |
 | Every loop yields; a loop whose back edge cannot be found is refused at compile. | `Yield` is the only word that gives the rest of a pass up, and an unyielded loop is the one way a script starves the device. |
 | `input x = FIELD;` is a live binding, not a copy of the field. | The file carries one binding record per declaration, which a one-off copy has nothing to compile to. |
 | A literal has no type of its own; it takes the type of the site that reads it. | A literal is a data word or a sign-extended parameter, not a typed constant. |
+| No leading zero on an integer, and a decimal needs a digit on both sides: `010`, `.5` and `5.` are refused. | One spelling per value keeps the printed text the text the parser reads back, and C reads `010` as octal. |
 | Division by zero faults and overflow saturates; C leaves both undefined. | A fault names its instruction and its code, and a saturated value keeps the pass running. |
 | No `for`, `do`, `switch`, `break`, `continue` or `goto`. | `While` and `If` are the only Flow instructions that branch, and every other form lowers to the same `Jump`. |
+| `yield` and `wait until` are statement forms C has none of. | `Yield` ends the pass and a parked slot is a format feature, so each is a source word rather than a library call. |
 | No `/* */`; a comment runs to the end of its line. | The line is the unit the picker shows and the printer emits, and a comment that spans lines has no place in either. |
 | No strings, tables, pointers or arrays that grow. | The cell space is fixed before the file is written, and every address in it is a compile-time number. |
 ### Grammar
@@ -111,7 +115,7 @@ Types are compile-time views of untyped cells, and the device has none: no instr
 
 A `number` position is an assignment, an initialiser, an argument, a `return`, an element of a vector literal or an operand of arithmetic; a comparison's operand is not one, and compares in its own representation. A literal takes the type of its site. `0` at a `number` site is 0, and at an `index` site it is 0; a literal with a fractional part at an `index` site is refused. A `number` literal is rounded to the nearest Q16.16 value when the file is written, and the literal keeps its written decimal in the source, so two spellings that round to one cell stay two literals. `true` is 1 and `false` is 0. A hex literal at a `colour` site is the cell's 32-bit value, so the lowest byte is R: `0xFF8040FF` is R 0xFF, G 0x40, B 0x80, A 0xFF. A vector literal holds one expression per element, its length is the declared `N`, and a `const` vector is a run of data words. A constant's initialiser is a single literal, signed or not, or a single vector literal: the data section holds values, and nothing evaluates an expression before the file is written.
 ### Arithmetic
-Every `+`, `-`, `*` and `/` is Q16.16 arithmetic, and the result is rounded to the nearest 1/65536. Division by zero faults the instruction that divides with `SCRIPT_ERR_OPERAND`, which is the machine's existing fault for an operand outside its space, and an element of a vector division faults the same way. Overflow saturates at the two ends of Q16.16, -32768 and 32767.99998474: a saturated result is not a fault and the pass continues.
+Every `+`, `-`, `*` and `/` is Q16.16 arithmetic, and the result is rounded to the nearest 1/65536. Division by zero faults the instruction that divides with `SCRIPT_ERR_OPERAND`, which is the machine's existing fault for an operand outside its space, and an element of a vector division faults the same way. Overflow saturates at the two ends of Q16.16, -32768 and 32767.99998474, for every arithmetic result, `pow`'s included: a saturated value is the result, it is not a fault, and the pass continues. Saturation is also the rule where the format's fault table lists "a `Number` result beyond the Q16.16 range" under `SCRIPT_ERR_TYPE`: an arithmetic result saturates rather than raising that fault, and `SCRIPT_ERR_TYPE` is left to `pow`'s domain, a negative base with a fractional exponent or an exponent above 64. `32767 + 1` is 32767.99998474 and so is `pow(2, 20)`, neither a fault.
 
 | Form | Result |
 | ---- | ------ |
@@ -128,7 +132,7 @@ Every `+`, `-`, `*` and `/` is Q16.16 arithmetic, and the result is rounded to t
 
 An `index` operand of `+`, `-`, `*` or `/` is converted to `number` first. A comparison takes two operands of one representation, and a mix of `index` and `number` is refused, because a millisecond count passes the Q16.16 range after about nine hours. There is no integer promotion and no implicit narrowing: an operation's result is Q16.16 whatever its operands were declared. Operands are evaluated left to right, and a value used twice is compiled twice.
 ### Bindings
-A binding is a declaration whose initialiser is a field name: `input number lux = LDR_LUX;` and `output number bright = PANEL_BRIGHT;`. The name on the right is a field of the device's [[Services/Register|Register]], not a variable; it is not in the program's scope, so no expression reads or assigns it, and the declaration's left name is what the body uses.
+A binding is a declaration whose initialiser is a field name: `input number lux = LDR_LUX;` and `output number bright = PANEL_BRIGHT;`. The name on the right is a field of the device's [[Services/Register|Register]], not a variable; it is not in the program's scope, so no expression reads or assigns it, and the declaration's left name is what the body uses. An `output`'s left name, a variable and, inside its own body, a parameter are the three an assignment may target; an `input`'s left name and a `const`'s name are refused as an `lvalue` with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name, because an `input` cell holds the field's copy and the next dispatch overwrites whatever the script put there, and a `const` is a data word with no cell to store into.
 
 The app resolves the field name against the device's own block metadata before the file is written. The binding record carries the field's `BlockInfo`, the cell range, the declared type and the range length, and the app's resolution is what fills them. Three failures stop the write: a field the device does not have is refused with `SCRIPT_COMPILE_NO_BINDING` and the declaration, a declared type or length that disagrees with the field with `SCRIPT_COMPILE_BINDING_TYPE`, and an `output` on a read-only field with `SCRIPT_COMPILE_READ_ONLY_BINDING`. Each names the declaration, and nothing is written. The device re-checks the same three at load with `SCRIPT_REFUSE_BINDING` and `SCRIPT_REFUSE_BINDING_TYPE` and the binding record's index, because the device it reaches can differ from the one the app compiled against.
 
@@ -205,25 +209,35 @@ A one-shot script: it waits for dusk, calls a library function with the level it
 | 6 | `const number DUSK = 50;` |
 | 7 | `const number BIAS = -10;` |
 | 8 | `const vector<3> WARM = {1, 0.8, 0.6};` |
-| 9 | `function number level(number x) {` |
-| 10 | `return limit(1 - x / DUSK, 0, 1);` |
-| 11 | `}` |
-| 12 | `function void note(number x) {` |
-| 13 | `if (x != 0) {` |
-| 14 | `log(x);` |
+| 9 | `number gain = 100;` |
+| 10 | `function number level(number x) {` |
+| 11 | `return limit(1 - x / DUSK, 0, 1);` |
+| 12 | `}` |
+| 13 | `function number scaled(number x, number factor) {` |
+| 14 | `return level(x) * factor;` |
 | 15 | `}` |
-| 16 | `}` |
-| 17 | `wait until (lux < DUSK);` |
-| 18 | `note(lux);` |
-| 19 | `bright = select(level(lux) > 0, level(lux) * 100 + BIAS, 0);` |
-| 20 | `tint = WARM;` |
-| 21 | `tint[2] = 0.2;` |
-| 22 | `glow = 0xFF8040FF;` |
-| 23 | `Panel.set(bright);` |
+| 16 | `function void note(number x) {` |
+| 17 | `if (x == 0) {` |
+| 18 | `return;` |
+| 19 | `} else if (x < DUSK) {` |
+| 20 | `log(x);` |
+| 21 | `} else {` |
+| 22 | `log(DUSK);` |
+| 23 | `}` |
+| 24 | `}` |
+| 25 | `wait until (lux < DUSK);` |
+| 26 | `note(lux);` |
+| 27 | `bright = select(lux < DUSK, scaled(lux, gain) + BIAS, 0);` |
+| 28 | `tint = WARM;` |
+| 29 | `tint[0] = Panel.target();` |
+| 30 | `tint[1] = -WARM[1] + 1;` |
+| 31 | `tint[2] = 0.2;` |
+| 32 | `glow = 0xFF8040FF;` |
+| 33 | `Panel.set(bright);` |
 
-Line 17 parks the slot until the reading is below dusk. Line 19 is the two-way choice the ternary would have been, and its `bright` reaches `PANEL_BRIGHT` at the end of the dispatch; line 20 copies a constant vector into the bound `tint`, so its three cells are `STRIP_TINT`'s, and line 21 overrides one element of it; and `Panel.set(bright)` is a `CallLib` into the `Panel` library whose result is discarded.
+Line 25 parks the slot until the reading is below dusk. Line 27 is the two-way choice the ternary would have been, and its `bright` reaches `PANEL_BRIGHT` at the end of the dispatch; line 28 copies a constant vector into the bound `tint`, so its three cells are `STRIP_TINT`'s, and lines 29 to 31 override one element each — line 29 takes a library entry's result as a value, and line 30 reads an element of the constant and negates it; and `Panel.set(bright)` is a `CallLib` into the `Panel` library whose result is discarded. `scaled` at line 13 takes two parameters, the `else if` at line 19 is the branch a C reader expects, and the bare `return;` at line 18 leaves the `void` body early.
 ### Not Stated by the Source
-Some of the format's words have no source form. Each is named here rather than given syntax nobody asked for.
+Some of the format's words have no source form. Each is named here rather than given syntax nobody asked for. The conversion list is the sharpest case: the format names five conversion words, and a compile of this source writes one of them. `IntToNumber` is inserted where a value widens and is never written by an author; `NumberToInt`, `ToBool`, `ByteGet` and `BytePut` have no form in this language, so no program in it compiles to those four.
 
 | Instruction or form | Why there is none |
 | ------------------- | ----------------- |
@@ -232,6 +246,7 @@ Some of the format's words have no source form. Each is named here rather than g
 | `ByteGet`, `BytePut` | A colour is written whole, and the source has no byte view of a cell. |
 | `Xor` | No operator and no builtin; `xor` is written `a != b` over two `bool` values. |
 | `NumberToInt` | A narrowing, which no site in the grammar asks for. `IntToNumber` is inserted where a value widens and is never written. |
+| `ToBool` | A `number` at a `bool` site is refused rather than converted; the written form is `x != 0`, so the compile inserts nothing. |
 | `ReadFieldForeign`, `WriteFieldForeign` | A binding names a field on this device, and no field position takes a device address. |
 | `LoadScript`, `UnloadScript`, `Start`, `Stop`, `Pause`, `Resume`, `ReportInfo`, `Error` | The script verbs and a deliberate fault have no statement; a library function wraps one. |
 | `PushN`, `PullN`, `Nop`, `Copy`, `CopyFromConst`, `Push`, `PushImm`, `PushConst`, `Store`, `Drop` | The compiler's own words: a cell read is a name, a vector assignment or initialiser is a `Copy`, and a discarded result is a call statement. |
