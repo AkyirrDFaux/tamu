@@ -2988,3 +2988,12 @@ same script written either way is the same bytes. Two consequences the owner sho
 - The rest of the document goes through: `switch` (one comparison and a branch per case, default
   last), `i++`/`i--`, `_` as a result position, multi-result calls, `for`/`while`/`if`, aliases,
   vector/struct brackets and the builtins.
+- **A fractional subscript throws instead of refusing by name** (found 2026-12-05, card
+  t_c989232a, off-device). The parser's `_subscript` accepts any decimal token and then
+  `scriptIntValue` runs `int.parse` on its text, so `v[1.5]` throws
+  `FormatException: Invalid radix-10 number` out of `parseScriptText` - the front end promises
+  that no input reaches an exception, and the editor's compile path would surface a crash rather
+  than a diagnostic. A subscript whose text holds a fraction should be refused with the named
+  diagnostic the message at `Script Language.md:117` already carries for a computed index. Not
+  fixed on this card: the parser is another card's area, and the completion never offers a
+  fraction (the index site offers `0`..`n-1` only).
