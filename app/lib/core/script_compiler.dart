@@ -93,6 +93,11 @@ enum ScriptCompileFault {
   /// compares with its own copy at load (`Script.md:317`).
   bindingType(ScriptRefusalCode.bindingType, 'SCRIPT_COMPILE_BINDING_TYPE'),
 
+  /// A binding's field spans more cells than an alias record can state: its count is a `uint16`,
+  /// so the description block cannot name the field's true length. The compile refuses by name
+  /// rather than write a wrapped count that every view would then trust.
+  bindingTooLarge(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_BINDING_TOO_LARGE'),
+
   /// A write binding names a read-only field, so the write cannot succeed (`Script.md:317`).
   readOnlyBinding(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_READ_ONLY_BINDING'),
 

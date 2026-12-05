@@ -518,6 +518,18 @@ class _ProgramFrontEnd {
   void _planBinding(ScriptBindingDecl binding) {
     final field = fields[binding.field.text];
     final cells = cellsOfType(binding.type, binding.line);
+    if (cells > scriptDescriptionAliasMaxCells) {
+      // The alias record states the field's cell count as a `uint16`. A bigger field has no
+      // record that can name it, so the compile says so instead of writing a wrapped count.
+      throw ScriptCompileRefused(
+        ScriptCompileFault.bindingTooLarge,
+        binding.line,
+        'the binding "${binding.name}" is ${binding.type.text}, $cells cells, and an alias '
+        'record states its cell count as a uint16: it cannot state more than '
+        '$scriptDescriptionAliasMaxCells cells, so the compile refuses rather than write a '
+        'truncated length',
+      );
+    }
     mainPlan.allocate(binding, cells);
     if (field == null) {
       throw ScriptCompileRefused(

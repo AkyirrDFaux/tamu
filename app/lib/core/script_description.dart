@@ -9,7 +9,7 @@
 /// The service doc leaves the payload's fields OPEN, so the app's own shape is stated here, in
 /// one place, and nowhere else:
 ///
-///     uint8 version (3)
+///     uint8 version (4)
 ///     records, until the block ends:
 ///       uint8  kind       0 cell, 1 field, 2 local function, 3 constant,
 ///                         4 linked library function, 5 alias
@@ -23,13 +23,22 @@
 ///       kind 5 (alias):
 ///         uint32 blockInfo  the field's BlockInfo: type 10bit, instance 6bit,
 ///                           field uint8, key uint8 - the id, never a name
-///         uint8  count      the alias's length in cells
+///         uint16 count      the alias's length in cells (version 4); version 3
+///                           carried one byte, so an old record cannot state
+///                           more than 255 cells
 ///         uint8  nameLength   the name the text used; 0 when the field is only
 ///                             ever written inline, so the text has no name for it
 ///         uint8  fieldNameLength  the field name as STORED (`_` folded to a space)
 ///         uint8  blockNameLength  the block name as stored; decoration only, the
 ///                                 blockInfo is the truth, 0 when unknown
 ///         bytes  name, fieldName, blockName
+///
+/// The alias count is the only length in this payload that has a ceiling: a `uint16`
+/// states at most 65,535 cells ([scriptDescriptionAliasMaxCells]). That is the
+/// format's own limit, not a chosen one - nothing in `Docs/` bounds a field - so a
+/// binding above it is refused by name at the compile rather than written truncated;
+/// the encoder throws rather than clamp. The kind-3 `field` record already states its
+/// length as a `uint16`, which is why the alias record does the same as of version 4.
 ///
 /// A payload this decoder cannot read is reported and yields no names at all: half the names
 /// would mean half the view guessed, which is what the hash exists to prevent.
@@ -48,20 +57,35 @@ import 'types.dart' show u16FromBytes, uint32FromBytes;
 /// keep the metadata the body no longer holds (`Script.md:291`). Version 3 adds an `alias` record
 /// (kind 5): the name a script gave a field, the field's `BlockInfo`, its length in cells and the
 /// names as stored, so both views can print `@Block.Field` instead of a bare instruction and a
-/// text can be rebuilt from the image alone.
-const int scriptDescriptionVersion = 3;
+/// text can be rebuilt from the image alone. Version 4 widens that record's cell count from one
+/// byte to a `uint16`, matching the kind-3 `field` record: a field of 256 cells or more states
+/// its true length instead of a wrapped one, at the cost of one byte per alias.
+const int scriptDescriptionVersion = 4;
 
 /// The oldest payload this decoder still reads: a version-2 payload has no alias records but its
 /// cell, field, function, constant and library records are laid out as version 3's are, so a
-/// script written before aliases keeps its names.
+/// script written before aliases keeps its names. Version 3 is read with its one-byte alias count
+/// ([scriptDescriptionAliasBytesV3]); only versions 4 and up carry the two-byte count.
 const int scriptDescriptionOldestVersion = 2;
 
 /// Bytes of a record's fixed part: kind, index, length and the name's length.
 const int scriptDescriptionRecordBytes = 6;
 
-/// Bytes of an alias record's fixed part: kind, the `BlockInfo` word, the cell count and the
-/// three name lengths.
-const int scriptDescriptionAliasBytes = 9;
+/// Bytes of an alias record's fixed part in version 4: kind, the `BlockInfo` word, the two-byte
+/// cell count and the three name lengths.
+const int scriptDescriptionAliasBytes = 10;
+
+/// The same fixed part in a version-3 payload, whose cell count was one byte. A payload written
+/// before version 4 still reads at this width, and an alias in it cannot state more than 255
+/// cells - which is exactly the wrap version 4 removes.
+const int scriptDescriptionAliasBytesV3 = 9;
+
+/// The most cells an alias record can state: its count is a `uint16`.
+///
+/// This is the record's own ceiling, not a chosen one - no document bounds a field's cells - so
+/// a binding above it is a named compile refusal (`ScriptCompileFault.bindingTooLarge`) and the
+/// encoder throws rather than write a truncated length.
+const int scriptDescriptionAliasMaxCells = 0xFFFF;
 
 /// What a description entry names.
 enum ScriptDescriptionKind {
@@ -397,12 +421,23 @@ class ScriptDescription {
     for (final entry in entries) {
       final name = _ascii(entry.name);
       if (entry.kind == ScriptDescriptionKind.alias) {
+        if (entry.length < 0 || entry.length > scriptDescriptionAliasMaxCells) {
+          // The record states its count as a uint16; writing the low bytes instead would encode a
+          // length every view then trusts and no script vouches for.
+          throw ArgumentError.value(
+            entry.length,
+            'entry.length',
+            'an alias record states its cell count as a uint16, so it cannot name '
+                '${entry.length} cells (the record states 0-$scriptDescriptionAliasMaxCells)',
+          );
+        }
         final field = _ascii(entry.fieldName);
         final block = _ascii(entry.blockName);
         out
           ..add(entry.kind.code)
           ..addAll(_u32(entry.index))
           ..add(entry.length & 0xFF)
+          ..add((entry.length >> 8) & 0xFF)
           ..add(name.length)
           ..add(field.length)
           ..add(block.length)
@@ -476,7 +511,7 @@ _DecodedPayload _decodePayload(List<int> payload) {
           'carry',
         );
       }
-      final record = _decodeAlias(payload, at);
+      final record = _decodeAlias(payload, at, version);
       if (record.problem != null) {
         return _DecodedPayload(version, const [], record.problem);
       }
@@ -541,16 +576,24 @@ class _AliasRead {
 }
 
 /// One alias record: the entry, or the sentence naming why the payload cannot be read.
-_AliasRead _decodeAlias(List<int> payload, int at) {
-  if (at + scriptDescriptionAliasBytes > payload.length) {
+///
+/// [version] decides the record's width: 3 states its cell count in one byte, 4 and up in two.
+_AliasRead _decodeAlias(List<int> payload, int at, int version) {
+  final fixedBytes = version >= 4
+      ? scriptDescriptionAliasBytes
+      : scriptDescriptionAliasBytesV3;
+  if (at + fixedBytes > payload.length) {
     return const _AliasRead.refused('an alias record runs past the payload');
   }
   final blockInfo = uint32FromBytes(payload, at + 1);
-  final count = payload[at + 5];
-  final nameLength = payload[at + 6];
-  final fieldLength = payload[at + 7];
-  final blockLength = payload[at + 8];
-  final nameAt = at + scriptDescriptionAliasBytes;
+  final count = version >= 4
+      ? u16FromBytes(payload, at + 5)
+      : payload[at + 5];
+  final lengthsAt = version >= 4 ? at + 7 : at + 6;
+  final nameLength = payload[lengthsAt];
+  final fieldLength = payload[lengthsAt + 1];
+  final blockLength = payload[lengthsAt + 2];
+  final nameAt = at + fixedBytes;
   final fieldAt = nameAt + nameLength;
   final blockAt = fieldAt + fieldLength;
   final end = blockAt + blockLength;

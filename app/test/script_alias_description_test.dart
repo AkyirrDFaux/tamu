@@ -96,9 +96,9 @@ void main() {
     test('three aliases round-trip, and the bytes they cost are stated', () {
       final payload = ScriptDescription.encodePayload(threeAliases());
       debugPrint('alias payload: ${payload.length} B for three aliases '
-          '(record = 9 B + alias name + field name + block name)');
-      // One version byte and three records: 9 + 3 + 3 + 5, 9 + 1 + 6 + 5, 9 + 0 + 10 + 5.
-      expect(payload.length, 1 + 20 + 21 + 24);
+          '(record = 10 B + alias name + field name + block name)');
+      // One version byte and three records: 10 + 3 + 3 + 5, 10 + 1 + 6 + 5, 10 + 0 + 10 + 5.
+      expect(payload.length, 1 + 21 + 22 + 25);
 
       final image = ScriptEmitter.emit(
         _source(description: ScriptSourceDescription.entries(threeAliases())),
@@ -142,6 +142,79 @@ void main() {
       expect(header.descriptionLength, 4 + payload.length);
     });
 
+    test('a 256-cell and a 300-cell alias state their true lengths', () {
+      final bigInfo = blockInfo(6, 2, 7);
+      final largerInfo = blockInfo(6, 2, 8);
+      final image = ScriptEmitter.emit(
+        _source(
+          description: ScriptSourceDescription.entries([
+            ScriptDescriptionEntry.alias(
+              blockInfo: bigInfo,
+              count: 256,
+              name: 'big',
+              fieldName: 'Big',
+              blockName: 'Panel',
+            ),
+            ScriptDescriptionEntry.alias(
+              blockInfo: largerInfo,
+              count: 300,
+              name: 'larger',
+              fieldName: 'Larger',
+              blockName: 'Panel',
+            ),
+          ]),
+        ),
+      );
+      final block = ScriptDescription.read(image)!;
+      expect(block.problem, isNull, reason: block.problem ?? '');
+      expect(block.isVerified, isTrue, reason: block.refusal ?? '');
+      final aliases = block.fieldAliases;
+      debugPrint('alias counts decode: 256 -> ${aliases[bigInfo]!.length} cells, '
+          '300 -> ${aliases[largerInfo]!.length} cells');
+      // A one-byte count wrapped these to 0 and 44; the uint16 states them.
+      expect(aliases[bigInfo]!.length, 256);
+      expect(aliases[largerInfo]!.length, 300);
+      expect(block.fieldLengths[bigInfo], 256, reason: 'the view states the true length');
+      expect(block.fieldLengths[largerInfo], 300);
+    });
+
+    test('the encoder refuses a count the record cannot state, never clamping it', () {
+      expect(
+        () => ScriptDescription.encodePayload([
+          ScriptDescriptionEntry.alias(
+            blockInfo: 0x01820700,
+            count: scriptDescriptionAliasMaxCells + 1,
+            name: 'tooBig',
+            fieldName: 'Too big',
+          ),
+        ]),
+        throwsA(
+          isA<ArgumentError>().having(
+            (error) => error.message.toString(),
+            'message',
+            contains('cannot name 65536 cells'),
+          ),
+        ),
+      );
+      // The largest count the record states still round-trips: the ceiling is the record's own.
+      final maxInfo = blockInfo(6, 2, 9);
+      final image = ScriptEmitter.emit(
+        _source(
+          description: ScriptSourceDescription.entries([
+            ScriptDescriptionEntry.alias(
+              blockInfo: maxInfo,
+              count: scriptDescriptionAliasMaxCells,
+              name: 'max',
+              fieldName: 'Max',
+            ),
+          ]),
+        ),
+      );
+      final block = ScriptDescription.read(image)!;
+      debugPrint('alias max count decodes: ${block.fieldAliases[maxInfo]!.length} cells');
+      expect(block.fieldAliases[maxInfo]!.length, scriptDescriptionAliasMaxCells);
+    });
+
     test('a version-2 payload still reads, and carries no aliases', () {
       final payload = ScriptDescription.encodePayload(const [
         ScriptDescriptionEntry(
@@ -160,6 +233,41 @@ void main() {
       expect(block.isVerified, isTrue, reason: block.refusal ?? '');
       expect(block.cellNames[3], 'timer');
       expect(block.fieldAliases, isEmpty);
+    });
+
+    test('a version-3 payload with a 255-cell alias still reads', () {
+      const blockWord = 0x01820700;
+      const aliasName = 'big';
+      const fieldName = 'Big';
+      const blockName = 'Panel';
+      // Exactly the record the app wrote before version 4: kind 5, the `BlockInfo` word, a
+      // ONE-byte cell count, then the three name lengths and the names.
+      final payload = <int>[
+        3,
+        5,
+        blockWord & 0xFF,
+        (blockWord >> 8) & 0xFF,
+        (blockWord >> 16) & 0xFF,
+        (blockWord >> 24) & 0xFF,
+        255,
+        aliasName.length,
+        fieldName.length,
+        blockName.length,
+        ...aliasName.codeUnits,
+        ...fieldName.codeUnits,
+        ...blockName.codeUnits,
+      ];
+      final image = ScriptEmitter.emit(
+        _source(description: ScriptSourceDescription.payload(payload)),
+      );
+      final decoded = ScriptDescription.read(image)!;
+      debugPrint('version-3 alias count decodes: '
+          '${decoded.fieldAliases[blockWord]!.length} cells');
+      expect(decoded.version, 3);
+      expect(decoded.problem, isNull, reason: decoded.problem ?? '');
+      expect(decoded.isVerified, isTrue, reason: decoded.refusal ?? '');
+      expect(decoded.fieldAliases[blockWord]!.length, 255);
+      expect(decoded.fieldAliases[blockWord]!.atLabel, '@Panel.Big');
     });
 
     test('an alias record under version 2 is refused by name, not half read', () {
@@ -288,6 +396,30 @@ void main() {
       final folded = ScriptDescription.read(stored.image)!;
       expect(folded.fieldAliases[0x01820500]?.fieldName, 'Lux value');
       expect(folded.fieldAliases[0x01820500]?.atLabel, '@Panel.Lux value');
+    });
+
+    test('a binding larger than the alias record can state is refused by name', () {
+      const hugeFields = {
+        'Panel.Huge': ScriptFieldBinding(
+          target: 0x01820900,
+          name: 'Huge',
+          type: 0x07, // Vector: a struct is its cells
+          size: 0x40000, // 65,536 cells x 4 B
+        ),
+      };
+      try {
+        compileScriptText(
+          'input vector<65536> huge := Panel.Huge\nnumber x\nx = 1\n',
+          fields: hugeFields,
+        );
+        fail('the compile wrote an alias record for a 65,536-cell field');
+      } on ScriptCompileRefused catch (refused) {
+        debugPrint('compile refusal: ${refused.text}');
+        expect(refused.fault, ScriptCompileFault.bindingTooLarge);
+        expect(refused.item, 1, reason: 'the refusal carries the binding line');
+        expect(refused.text, contains('cannot state more than 65535 cells'));
+        expect(refused.text, contains('"huge"'));
+      }
     });
 
     test('an alias used to read and to write is one entry, over two records', () {
