@@ -29,10 +29,10 @@ import 'support/script_corpus_sources.dart';
 /// boundary counts - 0 and 65,535 instructions - must be exact.
 void main() {
   group('the frozen corpus, byte for byte', () {
-    test('all eleven cases are emitted exactly', () {
+    test('all twenty-three cases are emitted exactly', () {
       final cases = loadFrozenCorpus();
       if (cases.isEmpty) fail('the frozen corpus fixture is empty - re-sync it');
-      expect(cases.length, 11, reason: 'the corpus is eleven cases');
+      expect(cases.length, 23, reason: 'the corpus is twenty-three cases');
       expect(
         scriptCorpusSources.keys.toSet(),
         {for (final one in cases) one.name},
@@ -116,7 +116,7 @@ void main() {
         _source(
           constants: const [0x00010000],
           bindings: const [
-            ScriptSourceBinding(target: 0x0101, cell: 0, type: 0x06, size: 4),
+            ScriptSourceBinding(target: 0x0101, length: 4),
           ],
         ),
       );
@@ -124,7 +124,7 @@ void main() {
       expect(header.codeOffset % 4, 0);
       expect(header.codeEnd, header.dataOffset);
       expect(header.dataEnd % 4, 0);
-      expect(header.descriptionOffset, header.bindingOffset + 12);
+      expect(header.descriptionOffset, header.bindingOffset + 8);
       expect(image.length, header.imageEnd);
     });
 
@@ -211,7 +211,7 @@ void main() {
       final image = ScriptEmitter.emit(
         _source(
           bindings: const [
-            ScriptSourceBinding(target: 0x0101, cell: 0, type: 0x06, size: 4),
+            ScriptSourceBinding(target: 0x0101, length: 4),
           ],
           description: const ScriptSourceDescription.payload([]),
         ),
@@ -372,20 +372,18 @@ void main() {
       expect(refused.problem, contains('data section'));
     });
 
-    test('an unresolved binding names its record', () {
+    test('a link with no bytes names its record', () {
       final refused = _refusalOf(
         _source(
-          cellCount: 8,
-          localCellCount: 8,
           bindings: const [
-            ScriptSourceBinding(target: 0x0101, cell: 9, type: 0x06, size: 4),
+            ScriptSourceBinding(target: 0x0101, length: 0),
           ],
         ),
       );
       expect(refused.code, ScriptRefusalCode.binding);
       expect(refused.codeName, 'SCRIPT_REFUSE_BINDING');
       expect(refused.item, 0);
-      expect(refused.problem, contains('CellCount 8'));
+      expect(refused.problem, contains('covers 0 B'));
     });
 
     test('an unassigned or retired opcode names its instruction index', () {
@@ -472,12 +470,7 @@ void main() {
         _source(
           bindings: List<ScriptSourceBinding>.filled(
             256,
-            const ScriptSourceBinding(
-              target: 0x0101,
-              cell: 0,
-              type: 0x06,
-              size: 4,
-            ),
+            const ScriptSourceBinding(target: 0x0101, length: 4),
           ),
         ),
       );

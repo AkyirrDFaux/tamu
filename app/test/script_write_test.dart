@@ -3,10 +3,12 @@
 ///
 /// The end-to-end case is xmas's own slot-0 "Darkness switch". Its stored file is the PREVIOUS
 /// generation (`test/fixtures/xmas/SCR_000.bin`, read off the core on 2026-12-05), and the image
-/// this path writes for it is frozen at `test/fixtures/xmas/SCR_xmas_v3.bin`: 260 B, sha256
-/// `059a6318d4443d25e605b188086cef4b29ec3b343fa7ac6f8b733c5c5195aa1c`, InstructionCount 55,
-/// CellCount 3, DataCount 2 - the image proven on xmas in t_f32a272a. Byte equality with that
-/// file is the acceptance, so no device is touched here.
+/// this path writes for it is frozen at `test/fixtures/xmas/SCR_xmas_v3.bin`: 248 B, sha256
+/// `1a63b8faa7fe3ea8919e2b6147268872baf604d5cd9af7fd4a800746e2d4eac5`, InstructionCount 50,
+/// CellCount 3, DataCount 0, two links - the access-form image the compiler writes now. The
+/// previous 260-byte copy-model image was the one proven on xmas in t_f32a272a; this form's rig
+/// run is carded separately (t_78402eeb). Byte equality with this file is the acceptance, so no
+/// device is touched here.
 library;
 
 import 'dart:io';
@@ -47,11 +49,11 @@ class _RecordingWriter {
 
 void main() {
   group('xmas\'s Darkness switch leaves the app as the proven v3 image', () {
-    test('the stored old-format draft compiles to exactly the frozen 260 B image', () async {
+    test('the stored old-format draft compiles to exactly the frozen 248 B image', () async {
       final fixture = File(
         'test/fixtures/xmas/SCR_xmas_v3.bin',
       ).readAsBytesSync();
-      expect(fixture, hasLength(260), reason: 'the frozen, device-proven image');
+      expect(fixture, hasLength(248), reason: 'the frozen access-form image');
 
       final draft = xmasDarknessDraft();
       final writer = _RecordingWriter();
@@ -60,16 +62,16 @@ void main() {
       expect(result.written, isTrue);
       expect(writer.calls, hasLength(1), reason: 'one write, after one compile');
       final sent = writer.calls.single;
-      // Byte equality with the frozen fixture IS sha256 059a6318...5195aa1c: the fixture is that
+      // Byte equality with the frozen fixture IS sha256 1a63b8fa...4eac5: the fixture is that
       // image. Anything the compile changes here is a change to what the device runs.
       expect(sent, hasLength(fixture.length));
       expect(sent, equals(fixture));
       expect(result.image, equals(fixture));
 
       final report = result.report;
-      expect(report.instructionCount, 55);
+      expect(report.instructionCount, 50);
       expect(report.cellCount, 3);
-      expect(report.dataWords, 2);
+      expect(report.dataWords, 0);
     });
 
     test('the old encoder is not what the write path sends', () async {
@@ -202,9 +204,13 @@ void main() {
       final result = await writeScriptDraft(draft, write: writer.call);
       final header = ScriptDisassembler.readHeader(writer.calls.single);
       expect(header.cellCount, 1);
-      expect(header.dataCount, 1);
+      // A `blockInfo` constant is a field reference: it becomes a link, not a
+      // data word, so the data section holds no constant and the cell space is
+      // the variable's one cell.
+      expect(header.dataCount, 0);
+      expect(header.bindingCount, 1);
       expect(result.report.cellCount, 1);
-      expect(result.report.dataWords, 1);
+      expect(result.report.dataWords, 0);
     });
 
     test('the function-library property survives the compile', () async {

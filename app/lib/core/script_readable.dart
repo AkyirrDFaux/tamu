@@ -174,26 +174,47 @@ class ScriptReadable {
   /// `@Block.Field` where it would otherwise print `block6.f2`.
   final Map<int, ScriptDescriptionEntry> fieldAliases;
 
-  /// The `@Block.Field` label each field operation's parameter names, keyed by that parameter
-  /// word - the shape the raw table's `fieldLabels` takes. A field the metadata does not verify
-  /// has no entry, so a table given this map prints the bare parameter for it.
+  /// The `@Block.Field` label each field operation's parameter names, keyed by
+  /// that parameter word - the shape the raw table's `fieldLabels` takes. A
+  /// field the metadata does not verify has no entry, so a table given this map
+  /// prints the bare parameter for it.
   ///
-  /// The parameter is a data-word offset and the data word is the field's `BlockInfo`
-  /// (`Script.md:191`), so the alias record keyed by that word is what names the row.
+  /// `ReadField`/`WriteField` carry a link index and a cell count, so the link
+  /// table resolves the field's `BlockInfo`; the foreign siblings still carry a
+  /// data-word offset whose word is the `BlockInfo`.
   Map<int, String> get fieldLabelsByOffset {
     final labels = <int, String>{};
     final words = disassembly.dataWords;
     for (final instruction in disassembly.instructions) {
-      if (!scriptFieldOpcodes.contains((instruction.opcodeWord >> 8) & 0xFF)) {
-        continue;
+      final opcode = (instruction.opcodeWord >> 8) & 0xFF;
+      if (!scriptFieldOpcodes.contains(opcode)) continue;
+      final int? blockInfo;
+      if (opcode == 0x81 || opcode == 0x82) {
+        blockInfo = linkOf(instruction)?.blockInfo;
+      } else {
+        final offset = instruction.resolved;
+        blockInfo = offset != null && offset >= 0 && offset < words.length
+            ? words[offset]
+            : null;
       }
-      final offset = instruction.resolved;
-      if (offset == null || offset < 0 || offset >= words.length) continue;
-      final entry = fieldAliases[words[offset]];
-      final label = entry?.atLabel ?? fieldNames[words[offset]];
+      if (blockInfo == null) continue;
+      final entry = fieldAliases[blockInfo];
+      final label = entry?.atLabel ?? fieldNames[blockInfo];
       if (label != null) labels[instruction.parameterWord] = label;
     }
     return labels;
+  }
+
+  /// The link a `ReadField`/`WriteField` names, or null when the word names one
+  /// the table does not carry.
+  ScriptLink? linkOf(ScriptInstruction instruction) {
+    final mnemonic = instruction.mnemonic;
+    if (mnemonic != 'ReadField' && mnemonic != 'WriteField') return null;
+    final index = (instruction.parameterWord >> 8) & 0xFF;
+    for (final link in disassembly.links) {
+      if (link.index == index) return link;
+    }
+    return null;
   }
 
   /// The local functions the metadata names, by the instruction index their body starts at:
@@ -569,9 +590,9 @@ _Effect? _effectOf(
       if (length == null) return null;
       switch (instruction.mnemonic) {
         case 'ReadField':
-          return _Effect(length, length + 1);
+          return _Effect(0, length);
         case 'WriteField':
-          return _Effect(length, 1);
+          return _Effect(length, 0);
         case 'ReadFieldForeign':
           return _Effect(length + 1, length + 1);
         case 'WriteFieldForeign':
@@ -597,12 +618,27 @@ _Effect? _effectOf(
   return null;
 }
 
-/// The cell count of the field a field instruction names, when the metadata states it.
+/// The cell count of the field a field instruction names, when the metadata
+/// states it.
+///
+/// `ReadField`/`WriteField` name a link, whose own length is the field region;
+/// the foreign siblings still name a data word holding the `BlockInfo`.
 int? _fieldLengthOf(
   ScriptInstruction instruction,
   ScriptDisassembly disassembly,
   Map<int, int> fieldLengths,
 ) {
+  if (instruction.mnemonic == 'ReadField' ||
+      instruction.mnemonic == 'WriteField') {
+    final index = (instruction.parameterWord >> 8) & 0xFF;
+    for (final link in disassembly.links) {
+      if (link.index != index) continue;
+      final count = instruction.parameterWord & 0xFF;
+      final declared = fieldLengths[link.blockInfo] ?? link.cells;
+      return count < declared ? count : declared;
+    }
+    return null;
+  }
   final offset = instruction.resolved;
   if (offset == null) return null;
   if (offset < 0 || offset >= disassembly.dataWords.length) return null;
@@ -1282,44 +1318,59 @@ class _Reconstructor {
     _push(_Val('$name.status'));
   }
 
-  /// A field access: the field's name from metadata, its length from the same place, and its
-  /// status pushed explicitly so a following check reads as one (`Script.md:191`).
+  /// A field access: the field's name from the link table and the metadata, no
+  /// status word - an address either resolves or the access faults.
   void _field(int index, ScriptInstruction instruction) {
-    final offset = instruction.resolved;
-    final blockInfo = offset != null && offset >= 0 &&
-            offset < disassembly.dataWords.length
-        ? disassembly.dataWords[offset]
-        : null;
-    final name = blockInfo == null
-        ? (offset == null ? 'field' : 'field@#$offset')
-        : (fieldAliases[blockInfo]?.atLabel ??
-            fieldNames[blockInfo] ??
-            blockFieldLabel(blockInfo));
-    final length = blockInfo == null ? 1 : (fieldLengths[blockInfo] ?? 1);
     final foreign = instruction.mnemonic == 'ReadFieldForeign' ||
         instruction.mnemonic == 'WriteFieldForeign';
     final read = instruction.mnemonic == 'ReadField' ||
         instruction.mnemonic == 'ReadFieldForeign';
+    final int? blockInfo;
+    final int length;
+    if (foreign) {
+      final offset = instruction.resolved;
+      blockInfo = offset != null && offset >= 0 &&
+              offset < disassembly.dataWords.length
+          ? disassembly.dataWords[offset]
+          : null;
+      length = blockInfo == null ? 1 : (fieldLengths[blockInfo] ?? 1);
+    } else {
+      final linkIndex = (instruction.parameterWord >> 8) & 0xFF;
+      ScriptLink? link;
+      for (final candidate in disassembly.links) {
+        if (candidate.index == linkIndex) {
+          link = candidate;
+          break;
+        }
+      }
+      blockInfo = link?.blockInfo;
+      final count = instruction.parameterWord & 0xFF;
+      final declared = blockInfo == null ? count : (fieldLengths[blockInfo] ?? count);
+      length = count < declared ? count : declared;
+    }
+    final name = blockInfo == null
+        ? (foreign ? 'field@#${instruction.resolved}' : 'link ${(instruction.parameterWord >> 8) & 0xFF}')
+        : (fieldAliases[blockInfo]?.atLabel ??
+            fieldNames[blockInfo] ??
+            blockFieldLabel(blockInfo));
     final words = _popMany(foreign ? length + 1 : length);
     final device = foreign && words.isNotEmpty ? words.first.text : null;
     final suffix = device == null ? '' : ' on device $device';
     if (read) {
       _emit(
         index,
-        'read $name → ${length == 1 ? '1 value' : '$length values'} + status$suffix',
+        'read $name → ${length == 1 ? '1 value' : '$length values'}$suffix',
       );
       for (var i = 0; i < length; i++) {
         _push(_Val('$name[$i]'));
       }
-      _push(_Val('$name.status'));
       return;
     }
     final values = words
         .skip(foreign ? 1 : 0)
         .map((v) => v.text)
         .join(', ');
-    _emit(index, 'write $name ← [$values] → status$suffix');
-    _push(_Val('$name.status'));
+    _emit(index, 'write $name ← [$values]$suffix');
   }
 }
 

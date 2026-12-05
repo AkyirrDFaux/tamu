@@ -32,7 +32,7 @@ void main() {
 
   group('the editor opens a stored script by its generation', () {
     test('a v3 image is refused by name, not as a corrupt file', () {
-      expect(v3, hasLength(260), reason: 'the frozen, device-proven image');
+      expect(v3, hasLength(248), reason: 'the frozen access-form image');
       expect(
         () => ScriptDraft.fromStoredImage(v3, fileName: 'SCR_000'),
         throwsA(

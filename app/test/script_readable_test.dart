@@ -206,118 +206,57 @@ void main() {
     });
   });
 
-  group('a field read and its status', () {
+  group('a field access carries a link, not a status', () {
     late final ScriptReadable readable;
     setUpAll(() {
       readable = readableOf(
-        'binding_read_status',
+        'access_scalar',
         names: const [
-        ScriptDescriptionEntry(
-          kind: ScriptDescriptionKind.cell,
-          index: 0,
-          name: 'reserved',
-        ),
-        ScriptDescriptionEntry(
-          kind: ScriptDescriptionKind.cell,
-          index: 1,
-          name: 'status',
-        ),
-        ScriptDescriptionEntry(
-          kind: ScriptDescriptionKind.cell,
-          index: 2,
-          name: 'width',
-        ),
-        ScriptDescriptionEntry(
-          kind: ScriptDescriptionKind.cell,
-          index: 3,
-          name: 'bound',
-        ),
-        ScriptDescriptionEntry(
-          kind: ScriptDescriptionKind.cell,
-          index: 4,
-          name: 'read_status',
-        ),
-        ScriptDescriptionEntry(
-          kind: ScriptDescriptionKind.cell,
-          index: 5,
-          name: 'read_value',
-        ),
-        ScriptDescriptionEntry(
-          kind: ScriptDescriptionKind.field,
-          index: 0x0102,
-          length: 1,
-          name: 'Eye.Width',
-        ),
-        ScriptDescriptionEntry(
-          kind: ScriptDescriptionKind.field,
-          index: 0x0103,
-          length: 1,
-          name: 'Eye.Refused',
-        ),
-        ],
-      );
-    });
-
-    test('each read is a field access with its status pushed explicitly', () {
-      expect(textsOf(readable), [
-        'read Eye.Width → 1 value + status',
-        'status = Eye.Width.status',
-        'width = Eye.Width[0]',
-        'bound = reserved',
-        'read Eye.Refused → 1 value + status',
-        'read_status = Eye.Refused.status',
-        'read_value = Eye.Refused[0]',
-        'halt · the script enters Finished',
-      ]);
-    });
-
-    test('a read consumes the field length and pushes the values plus a status', () {
-      expect(readable.instructionDepths, [0, 1, 2, 1, 0, 1, 0, 1, 2, 1, 0]);
-    });
-
-    test('a status the app checks is shown as the check', () {
-      final image = buildScriptImage(
-        words: [
-          ...instructionWords(0xC4, 0), // PushImm 0 (the read's placeholder)
-          ...instructionWords(0x81, 0), // ReadField const 0
-          ...instructionWords(0x40, 5), // If -> 5, on the status
-          ...instructionWords(0xC4, 1), // PushImm 1
-          ...instructionWords(0xC2, 2), // Store cell 2
-          ...instructionWords(0x46), // Halt
-        ],
-        dataWords: [0x0102],
-        names: const [
+          ScriptDescriptionEntry(
+            kind: ScriptDescriptionKind.cell,
+            index: 0,
+            name: 'width',
+          ),
+          ScriptDescriptionEntry(
+            kind: ScriptDescriptionKind.field,
+            index: 0x0101,
+            length: 1,
+            name: 'Eye.Width',
+          ),
           ScriptDescriptionEntry(
             kind: ScriptDescriptionKind.field,
             index: 0x0102,
             length: 1,
-            name: 'Eye.Width',
+            name: 'Eye.Brightness',
           ),
         ],
       );
-      final checked = ScriptReadable.build(
-        image: image,
-        disassembly: ScriptDisassembler.disassemble(image),
-        compiled: ScriptCompiledSource(bodyHash: scriptBodyHash(image)),
-      );
-      expect(textsOf(checked), [
-        'read Eye.Width → 1 value + status',
-        'if Eye.Width.status is 0 → skip to #5',
-        'c2 = 1',
+    });
+
+    test('each access names its field and pushes no status', () {
+      expect(textsOf(readable), [
+        'read Eye.Width → 1 value',
+        'width = Eye.Width[0]',
+        'write Eye.Brightness ← [width]',
         'halt · the script enters Finished',
       ]);
-      expect([for (final line in checked.lines) line.indent], [0, 0, 1, 0]);
+    });
+
+    test('a read pushes its cells, a write pops them, and neither pushes a status',
+        () {
+      expect(readable.instructionDepths, [0, 1, 0, 1, 0]);
     });
 
     test('a field with no name is labelled Block.field, never a raw word', () {
       final image = buildScriptImage(
         words: [
-          ...instructionWords(0xC4, 0), // PushImm 0
-          ...instructionWords(0x81, 0), // ReadField const 0
+          ...instructionWords(0x81, 1), // ReadField link 0, one cell
           ...instructionWords(0xC2, 1), // Store cell 1
           ...instructionWords(0x46), // Halt
         ],
-        dataWords: [(6 << 22) | (2 << 8)],
+        links: const [
+          [0x0182, 0x0200, 0, 4],
+        ],
       );
       final unnamed = ScriptReadable.build(
         image: image,
@@ -325,14 +264,12 @@ void main() {
         compiled: ScriptCompiledSource(bodyHash: scriptBodyHash(image)),
       );
       expect(textsOf(unnamed), [
-        'read block6.f2 → 1 value + status',
-        'c1 = block6.f2.status',
+        'read block6.f2.2.0 → 1 value',
+        'c1 = block6.f2.2.0[0]',
         'halt · the script enters Finished',
       ]);
-      // The field's length is not in the image, so the depth after the read is not derivable,
-      // and every instruction behind that unknown stays unknown rather than being guessed.
-      expect(unnamed.instructionDepths, [0, 1, null, null]);
-      expect(unnamed.lines[1].depthLabel, '?');
+      // The link states the field's length, so the depth after the read is derivable.
+      expect(unnamed.instructionDepths, [0, 1, 0]);
     });
   });
 

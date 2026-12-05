@@ -119,29 +119,42 @@ void main() {
       expect(aliases, hasLength(3));
     });
 
-    test('the body carries one field access per name, not a binding record', () {
+    test('the body carries one field access per name, and one link per field', () {
       final compiled = compileScriptText(aliasText, fields: panel).compiled!;
-      // An alias is the field, not a copy of it (`Script Language.md:87`): every use is an access
-      // against the field's own `BlockInfo`, and nothing refreshes a mirror before a dispatch.
-      expect(compiled.source.bindings, isEmpty);
-      final readFields = [
+      // An alias is the field's address, not a copy of it (`Script Language.md:87`):
+      // every use is an access against a link, and nothing refreshes a mirror.
+      expect(compiled.source.bindings, isNotEmpty);
+      expect(compiled.source.bindings.first.target, luxInfo);
+      final readLinks = [
         for (final instruction in compiled.instructions)
-          if (instruction.label == 'ReadField') instruction.parameter,
+          if (instruction.label == 'ReadField') instruction.parameter >> 8,
       ];
-      final writeFields = [
+      final writeLinks = [
         for (final instruction in compiled.instructions)
-          if (instruction.label == 'WriteField') instruction.parameter,
+          if (instruction.label == 'WriteField') instruction.parameter >> 8,
       ];
-      // `total = lux` reads Lux; `sample[0] = total` reads Sample first, because the store writes
-      // the field's whole range; and the two stores are one access each.
+      // `total = lux` reads Lux; `sample[0] = total` writes Sample's first
+      // element through its own link; the inline store writes Brightness. No
+      // access carries a status word, and a multi-cell access is one word with
+      // its count in the low byte.
+      expect(readLinks, hasLength(1));
+      expect(compiled.source.bindings[readLinks.single].target, luxInfo);
       expect(
-        readFields.map((offset) => compiled.source.constants[offset]).toList(),
-        [luxInfo, sampleInfo],
-      );
-      expect(
-        writeFields.map((offset) => compiled.source.constants[offset]).toList(),
+        writeLinks.map((index) => compiled.source.bindings[index].target).toList(),
         [sampleInfo, brightnessInfo],
       );
+      for (final instruction in compiled.instructions) {
+        if (instruction.label != 'ReadField' &&
+            instruction.label != 'WriteField') {
+          continue;
+        }
+        final count = instruction.parameter & 0xFF;
+        expect(count, greaterThanOrEqualTo(1));
+        expect(
+          compiled.source.bindings[instruction.parameter >> 8].cells,
+          greaterThanOrEqualTo(count),
+        );
+      }
     });
 
     test('a store into a read-only field is refused, by name', () {
@@ -211,9 +224,9 @@ void main() {
       final text = [for (final line in named.lines) line.text];
       debugPrint('readable lines: $text');
       expect(named.mode, ScriptReadableMode.named);
-      expect(text, contains('read @Panel.Lux → 1 value + status'));
-      expect(text, contains('read @Panel.Sample → 4 values + status'));
-      expect(text, contains('write @Panel.Brightness ← [#3] → status'));
+      expect(text, contains('read @Panel.Lux → 1 value'));
+      expect(text, contains('write @Panel.Sample ← [c0]'));
+      expect(text, contains('write @Panel.Brightness ← [#0]'));
       expect(named.nameOfField(luxInfo), '@Panel.Lux');
       expect(named.nameOfField(sampleInfo), '@Panel.Sample');
       expect(named.nameOfField(brightnessInfo), '@Panel.Brightness');

@@ -179,10 +179,11 @@ void main() {
 
     test('cells, data words and the stack are the script\'s own counts', () {
       final report = compiled.report;
-      // Three variables, one cell each; the two BlockInfo constants are data words.
+      // Three variables, one cell each; the two BlockInfo constants are links,
+      // not data words, so the data section is empty.
       expect(report.cellCount, 3);
       expect(report.localCellCount, 3);
-      expect(report.dataWords, 2);
+      expect(report.dataWords, 0);
       expect(report.stackDepth, greaterThanOrEqualTo(1));
       expect(report.stackDepth, lessThanOrEqualTo(scriptStackCells));
       // The body is small: the loop is the only repeated region and it yields.
@@ -196,18 +197,19 @@ void main() {
       expect(body[0].parameter, 100);
       expect(body[1].label, 'IntToNumber');
       expect(body[2].label, 'WriteField');
-      expect(body[2].parameter, 1); // the PANEL_BRIGHT constant's data word
-      expect(body[3].label, 'Drop');
+      // The access operand: link 1 (the PANEL_BRIGHT field, the draft's second
+      // field constant) in the high byte, one cell in the low byte. No status.
+      expect(body[2].parameter, 0x0101);
+      expect(body[3].label, isNot('Drop'));
     });
 
-    test('the lux read is a field read whose status is dropped', () {
+    test('the lux read is a live field read with no status in front of the store', () {
       final at = compiled.instructions.indexWhere((i) => i.label == 'ReadField');
       expect(at, greaterThan(0));
-      expect(compiled.instructions[at - 1].label, 'PushImm'); // the field key
-      expect(compiled.instructions[at].parameter, 0); // the LDR_LUX data word
-      expect(compiled.instructions[at + 1].label, 'Drop');
-      expect(compiled.instructions[at + 2].label, 'Store');
-      expect(compiled.instructions[at + 2].parameter, 0); // lux
+      expect(compiled.instructions[at - 1].label, isNot('PushImm'));
+      expect(compiled.instructions[at].parameter, 0x0001); // link 0, one cell
+      expect(compiled.instructions[at + 1].label, 'Store');
+      expect(compiled.instructions[at + 1].parameter, 0); // lux
     });
 
     test('the loop yields once at its back edge', () {
@@ -263,8 +265,8 @@ void main() {
           reason: 'instruction $i parameter',
         );
       }
-      // The data section carries the two BlockInfo words.
-      expect(disassembly.dataWords, [0xFC000000, 0x01800000]);
+      // The field constants are links now, not BlockInfo data words.
+      expect(disassembly.dataWords, isEmpty);
     });
 
     test('the image sets the encoding bit and keeps load-on-boot / run-on-load', () {
@@ -892,9 +894,10 @@ void main() {
         ],
       );
       expect(compiled.source.bindings, hasLength(2));
-      expect(compiled.source.bindings[0].cell, 0);
-      expect(compiled.source.bindings[1].cell, 1);
-      expect(compiled.source.bindings[1].kind, ScriptBindingKind.write);
+      expect(compiled.source.bindings[0].target, 0xFC000000);
+      expect(compiled.source.bindings[0].length, 4);
+      expect(compiled.source.bindings[1].target, 0x01800000);
+      expect(compiled.source.bindings[1].length, 4);
     });
 
     test('a constant symbol past the table is refused with the index', () {

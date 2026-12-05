@@ -288,7 +288,7 @@ void main() {
 
     test('a record for another body is refused too', () async {
       // The record describes the app's authored body; the file on the device is a different,
-      // perfectly valid v3 image (xmas's frozen 260 B body).
+      // perfectly valid v3 image (xmas's frozen access-form body).
       final record = ScriptSourceRecord.of(
         _authoredDraft(),
         bodyHash: scriptBodyHash(await _write(_authoredDraft())),

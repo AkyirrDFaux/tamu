@@ -61,6 +61,7 @@ Uint8List buildScriptImage({
   List<int> dataWords = const [],
   List<List<int>> entries = const [],
   List<int> libraries = const [],
+  List<List<int>> links = const [],
   List<ScriptDescriptionEntry> names = const [],
   int? bodyHashOverride,
   int? instructionCountOverride,
@@ -85,7 +86,9 @@ Uint8List buildScriptImage({
   final codeEnd = codeOffset + words.length * 2;
   final dataOffset = align4(codeEnd);
   final dataEnd = dataOffset + dataWords.length * 4;
-  final total = dataEnd + descriptionLength;
+  final linkOffset = dataEnd;
+  final descriptionOffset = linkOffset + links.length * 8;
+  final total = descriptionOffset + descriptionLength;
 
   final image = Uint8List(total);
   void u16(int offset, int value) {
@@ -107,7 +110,7 @@ Uint8List buildScriptImage({
   image[7] = functionCountOverride ?? (isLibrary ? entries.length & 0xFF : 0);
   image[8] = reserved8; // Reserved; the previous link layout held LocalFunctionCount
   image[9] = libraryCountOverride ?? (isLibrary ? 0 : libraries.length & 0xFF);
-  image[10] = 0; // binding records
+  image[10] = links.length & 0xFF; // link descriptions
   image[11] = 0; // reserved
   u16(12, instructionCountOverride ?? words.length ~/ 2); // this file's own instructions
   u16(14, reserved16); // the header's second Reserved field, 0
@@ -135,11 +138,24 @@ Uint8List buildScriptImage({
   for (var i = 0; i < dataWords.length; i++) {
     u32(dataOffset + i * 4, dataWords[i]);
   }
+  for (var i = 0; i < links.length; i++) {
+    final link = links[i];
+    for (var word = 0; word < 4; word++) {
+      u16(linkOffset + i * 8 + word * 2, word < link.length ? link[word] : 0);
+    }
+  }
   if (payload.isNotEmpty) {
-    // The block's hash covers the file through its last binding record, which is where the
-    // block starts (`Script.md:278`).
-    u32(dataEnd, bodyHashOverride ?? Bootloader.crc32(image.sublist(0, dataEnd)));
-    image.setRange(dataEnd + 4, dataEnd + 4 + payload.length, payload);
+    // The block's hash covers the file through its last link description, which
+    // is where the block starts.
+    u32(
+      descriptionOffset,
+      bodyHashOverride ?? Bootloader.crc32(image.sublist(0, descriptionOffset)),
+    );
+    image.setRange(
+      descriptionOffset + 4,
+      descriptionOffset + 4 + payload.length,
+      payload,
+    );
   }
   return image;
 }

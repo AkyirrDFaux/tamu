@@ -1,0 +1,57 @@
+{
+  "name": "access_vector_sum",
+  "description": "A multi-cell alias consumed in one expression: the Vector<3> field's three cells are read in one instruction and added, and the script keeps one cell. Under the copy model the alias itself was three cells; here it is none.",
+  "image": [
+    "0x0008",
+    "0x0001",
+    "0x0001",
+    "0x0004",
+    "0x0000",
+    "0x0001",
+    "0x0004",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x8100",
+    "0x0003",
+    "0x0C00",
+    "0x0003",
+    "0xC200",
+    "0x0000",
+    "0x4600",
+    "0x0000",
+    "0x0000",
+    "0x0103",
+    "0x0000",
+    "0x000C"
+  ],
+  "stack_depth": 4,
+  "fields": [
+    {
+      "target": 259,
+      "type": 16,
+      "size": 12,
+      "writable": true,
+      "value": [
+        65536,
+        131072,
+        196608
+      ]
+    }
+  ],
+  "ticks": 1,
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "0": 393216
+    },
+    "stack": []
+  }
+}

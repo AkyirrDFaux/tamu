@@ -20,16 +20,23 @@ import 'package:tamuapp/core/script_disassembler.dart';
 
 import 'support/frozen_corpus.dart';
 
-/// The firmware lane's own case list at `firmware/test/corpus/`, commit `452cdc7`.
+/// The firmware lane's own case list at `firmware/test/corpus/`, firmware commit `cf5dec1`.
 ///
-/// The frozen copy under `test/fixtures/corpus/` carries eleven of these: `script_emitter_test.dart`
-/// compares a hand-written `ScriptSource` against every frozen case, and the four the firmware lane
-/// wrote after the copy was taken have no such source yet. They are named in [_cases] as not
-/// expressible rather than dropped, so the table covers the corpus and not ten of fifteen.
+/// The frozen copy under `test/fixtures/corpus/` carries all twenty-three, and a
+/// case needs a row here: compiled from text, or named as not expressible with
+/// the reason it cannot be.
 const List<String> _firmwareCorpusCases = [
+  'access_element',
+  'access_full_stack',
+  'access_refused_block',
+  'access_refused_field',
+  'access_refused_length',
+  'access_refused_readonly',
+  'access_scalar',
+  'access_struct',
+  'access_vector',
+  'access_vector_sum',
   'add_nary',
-  'binding_read_status',
-  'binding_system',
   'call_lib_bad_index',
   'call_lib_bad_slot',
   'call_lib_good',
@@ -129,18 +136,66 @@ const List<_Case> _cases = [
         'is a cell the body may read twice; the hand case adds the two pushed words directly',
   ),
   _Case(
-    'binding_read_status',
+    'access_scalar',
     '',
-    why: 'the language declares a binding, it has no `ReadField` instruction, so '
-        'a program that reads two fields and keeps a status has no source form',
+    why: 'the case is a hand-assembled access form: a `ReadField` of link 0 and a '
+        '`WriteField` of link 1 with their counts. The language names a field through '
+        'an alias and the compile decides its own cell layout, so the two images cannot '
+        'agree byte for byte even though both load',
   ),
   _Case(
-    'binding_system',
+    'access_struct',
     '',
-    why: 'the case reads System field 0 with `ReadField` and checks the status it '
-        'answers (0 for the field, 6 alone for the absent target). `ReadField` is not one of the '
-        'builtins (`Script Language.md:181-192`), a read binding is refreshed by the loader and '
-        'read as its cell range, and the language has no status value',
+    why: 'the same: a four-cell field read and written in one instruction is the '
+        'compile\'s shape from an alias (vector<4>), but the hand case stores each cell '
+        'and pushes each cell back with its own indices',
+  ),
+  _Case(
+    'access_vector',
+    '',
+    why: 'the same access form from a Vector<3> alias; the compile\'s own store order '
+        'and cell count are derived, not the hand case\'s',
+  ),
+  _Case(
+    'access_vector_sum',
+    '',
+    why: 'the same access form, consumed in one n-ary Add; the hand case keeps one '
+        'cell and the compile derives its scratch cell from the declarations',
+  ),
+  _Case(
+    'access_element',
+    '',
+    why: 'the element link (offset 4, one cell) is a link of the compile\'s own '
+        'making; the hand case also pins its whole-field read first',
+  ),
+  _Case(
+    'access_full_stack',
+    '',
+    why: 'the case pins a 32-cell read at the stack ceiling; a declaration that wide '
+        'is expressible, but the hand image\'s cells and stack are its own figures',
+  ),
+  _Case(
+    'access_refused_block',
+    '',
+    why: 'a load refusal (an unregistered block) the language resolves before it '
+        'writes anything, so no text compiles to the refused image',
+  ),
+  _Case(
+    'access_refused_field',
+    '',
+    why: 'a load refusal (the block lacks the field) the compile resolves against its '
+        'metadata, so no text compiles to the refused image',
+  ),
+  _Case(
+    'access_refused_length',
+    '',
+    why: 'a load refusal (the link reaches past its field) the compile\'s alias size '
+        'comes from, so no text compiles to the refused image',
+  ),
+  _Case(
+    'access_refused_readonly',
+    '',
+    why: 'a load refusal (a write to a read-only field) the compile raises by name',
   ),
   _Case(
     'call_lib_good',
@@ -344,8 +399,8 @@ void main() {
       _cases.map((c) => c.name).toSet(),
       _firmwareCorpusCases.toSet(),
       reason:
-          'the corpus is fifteen cases at firmware 452cdc7; a case the copy lacks is still a row, '
-          'named with why the language cannot express it',
+          'the corpus is twenty-three cases at firmware cf5dec1; a case the copy lacks is still '
+          'a row, named with why the language cannot express it',
     );
   });
 

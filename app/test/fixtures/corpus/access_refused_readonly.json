@@ -1,0 +1,47 @@
+{
+  "name": "access_refused_readonly",
+  "description": "A WRITE that names a link to a READ-ONLY field is refused BINDING (12) with the link's index as the item: a write binding names a writable field, the same rule the register path applies. The read-only field is still readable, so only the write is refused.",
+  "image": [
+    "0x0008",
+    "0x0001",
+    "0x0001",
+    "0x0002",
+    "0x0000",
+    "0x0001",
+    "0x0002",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x8200",
+    "0x0001",
+    "0x4600",
+    "0x0000",
+    "0x0000",
+    "0x0101",
+    "0x0000",
+    "0x0004"
+  ],
+  "fields": [
+    {
+      "target": 257,
+      "type": 6,
+      "size": 4,
+      "writable": false,
+      "value": [
+        458752
+      ]
+    }
+  ],
+  "stack_depth": 2,
+  "ticks": 1,
+  "expect": {
+    "refusal": 12,
+    "item": 0
+  }
+}

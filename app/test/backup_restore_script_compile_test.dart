@@ -77,7 +77,7 @@ void main() {
     () async {
       final legacy = File('test/fixtures/xmas/SCR_000.bin').readAsBytesSync();
       final v3 = File('test/fixtures/xmas/SCR_xmas_v3.bin').readAsBytesSync();
-      expect(v3, hasLength(260), reason: 'the frozen, device-proven image');
+      expect(v3, hasLength(248), reason: 'the frozen access-form image');
 
       // The archive's semantic form, built from xmas's own stored (previous-generation) file -
       // exactly what a capture of that core stores.
@@ -108,7 +108,7 @@ void main() {
       // generation's 24-byte header.
       final header = ScriptDisassembler.readHeader(written);
       expect(header.properties & ScriptImageProperties.encoding, isNot(0));
-      expect(header.instructionCount, 55);
+      expect(header.instructionCount, 50);
       expect(header.cellCount, 3);
 
       // Byte-identical to the frozen image, and to compiling the same draft through the write

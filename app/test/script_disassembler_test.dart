@@ -27,9 +27,9 @@ import 'support/script_image_builder.dart';
 ///  3. run `flutter test --exclude-tags hil`, and settle a case the decoder cannot read in the
 ///     decoder or in the fixture - never by pointing a test back at the live directory.
 ///
-/// The copy at this commit came from firmware e019594 (2026-12-04), the commit that put
-/// `InstructionCount` (uint16 at 12) and a uint16 `Reserved` at 14 in the header in place of the
-/// old uint32 word count.
+/// The copy at this commit came from firmware cf5dec1 (2026-12-05), the access
+/// link form: 8-byte link descriptions, an access operand of link index and cell
+/// count, and no status word on `ReadField`/`WriteField`.
 void main() {
   group('header', () {
     test('reads every count and lays the parts out from them', () {

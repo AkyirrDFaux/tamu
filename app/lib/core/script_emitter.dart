@@ -23,21 +23,21 @@
 ///    the caller gave it, and the load refuses it if the program is wrong. What
 ///    THIS module refuses is a source the format cannot state - a body above
 ///    65,535 instructions, a data section above 65,535 words, a table above its
-///    uint8 header field, a literal outside the immediate's range, a binding that
-///    cannot resolve against the cell space.
+///    uint8 header field, a literal outside the immediate's range, a link whose
+///    byte range does not fit its two uint16 fields.
 ///  * **A refusal is named, never a panic.** Every refusal is a
 ///    [ScriptEmitRefused] carrying the loader's own code (`SCRIPT_REFUSE_*`) and
 ///    the offending item, the shape a load refusal has, so a page can show it the
 ///    way it shows a `LoadFailed` slot.
 ///  * **Both hashes are one function.** The description block's `BodyHash`
-///    covers the file's bytes from offset 0 through the last binding record, and
+///    covers the file's bytes from offset 0 through the last link record, and
 ///    the header's `ConstantHash` covers the whole constant file; both are
 ///    CRC-32/ISO-HDLC, the function [Bootloader.crc32] computes
 ///    (`Script.md:284`).
 ///  * **Nothing is guessed.** Where the spec is silent the source carries the
-///    number: a library entry's `entry` and `in_count`/`out_count`, a binding's
-///    declared type and size, a cell count and a stack depth are the app's
-///    figures, written as they are given.
+///    number: a library entry's `entry` and `in_count`/`out_count`, a link's
+///    offset and length, a cell count and a stack depth are the app's figures,
+///    written as they are given.
 library;
 
 import 'dart:typed_data';
@@ -47,8 +47,13 @@ import 'script_description.dart';
 import 'script_disassembler.dart';
 import 'types.dart' show align4;
 
-/// Bytes of a binding record (`Script.md:306-316`): 11 of fields, one reserved.
-const int scriptBindingRecordBytes = 12;
+/// Bytes of one link description (`Script.md` "Binding Record", settled
+/// 2026-12-05): `Block u16 | Field u16 | Offset u16 | Length u16`.
+///
+/// The table is still headed by `BindingCount`, and it is still the part the
+/// access operand indexes: a `ReadField`/`WriteField` parameter carries a link
+/// index, never a cell range.
+const int scriptBindingRecordBytes = 8;
 
 /// The largest file id a script may name: a `SCR_XXX`/`CON_XXX` id is in
 /// 0x000-0xFFF (`Script.md:3`, `:249`).
@@ -229,59 +234,57 @@ int? scriptOpcodeOfMnemonic(String mnemonic) {
   return null;
 }
 
-/// What a binding does (`Script.md:313`): 0 reads the field into the cells, 1
-/// writes the cells into the field.
+/// What a declaration's field is for the compile: the direction it was declared
+/// in. It is **not** a record field any more - a link states only an address, so
+/// the instruction that touches it says read or write - but the app still needs
+/// the direction to pair an input with a read and an output with a write.
 enum ScriptBindingKind {
-  /// The field's cells are copied into the bound cells before the dispatch.
+  /// The declaration reads the field.
   read(0),
 
-  /// The bound cells are copied into the field after the dispatch.
+  /// The declaration writes the field.
   write(1);
 
   const ScriptBindingKind(this.code);
 
-  /// The byte the record's Kind field carries.
+  /// The byte the direction used to carry.
   final int code;
 }
 
-/// One binding record: a block field and the cell range that mirrors it
-/// (`Script.md:306-317`).
+/// One link description: the field region a `ReadField`/`WriteField` addresses
+/// (`Script.md` "Binding Record", settled 2026-12-05).
 ///
-/// The declared `type` and `size` are the compile-time view the device compares
-/// with the field's own metadata at load, so they are the app's figures and are
-/// written as given - this module never derives them.
+/// The record is an ADDRESS, not a copy map: `Block u16 | Field u16 | Offset u16
+/// | Length u16`, with `Block` = type (10 bits) << 6 | instance (6 bits), `Field`
+/// = field (8 bits) << 8 | key (8 bits), and `Offset`/`Length` in BYTES into the
+/// field's value (4 per cell). There is no type and no direction: the block's own
+/// `ValueInfo` supplies the type when the link resolves, and the opcode says
+/// whether the access reads or writes.
 class ScriptSourceBinding {
   const ScriptSourceBinding({
     required this.target,
-    required this.cell,
-    required this.type,
-    required this.size,
-    this.kind = ScriptBindingKind.read,
-    this.flags = 0,
+    this.offset = 0,
+    required this.length,
   });
 
   /// The field's `BlockInfo` word: type 10 bits, instance 6, field 8, key 8.
   final int target;
 
-  /// The first cell of the range.
-  final int cell;
+  /// Byte offset into the field's value: 4 per cell.
+  final int offset;
 
-  /// The declared type, a `uint16` - the `DataType` the app compiled against.
-  final int type;
+  /// The bytes this link covers, 1 .. the field's length.
+  final int length;
 
-  /// The declared size, a `uint8`: the length of the range, at least 1.
-  final int size;
+  /// The record's `Block` word: the block index `target`'s high half carries.
+  int get block => (target >> 16) & 0xFFFF;
 
-  /// Whether the binding reads the field into the cells or writes them into it.
-  final ScriptBindingKind kind;
+  /// The record's `Field` word: the block table's `Field&Key`, `target`'s low
+  /// half.
+  int get field => target & 0xFFFF;
 
-  /// The `ValueInfo` word's flags byte.
-  final int flags;
-
-  /// The record's `ValueInfo` word: type 16 bits, size 8, flags 8
-  /// (`Script.md:315`).
-  int get valueInfo =>
-      (type & 0xFFFF) | ((size & 0xFF) << 16) | ((flags & 0xFF) << 24);
+  /// The cells this link covers, 4 bytes each.
+  int get cells => (length + 3) ~/ 4;
 }
 
 /// One entry of a library's entry table (`Script.md:39-48`): where its body
@@ -382,7 +385,7 @@ class ScriptSource {
   /// Empty for a script, which carries none.
   final List<ScriptSourceEntry> entryTable;
 
-  /// The binding records, in table order.
+  /// The link descriptions, in table order: the index an access operand carries.
   final List<ScriptSourceBinding> bindings;
 
   /// File ids of the linked bodies, in link order.
@@ -515,11 +518,10 @@ abstract final class ScriptEmitter {
     for (var index = 0; index < source.bindings.length; index++) {
       final binding = source.bindings[index];
       final at = bindingOffset + index * scriptBindingRecordBytes;
-      _u32(image, at, binding.target);
-      _u16(image, at + 4, binding.cell);
-      image[at + 6] = binding.kind.code;
-      image[at + 7] = 0; // Reserved
-      _u32(image, at + 8, binding.valueInfo);
+      _u16(image, at, binding.block);
+      _u16(image, at + 2, binding.field);
+      _u16(image, at + 4, binding.offset);
+      _u16(image, at + 6, binding.length);
     }
     if (payload != null) {
       // The hash covers the file through its last binding record, which is
@@ -592,7 +594,7 @@ abstract final class ScriptEmitter {
     if (source.functionLibrary) {
       // A library's entry table is its `FunctionCount` (`Script.md:238`), and
       // linking is one level deep: a library names no library and declares no
-      // binding records (`Script.md:282`).
+      // link descriptions (`Script.md:282`).
       _checkTableField(source.entryTable.length, 'FunctionCount');
       if (source.libraries.isNotEmpty) {
         _refuse(
@@ -714,6 +716,7 @@ abstract final class ScriptEmitter {
       case ScriptParameterKind.libraryFunction:
       case ScriptParameterKind.span:
       case ScriptParameterKind.code:
+      case ScriptParameterKind.access:
         if (parameter < 0) {
           _refuse(
             ScriptRefusalCode.operand,
@@ -739,52 +742,43 @@ abstract final class ScriptEmitter {
     _checkByte(entry.outCount, 'entry $index has out_count');
   }
 
-  /// One binding record: a `BlockInfo` target, a cell range that resolves, and
-  /// a declared type and size the `ValueInfo` word holds.
+  /// One link record: a `BlockInfo` the two 16-bit halves state, and the byte
+  /// range into its field's value that the link covers.
   static void _checkBinding(ScriptSource source, int index) {
     final binding = source.bindings[index];
     if (binding.target < 0 || binding.target > 0xFFFFFFFF) {
       _refuse(
         ScriptRefusalCode.binding,
         index,
-        'binding $index names target ${binding.target}, which is not a 32-bit '
+        'link $index names target ${binding.target}, which is not a 32-bit '
             'BlockInfo word',
       );
     }
-    if (binding.cell < 0 || binding.cell > 0xFFFF) {
+    if (binding.offset < 0 || binding.offset > 0xFFFF) {
       _refuse(
         ScriptRefusalCode.binding,
         index,
-        'binding $index names first cell ${binding.cell}, which does not fit '
-            'the record\'s uint16 Cell field',
+        'link $index has offset ${binding.offset}, which does not fit its '
+            'uint16 Offset field',
       );
     }
-    if (binding.cell >= source.cellCount) {
+    if (binding.length < 1 || binding.length > 0xFFFF) {
       _refuse(
         ScriptRefusalCode.binding,
         index,
-        'binding $index names first cell ${binding.cell}, at or above CellCount '
-            '${source.cellCount}: the range cannot resolve against this file\'s '
-            'cell space',
+        'link $index covers ${binding.length} B, outside the 1-65535 its uint16 '
+            'Length field states',
       );
     }
-    if (binding.size < 1 || binding.size > 0xFF) {
+    if (binding.offset + binding.length > 0x10000) {
       _refuse(
         ScriptRefusalCode.binding,
         index,
-        'binding $index declares size ${binding.size}, outside the 1-255 its '
-            'uint8 field states',
+        'link $index covers bytes ${binding.offset}-'
+            '${binding.offset + binding.length} of its field, past the 64 KB a '
+            'u16 offset and length can describe',
       );
     }
-    if (binding.type < 0 || binding.type > 0xFFFF) {
-      _refuse(
-        ScriptRefusalCode.bindingType,
-        index,
-        'binding $index declares type ${binding.type}, which does not fit the '
-            'uint16 its ValueInfo word holds',
-      );
-    }
-    _checkByte(binding.flags, 'binding $index has flags');
   }
 
   /// A `uint8` field's value.

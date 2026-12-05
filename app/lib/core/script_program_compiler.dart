@@ -199,24 +199,26 @@ class _ProgramSlot {
   );
 }
 
-/// One alias's field: the data word its `BlockInfo` occupies, the first cell of the range the body
-/// works in and how many cells the field spans.
+/// One alias's field: the link that addresses it and the cells it spans.
+///
+/// An alias occupies **no script cells** (settled 2026-12-05): the name is an
+/// address, so a read of it is a live `ReadField` and a store a live
+/// `WriteField`, and `CellCount` counts only the body's own locals.
 class _AliasCells {
   const _AliasCells({
-    required this.word,
-    required this.base,
+    required this.field,
+    required this.link,
     required this.cells,
   });
 
-  /// The data-word offset of the field's `BlockInfo`, which a `ReadField`/`WriteField` parameter
-  /// names.
-  final int word;
+  /// The device field the alias names: its `BlockInfo`, length and metadata.
+  final ScriptFieldBinding field;
 
-  /// The first cell of the body's own range for the field.
-  final int base;
+  /// The link index covering the field's whole value, which `ReadField` and
+  /// `WriteField` carry in the high byte of their parameter word.
+  final int link;
 
-  /// The field's length in cells: one access moves all of them, never a subset
-  /// (`Script Language.md:89`).
+  /// The field's length in cells.
   final int cells;
 }
 
@@ -288,7 +290,15 @@ class _ProgramFrontEnd {
   final List<ScriptCompileFunction> functions = [];
   final List<_FramePlan> plans = [];
   final Map<int, List<int>> edges = {};
+
+  /// The link descriptions the image carries, in table order: the index an
+  /// access operand's high byte names. A link is an address, not a copy map -
+  /// the field, its byte offset and its byte length, nothing else.
   final List<ScriptSourceBinding> bindings = [];
+
+  /// The link index each `BlockInfo`/offset/length triple already has, so two
+  /// uses of one field share its link instead of duplicating a description.
+  final Map<String, int> _linkOf = {};
 
   /// One `alias` description record per field the script names: the name the text gave the field
   /// (`:=`) or empty when the text only ever stores into it inline, the field's `BlockInfo`, its
@@ -296,6 +306,10 @@ class _ProgramFrontEnd {
   /// declaration and so one record, because direction no longer decides what the metadata says.
   /// The record is what lets a view print `@Block.Field` for a field access and a text be rebuilt
   /// from the image alone.
+  ///
+  /// It is the APP'S VIEW of a field the script touches and of what the load validated - NOT a
+  /// copy map: the link table states the address, the body reserves no cell for an alias, and
+  /// the device treats this payload as opaque.
   final List<ScriptDescriptionEntry> aliases = [];
 
   /// The `BlockInfo` word of every field an alias record already names, so a field stored inline
@@ -306,12 +320,11 @@ class _ProgramFrontEnd {
   /// type (`Script Language.md:87`).
   final Map<ScriptAliasDecl, ScriptType> aliasTypes = {};
 
-  /// Each alias's field: its `BlockInfo` word in the data section and the cells the body works in.
+  /// Each alias's field: the link that addresses it and the cells it spans.
   final Map<ScriptAliasDecl, _AliasCells> aliasCells = {};
 
-  /// The data word each inline store's field `BlockInfo` occupies, how many cells it moves and the
-  /// type those cells hold.
-  final Map<ScriptFieldStore, int> storeWords = {};
+  /// The link index each inline store's field occupies.
+  final Map<ScriptFieldStore, int> storeLinks = {};
   final Map<ScriptFieldStore, int> storeCells = {};
   final Map<ScriptFieldStore, DataType> storeTypes = {};
 
@@ -554,8 +567,14 @@ class _ProgramFrontEnd {
       ScriptVarDecl variable => (variable.name, variable.type, false),
       _ => throw StateError('not a value declaration'),
     };
+    // An alias reserves no cell: its base is -1 on purpose, so any path that
+    // still tries to Push or Store it fails loudly instead of reading a cell the
+    // field never filled.
+    final base = declaration is ScriptAliasDecl
+        ? -1
+        : mainPlan.offsetOf(declaration, declaration.line);
     return _ProgramSlot(
-      mainPlan.offsetOf(declaration, declaration.line),
+      base,
       cellsOfType(type, declaration.line),
       type,
       name,
@@ -643,12 +662,8 @@ class _ProgramFrontEnd {
         'truncated length',
       );
     }
-    mainPlan.allocate(alias, cells);
     aliasTypes[alias] = type;
-    final cell = mainPlan.offsetOf(alias, alias.line);
-    final word = data.length;
-    data.add(field.target);
-    final access = _AliasCells(word: word, base: cell, cells: cells);
+    final access = _AliasCells(field: field, link: linkFor(field), cells: cells);
     aliasCells[alias] = access;
     if (writtenAliases.contains(alias.name) && field.readOnly) {
       throw ScriptCompileRefused(
@@ -669,6 +684,26 @@ class _ProgramFrontEnd {
           ? ''
           : scriptStoredName(alias.field.block!),
     );
+  }
+
+  /// The link index for [field]'s byte range [offset, offset + length): created
+  /// on first use and shared by every later use of the same range, so the link
+  /// table states each address once and the access operands index it.
+  int linkFor(ScriptFieldBinding field, {int offset = 0, int? length}) {
+    final bytes = length ?? field.size;
+    final key = '${field.target}:$offset:$bytes';
+    final existing = _linkOf[key];
+    if (existing != null) return existing;
+    final index = bindings.length;
+    bindings.add(
+      ScriptSourceBinding(
+        target: field.target,
+        offset: offset,
+        length: bytes,
+      ),
+    );
+    _linkOf[key] = index;
+    return index;
   }
 
   /// Adds an alias record for [field], unless one already names it.
@@ -783,10 +818,9 @@ class _ProgramFrontEnd {
         '(Script Language.md:83)',
       );
     }
-    storeWords[store] = data.length;
+    storeLinks[store] = linkFor(field);
     storeCells[store] = cells;
     storeTypes[store] = cells > 1 ? DataType.number : dataType;
-    data.add(field.target);
     _recordAlias(
       field: field,
       name: '',
@@ -1068,61 +1102,85 @@ class _ProgramEmitter {
     'line $line: $problem',
   );
 
-  void _load(_ProgramSlot slot, int element) => _emit(
-    slot.isConstant ? 'PushConst' : 'Push',
-    literalParameter: slot.base + element,
-  );
+  /// The parameter word of an access: the link index in bits 15-8 and the cell
+  /// count in bits 7-0 (`ScrAccessOperand`, `ScriptFile.h:381`).
+  int _access(int link, int cells) => ((link & 0xFF) << 8) | (cells & 0xFF);
 
-  void _store(_ProgramSlot slot, int element) =>
-      _emit('Store', literalParameter: slot.base + element);
+  /// The link covering one cell of [alias]'s field: 4 bytes at the element's
+  /// offset, because an element access is a link of its own (settled
+  /// 2026-12-05).
+  int _elementLink(_AliasCells alias, int element) =>
+      front.linkFor(alias.field, offset: element * 4, length: 4);
 
-  /// Reads the field an alias names into the alias's own cells, at the line that reads it
-  /// (`Script Language.md:87`: a read of the name reads the field).
-  ///
-  /// One `ReadField` moves the field's whole range, so a field of several cells cannot be read a
-  /// cell at a time (`Script Language.md:89`); the values land on the stack and are stored into
-  /// the alias's cells, which is where the expression then reads them. The access touches cells
-  /// only, never values already on the stack, but it does use the stack to move them, so the
-  /// caller must stand between values.
-  void _refreshAlias(_ProgramSlot? slot) {
-    final alias = slot?.alias;
-    if (alias == null) return;
-    // The access states one key word per cell: that is the form the app's instruction table gives
-    // `ReadField` ("count -> count + 1", `Script.md:157`), and the only shape its stack proof
-    // accepts for a field longer than one cell.
-    for (var key = 0; key < alias.cells; key++) {
-      _pushLiteral(0);
+  /// Pushes cell [element] of [slot]'s value: a `Push` for a body cell, a live
+  /// `ReadField` for an alias, which has no cell to push.
+  void _load(_ProgramSlot slot, int element) {
+    final alias = slot.alias;
+    if (alias != null) {
+      _emit(
+        'ReadField',
+        literalParameter: _access(_elementLink(alias, element), 1),
+        fieldCells: 1,
+      );
+      return;
     }
     _emit(
-      'ReadField',
-      literalParameter: alias.word,
-      literalKind: _ParameterKind.offset,
-      fieldCells: alias.cells,
+      slot.isConstant ? 'PushConst' : 'Push',
+      literalParameter: slot.base + element,
     );
-    _emit('Drop'); // the status: this source model reads a value, not a status
-    for (var cell = alias.cells - 1; cell >= 0; cell--) {
-      _emit('Store', literalParameter: alias.base + cell);
+  }
+
+  /// Pops one value into cell [element] of [slot]'s value: a `Store` for a body
+  /// cell, a live one-cell `WriteField` for an alias.
+  void _store(_ProgramSlot slot, int element) {
+    final alias = slot.alias;
+    if (alias != null) {
+      _emit(
+        'WriteField',
+        literalParameter: _access(_elementLink(alias, element), 1),
+        fieldCells: 1,
+      );
+      return;
+    }
+    _emit('Store', literalParameter: slot.base + element);
+  }
+
+  /// Pushes every cell of [slot]'s value, first cell deepest: one `ReadField`
+  /// for an alias (a multi-cell field moves in one instruction, never a loop of
+  /// one-cell accesses), one `Push` per cell for a body cell.
+  void _loadContainer(_ProgramSlot slot) {
+    final alias = slot.alias;
+    if (alias != null) {
+      _emit(
+        'ReadField',
+        literalParameter: _access(alias.link, alias.cells),
+        fieldCells: alias.cells,
+      );
+      return;
+    }
+    for (var cell = 0; cell < slot.cells; cell++) {
+      _emit(
+        slot.isConstant ? 'PushConst' : 'Push',
+        literalParameter: slot.base + cell,
+      );
     }
   }
 
-  /// Writes the alias's cells back into the field, at the statement that stored into them
-  /// (`Script Language.md:87`: a store into the name writes the field).
-  ///
-  /// One `WriteField` moves the whole range, which is why a store to one cell of a field writes the
-  /// field's every cell (`Script Language.md:89`).
-  void _flushAlias(_ProgramSlot? slot) {
-    final alias = slot?.alias;
-    if (alias == null) return;
-    for (var cell = 0; cell < alias.cells; cell++) {
-      _emit('Push', literalParameter: alias.base + cell);
+  /// Pops every cell of [slot]'s value, first cell deepest: one `WriteField`
+  /// for an alias, one `Store` per cell for a body cell.
+  void _storeContainer(_ProgramSlot slot) {
+    final alias = slot.alias;
+    if (alias != null) {
+      _emit(
+        'WriteField',
+        literalParameter: _access(alias.link, alias.cells),
+        fieldCells: alias.cells,
+      );
+      return;
     }
-    _emit(
-      'WriteField',
-      literalParameter: alias.word,
-      literalKind: _ParameterKind.offset,
-      fieldCells: alias.cells,
-    );
-    _emit('Drop'); // the status
+    for (var cell = slot.cells - 1; cell >= 0; cell--) {
+      _emit('Store', literalParameter: slot.base + cell);
+    }
   }
 
   /// The exit label of the loop a `break` closes, or a refusal outside a loop.
@@ -1205,30 +1263,6 @@ class _ProgramEmitter {
   void _block(List<ScriptStatement> body, _Ctx ctx) {
     for (final statement in body) {
       _statement(statement, ctx);
-      _flushStoredAliases(statement, ctx);
-    }
-  }
-
-  /// Writes back every alias a statement stored into (`Script Language.md:87`).
-  ///
-  /// The flush belongs to the statement, not to the store: it has to run after whatever the line
-  /// did with the cells, and one statement's aliases are its own, so a nested block's stores are
-  /// flushed by the block that emitted them.
-  void _flushStoredAliases(ScriptStatement statement, _Ctx ctx) {
-    void flush(ScriptTarget target) {
-      if (target is! ScriptLvalue) return;
-      _flushAlias(ctx.scope.lookup(target.name.name));
-    }
-
-    switch (statement) {
-      case ScriptAssign assign:
-        flush(assign.target);
-      case ScriptResultAssign assign:
-        for (final target in assign.targets) {
-          flush(target);
-        }
-      default:
-        break;
     }
   }
 
@@ -1269,16 +1303,16 @@ class _ProgramEmitter {
 
   /// `@Block.Field = value` (`Script Language.md:89`): one `WriteField` where the line stands.
   ///
-  /// No cell is stored and no binding record is written, because the store names no name: the
-  /// access itself carries the field's `BlockInfo` from the data section, and its count moves the
-  /// whole range in one instruction - which is why a field of several cells takes a bracketed
-  /// literal of exactly that many elements and a write cannot interleave with another
-  /// (`Script Language.md:89`).
+  /// The store names no local: the access itself carries the link - the field's
+  /// `BlockInfo`, the byte offset and the byte length - and its count moves the
+  /// whole range in one instruction, which is why a field of several cells takes
+  /// a bracketed literal of exactly that many elements and a write cannot
+  /// interleave with another (`Script Language.md:89`).
   void _fieldStore(ScriptFieldStore store, _Ctx ctx) {
-    final word = front.storeWords[store];
+    final link = front.storeLinks[store];
     final cells = front.storeCells[store];
     final type = front.storeTypes[store];
-    if (word == null || cells == null || type == null) {
+    if (link == null || cells == null || type == null) {
       throw StateError('the plan did not resolve the store on line ${store.line}');
     }
     final value = store.value;
@@ -1305,11 +1339,9 @@ class _ProgramEmitter {
     }
     _emit(
       'WriteField',
-      literalParameter: word,
-      literalKind: _ParameterKind.offset,
+      literalParameter: _access(link, cells),
       fieldCells: cells,
     );
-    _emit('Drop'); // the status: this source model writes a value, not a status
   }
 
   _ProgramSlot _local(ScriptVarDecl variable, _Ctx ctx) {
@@ -1429,7 +1461,6 @@ class _ProgramEmitter {
     _breaks.removeLast();
     final step = _lvalue(statement.stepTarget, body);
     _assign(step, statement.stepValue, body);
-    _flushAlias(step);
     _emit('Yield');
     _emit('Jump', label: header);
     exit.at = compiler._code.length;
@@ -1437,7 +1468,6 @@ class _ProgramEmitter {
 
   void _selector(ScriptForSelector statement, _Ctx ctx) {
     final source = _containerSlot(statement.source, ctx);
-    _refreshAlias(source);
     final element = _loopVariable(
       _elementKey(statement),
       statement.elementType,
@@ -1492,9 +1522,7 @@ class _ProgramEmitter {
       final type = _results[i].type;
       if (_cellsOf(type, statement.line) > 1) {
         final source = _containerSlot(statement.values[i], ctx);
-        for (var cell = 0; cell < source.cells; cell++) {
-          _load(source, cell);
-        }
+        _loadContainer(source);
       } else {
         _value(statement.values[i], ctx, want: _programDataType(type));
       }
@@ -1734,7 +1762,6 @@ class _ProgramEmitter {
             'the container "${slot.name}" is not a single value',
           );
         }
-        _refreshAlias(slot);
         _load(slot, 0);
         _coerce(_programDataType(slot.type), want, expression.line);
       case ScriptIndex index:
@@ -1746,7 +1773,6 @@ class _ProgramEmitter {
             'which holds ${slot.cells} element(s)',
           );
         }
-        _refreshAlias(slot);
         _load(slot, index.index);
         _coerce(
           _programDataType(_elementTypeOf(slot, index.index)),
@@ -1991,11 +2017,6 @@ class _ProgramEmitter {
 
   _ProgramSlot _lvalue(ScriptLvalue target, _Ctx ctx) {
     final base = _named(target.name, ctx);
-    // A store into ONE cell of a field still writes the field's whole range, so the cells the body
-    // is not storing have to be the field's own and not whatever a previous statement left behind.
-    // A store that covers the whole alias - a scalar, or a container assignment - needs no read
-    // first: every cell it writes is the value it was given.
-    if (target.index != null || target.name.member != null) _refreshAlias(base);
     if (target.index == null) return base;
     if (base.cells <= 1) {
       _refuse(
@@ -2039,13 +2060,20 @@ class _ProgramEmitter {
     final cells = destination.cells;
     if (value is ScriptNameRef || value is ScriptIndex) {
       final source = _containerSlot(value, ctx);
-      _refreshAlias(source);
       if (source.cells != cells) {
         _refuse(
           value.line,
           '"${source.name}" holds ${source.cells} cell(s) and "${destination.name}" holds '
           '$cells: a container copies one whole value',
         );
+      }
+      if (source.alias != null || destination.alias != null) {
+        // One side is an address, not a range: the source's cells come from a
+        // `ReadField` (or its own cells) and the destination's go back through a
+        // `WriteField`, so there is no pair of cell indices for `Copy` to take.
+        _loadContainer(source);
+        _storeContainer(destination);
+        return;
       }
       if (source.isConstant) {
         _pushLiteral(source.base);
@@ -2073,6 +2101,15 @@ class _ProgramEmitter {
         final type = _elementTypeOf(destination, at);
         words.add(_wordFor(type, value.elements[at], value.line));
       }
+      if (destination.alias != null) {
+        // A field takes the literal's cells straight onto the stack and one
+        // `WriteField` moves them: the field has no cell range to copy into.
+        for (final word in words) {
+          _pushLiteral(word);
+        }
+        _storeContainer(destination);
+        return;
+      }
       final offset = compiler._data.length;
       compiler._data.addAll(words);
       _pushLiteral(offset);
@@ -2092,9 +2129,7 @@ class _ProgramEmitter {
           'the call leaves $out word(s) and "${destination.name}" holds $cells',
         );
       }
-      for (var at = cells - 1; at >= 0; at--) {
-        _store(destination, at);
-      }
+      _storeContainer(destination);
       return;
     }
     _refuse(
@@ -2135,8 +2170,6 @@ class _ProgramEmitter {
     final cells = destination.cells;
     final leftSlot = _maybeContainer(expression.left, ctx);
     final rightSlot = _maybeContainer(expression.right, ctx);
-    _refreshAlias(leftSlot);
-    _refreshAlias(rightSlot);
     if (leftSlot != null && rightSlot != null) {
       if (leftSlot.cells != cells || rightSlot.cells != cells) {
         _refuse(
@@ -2321,7 +2354,6 @@ class _ProgramEmitter {
           _store(destination, cell);
         }
       }
-      _flushAlias(destination);
     }
   }
 

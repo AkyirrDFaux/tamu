@@ -171,6 +171,12 @@ class ScriptDescriptionEntry {
   /// the id, never a name - [count] its length in cells, [name] the name the text used (empty
   /// when the field is only ever written inline), [fieldName] the field's name as stored and
   /// [blockName] the block's name as stored, which is decoration for the reader.
+  ///
+  /// Since the access form (2026-12-05) this record is the APP'S VIEW of a field the script
+  /// touches and of what the load validated - not a copy map: the body carries no cells for an
+  /// alias, the link table states the address, and the record only names it so a view prints
+  /// `@Block.Field` and a text can be rebuilt from the image alone. It never binds a field to a
+  /// cell range, and nothing in the device reads it.
   const ScriptDescriptionEntry.alias({
     required int blockInfo,
     required int count,

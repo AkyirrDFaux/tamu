@@ -386,16 +386,18 @@ void main() {
       ),
     };
 
-    test('a read of the name is one ReadField against its field', () {
+    test('a read of the name is one ReadField against its link', () {
       const text = 'v := @Block.Field\nnumber n\nn = v\n';
       final compiled = compileScriptText(text, fields: fields).compiled!;
-      // An alias is the field, not a cell mirror (Script Language.md:87), so the file carries the
-      // access and no binding record at all.
-      expect(compiled.source.bindings, isEmpty);
+      // An alias is the field's address (Script Language.md:87), so the file
+      // carries one link and a live access that indexes it.
+      expect(compiled.source.bindings, hasLength(1));
+      expect(compiled.source.bindings.single.target, 0x0102);
       final reads = _stream(compiled).where((l) => l.startsWith('ReadField '));
       expect(reads, hasLength(1));
-      final offset = int.parse(reads.single.split(' ').last);
-      expect(compiled.source.constants[offset], 0x0102);
+      final operand = int.parse(reads.single.split(' ').last);
+      expect(operand >> 8, 0, reason: 'link 0');
+      expect(operand & 0xFF, 1, reason: 'one cell');
     });
 
     test('a store into the name is one WriteField, per statement', () {
@@ -406,9 +408,9 @@ void main() {
           'number x\n'
           'x = g\n';
       final compiled = compileScriptText(text, fields: fields).compiled!;
-      expect(compiled.source.bindings, isEmpty);
-      // Two stores, one access each, and one read of `g` where the line reads it - never a
-      // mirror refreshed before the dispatch.
+      // One link per field, and one access per store/read - never a mirror
+      // refreshed before the dispatch.
+      expect(compiled.source.bindings, hasLength(2));
       expect(
         _stream(compiled).where((l) => l.startsWith('WriteField ')),
         hasLength(2),

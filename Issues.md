@@ -2892,12 +2892,11 @@ pre-dispatch mirror), recording one alias record per field. What is left open, f
   document needs a way to name the struct - or `:83` needs to say the field's keys are its cells.
   The two-key `struct` example in that paragraph (`sample := @Block.Sample` read through a two-field
   struct) does not compile today.
-- **A field access carries one key word per cell.** The app's instruction table still states
-  `ReadField` as `count -> count + 1` and `WriteField` as `count -> 1` (`Script.md:157`, the
-  superseded access form), so the lowering pushes `count` key words before a read and drops the
-  status after both, and a multi-cell access is the only shape the stack proof accepts. The firmware
-  has no keys and no status (`ScriptInterface` moved to the link table, see the entry below); moving
-  the app's field accesses onto the link form is that card's work, not this one's.
+- **The app's field accesses are the link form (landed 2026-12-05, `t_21dc3be9`).** The
+  instruction table states `ReadField` as `0 → count` and `WriteField` as `count → 0`, the lowering
+  emits the access operand (`link << 8 | count`) and no status word, the binding part is the 8-byte
+  link table, and an alias reserves no cell: `CellCount` counts locals only. `script_readable.dart`
+  names a field through the link table, so a view still prints `@Block.Field`.
 - **The editor's compile names a field but not its block.** `compileScript` now records the alias
   entries the text compile records (`script_compiler.dart` `_sourceAliases`), from the draft's own
   `ScriptFieldBinding`: the alias name, the field's stored name and its cell count. The draft never

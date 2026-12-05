@@ -55,46 +55,35 @@ ScriptFieldBinding _field({
   readOnly: readOnly,
 );
 
-/// One binding record decoded from the image per the documented layout (`Script.md:306-316`):
-/// target `uint32` at 0, cell `uint16` at 4, kind `uint8` at 6, reserved `uint8` at 7,
-/// `ValueInfo` `uint32` at 8 (type `uint16` at 8, size `uint8` at 10, flags `uint8` at 11).
+/// One link description decoded from the image per the settled layout
+/// (`Script.md` "Binding Record", 2026-12-05): `Block u16` at 0, `Field u16` at
+/// 2, `Offset u16` at 4, `Length u16` at 6.
 class _Record {
   const _Record({
-    required this.target,
-    required this.cell,
-    required this.kind,
-    required this.reserved,
-    required this.type,
-    required this.size,
-    required this.flags,
+    required this.block,
+    required this.field,
+    required this.offset,
+    required this.length,
   });
 
-  final int target;
-  final int cell;
-  final int kind;
-  final int reserved;
-  final int type;
-  final int size;
-  final int flags;
+  final int block;
+  final int field;
+  final int offset;
+  final int length;
+
+  /// The `BlockInfo` word the two halves make.
+  int get target => (block << 16) | field;
 }
 
 _Record _bindingRecord(List<int> image, int index) {
   final header = ScriptDisassembler.readHeader(image);
   int u16(int at) => image[at] | (image[at + 1] << 8);
-  int u32(int at) =>
-      image[at] |
-      (image[at + 1] << 8) |
-      (image[at + 2] << 16) |
-      (image[at + 3] << 24);
-  final at = header.bindingOffset + index * 12;
+  final at = header.bindingOffset + index * 8;
   return _Record(
-    target: u32(at),
-    cell: u16(at + 4),
-    kind: image[at + 6],
-    reserved: image[at + 7],
-    type: u16(at + 8),
-    size: image[at + 10],
-    flags: image[at + 11],
+    block: u16(at),
+    field: u16(at + 2),
+    offset: u16(at + 4),
+    length: u16(at + 6),
   );
 }
 
@@ -109,8 +98,8 @@ class _RecordingWriter {
 }
 
 void main() {
-  group('a bound declaration is written as its binding record', () {
-    test('the input reads the field: BlockInfo, cell 0, kind 0, the field ValueInfo', () {
+  group('a bound declaration is written as its link record', () {
+    test('the input reads the field: its BlockInfo halves and the field length', () {
       final draft = ScriptDraft(
         inputs: [_value('lux', DataType.number, binding: _field())],
         lines: [_halt()],
@@ -121,18 +110,16 @@ void main() {
       expect(header.bindingCount, 1);
       final record = _bindingRecord(compiled.image, 0);
       expect(record.target, 0xFC000000, reason: 'the field BlockInfo');
-      expect(record.cell, 0, reason: 'the input is the first cell');
-      expect(record.kind, 0, reason: '0 reads the field into the cells');
-      expect(record.reserved, 0);
-      expect(record.type, DataType.number.value);
-      // The record states the FIELD's length in bytes - 4 for a Number - not the one cell the
-      // declaration occupies; the device compares it with the field's own metadata.
-      expect(record.size, 4);
-      expect(record.flags, 0);
-      expect(compiled.source.bindings.single.size, 4);
+      expect(record.block, 0xFC00, reason: 'type << 6 | instance');
+      expect(record.field, 0x0000, reason: 'field << 8 | key');
+      expect(record.offset, 0);
+      // The link covers the FIELD's length in bytes - 4 for a Number - not the
+      // one cell the declaration occupies.
+      expect(record.length, 4);
+      expect(compiled.source.bindings.single.length, 4);
     });
 
-    test('the output writes the field: kind 1, its own cell, its field metadata', () {
+    test('the output writes the same field shape: its own link, its own length', () {
       final draft = ScriptDraft(
         inputs: [_value('lux', DataType.number, binding: _field())],
         outputs: [
@@ -153,10 +140,8 @@ void main() {
       expect(header.bindingCount, 2);
       final write = _bindingRecord(compiled.image, 1);
       expect(write.target, 0x01800000);
-      expect(write.cell, 1, reason: 'the output follows the input in the cell space');
-      expect(write.kind, 1, reason: '1 writes the cells into the field');
-      expect(write.type, DataType.number.value);
-      expect(write.size, 4);
+      expect(write.offset, 0);
+      expect(write.length, 4);
     });
 
     test('the record is inside the file the description hash covers', () {
@@ -167,7 +152,7 @@ void main() {
       final compiled = compileScript(draft);
       final header = ScriptDisassembler.readHeader(compiled.image);
       expect(header.bindingOffset, header.dataEnd);
-      expect(header.descriptionOffset, header.bindingOffset + 12);
+      expect(header.descriptionOffset, header.bindingOffset + 8);
       // The description block follows the records and the hash covers the file up to it; it now
       // carries the alias record that names the bound field.
       expect(header.descriptionLength, greaterThan(0));

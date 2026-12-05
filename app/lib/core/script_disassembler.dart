@@ -44,6 +44,12 @@ const int scriptMaxInstructions = 65535;
 /// `entry uint16 | in_count uint8 | out_count uint8`.
 const int scriptEntryBytes = 4;
 
+/// The bytes of one link description in the binding part (Docs "Binding
+/// Record", settled 2026-12-05): `Block u16 | Field u16 | Offset u16 |
+/// Length u16`. The access operand a `ReadField`/`WriteField` carries is this
+/// table's index.
+const int scriptLinkBytes = 8;
+
 /// The categories of opcode, in the order the byte's bits 7-5 number them
 /// (`Script.md:107`: "Math 0, Logic 1, Flow 2, Time 3, Service 4, Compose 5, Stack 6 and
 /// Conversion 7").
@@ -106,7 +112,11 @@ enum ScriptParameterKind {
   span('span', 'span'),
 
   /// A script-defined fault code (`Error`).
-  code('code', 'code');
+  code('code', 'code'),
+
+  /// The cells a field operation moves: the link index in the high byte and the
+  /// cell count in the low byte (`ReadField`, `WriteField`).
+  access('link', 'link index and cell count');
 
   const ScriptParameterKind(this.label, this.description);
 
@@ -525,19 +535,23 @@ const Map<int, ScriptInstructionInfo> scriptInstructionTable = {
     opcode: 0x81,
     category: ScriptInstructionCategory.service,
     mnemonic: 'ReadField',
-    parameterKind: ScriptParameterKind.constantOffset,
-    stackEffect: 'count → count + 1',
+    parameterKind: ScriptParameterKind.access,
+    stackEffect: '0 → count',
     meaning:
-        "Copies the field's cells onto the stack and pushes the status on top; count is the "
-        "field's length.",
+        'Reads the link the parameter names into the count cells on top of the '
+        'stack, the first cell deepest. No status is pushed: an address either '
+        'resolves or the access faults.',
   ),
   0x82: ScriptInstructionInfo(
     opcode: 0x82,
     category: ScriptInstructionCategory.service,
     mnemonic: 'WriteField',
-    parameterKind: ScriptParameterKind.constantOffset,
-    stackEffect: 'count → 1',
-    meaning: 'Writes the cells into the field and pushes the status.',
+    parameterKind: ScriptParameterKind.access,
+    stackEffect: 'count → 0',
+    meaning:
+        'Writes the count cells on top of the stack into the link the parameter '
+        'names and pushes nothing: an address either resolves or the access '
+        'faults.',
   ),
   0x84: ScriptInstructionInfo(
     opcode: 0x84,
@@ -937,6 +951,44 @@ class ScriptLibraryEntry {
   final int outCount;
 }
 
+/// One link description from the binding part (Docs "Binding Record", settled
+/// 2026-12-05): `Block u16 | Field u16 | Offset u16 | Length u16`.
+///
+/// A link is an address into a field's value, never a copy map: an access
+/// instruction carries the link's index and a cell count, and the field, its
+/// type and its length come from the block the index names.
+class ScriptLink {
+  const ScriptLink({
+    required this.index,
+    required this.block,
+    required this.field,
+    required this.offset,
+    required this.length,
+  });
+
+  /// The index an access operand's high byte carries.
+  final int index;
+
+  /// Type (10 bits) << 6 | instance (6 bits).
+  final int block;
+
+  /// The block table's `Field&Key`: field (8 bits) << 8 | key (8 bits).
+  final int field;
+
+  /// Byte offset into the field's value: 4 per cell.
+  final int offset;
+
+  /// The bytes this link covers.
+  final int length;
+
+  /// The `BlockInfo` word the two halves make: type 10, instance 6, field 8,
+  /// key 8.
+  int get blockInfo => (block << 16) | field;
+
+  /// The cells this link covers, 4 bytes each.
+  int get cells => (length + 3) ~/ 4;
+}
+
 /// One decoded instruction: everything a viewer prints about it, and nothing it has to
 /// recompute.
 class ScriptInstruction {
@@ -979,7 +1031,8 @@ class ScriptInstruction {
   final ScriptParameterKind parameterKind;
 
   /// The parameter as a viewer prints it: `cell 7`, `const 3`, `-> 41`, `count 3`, `imm -5`,
-  /// `span 250 ms`, `code 12`, `lib.1[3]`. Empty for an opcode with no parameter.
+  /// `span 250 ms`, `code 12`, `lib.1[3]`, `link 0, 4 cells`. Empty for an opcode with no
+  /// parameter.
   final String parameterText;
 
   /// The instruction's two words as bytes, lowercase hex pairs.
@@ -1025,6 +1078,7 @@ class ScriptDisassembly {
     required this.imageSize,
     required this.instructions,
     required this.entries,
+    required this.links,
     required this.dataWords,
     required this.problems,
   });
@@ -1038,6 +1092,10 @@ class ScriptDisassembly {
 
   /// The library's own entry table, in table order; empty for a script, which carries none.
   final List<ScriptLibraryEntry> entries;
+
+  /// The link descriptions, in table order: what an access operand's high byte
+  /// indexes.
+  final List<ScriptLink> links;
 
   /// The data section, one 32-bit word per constant.
   final List<int> dataWords;
@@ -1099,6 +1157,25 @@ abstract final class ScriptDisassembler {
   static ScriptDisassembly disassemble(List<int> image) {
     final header = _layout(image);
     final entries = _readEntries(image, header);
+    final links = <ScriptLink>[
+      for (var i = 0; i < header.bindingCount; i++)
+        ScriptLink(
+          index: i,
+          block: u16FromBytes(image, header.bindingOffset + i * scriptLinkBytes),
+          field: u16FromBytes(
+            image,
+            header.bindingOffset + i * scriptLinkBytes + 2,
+          ),
+          offset: u16FromBytes(
+            image,
+            header.bindingOffset + i * scriptLinkBytes + 4,
+          ),
+          length: u16FromBytes(
+            image,
+            header.bindingOffset + i * scriptLinkBytes + 6,
+          ),
+        ),
+    ];
     final dataWords = <int>[
       for (var i = 0; i < header.dataCount; i++)
         uint32FromBytes(image, header.dataOffset + i * 4),
@@ -1166,6 +1243,7 @@ abstract final class ScriptDisassembler {
       imageSize: image.length,
       instructions: instructions,
       entries: entries,
+      links: links,
       dataWords: dataWords,
       problems: problems,
     );
@@ -1232,6 +1310,19 @@ _Resolution _resolveParameter(
       return _Resolution(value: parameter, text: 'span $parameter ms');
     case ScriptParameterKind.code:
       return _Resolution(value: parameter, text: 'code $parameter');
+    case ScriptParameterKind.access:
+      final link = (parameter >> 8) & 0xFF;
+      final cells = parameter & 0xFF;
+      final problem = cells == 0
+          ? 'the access moves 0 cells'
+          : link >= header.bindingCount
+          ? 'link $link is at or above BindingCount ${header.bindingCount}'
+          : null;
+      return _Resolution(
+        value: parameter,
+        text: 'link $link, $cells cell${cells == 1 ? '' : 's'}',
+        problem: problem,
+      );
   }
 }
 
@@ -1310,7 +1401,7 @@ ScriptImageHeader _layout(List<int> image) {
   final dataOffset = align4(codeEnd);
   final dataEnd = dataOffset + dataCount * 4;
   final bindingOffset = dataEnd;
-  final descriptionOffset = bindingOffset + bindingCount * 12;
+  final descriptionOffset = bindingOffset + bindingCount * scriptLinkBytes;
   final imageEnd = descriptionOffset + descriptionLength;
 
   // Every part the counts imply must be inside the file, in the order the parts sit
@@ -1321,7 +1412,7 @@ ScriptImageHeader _layout(List<int> image) {
     ('entry table', codeOffset),
     ('instruction words', codeEnd),
     ('data section', dataEnd),
-    ('binding records', descriptionOffset),
+    ('link descriptions', descriptionOffset),
     ('description block', imageEnd),
   ];
   for (final (name, end) in parts) {

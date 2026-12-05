@@ -430,12 +430,28 @@ bool _isContainer(DataType type) =>
 
 /// The cell range of one declared value.
 class _Slot {
-  const _Slot(this.base, this.cells, this.type, this.name);
+  const _Slot(
+    this.base,
+    this.cells,
+    this.type,
+    this.name, {
+    this.link,
+    this.target,
+  });
 
   final int base;
   final int cells;
   final DataType type;
   final String name;
+
+  /// The link that addresses the field this slot mirrors, or null for a body
+  /// cell. An input reads its field live; a body cell (and an output) is a
+  /// plain cell.
+  final int? link;
+
+  /// The field's `BlockInfo` word behind [link], so an element read can make a
+  /// link of its own at that element's byte offset.
+  final int? target;
 }
 
 /// What an expression node yields: its scalar type and its cell count (more than one for a
@@ -560,6 +576,13 @@ class _Compiler {
   final List<_Slot> _variables = [];
   int _nextCell = 0;
 
+  /// The link descriptions the image carries, in table order.
+  final List<ScriptSourceBinding> _links = [];
+  final Map<String, int> _linkOf = {};
+
+  /// The link each field constant names, by constant index.
+  final Map<int, int> _fieldLinks = {};
+
   /// The data section: the draft's constants first, in declaration order, then pooled literals.
   final List<int> _data = [];
   final List<int> _constantBase = [];
@@ -605,6 +628,7 @@ class _Compiler {
       mainCells = _nextCell;
       _layoutConstants();
       _checkBindings();
+      _planLinks();
       edges = _callGraph();
     }
     _checkRecursion(edges);
@@ -788,6 +812,12 @@ class _Compiler {
   void _layoutConstants() {
     for (var i = 0; i < draft.constants.length; i++) {
       final c = draft.constants[i];
+      if (c.type == DataType.blockInfo) {
+        // A field constant is an address, not a data word: `_planLinks` turns it
+        // into a link, and the data section holds only literal constants.
+        _constantBase.add(-1);
+        continue;
+      }
       final cells = scriptCellsOf(c.type, c.size);
       _constantBase.add(_data.length);
       for (var cell = 0; cell < cells; cell++) {
@@ -838,6 +868,85 @@ class _Compiler {
       _checkBindingMetadata(value, index, kind, slot, b);
     }
   }
+
+  /// The link descriptions the image carries, in table order: a bound input's
+  /// field, a bound output's field and every field constant's field, each
+  /// stated once.
+  ///
+  /// A link is an address (`Block u16 | Field u16 | Offset u16 | Length u16`),
+  /// so an input reads its field live and an output writes it live: nothing is
+  /// copied before or after a dispatch, and no link reserves a cell.
+  void _planLinks() {
+    for (var i = 0; i < draft.inputs.length; i++) {
+      final value = draft.inputs[i];
+      final binding = _bindingNamed(value.name, ScriptBindingKind.read);
+      if (binding == null) continue; // _checkBindings refused it by name
+      final slot = _inputs[i];
+      _inputs[i] = _Slot(
+        slot.base,
+        slot.cells,
+        slot.type,
+        slot.name,
+        link: _link(binding.target, 0, binding.size ?? value.size),
+        target: binding.target,
+      );
+    }
+    for (var i = 0; i < draft.outputs.length; i++) {
+      final value = draft.outputs[i];
+      final binding = _bindingNamed(value.name, ScriptBindingKind.write);
+      if (binding == null) continue;
+      final slot = _outputs[i];
+      _outputs[i] = _Slot(
+        slot.base,
+        slot.cells,
+        slot.type,
+        slot.name,
+        link: _link(binding.target, 0, binding.size ?? value.size),
+        // No `target`: an output's cells are the body's own and a read of the
+        // name reads them; only the write-back at the end of the line touches
+        // the field.
+      );
+    }
+    for (var i = 0; i < draft.constants.length; i++) {
+      final c = draft.constants[i];
+      if (c.type != DataType.blockInfo) continue;
+      // A field reference's value is its `BlockInfo`, the four bytes at offset 0.
+      // A declaration that carries no value yet (the create path lets a field be
+      // chosen afterwards) states 0, the address the device then refuses if no
+      // such block is registered.
+      var target = 0;
+      for (var b = 0; b < 4 && b < c.value.length; b++) {
+        target |= c.value[b] << (8 * b);
+      }
+      final cells = _fieldCells(i);
+      _fieldLinks[i] = _link(target, 0, cells * 4);
+    }
+  }
+
+  ScriptCompileBinding? _bindingNamed(String name, ScriptBindingKind kind) {
+    for (final b in bindings) {
+      if (b.name == name && b.kind == kind) return b;
+    }
+    return null;
+  }
+
+  /// The link for [target]'s byte range [offset, offset + length), created on
+  /// first use: the access operand names an index into this table.
+  int _link(int target, int offset, int length) {
+    final key = '$target:$offset:$length';
+    final existing = _linkOf[key];
+    if (existing != null) return existing;
+    final index = _links.length;
+    _links.add(
+      ScriptSourceBinding(target: target, offset: offset, length: length),
+    );
+    _linkOf[key] = index;
+    return index;
+  }
+
+  /// The parameter word of an access: the link index in bits 15-8 and the cell
+  /// count in bits 7-0 (`Script.md` "Instruction Set", settled 2026-12-05).
+  int _access(int link, int cells) => ((link & 0xFF) << 8) | (cells & 0xFF);
 
   /// The record's declared type and size are the compile-time view the device compares with the
   /// field's own metadata at load (`Script.md:317`), so a declaration that disagrees with the field
@@ -906,27 +1015,9 @@ class _Compiler {
 
   List<ScriptSourceBinding> _sourceBindings() {
     if (program != null) return program!.bindings;
-    final out = <ScriptSourceBinding>[];
-    for (final b in bindings) {
-      final values = b.kind == ScriptBindingKind.read
-          ? draft.inputs
-          : draft.outputs;
-      final index = values.indexWhere((v) => v.name == b.name);
-      if (index < 0) continue; // a binding for an undeclared value resolves to nothing
-      final slot = b.kind == ScriptBindingKind.read ? _inputs[index] : _outputs[index];
-      out.add(
-        ScriptSourceBinding(
-          target: b.target,
-          cell: slot.base,
-          // The record states the field's own metadata (`Script.md:317`); without it, the
-          // declaration's type and byte length.
-          type: b.type ?? slot.type.value,
-          size: b.size ?? values[index].size,
-          kind: b.kind,
-        ),
-      );
-    }
-    return out;
+    // The link table is built while the layout is planned (`_planLinks`), so its
+    // order is the order the access operands were handed out in.
+    return _links;
   }
 
   // -- call graph --------------------------------------------------------------------------------
@@ -1120,6 +1211,7 @@ class _Compiler {
       _lineLabel(i).at = _code.length;
       if (def.category != catFlow) {
         _emitLine(line, i);
+        _flushLineOutputs(line);
         continue;
       }
       switch (def.op) {
@@ -1151,6 +1243,7 @@ class _Compiler {
           _emitJump(line, i);
         case 4: // Call
           _emitCall(line, i);
+          _flushLineOutputs(line);
         case 5: // Return
           if (function == null) _malformed(i, 'Return outside a function body');
           _emit('Return', endOfBody: true);
@@ -1439,10 +1532,7 @@ class _Compiler {
       return;
     }
     if (expr is _SymExpr) {
-      _emit(
-        'Push',
-        literalParameter: _slotForSymbol(expr.symbol, at).base + element,
-      );
+      _readSlot(_slotForSymbol(expr.symbol, at), element);
       // A container element is a `Number` whatever the operation wants (`Docs/Data Formats.md:12`).
       if (as != null) _coerce(DataType.number, as, at);
       return;
@@ -1478,14 +1568,18 @@ class _Compiler {
     final index = _constantIndex(line.operands.first, at);
     final cells = _fieldCells(index);
     final type = fieldTypes[index] ?? DataType.number;
-    _emit('PushImm', literalParameter: 0); // the key of the field access
+    final link = _fieldLinks[index];
+    if (link == null) {
+      _malformed(
+        at,
+        'the Register read names constant $index, which is not a field reference',
+      );
+    }
     _emit(
       'ReadField',
-      literalParameter: _constantBase[index],
-      literalKind: _ParameterKind.offset,
+      literalParameter: _access(link, cells),
       fieldCells: cells,
     );
-    _emit('Drop'); // the status: this source model reads a value, not a status
     final slot = _slotOf(line.destinations.single, at);
     if (_isContainer(type) || cells > 1) {
       for (var cell = cells - 1; cell >= 0; cell--) {
@@ -1504,22 +1598,42 @@ class _Compiler {
     final index = _constantIndex(line.operands.first, at);
     final cells = _fieldCells(index);
     final type = fieldTypes[index] ?? DataType.number;
-    _emitValue(line.operands[1], at);
-    _coerce(_valueOfSymbol(line.operands[1], at).type, type, at);
+    final link = _fieldLinks[index];
+    if (link == null) {
+      _malformed(
+        at,
+        'the Register write names constant $index, which is not a field reference',
+      );
+    }
+    final operand = line.operands[1];
+    if (cells > 1) {
+      final slot = _slotForSymbol(operand, at);
+      if (slot.cells != cells) {
+        _malformed(
+          at,
+          'the write moves $cells cell(s) and "${slot.name}" holds ${slot.cells}',
+        );
+      }
+      for (var cell = 0; cell < cells; cell++) {
+        _readSlot(slot, cell);
+      }
+    } else {
+      _emitValue(operand, at);
+      _coerce(_valueOfSymbol(operand, at).type, type, at);
+    }
     _emit(
       'WriteField',
-      literalParameter: _constantBase[index],
-      literalKind: _ParameterKind.offset,
+      literalParameter: _access(link, cells),
       fieldCells: cells,
     );
-    _emit('Drop'); // the status
   }
 
   int _fieldCells(int constant) {
     final declared = fieldCells[constant];
     if (declared != null) return declared;
     final type = fieldTypes[constant];
-    return type == null ? 1 : scriptCellsOf(type, 0);
+    if (type == null || type == DataType.blockInfo) return 1;
+    return scriptCellsOf(type, 0);
   }
 
   int _constantIndex(ScriptSymbol symbol, int at) {
@@ -1839,6 +1953,9 @@ class _Compiler {
   void _emitValue(ScriptSymbol symbol, int at) {
     switch (symbol.type) {
       case symInput:
+        // An input is an address, not a copy: every read is a live `ReadField`.
+        _readSlot(_slotForSymbol(symbol, at), 0);
+        return;
       case symOutput:
       case symVariable:
         _emit(
@@ -1848,6 +1965,13 @@ class _Compiler {
         return;
       case symConstant:
         final index = _constantIndex(symbol, at);
+        if (_constantBase[index] < 0) {
+          _malformed(
+            at,
+            'constant $index is a field reference, an address the field '
+            'operations take, never a value',
+          );
+        }
         _emit(
           'PushConst',
           literalParameter: _constantBase[index],
@@ -1944,6 +2068,13 @@ class _Compiler {
         if (symbol.value < _variables.length) return _variables[symbol.value];
       case symConstant:
         final index = _constantIndex(symbol, at);
+        if (_constantBase[index] < 0) {
+          _malformed(
+            at,
+            'constant $index is a field reference, an address the field '
+            'operations take, never a value',
+          );
+        }
         final c = draft.constants[index];
         return _Slot(
           _constantBase[index],
@@ -1960,6 +2091,42 @@ class _Compiler {
   _Label _label() => _Label();
 
   _Label _lineLabel(int line) => _lineLabels.putIfAbsent(line, _Label.new);
+
+  /// Pushes one cell of [slot]: a live `ReadField` when the slot is an input,
+  /// whose link names the field at that element's byte offset, else a `Push`.
+  void _readSlot(_Slot slot, int element) {
+    final target = slot.target;
+    if (target == null) {
+      _emit('Push', literalParameter: slot.base + element);
+      return;
+    }
+    final link = slot.cells == 1
+        ? slot.link!
+        : _link(target, element * 4, 4);
+    _emit('ReadField', literalParameter: _access(link, 1), fieldCells: 1);
+  }
+
+  /// Writes back every output field the line stored into.
+  ///
+  /// An output's cells are the body's own; the `WriteField` that puts them in
+  /// the field is emitted once, after the line finished storing, so a
+  /// multi-cell output is written whole and not cell by cell.
+  void _flushLineOutputs(ScriptLine line) {
+    for (final dest in line.destinations) {
+      if (dest.type != symOutput || dest.value >= _outputs.length) continue;
+      final slot = _outputs[dest.value];
+      final link = slot.link;
+      if (link == null) continue;
+      for (var cell = 0; cell < slot.cells; cell++) {
+        _emit('Push', literalParameter: slot.base + cell);
+      }
+      _emit(
+        'WriteField',
+        literalParameter: _access(link, slot.cells),
+        fieldCells: slot.cells,
+      );
+    }
+  }
 
   void _emit(
     String mnemonic, {

@@ -1,0 +1,47 @@
+{
+  "name": "access_refused_field",
+  "description": "A link whose block is registered and whose field is not on it is refused BINDING_FIELD (15) with the link's index - the second of the three failures, apart from the block itself.",
+  "image": [
+    "0x0008",
+    "0x0001",
+    "0x0001",
+    "0x0002",
+    "0x0000",
+    "0x0001",
+    "0x0002",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x8100",
+    "0x0001",
+    "0x4600",
+    "0x0000",
+    "0x0000",
+    "0x0202",
+    "0x0000",
+    "0x0004"
+  ],
+  "fields": [
+    {
+      "target": 257,
+      "type": 6,
+      "size": 4,
+      "writable": true,
+      "value": [
+        1
+      ]
+    }
+  ],
+  "stack_depth": 2,
+  "ticks": 1,
+  "expect": {
+    "refusal": 15,
+    "item": 0
+  }
+}

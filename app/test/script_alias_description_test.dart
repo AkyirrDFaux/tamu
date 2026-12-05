@@ -60,26 +60,35 @@ List<ScriptDescriptionEntry> threeAliases() => [
   ),
 ];
 
-/// An image carrying [description] over a body that reads each of the three fields once.
+/// An image carrying [description] over a body that reads each of the three
+/// fields once, through its link.
 ScriptSource _source({
   ScriptSourceDescription? description,
-  List<ScriptSourceBinding> bindings = const [],
+  List<ScriptSourceBinding>? bindings,
 }) => ScriptSource(
   cellCount: 8,
   localCellCount: 8,
   stackDepth: 8,
   instructions: const [
-    // ReadField takes the key placeholder and the data-word offset the field's `BlockInfo` sits
-    // at; the status it pushes is dropped, which is the shape `script_readable.dart` folds into
-    // one `read @Block.Field` line (`Script.md:191`).
-    ScriptSourceInstruction(0xC4, 0),
-    ScriptSourceInstruction(0x81, 0),
+    // One `ReadField` per field, each carrying its link index and a cell count
+    // on the access operand; the value is dropped, which is the shape
+    // `script_readable.dart` folds into one `read @Block.Field` line.
+    ScriptSourceInstruction(0x81, 0x0001),
+    ScriptSourceInstruction(0xC0),
+    ScriptSourceInstruction(0x81, 0x0104),
+    ScriptSourceInstruction(0xC0),
+    ScriptSourceInstruction(0x81, 0x0201),
     ScriptSourceInstruction(0xC0),
     ScriptSourceInstruction(0x46),
   ],
-  constants: [luxInfo, sampleInfo, windowInfo],
   entryTable: const [],
-  bindings: bindings,
+  bindings:
+      bindings ??
+      [
+        ScriptSourceBinding(target: luxInfo, length: 4),
+        ScriptSourceBinding(target: sampleInfo, length: 16),
+        ScriptSourceBinding(target: windowInfo, length: 4),
+      ],
   libraries: const [],
   loadOnBoot: false,
   runOnLoad: false,
@@ -422,20 +431,22 @@ void main() {
       }
     });
 
-    test('an alias used to read and to write is one entry, over two records', () {
+    test('an alias used to read and to write is one entry over one link', () {
       const text = 'g := @Panel.Gain\nnumber x\ng = 1\nx = g\n';
       final compiled = compileScriptText(text, fields: fields).compiled!;
-      // The body carries one access per use of the name, and no binding record: an alias is the
-      // field, not a mirror of it (Script Language.md:87).
-      expect(compiled.source.bindings, isEmpty);
+      // The body carries one access per use of the name, and ONE link: an alias
+      // is the field's address, not a copy of it (Script Language.md:87).
+      expect(compiled.source.bindings, hasLength(1));
+      expect(compiled.source.bindings.single.target, 0x01820600);
+      expect(compiled.source.bindings.single.length, 4);
       // The metadata keeps ONE entry: the field is one field.
       final block = ScriptDescription.read(compiled.image)!;
       expect(block.fieldAliases, hasLength(1));
       expect(block.fieldAliases[0x01820600]?.name, 'g');
-      // A field the script only reads still has one entry.
+      // A field the script only reads still has one entry and one link.
       const reads = 'lux := @Panel.Lux\nnumber x\nx = lux\n';
       final readOnly = compileScriptText(reads, fields: fields).compiled!;
-      expect(readOnly.source.bindings, isEmpty);
+      expect(readOnly.source.bindings, hasLength(1));
       expect(ScriptDescription.read(readOnly.image)!.fieldAliases, hasLength(1));
     });
   });
@@ -461,16 +472,21 @@ void main() {
 
     test('the readable view names the field it reads', () {
       expect(named.mode, ScriptReadableMode.named);
-      expect(
-        [for (final line in named.lines) line.text],
-        contains('read @Panel.Lux → 1 value + status'),
-      );
+      final lines = [for (final line in named.lines) line.text];
+      debugPrint('readable lines: $lines');
+      expect(lines, contains('read @Panel.Lux → 1 value'));
+      expect(lines, contains('read @Panel.Sample → 4 values'));
+      expect(lines, contains('read @Panel.Brightness → 1 value'));
       expect(named.nameOfField(luxInfo), '@Panel.Lux');
       expect(named.nameOfField(sampleInfo), '@Panel.Sample');
     });
 
     test('the raw table gets a label per field parameter', () {
-      expect(named.fieldLabelsByOffset, {0: '@Panel.Lux'});
+      expect(named.fieldLabelsByOffset, {
+        0x0001: '@Panel.Lux',
+        0x0104: '@Panel.Sample',
+        0x0201: '@Panel.Brightness',
+      });
     });
 
     test('with the description gone, both views fall back to the numeric form', () {
@@ -516,15 +532,15 @@ void main() {
     }
 
     testWidgets('the field parameter carries its @Block.Field label', (tester) async {
-      await pump(tester, labels: {0: '@Panel.Lux'});
+      await pump(tester, labels: {0x0001: '@Panel.Lux'});
       expect(tester.takeException(), isNull);
-      expect(find.text('const 0 (@Panel.Lux)'), findsOneWidget);
+      expect(find.text('link 0, 1 cell (@Panel.Lux)'), findsOneWidget);
     });
 
     testWidgets('without a label the parameter stays bare', (tester) async {
       await pump(tester);
       expect(tester.takeException(), isNull);
-      expect(find.text('const 0'), findsOneWidget);
+      expect(find.text('link 0, 1 cell'), findsOneWidget);
       expect(find.textContaining('@Panel'), findsNothing);
     });
   });
