@@ -2889,3 +2889,46 @@ WRITTEN by `ScriptEmitter` and is read and named by both views, but no text comp
 that reason. The description-block side is in place (`script_description.dart` payload version 3,
 one `alias` record per `:=`), so the alias-compile card records its entries the moment the front end
 accepts the document's spelling.
+
+## The script documentation still states the copy model the code no longer implements (2026-12-05, card t_09660db9)
+
+`firmware/` now implements the settled addressing scheme: a script reaches a block through a LINK
+(an 8-byte description `block index u16 | field u16 | offset u16 | length u16`), the loader resolves
+each link into a per-slot address table of 4-byte pointers (the access operand is a link index and a
+cell count), the pass re-resolves only the links whose block index is in the dynamic range when the
+registry changes, and an access is a copy to or from the resolved address. The device refuses a file
+by three different codes (12 block not registered, 15 block has no such field, 13 offset+length past
+the field), and CID 8 reports an access fault's link, reason, block and field.
+
+`Docs/Services/Script.md` still states the previous model in these places, and each is a proposed
+change for the parent to make (Docs are not edited by this worker):
+
+1. "Binding Refresh" (the whole paragraph): deleted. There is no pre-dispatch read and no
+   post-dispatch write; an access instruction reads or writes at the instruction that runs.
+2. "Binding Record": the record is 8 bytes, `Block u16 | Field u16 | Offset u16 | Length u16`; the
+   type and the kind are gone (the block's `ValueInfo` supplies the type at resolution, the
+   instruction says read or write), and the record no longer describes a cell range.
+3. "Script File": `BindingCount x 12 B` becomes `BindingCount x 8 B` (the table is now the link
+   table), and the description hash still runs to the last record.
+4. "Load Order" step 11: every link resolves - the block is registered, the field and key are on
+   it, and the field's value covers `[Offset, Offset + Length)` - with a row for code 15
+   (`SCRIPT_REFUSE_BINDING_FIELD`) in the refusal table, which the spec leaves reserved. Step 11b is
+   new: every access names a link the file declares and a count of 1..that link's cells.
+5. "Instruction Set": `ReadField` (0x81) and `WriteField` (0x82) now pop 0 and push `Count`, and pop
+   `Count` and push 0 - there is no status word, because an address either resolves or the access
+   faults `SCRIPT_ERR_ACCESS` (10). The fault table needs code 10 and its reason.
+6. "Management Commands": CID 8 (Read access fault -> link u8, reason u8, block u16, field u16).
+7. `Docs/Services/Script Language.md`, "Bindings": the sentence "A read binding copies its field
+   into the cells immediately before its dispatch and a write binding copies them back immediately
+   after it" is the copy model and is now wrong; an alias is an address and a read of it is a live
+   read.
+
+Known gaps this card leaves, for the next one:
+
+- A link to a SCRIPT block (type 0x3F4-0x3F7) is treated as static (the registry's dynamic range is
+  0x3F0-0x3F3), so it is not re-resolved when the script that owns it unloads. No app compiler
+  emits one today; if one ever does, the dynamic test needs the script range too.
+- A script's write is a copy into the field's memory, so Register's trigger and persistence paths do
+  not run for it. A register write still runs them. The display blocks render every pass, so the
+  visible effect is a frame of delay; a persistent field written by a script is saved only by a
+  Save All.
