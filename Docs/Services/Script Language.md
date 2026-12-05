@@ -6,7 +6,7 @@ What is here is what the instruction set compiles, so the table below is where a
 #### Departures
 | Departure | Reason |
 | --------- | ------ |
-| No semicolon and no block brace: a statement ends at its line's end, and a block is the lines indented one tab under its header. A brace is written only in a vector literal. | The line is the unit the picker shows and the printer emits, so the nesting the tree holds is the indentation the text shows. |
+| No semicolon and no brace at all: a statement ends at its line's end, a block is the lines indented one tab under its header, and a vector literal is bracketed, `[1, 0.8, 0.6]`. | The line is the unit the picker shows and the printer emits, so the nesting the tree holds is the indentation the text shows. |
 | One numeric type. `3 / 2` is 1.5, with no `int`, no integer promotion and no truncation. | The one numeric cell is Q16.16, and a second numeric type would be a second reading of the same 32 bits. |
 | `index` is a count, not a number. No arithmetic produces one, and no value narrows into it. | A Q16.16 cell holds a fraction, and a millisecond count is an integer over the whole 32 bits. |
 | A condition is a `bool`; `if (lux)` with a `number` is refused. | C reads 0 as false and Lua reads it as true, so neither truthiness is the script's. |
@@ -85,7 +85,7 @@ The printer emits one tab per level and never a space, so the text it writes is 
 | `call` | `qualified "(" [ arguments ] ")"` |
 | `qualified` | `IDENT [ "." IDENT ]` |
 | `arguments` | `expression { "," expression }` |
-| `vector-literal` | `"{" expression { "," expression } "}"` |
+| `vector-literal` | `"[" expression { "," expression } "]"` |
 | `literal` | `INTEGER \| DECIMAL \| HEX \| "true" \| "false"` |
 
 A program is its declarations in order and then its body, which is the statements after them: the body runs as one block, from its first statement to its last. A statement is one line, and its `eol` is where it ends: two statements on one line do not parse, and the printer emits one per line. `else if (...)` on one line is an `else` whose block holds one `if`, the same tree as `else` alone with the `if` indented under it, and the printer writes the shorter form. A statement that begins with an `IDENT` is an assignment when the token after that name, its qualifier and its subscript taken as one, is `=`; a call when that token is `(`; and a subscripted name followed by `(` is refused.
@@ -123,7 +123,7 @@ Types are compile-time views of untyped cells, and the device has none: no instr
 | `vector<N>` | a `vector<M>` value | Refused unless `N` and `M` are the same. |
 | `number` | a `vector<N>` value | Refused; there is no scalar operation on a vector. |
 
-A `number` position is an assignment, an initialiser, an argument, a `return`, an element of a vector literal or an operand of arithmetic; a comparison's operand is not one, and compares in its own representation. A literal takes the type of its site. `0` at a `number` site is 0, and at an `index` site it is 0; a literal with a fractional part at an `index` site is refused. A `number` literal is rounded to the nearest Q16.16 value when the file is written, and the literal keeps its written decimal in the source, so two spellings that round to one cell stay two literals. `true` is 1 and `false` is 0. A hex literal at a `colour` site is the cell's 32-bit value, so the lowest byte is R: `0xFF8040FF` is R 0xFF, G 0x40, B 0x80, A 0xFF. A vector literal holds one expression per element, its length is the declared `N`, and a `const` vector is a run of data words. A constant's initialiser is a single literal, signed or not, or a single vector literal: the data section holds values, and nothing evaluates an expression before the file is written.
+A `number` position is an assignment, an initialiser, an argument, a `return`, an element of a vector literal or an operand of arithmetic; a comparison's operand is not one, and compares in its own representation. A literal takes the type of its site. `0` at a `number` site is 0, and at an `index` site it is 0; a literal with a fractional part at an `index` site is refused. A `number` literal is rounded to the nearest Q16.16 value when the file is written, and the literal keeps its written decimal in the source, so two spellings that round to one cell stay two literals. `true` is 1 and `false` is 0. A hex literal at a `colour` site is the cell's 32-bit value, so the lowest byte is R: `0xFF8040FF` is R 0xFF, G 0x40, B 0x80, A 0xFF. A vector literal holds one expression per element and its length is the declared `N`, so a count that disagrees with that `N` is refused at compile with `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration; a `const` vector is a run of data words. A constant's initialiser is a single literal, signed or not, or a single vector literal: the data section holds values, and nothing evaluates an expression before the file is written.
 ### Arithmetic
 Every `+`, `-`, `*` and `/` is Q16.16 arithmetic, and the result is rounded to the nearest 1/65536. Division by zero faults the instruction that divides with `SCRIPT_ERR_OPERAND`, which is the machine's existing fault for an operand outside its space, and an element of a vector division faults the same way. Overflow saturates at the two ends of Q16.16, -32768 and 32767.99998474, for every arithmetic result, `pow`'s included: a saturated value is the result, it is not a fault, and the pass continues. Saturation is also the rule where the format's fault table lists "a `Number` result beyond the Q16.16 range" under `SCRIPT_ERR_TYPE`: an arithmetic result saturates rather than raising that fault, and `SCRIPT_ERR_TYPE` is left to `pow`'s domain, a negative base with a fractional exponent or an exponent above 64. `32767 + 1` is 32767.99998474 and so is `pow(2, 20)`, neither a fault.
 
@@ -194,7 +194,7 @@ One abstract syntax tree, two renderings of it: the printed text and the picker'
 
 The tree has one node kind per production above. A program holds its declarations in order and then its body's statements; a declaration is a `use`, a binding, a `const`, a variable or a function; a block holds statements; a statement is an assignment, a call, an `if` with an optional `else` branch, a `while`, a `yield`, a `wait` or a `return`; and an expression is a literal, a name, a qualified name, a subscript, a call or one operator node over its operands. There is no node the grammar does not name and no production without a node.
 
-The contract is a round trip. For every tree the picker builds, `parse(print(ast))` equals `ast`, and for every text the grammar accepts, `print(parse(text))` equals `print(ast)`, so the text a reader sees is normalised. The printer emits one statement per line, one tab per level of nesting and never a space, no semicolon and no brace but a vector literal's, an `else` branch that holds one `if` as `else if` on the `else` line and every other `else` alone on its line with its block one tab under it, one blank line between two functions and none elsewhere, a parenthesis only around a child whose precedence is lower than its parent's and around the right operand of a left-associative operator at the same precedence, and a literal as written, normalised to no leading or trailing zeros.
+The contract is a round trip. For every tree the picker builds, `parse(print(ast))` equals `ast`, and for every text the grammar accepts, `print(parse(text))` equals `print(ast)`, so the text a reader sees is normalised. The printer emits one statement per line, one tab per level of nesting and never a space, no semicolon and no brace, an `else` branch that holds one `if` as `else if` on the `else` line and every other `else` alone on its line with its block one tab under it, one blank line between two functions and none elsewhere, a parenthesis only around a child whose precedence is lower than its parent's and around the right operand of a left-associative operator at the same precedence, and a literal as written, normalised to no leading or trailing zeros.
 
 The picker shows one row per node, indented as the printer indents: a declaration row, a statement row, and an expression row holding its operator and its operands as slots, nested by precedence. Every slot is a name, a literal, a field, a constant or a type, and the choices it offers are the program's own declarations, the device's fields, the constants the program's `use` lines name and the builtins. Editing a slot produces a new node, the text is re-printed from it, and no picker edit produces text the grammar refuses.
 ### Worked Examples
@@ -234,7 +234,7 @@ output colour glow = STRIP_COLOUR
 output vector<3> tint = STRIP_TINT
 const number DUSK = 50
 const number BIAS = -10
-const vector<3> WARM = {1, 0.8, 0.6}
+const vector<3> WARM = [1, 0.8, 0.6]
 number gain = width / eye.Height
 function number level(number x)
 	return limit(1 - x / DUSK, 0, 1)
