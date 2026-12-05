@@ -12,7 +12,8 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/bootloader.dart' show Bootloader;
 import 'package:tamuapp/core/script_compiler.dart';
-import 'package:tamuapp/core/script_description.dart' show scriptBodyHash;
+import 'package:tamuapp/core/script_description.dart'
+    show ScriptDescription, scriptBodyHash;
 import 'package:tamuapp/core/script_disassembler.dart';
 import 'package:tamuapp/core/script_draft.dart';
 import 'package:tamuapp/core/script_emitter.dart' hide scriptCellBudget;
@@ -97,6 +98,65 @@ ScriptDraft _draft({
 );
 
 void main() {
+  group('the description block the compile writes', () {
+    test('names each local function at its entry, with its counts', () {
+      final fBody = [_nop()];
+      final compiled = compileScript(
+        _draft(
+          lines: [_call(0), _halt()],
+          functions: [ScriptFunction(name: 'blink', body: fBody)],
+        ),
+        functions: [
+          ScriptCompileFunction(
+            name: 'blink',
+            body: fBody,
+            inCount: 1,
+            outCount: 1,
+          ),
+        ],
+      );
+
+      // The body states nothing about the function: no entry table, and `Call` names its first
+      // instruction (`Script.md:238`, `:248`).
+      expect(compiled.source.entryTable, isEmpty);
+      final call = compiled.instructions.first;
+      expect(call.label, 'Call');
+      expect(call.parameter, compiled.functions.single.entry);
+
+      final block = ScriptDescription.read(compiled.image);
+      expect(block, isNotNull);
+      expect(block!.isVerified, isTrue, reason: block.refusal ?? '');
+      final function = block.localFunctions[compiled.functions.single.entry];
+      expect(function?.name, 'blink');
+      expect(function?.inCount, 1);
+      expect(function?.outCount, 1);
+    });
+
+    test('a file with no local function carries no block at all', () {
+      final compiled = compileScript(_draft(lines: [_halt()]));
+      expect(compiled.functions, isEmpty);
+      expect(ScriptDescription.read(compiled.image), isNull);
+      expect(compiled.image, hasLength(36));
+    });
+
+    test('a function library writes its own entry table', () {
+      final fBody = [_nop()];
+      final compiled = compileScript(
+        _draft(
+          lines: [_call(0), _halt()],
+          properties: 0x04,
+          functions: [ScriptFunction(name: 'blink', body: fBody)],
+        ),
+        functions: [ScriptCompileFunction(name: 'blink', body: fBody)],
+      );
+      final header = ScriptDisassembler.readHeader(compiled.image);
+      expect(header.isFunctionLibrary, isTrue);
+      expect(header.functionCount, 1);
+      final decoded = ScriptDisassembler.disassemble(compiled.image);
+      expect(decoded.entries.single.entry, compiled.functions.single.entry);
+    });
+  });
+
   group('the Darkness switch, compiled from the device', () {
     late ScriptCompiled compiled;
 
@@ -231,7 +291,6 @@ void main() {
         stackDepth: compiled.source.stackDepth,
         instructions: compiled.source.instructions,
         constants: compiled.source.constants,
-        functions: compiled.source.functions,
         bindings: compiled.source.bindings,
         loadOnBoot: compiled.source.loadOnBoot,
         runOnLoad: compiled.source.runOnLoad,
@@ -607,7 +666,7 @@ void main() {
         functions: [ScriptCompileFunction(name: 'f', body: fBody)],
       );
       final body = compiled.instructions;
-      final entry = compiled.source.functions.single.entry;
+      final entry = compiled.functions.single.entry;
       final yields = [
         for (var i = 0; i < body.length; i++)
           if (body[i].label == 'Yield') i,

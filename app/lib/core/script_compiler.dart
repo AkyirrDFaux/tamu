@@ -44,6 +44,7 @@ library;
 
 import 'dart:typed_data';
 
+import 'script_description.dart';
 import 'script_disassembler.dart';
 import 'script_draft.dart';
 import 'script_emitter.dart';
@@ -290,13 +291,15 @@ class ScriptCompileReport {
       'peak $peakFunction#$peakInstruction, frames ${frames.length})';
 }
 
-/// A compiled script: the proven source, the image it writes, and what was proven.
+/// A compiled script: the proven source, the image it writes, what was proven, and the local
+/// functions the body carries.
 class ScriptCompiled {
   const ScriptCompiled({
     required this.source,
     required this.image,
     required this.report,
     required this.instructions,
+    this.functions = const [],
   });
 
   final ScriptSource source;
@@ -305,14 +308,44 @@ class ScriptCompiled {
 
   /// The body in instruction order, for a viewer or a test that reads the lowering back.
   final List<ScriptSourceInstruction> instructions;
+
+  /// The local functions the compile laid out, in table order: each one's body entry, its name
+  /// and the two counts. This is the metadata the description block carries, because the body
+  /// no longer holds a function table (`Script.md:248`, `:291`).
+  final List<ScriptCompiledFunction> functions;
+}
+
+/// One local function a compile laid out: where its body starts and what it takes and leaves.
+class ScriptCompiledFunction {
+  const ScriptCompiledFunction({
+    required this.name,
+    required this.entry,
+    this.inCount = 0,
+    this.outCount = 0,
+  });
+
+  final String name;
+
+  /// Instruction index of the body's first instruction: what a `Call` carries.
+  final int entry;
+
+  /// Words the caller pushes before the call.
+  final int inCount;
+
+  /// Words the body leaves on the stack for the caller.
+  final int outCount;
+
+  @override
+  String toString() => '$name: entry $entry, $inCount in, $outCount out';
 }
 
 /// Compiles [draft] to a v3 image, or throws [ScriptCompileRefused].
 ///
 /// [bindings] resolves the draft's declared inputs and outputs to fields; a declared value with
 /// no binding is refused. Omitted, it is [scriptDraftBindings] of the draft itself - the fields the
-/// editor recorded on the declarations. [functions] declares the bodies a `Call` line may name; the
-/// function table is written in declaration order for the bodies reachable from the main program.
+/// editor recorded on the declarations. [functions] declares the bodies a `Call` line may name;
+/// each body is laid out after the main program and addressed by its first instruction, which is
+/// what a `Call` carries, and its name and counts are written into the description block.
 /// [fieldTypes] gives the declared `DataType` of the field each constant names, which is what a
 /// read's result and a write's value are converted to; [fieldCells] its cell length when it is
 /// more than the type's default.
@@ -526,6 +559,10 @@ class _Compiler {
   late final List<int> _laidOut;
   late final Map<int, int> _recordOf;
   late final Map<int, int> _bodyStart;
+
+  /// Each body's entry instruction -> the function it belongs to, the inverse of [_bodyStart].
+  /// A `Call`'s parameter is the entry index, so this is how the proof finds the callee.
+  late final Map<int, int> _functionAtEntry;
   late final Map<int, int> _frameBase;
   late final Map<int, List<String>> _frameShares;
   int _mainEnd = 0;
@@ -552,18 +589,15 @@ class _Compiler {
       final f = _laidOut[i];
       _bodyStart[f] = _code.length;
       _emitLines(functions[f].body, f);
-      _emit(
-        'Return',
-        literalParameter: _recordOf[f]!,
-        literalKind: _ParameterKind.record,
-        endOfBody: true,
-      );
+      _emit('Return', endOfBody: true);
     }
+    _functionAtEntry = {for (final f in _laidOut) _bodyStart[f]!: f};
 
     final instructions = _resolve();
-    final recordFunctions = [
+    final compiledFunctions = [
       for (final f in _laidOut)
-        ScriptSourceFunction(
+        ScriptCompiledFunction(
+          name: functions[f].name,
           entry: _bodyStart[f]!,
           inCount: functions[f].inCount,
           outCount: functions[f].outCount,
@@ -594,24 +628,50 @@ class _Compiler {
       );
     }
 
+    final isLibrary = draft.properties & 0x04 != 0;
+    // A script carries no entry table (`Script.md:238`): what a `Call` names is an
+    // instruction index, patched from the layout above, and the local functions' names and
+    // counts travel in the description block, which is what the editor and the readable view
+    // read now that the body holds none of it. A library's own functions ARE its entry table.
     final source = ScriptSource(
       cellCount: _nextCell,
       localCellCount: _nextCell,
       stackDepth: proof.depth < 1 ? 1 : proof.depth,
       instructions: instructions,
       constants: _data,
-      functions: recordFunctions,
+      entryTable: isLibrary
+          ? [
+              for (final f in compiledFunctions)
+                ScriptSourceEntry(
+                  entry: f.entry,
+                  inCount: f.inCount,
+                  outCount: f.outCount,
+                ),
+            ]
+          : const [],
       bindings: _sourceBindings(),
       loadOnBoot: draft.properties & 0x01 != 0,
       runOnLoad: draft.properties & 0x02 != 0,
-      functionLibrary: draft.properties & 0x04 != 0,
+      functionLibrary: isLibrary,
       slot: (draft.properties >> 8) & 0xFF,
+      description: compiledFunctions.isEmpty
+          ? null
+          : ScriptSourceDescription.entries([
+              for (final f in compiledFunctions)
+                ScriptDescriptionEntry.localFunction(
+                  entry: f.entry,
+                  name: f.name,
+                  inCount: f.inCount,
+                  outCount: f.outCount,
+                ),
+            ]),
     );
     final image = ScriptEmitter.emit(source);
     return ScriptCompiled(
       source: source,
       image: image,
       instructions: instructions,
+      functions: List.unmodifiable(compiledFunctions),
       report: ScriptCompileReport(
         instructionCount: instructions.length,
         cellCount: _nextCell,
@@ -1010,12 +1070,7 @@ class _Compiler {
           _emitCall(line, i);
         case 5: // Return
           if (function == null) _malformed(i, 'Return outside a function body');
-          _emit(
-            'Return',
-            literalParameter: _recordOf[function]!,
-            literalKind: _ParameterKind.record,
-            endOfBody: true,
-          );
+          _emit('Return', endOfBody: true);
         case 6:
           _emit('Halt');
         default:
@@ -1439,10 +1494,13 @@ class _Compiler {
     for (final arg in line.operands) {
       _emitValue(arg, at);
     }
+    // `Call` carries the callee's first instruction, which is only known once the bodies are
+    // laid out - so this is resolved after the layout, exactly like a branch target
+    // (`Script.md:203`). The entry is what a function's own description entry names.
     _emit(
       'Call',
-      literalParameter: _recordOf[target]!,
-      literalKind: _ParameterKind.record,
+      literalParameter: target,
+      literalKind: _ParameterKind.function,
     );
   }
 
@@ -1849,7 +1907,13 @@ class _Compiler {
   List<ScriptSourceInstruction> _resolve() {
     final out = <ScriptSourceInstruction>[];
     for (final e in _code) {
-      out.add(ScriptSourceInstruction.named(e.mnemonic, e.resolve()));
+      var parameter = e.resolve();
+      if (e.literalKind == _ParameterKind.function) {
+        // A `Call`'s parameter is the callee's instruction index, patched here once every
+        // body has an entry (`Script.md:203`).
+        parameter = _bodyStart[_laidOut[e.literalParameter]]!;
+      }
+      out.add(ScriptSourceInstruction.named(e.mnemonic, parameter));
     }
     return out;
   }
@@ -1872,10 +1936,20 @@ class _Compiler {
         ),
       );
     }
-    // A Call's effect comes from the callee's record (`Script.md:39-48`).
+    // A Call's effect comes from the callee's own counts (`Script.md:39-50`), which the body no
+    // longer states: its parameter is the callee's entry instruction, and the compile's own
+    // function list is what carries the two numbers.
     for (var i = 0; i < instructions.length; i++) {
       if (instructions[i].info!.mnemonic != 'Call') continue;
-      final f = _laidOut[instructions[i].parameter];
+      final f = _functionAtEntry[instructions[i].parameter];
+      if (f == null) {
+        throw ScriptCompileRefused(
+          ScriptCompileFault.malformedSource,
+          i,
+          'instruction $i is a Call to ${instructions[i].parameter}, which is no function '
+              'body this compile laid out',
+        );
+      }
       effects[i] = _Effect(
         functions[f].inCount,
         functions[f].outCount,
@@ -1907,7 +1981,7 @@ class _Compiler {
       final calls = <int>{
         for (var at = start; at < end; at++)
           if (instructions[at].info!.mnemonic == 'Call')
-            instructions[at].parameter + 1,
+            _recordOf[_functionAtEntry[instructions[at].parameter]!]! + 1,
       };
       calls.removeWhere((callee) => !bodies.containsKey(callee));
       callsOf[key] = calls;
@@ -2037,8 +2111,8 @@ class _Compiler {
       final effect = effects[at];
       final out = depthIn - effect.pop + effect.push;
       if (instructions[at].info!.mnemonic == 'Call') {
-        final record = instructions[at].parameter;
-        final callee = callees[record + 1];
+        final f = _functionAtEntry[instructions[at].parameter];
+        final callee = f == null ? null : callees[_recordOf[f]! + 1];
         if (callee == null) {
           throw StateError(
             'the callee of instruction $at was not proved before its caller',
@@ -2218,7 +2292,14 @@ class _Emitted {
   }
 }
 
-enum _ParameterKind { offset, record }
+enum _ParameterKind {
+  /// A constant offset, written as given.
+  offset,
+
+  /// A function index into the laid-out bodies, resolved to the body's entry instruction once
+  /// the layout is complete (`Call`).
+  function,
+}
 
 /// A branch target resolved once its position is known.
 class _Label {

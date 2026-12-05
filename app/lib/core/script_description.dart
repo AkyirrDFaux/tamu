@@ -9,11 +9,14 @@
 /// The service doc leaves the payload's fields OPEN, so the app's own shape is stated here, in
 /// one place, and nowhere else:
 ///
-///     uint8 version (1)
+///     uint8 version (2)
 ///     records, until the block ends:
-///       uint8  kind       0 cell, 1 field, 2 function record, 3 constant
-///       uint16 index      cell index, BlockInfo, function-record index or data-word offset
-///       uint16 length     cells/words the entry spans, 0 when it spans one
+///       uint8  kind       0 cell, 1 field, 2 local function, 3 constant,
+///                         4 linked library function
+///       uint16 index      cell index, BlockInfo, the body's entry instruction
+///                         index, data-word offset, or the CallLib pair word
+///       uint16 length     cells/words the entry spans, 0 when it spans one; for
+///                         a local function, in_count low byte, out_count high
 ///       uint8  nameLength
 ///       bytes  name        printable ASCII
 ///
@@ -26,7 +29,13 @@ import 'script_disassembler.dart';
 import 'types.dart' show u16FromBytes, uint32FromBytes;
 
 /// The payload version this app writes.
-const int scriptDescriptionVersion = 1;
+///
+/// Version 1 keyed a function by its record index in the body's function table, which this
+/// layout no longer carries. Version 2 keys a local function by its body's entry instruction
+/// index (what a `Call` carries) and a linked one by its `CallLib` pair, and adds each local
+/// function's in/out counts in the record's `length` field, so the editor and the readable view
+/// keep the metadata the body no longer holds (`Script.md:291`).
+const int scriptDescriptionVersion = 2;
 
 /// Bytes of a record's fixed part: kind, index, length and the name's length.
 const int scriptDescriptionRecordBytes = 6;
@@ -40,11 +49,17 @@ enum ScriptDescriptionKind {
   /// offset points at).
   field(1, 'field'),
 
-  /// A function record, keyed by its index in the function table.
-  functionRecord(2, 'function'),
+  /// A local function, keyed by its body's entry instruction index - the index a `Call`
+  /// carries. Its record's `length` holds `in_count` in the low byte and `out_count` in the
+  /// high byte.
+  localFunction(2, 'local function'),
 
   /// A constant, keyed by its data-word offset.
-  constant(3, 'constant');
+  constant(3, 'constant'),
+
+  /// A linked library function, keyed by its `CallLib` pair word (slot in the high 4 bits, the
+  /// function index in the low 12).
+  linkedFunction(4, 'linked function');
 
   const ScriptDescriptionKind(this.code, this.label);
 
@@ -63,7 +78,8 @@ enum ScriptDescriptionKind {
   }
 }
 
-/// One named thing in a script: a cell, a field, a function record or a constant.
+/// One named thing in a script: a cell, a field, a local function, a constant or a linked
+/// library function.
 class ScriptDescriptionEntry {
   const ScriptDescriptionEntry({
     required this.kind,
@@ -72,16 +88,71 @@ class ScriptDescriptionEntry {
     this.length = 0,
   });
 
+  /// A local function: [entry] is the instruction index its body starts at (what a `Call`
+  /// carries), and its record carries the two counts.
+  const ScriptDescriptionEntry.localFunction({
+    required int entry,
+    required this.name,
+    int inCount = 0,
+    int outCount = 0,
+  }) : kind = ScriptDescriptionKind.localFunction,
+       index = entry,
+       length = ((outCount & 0xFF) << 8) | (inCount & 0xFF);
+
+  /// A linked library function: the `CallLib` slot and function index it is named by.
+  const ScriptDescriptionEntry.linkedFunction({
+    required int slot,
+    required int function,
+    required this.name,
+  }) : kind = ScriptDescriptionKind.linkedFunction,
+       index = ((slot & 0xF) << 12) | (function & 0xFFF),
+       length = 0;
+
   final ScriptDescriptionKind kind;
 
-  /// The cell index, `BlockInfo`, function-record index or data-word offset the entry names.
+  /// The cell index, `BlockInfo`, function entry index, data-word offset or `CallLib` pair the
+  /// entry names.
   final int index;
 
   /// The name; never blank, because a blank name would label a cell as nothing.
   final String name;
 
-  /// Cells (a field) or data words (a constant) the entry spans, 0 when it spans one.
+  /// Cells (a field), data words (a constant), or the two counts a local function carries.
   final int length;
+
+  /// Words the function's caller pushes, for a local function; 0 otherwise.
+  int get inCount => length & 0xFF;
+
+  /// Words the function leaves for its caller, for a local function; 0 otherwise.
+  int get outCount => (length >> 8) & 0xFF;
+
+  /// The library slot a [ScriptDescriptionKind.linkedFunction] names.
+  int get librarySlot => (index >> 12) & 0xF;
+
+  /// The function index a [ScriptDescriptionKind.linkedFunction] names.
+  int get libraryFunctionIndex => index & 0xFFF;
+}
+
+/// A local function as the description block names it: its body's entry instruction, its name and
+/// the two counts the app compiled in.
+class ScriptDescriptionFunction {
+  const ScriptDescriptionFunction({
+    required this.entry,
+    required this.name,
+    this.inCount = 0,
+    this.outCount = 0,
+  });
+
+  /// Instruction index of the body's first instruction: what a `Call` carries.
+  final int entry;
+
+  final String name;
+
+  /// Words the caller pushes before the call.
+  final int inCount;
+
+  /// Words the callee leaves on the stack.
+  final int outCount;
 }
 
 /// A description block, read: its stored hash, the hash this body actually has, and the entries.
@@ -133,8 +204,21 @@ class ScriptDescription {
   /// Field names by `BlockInfo` word.
   Map<int, String> get fieldNames => _names(ScriptDescriptionKind.field);
 
-  /// Function names by function-record index.
-  Map<int, String> get functionNames => _names(ScriptDescriptionKind.functionRecord);
+  /// The local functions, by the instruction index their body starts at.
+  Map<int, ScriptDescriptionFunction> get localFunctions => {
+    for (final entry in entries)
+      if (entry.kind == ScriptDescriptionKind.localFunction)
+        entry.index: ScriptDescriptionFunction(
+          entry: entry.index,
+          name: entry.name,
+          inCount: entry.inCount,
+          outCount: entry.outCount,
+        ),
+  };
+
+  /// Linked library function names, by their `CallLib` pair word.
+  Map<int, String> get linkedFunctionNames =>
+      _names(ScriptDescriptionKind.linkedFunction);
 
   /// Constant names by data-word offset.
   Map<int, String> get constantNames => _names(ScriptDescriptionKind.constant);

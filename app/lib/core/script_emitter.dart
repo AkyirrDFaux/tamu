@@ -3,8 +3,9 @@
 /// "Instruction Set").
 ///
 /// The device runs a script as a 32-byte header followed by its library table,
-/// its function records, its code, its data section, its binding records and,
-/// optionally, its description block (`Script.md:219-233`). This module is the
+/// its code, its data section, its binding records and, optionally, its
+/// description block (`Script.md:226-240`). A function library runs a header, its
+/// own entry table and code, and carries no library table. This module is the
 /// only writer of that image: `script_disassembler.dart` is its reader, and the
 /// two share the one instruction table, so an opcode's meaning is stated once.
 ///
@@ -14,8 +15,8 @@
 ///    `InstructionCount` counts whole 4-byte instructions - an opcode word and a
 ///    parameter word - never words (`Script.md:93`, `:246`). Every part behind
 ///    the code is a whole number of 4-byte units, so no padding falls between
-///    them; the header, library table and function records run together, and the
-///    one padding lands before the code (`Script.md:221`).
+///    them; the header and the library table run together, and the one padding
+///    lands before the code (`Script.md:227`).
 ///  * **Operands are taken as given.** Cell allocation, frame overlay, stack
 ///    depth proofs, `Yield` insertion and n-ary/vector lowering belong to the
 ///    compile step, not here: a `Push` of cell 40 in an 8-cell file is written as
@@ -34,7 +35,7 @@
 ///    CRC-32/ISO-HDLC, the function [Bootloader.crc32] computes
 ///    (`Script.md:284`).
 ///  * **Nothing is guessed.** Where the spec is silent the source carries the
-///    number: a function record's `entry` and `in_count`/`out_count`, a binding's
+///    number: a library entry's `entry` and `in_count`/`out_count`, a binding's
 ///    declared type and size, a cell count and a stack depth are the app's
 ///    figures, written as they are given.
 library;
@@ -201,8 +202,9 @@ class ScriptSourceInstruction {
   /// bits 4-0 (`Script.md:105`).
   final int opcode;
 
-  /// The parameter word: a cell index, constant offset, branch target, function
-  /// record index, literal, count, span or code, as the opcode fixes it.
+  /// The parameter word: a cell index, constant offset, branch target (or a
+  /// `Call`'s callee entry), a library slot and function index, literal, count,
+  /// span or code, as the opcode fixes it.
   final int parameter;
 
   /// The opcode word: the opcode byte in bits 15-8 and zero in bits 7-0.
@@ -282,20 +284,22 @@ class ScriptSourceBinding {
       (type & 0xFFFF) | ((size & 0xFF) << 16) | ((flags & 0xFF) << 24);
 }
 
-/// One function record (`Script.md:39-48`): where a body starts and how many
-/// words it takes in and leaves.
+/// One entry of a library's entry table (`Script.md:39-48`): where its body
+/// starts and how many words it takes in and leaves.
 ///
-/// The table lists this file's own records first, then the linked bodies' in
-/// library order. The record carries no argument or result address: with a
-/// stack, the arguments are where the calling convention puts them.
-class ScriptSourceFunction {
-  const ScriptSourceFunction({
+/// Only a library carries one. A script's local bodies are addressed by the
+/// instruction index a `Call` carries, and their names and counts live in the
+/// description block, so a script's entry table is empty and its
+/// `FunctionCount` is 0 (`Script.md:238`, `:248`).
+class ScriptSourceEntry {
+  const ScriptSourceEntry({
     required this.entry,
     this.inCount = 0,
     this.outCount = 0,
   });
 
-  /// Instruction index of the body's first instruction, in its owner's array.
+  /// Instruction index of the body's first instruction, in the library's own
+  /// array.
   final int entry;
 
   /// Words the caller pushes before the call, a `uint8`.
@@ -346,8 +350,7 @@ class ScriptSource {
     required this.stackDepth,
     this.instructions = const [],
     this.constants = const [],
-    this.functions = const [],
-    this.localFunctionCount,
+    this.entryTable = const [],
     this.bindings = const [],
     this.libraries = const [],
     this.loadOnBoot = false,
@@ -375,13 +378,9 @@ class ScriptSource {
   /// The data section, one 32-bit data word per constant, in offset order.
   final List<int> constants;
 
-  /// The function table: this file's own records first, then the linked ones in
-  /// library order (`Script.md:227`).
-  final List<ScriptSourceFunction> functions;
-
-  /// Records of [functions] that address this file's own instructions; defaults
-  /// to all of them, which is what a file with no linked body has.
-  final int? localFunctionCount;
+  /// The entry table: a library's own functions, in table order (`Script.md:238`).
+  /// Empty for a script, which carries none.
+  final List<ScriptSourceEntry> entryTable;
 
   /// The binding records, in table order.
   final List<ScriptSourceBinding> bindings;
@@ -412,12 +411,6 @@ class ScriptSource {
 
   /// The description block, or null when the file carries none.
   final ScriptSourceDescription? description;
-
-  /// Records in the table.
-  int get functionCount => functions.length;
-
-  /// Records that address this file's own instructions.
-  int get localFunctions => localFunctionCount ?? functions.length;
 }
 
 /// Writes script images (Docs/Services/Script.md, "File Format").
@@ -428,7 +421,7 @@ abstract final class ScriptEmitter {
   /// counts the header declares must fit their fields, every instruction's
   /// opcode must be one this format assigns, every parameter must fit its
   /// space's width, and every table must fit its own count. The checks run in
-  /// this order - header counts, table counts, instructions, function records,
+  /// this order - header counts, table counts, instructions, the entry table,
   /// bindings, constant file - and the first failure is the refusal.
   static Uint8List emit(ScriptSource source) {
     _checkHeader(source);
@@ -436,8 +429,8 @@ abstract final class ScriptEmitter {
     for (var index = 0; index < source.instructions.length; index++) {
       _checkInstruction(source, index);
     }
-    for (var index = 0; index < source.functions.length; index++) {
-      _checkFunction(source, index);
+    for (var index = 0; index < source.entryTable.length; index++) {
+      _checkEntry(source, index);
     }
     for (var index = 0; index < source.bindings.length; index++) {
       _checkBinding(source, index);
@@ -447,15 +440,20 @@ abstract final class ScriptEmitter {
     final payload = source.description?.encode();
     final descriptionLength = payload == null ? 0 : 4 + payload.length;
 
-    // The header, the library table and the function records run together, and
-    // the one padding lands before the code (`Script.md:221`); behind the code
-    // every part is a whole number of 4-byte units, so the data section starts
-    // exactly where the code ends.
+    // A script runs header, library table, code; a library runs header, entry
+    // table, code (`Script.md:227`, `:238`). Only the library table is an odd
+    // number of bytes, so the one padding lands before the code only when a
+    // script links an odd number of libraries; behind the code every part is a
+    // whole number of 4-byte units.
     final libraryOffset = scriptImageHeaderSize;
-    final functionOffset = libraryOffset + source.libraries.length * 2;
-    final codeOffset = align4(
-      functionOffset + source.functions.length * scriptFunctionRecordBytes,
-    );
+    final libraryTableBytes = source.functionLibrary
+        ? 0
+        : source.libraries.length * 2;
+    final entryTableOffset = libraryOffset + libraryTableBytes;
+    final entryTableBytes = source.functionLibrary
+        ? source.entryTable.length * scriptEntryBytes
+        : 0;
+    final codeOffset = align4(entryTableOffset + entryTableBytes);
     final codeEnd =
         codeOffset + source.instructions.length * scriptInstructionBytes;
     final dataOffset = align4(codeEnd);
@@ -476,9 +474,11 @@ abstract final class ScriptEmitter {
     _u16(image, 2, source.cellCount);
     _u16(image, 4, source.localCellCount);
     image[6] = source.stackDepth;
-    image[7] = source.functionCount;
-    image[8] = source.localFunctions;
-    image[9] = source.libraries.length;
+    // FunctionCount is the library's own entry count and 0 in a script; offset 8
+    // is Reserved, which the previous link layout used for LocalFunctionCount.
+    image[7] = source.functionLibrary ? source.entryTable.length : 0;
+    image[8] = 0; // Reserved
+    image[9] = source.functionLibrary ? 0 : source.libraries.length;
     image[10] = source.bindings.length;
     image[11] = 0; // Reserved
     _u16(image, 12, source.instructions.length);
@@ -489,15 +489,19 @@ abstract final class ScriptEmitter {
     _u32(image, 24, constantHash);
     _u32(image, 28, 0); // Reserved
 
-    for (var index = 0; index < source.libraries.length; index++) {
-      _u16(image, libraryOffset + index * 2, source.libraries[index]);
+    if (!source.functionLibrary) {
+      for (var index = 0; index < source.libraries.length; index++) {
+        _u16(image, libraryOffset + index * 2, source.libraries[index]);
+      }
     }
-    for (var index = 0; index < source.functions.length; index++) {
-      final record = source.functions[index];
-      final at = functionOffset + index * scriptFunctionRecordBytes;
-      _u16(image, at, record.entry);
-      image[at + 2] = record.inCount;
-      image[at + 3] = record.outCount;
+    if (source.functionLibrary) {
+      for (var index = 0; index < source.entryTable.length; index++) {
+        final entry = source.entryTable[index];
+        final at = entryTableOffset + index * scriptEntryBytes;
+        _u16(image, at, entry.entry);
+        image[at + 2] = entry.inCount;
+        image[at + 3] = entry.outCount;
+      }
     }
     for (var index = 0; index < source.instructions.length; index++) {
       final instruction = source.instructions[index];
@@ -584,24 +588,51 @@ abstract final class ScriptEmitter {
             '$scriptMaxDataWords a uint16 DataCount can state',
       );
     }
-    _checkTableField(source.functions.length, 'FunctionCount');
-    if (source.localFunctions > source.functionCount) {
+    _checkTableField(source.bindings.length, 'BindingCount');
+    if (source.functionLibrary) {
+      // A library's entry table is its `FunctionCount` (`Script.md:238`), and
+      // linking is one level deep: a library names no library and declares no
+      // binding records (`Script.md:282`).
+      _checkTableField(source.entryTable.length, 'FunctionCount');
+      if (source.libraries.isNotEmpty) {
+        _refuse(
+          ScriptRefusalCode.header,
+          source.libraries.first,
+          'the source is a function library and names ${source.libraries.length} '
+              'librar${source.libraries.length == 1 ? 'y' : 'ies'}; linking is one '
+              'level deep, so a library carries no library table',
+        );
+      }
+      if (source.bindings.isNotEmpty) {
+        _refuse(
+          ScriptRefusalCode.header,
+          source.bindings.length,
+          'the source is a function library and declares '
+              '${source.bindings.length} binding record(s); a binding is a script\'s '
+              'own block I/O and a library declares none',
+        );
+      }
+    } else if (source.entryTable.isNotEmpty) {
+      // A script carries no entry table: its `Call` names an instruction index
+      // and its local functions live in the description block (`Script.md:248`).
       _refuse(
         ScriptRefusalCode.header,
-        source.localFunctions,
-        'LocalFunctionCount ${source.localFunctions} is above FunctionCount '
-            '${source.functionCount}',
-      );
-    }
-    if (source.localFunctions < 0) {
-      _refuse(
-        ScriptRefusalCode.header,
-        source.localFunctions,
-        'LocalFunctionCount ${source.localFunctions} is negative',
+        source.entryTable.length,
+        'the source is a script and carries ${source.entryTable.length} entry '
+            'table entr${source.entryTable.length == 1 ? 'y' : 'ies'}: a script '
+            'carries no entry table and states 0 in FunctionCount, recording its '
+            'local functions in the description block',
       );
     }
     _checkTableField(source.libraries.length, 'LibraryCount');
-    _checkTableField(source.bindings.length, 'BindingCount');
+    if (source.libraries.length > 16) {
+      _refuse(
+        ScriptRefusalCode.header,
+        source.libraries.length,
+        'the source links ${source.libraries.length} libraries, above the 16 a '
+            'CallLib\'s 4-bit slot addresses',
+      );
+    }
     for (final id in source.libraries) {
       if (id < 0 || id > scriptMaxFileId) {
         _refuse(
@@ -680,7 +711,7 @@ abstract final class ScriptEmitter {
       case ScriptParameterKind.cellIndex:
       case ScriptParameterKind.constantOffset:
       case ScriptParameterKind.branchTarget:
-      case ScriptParameterKind.functionRecord:
+      case ScriptParameterKind.libraryFunction:
       case ScriptParameterKind.span:
       case ScriptParameterKind.code:
         if (parameter < 0) {
@@ -694,19 +725,18 @@ abstract final class ScriptEmitter {
     }
   }
 
-  /// One function record: each field inside the width it is written in.
-  static void _checkFunction(ScriptSource source, int index) {
-    final record = source.functions[index];
-    if (record.entry < 0 || record.entry > 0xFFFF) {
+  /// One entry of a library's entry table: each field inside the width it is written in.
+  static void _checkEntry(ScriptSource source, int index) {
+    final entry = source.entryTable[index];
+    if (entry.entry < 0 || entry.entry > 0xFFFF) {
       _refuse(
         ScriptRefusalCode.operand,
-        record.entry,
-        'function record $index has entry ${record.entry}, which does not fit '
-            'its uint16 field',
+        entry.entry,
+        'entry $index has entry ${entry.entry}, which does not fit its uint16 field',
       );
     }
-    _checkByte(record.inCount, 'function record $index has in_count');
-    _checkByte(record.outCount, 'function record $index has out_count');
+    _checkByte(entry.inCount, 'entry $index has in_count');
+    _checkByte(entry.outCount, 'entry $index has out_count');
   }
 
   /// One binding record: a `BlockInfo` target, a cell range that resolves, and

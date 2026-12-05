@@ -139,7 +139,8 @@ class ScriptReadable {
     required this.instructionDepths,
     required this.cellNames,
     required this.fieldNames,
-    required this.functionNames,
+    required this.localFunctions,
+    required this.linkedFunctionNames,
     required this.constantNames,
     required this.fieldLengths,
     this.reason,
@@ -166,7 +167,14 @@ class ScriptReadable {
 
   final Map<int, String> cellNames;
   final Map<int, String> fieldNames;
-  final Map<int, String> functionNames;
+
+  /// The local functions the metadata names, by the instruction index their body starts at:
+  /// what a `Call` carries (`Script.md:203`).
+  final Map<int, ScriptDescriptionFunction> localFunctions;
+
+  /// The linked library function names, by their `CallLib` pair word.
+  final Map<int, String> linkedFunctionNames;
+
   final Map<int, String> constantNames;
 
   /// The cell count of each named field, by `BlockInfo` word.
@@ -186,8 +194,14 @@ class ScriptReadable {
   String nameOfField(int blockInfo) =>
       fieldNames[blockInfo] ?? blockFieldLabel(blockInfo);
 
-  /// A function record's name: its metadata name, else `fn2`.
-  String nameOfFunction(int index) => functionNames[index] ?? 'fn$index';
+  /// A local function's name: its metadata name, else `fn<entry>`.
+  String nameOfFunction(int entry) => localFunctions[entry]?.name ?? 'fn$entry';
+
+  /// A linked library function's name: its metadata name, else the `lib.slot[index]` form the
+  /// parameter itself reads as.
+  String nameOfLibraryFunction(int pair) =>
+      linkedFunctionNames[pair] ??
+      'lib.${(pair >> 12) & 0xF}[${pair & 0xFFF}]';
 
   /// The line covering [instruction], or null when none does (a folded instruction is covered by
   /// its consumer's line; an instruction outside the reconstructed range has none).
@@ -232,20 +246,23 @@ class ScriptReadable {
     final matched = compiled != null && compiled.bodyHash == bodyHash;
     final cellNames = <int, String>{};
     final fieldNames = <int, String>{};
-    final functionNames = <int, String>{};
+    final localFunctions = <int, ScriptDescriptionFunction>{};
+    final linkedFunctionNames = <int, String>{};
     final constantNames = <int, String>{};
     final fieldLengths = <int, int>{};
 
     void absorb(
       Map<int, String> cells,
       Map<int, String> fields,
-      Map<int, String> functions,
+      Map<int, ScriptDescriptionFunction> functions,
+      Map<int, String> linked,
       Map<int, String> constants,
       Map<int, int> lengths,
     ) {
       cellNames.addAll(cells);
       fieldNames.addAll(fields);
-      functionNames.addAll(functions);
+      localFunctions.addAll(functions);
+      linkedFunctionNames.addAll(linked);
       constantNames.addAll(constants);
       fieldLengths.addAll(lengths);
     }
@@ -255,7 +272,8 @@ class ScriptReadable {
       absorb(
         block.cellNames,
         block.fieldNames,
-        block.functionNames,
+        block.localFunctions,
+        block.linkedFunctionNames,
         block.constantNames,
         block.fieldLengths,
       );
@@ -273,8 +291,16 @@ class ScriptReadable {
             fieldNames[entry.index] = entry.name;
             fieldLengths[entry.index] = entry.length == 0 ? 1 : entry.length;
             break;
-          case ScriptDescriptionKind.functionRecord:
-            functionNames[entry.index] = entry.name;
+          case ScriptDescriptionKind.localFunction:
+            localFunctions[entry.index] = ScriptDescriptionFunction(
+              entry: entry.index,
+              name: entry.name,
+              inCount: entry.inCount,
+              outCount: entry.outCount,
+            );
+            break;
+          case ScriptDescriptionKind.linkedFunction:
+            linkedFunctionNames[entry.index] = entry.name;
             break;
           case ScriptDescriptionKind.constant:
             constantNames[entry.index] = entry.name;
@@ -283,7 +309,7 @@ class ScriptReadable {
       }
     }
 
-    final depths = _analyseDepths(disassembly, fieldLengths);
+    final depths = _analyseDepths(disassembly, fieldLengths, localFunctions);
     final ScriptReadableMode mode;
     String? reason;
     if (!laidOut || (!verified && !matched)) {
@@ -318,7 +344,8 @@ class ScriptReadable {
             disassembly: disassembly,
             cellNames: cellNames,
             fieldNames: fieldNames,
-            functionNames: functionNames,
+            localFunctions: localFunctions,
+            linkedFunctionNames: linkedFunctionNames,
             constantNames: constantNames,
             fieldLengths: fieldLengths,
             depths: depths,
@@ -335,7 +362,8 @@ class ScriptReadable {
       instructionDepths: depths,
       cellNames: cellNames,
       fieldNames: fieldNames,
-      functionNames: functionNames,
+      localFunctions: localFunctions,
+      linkedFunctionNames: linkedFunctionNames,
       constantNames: constantNames,
       fieldLengths: fieldLengths,
       reason: reason,
@@ -367,32 +395,35 @@ class _Effect {
 
 /// The stack depth before each instruction, or null where it is not derivable.
 ///
-/// Entry is depth 0 and a function body enters with its record's `inCount` arguments already on
-/// the stack. A join takes the depth the first path through gives it; a second path with a
-/// different depth is a program this decoder will not pretend to understand, and its
+/// Entry is depth 0 and a local function's body enters with its `in_count` arguments already on
+/// the stack - the count the description block carries, because the body states none
+/// (`Script.md:50`, `:291`). A join takes the depth the first path through gives it; a second path
+/// with a different depth is a program this decoder will not pretend to understand, and its
 /// instructions keep whatever the first path said. Nothing here is read back from a device: it is
 /// an abstract walk over the instruction list.
 List<int?> _analyseDepths(
   ScriptDisassembly disassembly,
   Map<int, int> fieldLengths,
+  Map<int, ScriptDescriptionFunction> functions,
 ) {
   final instructions = disassembly.instructions;
   final depths = List<int?>.filled(instructions.length, null);
   if (instructions.isEmpty) return depths;
   final work = <int>[0];
   depths[0] = 0;
-  for (final record in disassembly.functions) {
-    if (record.entry < 0 || record.entry >= instructions.length) continue;
-    if (depths[record.entry] != null) continue;
-    depths[record.entry] = record.inCount;
-    work.add(record.entry);
+  for (final function in functions.values) {
+    final entry = function.entry;
+    if (entry < 0 || entry >= instructions.length) continue;
+    if (depths[entry] != null) continue;
+    depths[entry] = function.inCount;
+    work.add(entry);
   }
   while (work.isNotEmpty) {
     final index = work.removeLast();
     final before = depths[index];
     if (before == null) continue;
     final instruction = instructions[index];
-    final effect = _effectOf(instruction, disassembly, fieldLengths);
+    final effect = _effectOf(instruction, disassembly, fieldLengths, functions);
     if (effect == null || before < effect.pops) continue;
     final after = before - effect.pops + effect.pushes;
     for (final next in _successors(instruction, index, instructions.length)) {
@@ -411,6 +442,7 @@ _Effect? _effectOf(
   ScriptInstruction instruction,
   ScriptDisassembly disassembly,
   Map<int, int> fieldLengths,
+  Map<int, ScriptDescriptionFunction> functions,
 ) {
   final count = instruction.resolved ?? 0;
   switch (instruction.mnemonic) {
@@ -479,10 +511,15 @@ _Effect? _effectOf(
     case 'Return':
       return const _Effect(0, 0);
     case 'Call':
-      return _Effect(
-        instruction.functionRecord?.inCount ?? 0,
-        instruction.functionRecord?.outCount ?? 0,
-      );
+      // The callee's counts are the description block's, by the entry the call names; without
+      // them the effect is unknown, not guessed as empty.
+      final callee = functions[instruction.resolved];
+      if (callee == null) return null;
+      return _Effect(callee.inCount, callee.outCount);
+    case 'CallLib':
+      // A library entry's counts live in the library's own table, which this image does not
+      // carry, so the depth past a linked call is not derivable here.
+      return null;
     case 'ReadField':
     case 'WriteField':
     case 'ReadFieldForeign':
@@ -591,7 +628,8 @@ class _Reconstructor {
     required this.disassembly,
     required this.cellNames,
     required this.fieldNames,
-    required this.functionNames,
+    required this.localFunctions,
+    required this.linkedFunctionNames,
     required this.constantNames,
     required this.fieldLengths,
     required this.depths,
@@ -601,7 +639,8 @@ class _Reconstructor {
   final ScriptDisassembly disassembly;
   final Map<int, String> cellNames;
   final Map<int, String> fieldNames;
-  final Map<int, String> functionNames;
+  final Map<int, ScriptDescriptionFunction> localFunctions;
+  final Map<int, String> linkedFunctionNames;
   final Map<int, String> constantNames;
   final Map<int, int> fieldLengths;
   final List<int?> depths;
@@ -617,15 +656,17 @@ class _Reconstructor {
   /// The first instruction folded into the next line, or -1 when nothing is pending.
   int _foldStart = -1;
 
-  /// Function bodies by their entry instruction, so a body starts with its arguments named.
-  final Map<int, ScriptFunctionRecord> _entries = {};
+  /// Function bodies by their entry instruction, so a body starts with its arguments named and
+  /// its `Return` knows whose body it ends: the description block's counts, keyed by the index a
+  /// `Call` carries (`Script.md:203`, `:291`).
+  final Map<int, ScriptDescriptionFunction> _entries = {};
 
   List<ScriptReadableLine> run() {
     final instructions = disassembly.instructions;
     _findLoops();
-    for (final record in disassembly.functions) {
-      if (record.entry <= 0 || record.entry >= instructions.length) continue;
-      _entries[record.entry] = record;
+    for (final function in localFunctions.values) {
+      if (function.entry <= 0 || function.entry >= instructions.length) continue;
+      _entries[function.entry] = function;
     }
     for (var index = 0; index < instructions.length; index++) {
       _closeBlocks(index);
@@ -725,8 +766,19 @@ class _Reconstructor {
     return '${_cellName(cell)}..${_cellName(cell + count - 1)}';
   }
 
-  String _functionName(int? index) =>
-      index == null ? '?' : (functionNames[index] ?? 'fn$index');
+  String _functionName(int? entry) =>
+      entry == null ? '?' : (localFunctions[entry]?.name ?? 'fn$entry');
+
+  /// The local body [index] belongs to: the function whose entry is the latest at or before it.
+  /// The description block's entries are the only statement of where a body starts.
+  ScriptDescriptionFunction? _bodyOf(int index) {
+    ScriptDescriptionFunction? body;
+    for (final function in _entries.values) {
+      if (function.entry > index) continue;
+      if (body == null || function.entry > body.entry) body = function;
+    }
+    return body;
+  }
 
   void _step(int index, ScriptInstruction instruction) {
     switch (instruction.mnemonic) {
@@ -952,31 +1004,57 @@ class _Reconstructor {
         }
       case 'Call':
         {
-          final record = instruction.functionRecord;
-          final name = _functionName(record?.index ?? instruction.resolved);
-          final arguments = _popMany(record?.inCount ?? 0)
+          // The parameter is the callee's entry instruction; its name and its counts come from
+          // the description block (`Script.md:203`, `:291`).
+          final entry = instruction.resolved;
+          final callee = entry == null ? null : localFunctions[entry];
+          final name = _functionName(entry);
+          final arguments = _popMany(callee?.inCount ?? 0)
               .map((v) => v.text)
               .join(', ');
-          final out = record?.outCount ?? 0;
+          final out = callee?.outCount ?? 0;
           _emit(
             index,
             out == 0
                 ? '$name($arguments)'
                 : '$name($arguments) → $out result${out == 1 ? '' : 's'}',
-            folds: (record?.inCount ?? 0) > 0,
+            folds: (callee?.inCount ?? 0) > 0,
           );
           for (var i = 0; i < out; i++) {
             _push(_Val(out == 1 ? '$name.result' : '$name.out$i'));
           }
           return;
         }
+      case 'CallLib':
+        {
+          // A linked call: the library slot and the function index the parameter carries, named
+          // as the pair itself reads (`Script.md:99`, `:203`). The library's entry table names
+          // its function and counts, and it is not in this file.
+          final pair = instruction.parameterWord;
+          final label =
+              'lib.${instruction.librarySlot}[${instruction.libraryFunctionIndex}]';
+          final name = linkedFunctionNames[pair];
+          _emit(
+            index,
+            name == null
+                ? '$label(…) · linked call'
+                : '$name(…) · linked as $label',
+            folds: false,
+          );
+          // The library's entry states how many results the call leaves, and it is not in this
+          // file: the expression stack starts afresh rather than claiming a count.
+          _stack.clear();
+          return;
+        }
       case 'Return':
         {
-          final record = instruction.functionRecord;
-          final name = _functionName(record?.index ?? instruction.resolved);
-          final values = _popMany(record?.outCount ?? 0)
+          // `Return` carries no parameter: the body it ends is the one whose entry is the latest
+          // at or before it (`Script.md:149`).
+          final body = _bodyOf(index);
+          final values = _popMany(body?.outCount ?? 0)
               .map((v) => v.text)
               .join(', ');
+          final name = body == null ? '?' : _functionName(body.entry);
           _emit(
             index,
             values.isEmpty ? 'return · $name' : 'return $values · $name',

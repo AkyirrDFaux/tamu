@@ -29,8 +29,8 @@ List<int> instructionWords(int opcode, [int parameter = 0]) => [
   parameter & 0xFFFF,
 ];
 
-/// One 4-byte function record: `entry u16 | in_count u8 | out_count u8`.
-List<int> functionRecord(int entry, int inCount, int outCount) => [
+/// One 4-byte entry of a library's entry table: `entry u16 | in_count u8 | out_count u8`.
+List<int> functionEntry(int entry, int inCount, int outCount) => [
   entry & 0xFF,
   (entry >> 8) & 0xFF,
   inCount & 0xFF,
@@ -40,11 +40,13 @@ List<int> functionRecord(int entry, int inCount, int outCount) => [
 /// A v3 script image, laid out as the docs describe it.
 ///
 /// [words] is the instruction-word part (two words per instruction, from [instructionWords]);
-/// [dataWords] the data section, one 32-bit constant each; [functions] the function records, one
-/// [functionRecord] each; [libraries] the library table, one file id each. [names] writes a
-/// description block carrying those entries, with the block's own `BodyHash` computed over the
-/// bytes before it - [bodyHashOverride] builds the mismatched block a stale copy has.
-/// [trailingBytes] adds bytes after the last part, unhashed, the way a foreign writer might.
+/// [dataWords] the data section, one 32-bit constant each; [entries] a function library's entry
+/// table, one [functionEntry] each; [libraries] the library table, one file id each. A script
+/// carries the library table and no entry table, a library the entry table and no library table
+/// (`Script.md:227`, `:238`). [names] writes a description block carrying those entries, with the
+/// block's own `BodyHash` computed over the bytes before it - [bodyHashOverride] builds the
+/// mismatched block a stale copy has. [trailingBytes] adds bytes after the last part, unhashed,
+/// the way a foreign writer might.
 ///
 /// The overrides exist to build the *broken* images the refusals are about (an `InstructionCount`
 /// the body cannot fill, a non-zero Reserved at offset 14, a data section the header
@@ -57,13 +59,16 @@ Uint8List buildScriptImage({
   int stackDepth = 8,
   List<int> words = const [],
   List<int> dataWords = const [],
-  List<List<int>> functions = const [],
+  List<List<int>> entries = const [],
   List<int> libraries = const [],
   List<ScriptDescriptionEntry> names = const [],
   int? bodyHashOverride,
   int? instructionCountOverride,
   int? dataCountOverride,
   int reserved16 = 0,
+  int? functionCountOverride,
+  int? libraryCountOverride,
+  int reserved8 = 0,
   int trailingBytes = 0,
 }) {
   final payload = names.isEmpty
@@ -71,9 +76,12 @@ Uint8List buildScriptImage({
       : ScriptDescription.encodePayload(names);
   final descriptionLength = payload.isEmpty ? trailingBytes : 4 + payload.length;
 
+  final isLibrary = properties & 0x04 != 0;
   final libraryOffset = fixtureHeaderSize;
-  final functionOffset = libraryOffset + libraries.length * 2;
-  final codeOffset = align4(functionOffset + functions.length * 4);
+  final libraryTableBytes = isLibrary ? 0 : libraries.length * 2;
+  final entryTableOffset = libraryOffset + libraryTableBytes;
+  final entryTableBytes = isLibrary ? entries.length * 4 : 0;
+  final codeOffset = align4(entryTableOffset + entryTableBytes);
   final codeEnd = codeOffset + words.length * 2;
   final dataOffset = align4(codeEnd);
   final dataEnd = dataOffset + dataWords.length * 4;
@@ -96,9 +104,9 @@ Uint8List buildScriptImage({
   u16(2, cellCount);
   u16(4, localCellCount);
   image[6] = stackDepth & 0xFF;
-  image[7] = functions.length & 0xFF;
-  image[8] = functions.length & 0xFF;
-  image[9] = libraries.length & 0xFF;
+  image[7] = functionCountOverride ?? (isLibrary ? entries.length & 0xFF : 0);
+  image[8] = reserved8; // Reserved; the previous link layout held LocalFunctionCount
+  image[9] = libraryCountOverride ?? (isLibrary ? 0 : libraries.length & 0xFF);
   image[10] = 0; // binding records
   image[11] = 0; // reserved
   u16(12, instructionCountOverride ?? words.length ~/ 2); // this file's own instructions
@@ -109,13 +117,16 @@ Uint8List buildScriptImage({
   u32(24, 0);
   u32(28, 0);
 
-  for (var i = 0; i < libraries.length; i++) {
-    u16(libraryOffset + i * 2, libraries[i]);
-  }
-  for (var i = 0; i < functions.length; i++) {
-    final record = functions[i];
-    for (var b = 0; b < 4; b++) {
-      image[functionOffset + i * 4 + b] = b < record.length ? record[b] : 0;
+  if (isLibrary) {
+    for (var i = 0; i < entries.length; i++) {
+      final entry = entries[i];
+      for (var b = 0; b < 4; b++) {
+        image[entryTableOffset + i * 4 + b] = b < entry.length ? entry[b] : 0;
+      }
+    }
+  } else {
+    for (var i = 0; i < libraries.length; i++) {
+      u16(libraryOffset + i * 2, libraries[i]);
     }
   }
   for (var i = 0; i < words.length; i++) {

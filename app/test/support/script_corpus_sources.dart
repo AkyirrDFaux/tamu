@@ -98,15 +98,16 @@ final Map<String, ScriptSource> scriptCorpusSources = {
     cellCount: 6,
     localCellCount: 6,
     stackDepth: 2,
-    functions: const [ScriptSourceFunction(entry: 5, inCount: 2, outCount: 1)],
+    // A script carries no entry table (`Script.md:238`): the callee is the body at instruction
+    // 5, and `Call` names that index directly. Its name and counts are description metadata.
     instructions: [
       _i('Push', 0),
       _i('Push', 1),
-      _i('Call', 0),
+      _i('Call', 5),
       _i('Store', 2),
       _i('Halt'),
       _i('Add', 2),
-      _i('Return', 0),
+      _i('Return'),
     ],
   ),
   'vector_add': ScriptSource(
@@ -197,7 +198,6 @@ ScriptSource specCorpusSource() => ScriptSource(
   cellCount: 16,
   localCellCount: 16,
   stackDepth: 8,
-  functions: const [ScriptSourceFunction(entry: 24, inCount: 1, outCount: 1)],
   instructions: [
     _i('PushImm', 3),
     _i('Store', 0),
@@ -218,12 +218,12 @@ ScriptSource specCorpusSource() => ScriptSource(
     _i('Push', 12),
     _i('Push', 13),
     _i('Copy', 2),
-    _i('Call', 0),
+    _i('Call', 24),
     _i('If', 22),
     _i('Yield'),
     _i('Delay', 250),
     _i('Halt'),
-    _i('Return', 0),
+    _i('Return'),
   ],
   constants: const [0x00010000],
 );

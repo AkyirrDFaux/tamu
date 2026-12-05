@@ -38,30 +38,96 @@ void main() {
       expect(header.cellCount, 16);
       expect(header.localCellCount, 16);
       expect(header.stackDepth, 8);
-      expect(header.functionCount, 1);
+      expect(header.functionCount, 0, reason: 'a script carries no entry table');
       expect(header.instructionCount, 25);
       expect(header.dataCount, 1);
       expect(header.isFunctionLibrary, isFalse);
-      // 32 B header + one 4 B function record, already 4-byte aligned.
-      expect(header.codeOffset, 36);
-      expect(header.codeEnd, 136);
-      expect(header.dataOffset, 136);
-      expect(image.length, 140);
+      // 32 B header, no library table and no entry table: the code starts at 32.
+      expect(header.codeOffset, 32);
+      expect(header.codeEnd, 132);
+      expect(header.dataOffset, 132);
+      expect(image.length, 136);
     });
 
-    test('the code starts after the library table and the function records', () {
-      // 32 B header + one 2 B library id + one 4 B record = 38, rounded up to 40.
-      final image = buildScriptImage(
+    test("a script's code starts after its library table, a library's after its "
+        'entry table', () {
+      // 32 B header + one 2 B library id = 34, rounded up to 36.
+      final script = buildScriptImage(
         libraries: [0x010],
-        functions: [functionRecord(0, 0, 0)],
         words: instructionWords(0x46),
       );
-      final header = ScriptDisassembler.readHeader(image);
-      expect(header.libraryOffset, 32);
-      expect(header.functionOffset, 34);
-      expect(header.codeOffset, 40);
-      expect(header.codeEnd, 44);
-      expect(header.dataOffset, 44);
+      final scriptHeader = ScriptDisassembler.readHeader(script);
+      expect(scriptHeader.libraryOffset, 32);
+      expect(scriptHeader.entryTableOffset, 34);
+      expect(scriptHeader.codeOffset, 36);
+      expect(scriptHeader.codeEnd, 40);
+      expect(scriptHeader.dataOffset, 40);
+
+      // A library carries no library table: its entry table starts at 32 and the code follows
+      // it exactly (`Script.md:238`).
+      final library = buildScriptImage(
+        properties: 0x08 | 0x04,
+        entries: [functionEntry(3, 2, 1), functionEntry(9, 0, 0)],
+        words: instructionWords(0x46),
+      );
+      final libraryHeader = ScriptDisassembler.readHeader(library);
+      expect(libraryHeader.isFunctionLibrary, isTrue);
+      expect(libraryHeader.functionCount, 2);
+      expect(libraryHeader.libraryCount, 0);
+      expect(libraryHeader.entryTableOffset, 32);
+      expect(libraryHeader.codeOffset, 40);
+      expect(libraryHeader.codeEnd, 44);
+    });
+
+    test('a file that still carries the previous link layout is refused by name', () {
+      // Offset 8 held LocalFunctionCount there.
+      expect(
+        () => ScriptDisassembler.disassemble(
+          buildScriptImage(words: instructionWords(0x46), reserved8: 1),
+        ),
+        throwsA(
+          isA<ScriptImageRefused>().having(
+            (r) => r.problems.single,
+            'the reason',
+            allOf(
+              contains('offset 8'),
+              contains('previous link layout'),
+            ),
+          ),
+        ),
+      );
+      // A script's FunctionCount was the count of its own function records.
+      expect(
+        () => ScriptDisassembler.disassemble(
+          buildScriptImage(words: instructionWords(0x46), functionCountOverride: 1),
+        ),
+        throwsA(
+          isA<ScriptImageRefused>().having(
+            (r) => r.problems.single,
+            'the reason',
+            allOf(contains('FunctionCount'), contains('no entry table')),
+          ),
+        ),
+      );
+    });
+
+    test('a library that names a library is the load refusal it is, named here', () {
+      expect(
+        () => ScriptDisassembler.disassemble(
+          buildScriptImage(
+            properties: 0x08 | 0x04,
+            libraryCountOverride: 1,
+            words: instructionWords(0x46),
+          ),
+        ),
+        throwsA(
+          isA<ScriptImageRefused>().having(
+            (r) => r.problems.single,
+            'the reason',
+            allOf(contains('LibraryCount'), contains('library')),
+          ),
+        ),
+      );
     });
 
     test('a two-instruction image is exact, byte for byte', () {
@@ -156,16 +222,50 @@ void main() {
       expect(branch.problem, isNull);
     });
 
-    test('a call and a return name their function record', () {
+    test('a call names the callee by its instruction index', () {
       final decoded = ScriptDisassembler.disassemble(scriptCorpusImage());
       final call = decoded.instructions[19];
-      expect(call.parameterKind, ScriptParameterKind.functionRecord);
-      expect(call.parameterText, 'fn 0 (entry 24, 1 in, 1 out)');
-      expect(call.functionRecord?.entry, 24);
-      expect(call.functionRecord?.inCount, 1);
-      expect(call.functionRecord?.outCount, 1);
+      expect(call.parameterKind, ScriptParameterKind.branchTarget);
+      expect(call.parameterText, '-> 24');
+      expect(call.resolved, 24);
+      expect(call.problem, isNull);
+      // `Return` carries no parameter: its body is where the layout put it.
       expect(decoded.instructions[24].mnemonic, 'Return');
-      expect(decoded.instructions[24].functionRecord?.entry, 24);
+      expect(decoded.instructions[24].parameterKind, ScriptParameterKind.none);
+      expect(decoded.instructions[24].parameterWord, 0);
+    });
+
+    test('a CallLib decodes as its library slot and function index', () {
+      final image = buildScriptImage(
+        libraries: [0x010, 0x011],
+        words: [
+          ...instructionWords(0x47, (1 << 12) | 3), // CallLib lib 1, function 3
+          ...instructionWords(0x47, 0), // CallLib lib 0, function 0
+          ...instructionWords(0x46),
+        ],
+      );
+      final decoded = ScriptDisassembler.disassemble(image);
+      final linked = decoded.instructions.first;
+      expect(linked.mnemonic, 'CallLib');
+      expect(linked.category, ScriptInstructionCategory.flow);
+      expect(linked.parameterKind, ScriptParameterKind.libraryFunction);
+      expect(linked.parameterText, 'lib.1[3]');
+      expect(linked.librarySlot, 1);
+      expect(linked.libraryFunctionIndex, 3);
+      expect(linked.resolved, (1 << 12) | 3);
+      expect(linked.problem, isNull);
+      expect(decoded.instructions[1].parameterText, 'lib.0[0]');
+    });
+
+    test('a CallLib slot at or above LibraryCount is a row problem', () {
+      final decoded = ScriptDisassembler.disassemble(
+        buildScriptImage(libraries: [0x010], words: instructionWords(0x47, 1 << 12)),
+      );
+      expect(decoded.instructions.single.librarySlot, 1);
+      expect(
+        decoded.instructions.single.problem,
+        contains('at or above LibraryCount 1'),
+      );
     });
 
     test(
@@ -175,7 +275,7 @@ void main() {
           scriptCorpusImage(),
         ).instructions.first;
         expect(first.index, 0);
-        expect(first.byteOffset, 36);
+        expect(first.byteOffset, 32);
         expect(first.opcodeWord, 0xC400);
         expect(first.parameterWord, 3);
         expect(first.rawHex, '00 c4 03 00');
@@ -239,15 +339,14 @@ void main() {
       );
     });
 
-    test('a function record index at or above FunctionCount', () {
+    test('a Call target at or above InstructionCount', () {
       final decoded = ScriptDisassembler.disassemble(
         buildScriptImage(words: instructionWords(0x44, 2)),
       );
       expect(
         decoded.instructions.single.problem,
-        contains('at or above FunctionCount 0'),
+        contains('outside the 1 instructions'),
       );
-      expect(decoded.instructions.single.functionRecord, isNull);
     });
   });
 

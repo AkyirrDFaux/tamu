@@ -1,10 +1,11 @@
 /// Script image disassembler (Docs/Services/Script.md: "File Format", "Instruction Encoding"
 /// and "Instruction Set").
 ///
-/// The device runs a script as a run of 4-byte instructions, each an opcode word and a
-/// parameter word (`Docs/Services/Script.md:93`). This module turns a stored `SCR_XXX`
-/// **image** into the list of instructions it holds, so a viewer can show the raw bytecode and
-/// everything above it has a floor to build on.
+/// The device runs a script as a 32-byte header followed by its library table, its code, its
+/// data section, its binding records and, optionally, its description block; a function library
+/// carries an entry table instead of a library table (`Script.md:226-240`). This module turns a
+/// stored `SCR_XXX` **image** into the list of instructions it holds, so a viewer can show the raw
+/// bytecode and everything above it has a floor to build on.
 ///
 /// It is deliberately Flutter-free and stateless: bytes in, records out. No widget, no device,
 /// no file. The widget that paints it is `ui/script_bytecode_view.dart`; the readable
@@ -34,8 +35,9 @@ const int scriptInstructionBytes = 4;
 /// instruction - and a file larger than that cannot state it.
 const int scriptMaxInstructions = 65535;
 
-/// The bytes of a function record (Docs "Function Records").
-const int scriptFunctionRecordBytes = 4;
+/// The bytes of one entry in a library's entry table (Docs "Function Entries"):
+/// `entry uint16 | in_count uint8 | out_count uint8`.
+const int scriptEntryBytes = 4;
 
 /// The categories of opcode, in the order the byte's bits 7-5 number them
 /// (`Script.md:107`: "Math 0, Logic 1, Flow 2, Time 3, Service 4, Compose 5, Stack 6 and
@@ -82,11 +84,12 @@ enum ScriptParameterKind {
   /// A data-word offset in the data section (`PushConst`, the field operations).
   constantOffset('const', 'constant offset'),
 
-  /// An instruction index in the instruction-word part (`If`, `While`, `Jump`, `WaitUntil`).
+  /// An instruction index in the instruction-word part (`If`, `While`, `Jump`, `Call`,
+  /// `WaitUntil`).
   branchTarget('target', 'branch target'),
 
-  /// A function-record index in the function table (`Call`, `Return`).
-  functionRecord('function', 'function record'),
+  /// A library slot in the high 4 bits and a function index in the low 12 (`CallLib`).
+  libraryFunction('lib', 'library slot and function index'),
 
   /// The parameter word itself, sign-extended into the cell (`PushImm`).
   literal('literal', 'literal'),
@@ -427,22 +430,23 @@ const Map<int, ScriptInstructionInfo> scriptInstructionTable = {
     opcode: 0x44,
     category: ScriptInstructionCategory.flow,
     mnemonic: 'Call',
-    parameterKind: ScriptParameterKind.functionRecord,
+    parameterKind: ScriptParameterKind.branchTarget,
     stackEffect: 'in → out',
     meaning:
-        "Pushes the return word on the call stack and jumps to the record's entry; the callee "
-        'pops its arguments in push order and leaves out_count results.',
-    fault: 'STACK on a ninth nested call',
+        'Pushes the return word on the call stack and jumps to the callee\'s entry, an '
+        'instruction index of this body; the callee pops its arguments in push order and '
+        'leaves out_count results, both counts the app proved.',
+    fault: 'STACK on a ninth nested call; BOUNDS on a target outside the instruction-word part',
   ),
   0x45: ScriptInstructionInfo(
     opcode: 0x45,
     category: ScriptInstructionCategory.flow,
     mnemonic: 'Return',
-    parameterKind: ScriptParameterKind.functionRecord,
+    parameterKind: ScriptParameterKind.none,
     stackEffect: '0 → 0',
     meaning:
-        'Pops the return word from the call stack and jumps to it, with the record\'s '
-        'out_count results on the stack.',
+        'Pops the return word from the call stack and jumps to it, with the callee\'s results '
+        'on the stack.',
     fault: 'STACK on an empty call stack',
   ),
   0x46: ScriptInstructionInfo(
@@ -452,6 +456,18 @@ const Map<int, ScriptInstructionInfo> scriptInstructionTable = {
     parameterKind: ScriptParameterKind.none,
     stackEffect: '0 → 0',
     meaning: 'The script enters Finished at this instruction.',
+  ),
+  0x47: ScriptInstructionInfo(
+    opcode: 0x47,
+    category: ScriptInstructionCategory.flow,
+    mnemonic: 'CallLib',
+    parameterKind: ScriptParameterKind.libraryFunction,
+    stackEffect: 'in → out',
+    meaning:
+        'Pushes the return word on the call stack and jumps to the entry the loader resolved '
+        'for the library slot and function index; the counts are that entry\'s, and the callee '
+        'pops its arguments in push order and leaves out_count results.',
+    fault: 'STACK on a ninth nested call',
   ),
   // Time (category 3).
   0x60: ScriptInstructionInfo(
@@ -806,7 +822,6 @@ class ScriptImageHeader {
     required this.localCellCount,
     required this.stackDepth,
     required this.functionCount,
-    required this.localFunctionCount,
     required this.libraryCount,
     required this.bindingCount,
     required this.instructionCount,
@@ -815,7 +830,7 @@ class ScriptImageHeader {
     required this.descriptionLength,
     required this.constantHash,
     required this.libraryOffset,
-    required this.functionOffset,
+    required this.entryTableOffset,
     required this.codeOffset,
     required this.codeEnd,
     required this.dataOffset,
@@ -833,8 +848,10 @@ class ScriptImageHeader {
 
   /// Cells the app proved across the whole call graph, 1-32.
   final int stackDepth;
+
+  /// The header's `FunctionCount` at offset 7: entries in this file's own entry table, so a
+  /// library's own functions and 0 in a script (`Script.md:248`).
   final int functionCount;
-  final int localFunctionCount;
   final int libraryCount;
   final int bindingCount;
 
@@ -848,14 +865,16 @@ class ScriptImageHeader {
   final int descriptionLength;
   final int constantHash;
 
-  /// Where the library table starts (the first part after the header).
+  /// Where the library table starts (the first part after the header): 32 in a script.
   final int libraryOffset;
 
-  /// Where the function records start.
-  final int functionOffset;
+  /// Where a library's entry table starts: directly behind the header, because a library
+  /// carries no library table (`Script.md:238`). A script carries no entry table, and this is
+  /// where its code would start were the library table empty.
+  final int entryTableOffset;
 
-  /// Where the instruction words start: `32 + library table + function records`, rounded up
-  /// to a 4-byte boundary (`Script.md:233`).
+  /// Where the instruction words start: `32 + library table`, rounded up to a 4-byte boundary
+  /// (`Script.md:240`).
   final int codeOffset;
 
   /// The end of the code, `codeOffset + 4 x InstructionCount`.
@@ -888,10 +907,13 @@ class ScriptImageHeader {
       ScriptImageProperties.slotShift;
 }
 
-/// A function record (`Script.md:39-48`): where a body starts and how many words it takes in
-/// and leaves.
-class ScriptFunctionRecord {
-  const ScriptFunctionRecord({
+/// One entry of a library's entry table (`Script.md:39-48`): where a body starts and how many
+/// words it takes in and leaves.
+///
+/// Only a library carries one. A script's local bodies are addressed by `Call`'s instruction
+/// index, and their names and counts live in the description block, not in the body.
+class ScriptLibraryEntry {
+  const ScriptLibraryEntry({
     required this.index,
     required this.entry,
     required this.inCount,
@@ -900,7 +922,7 @@ class ScriptFunctionRecord {
 
   final int index;
 
-  /// Instruction index of the body's first instruction.
+  /// Instruction index of the body's first instruction, in the library's own array.
   final int entry;
 
   /// Words the caller pushes before the call.
@@ -925,7 +947,6 @@ class ScriptInstruction {
     required this.rawHex,
     this.info,
     this.resolved,
-    this.functionRecord,
     this.problem,
   });
 
@@ -953,8 +974,7 @@ class ScriptInstruction {
   final ScriptParameterKind parameterKind;
 
   /// The parameter as a viewer prints it: `cell 7`, `const 3`, `-> 41`, `count 3`, `imm -5`,
-  /// `span 250 ms`, `code 12`, `fn 2 (entry 41, 3 in, 1 out)`. Empty for an opcode with no
-  /// parameter.
+  /// `span 250 ms`, `code 12`, `lib.1[3]`. Empty for an opcode with no parameter.
   final String parameterText;
 
   /// The instruction's two words as bytes, lowercase hex pairs.
@@ -964,15 +984,19 @@ class ScriptInstruction {
   final ScriptInstructionInfo? info;
 
   /// The value the parameter names (a cell index, a constant offset, an instruction index, a
-  /// function-record index, a literal, a count), or null when it names nothing.
+  /// literal, a count), or null when it names nothing. For `CallLib` it is the parameter word
+  /// itself, the slot and index kept together.
   final int? resolved;
 
-  /// The function record a `Call`/`Return` names, when its index is inside the table.
-  final ScriptFunctionRecord? functionRecord;
+  /// The library slot a `CallLib` names: the parameter word's high 4 bits (`Script.md:99`).
+  int get librarySlot => (parameterWord >> 12) & 0xF;
+
+  /// The function index a `CallLib` names: the parameter word's low 12 bits.
+  int get libraryFunctionIndex => parameterWord & 0xFFF;
 
   /// Why this instruction cannot mean what it says: a cell index past `CellCount`, a constant
-  /// offset past `DataCount`, a branch target past the body, an unassigned or retired opcode.
-  /// Null when the row is sound.
+  /// offset past `DataCount`, a branch target past the body, a library slot at or above
+  /// `LibraryCount`, an unassigned or retired opcode. Null when the row is sound.
   final String? problem;
 
   /// True when the opcode byte belongs to no assigned instruction.
@@ -988,14 +1012,14 @@ class ScriptInstruction {
       info == null && _retiredOpcodes.containsKey(opcodeWord >> 8);
 }
 
-/// A decoded image: its header, its instructions, its function table and every problem the
+/// A decoded image: its header, its instructions, its library entry table and every problem the
 /// decoder found.
 class ScriptDisassembly {
   const ScriptDisassembly({
     required this.header,
     required this.imageSize,
     required this.instructions,
-    required this.functions,
+    required this.entries,
     required this.dataWords,
     required this.problems,
   });
@@ -1007,8 +1031,8 @@ class ScriptDisassembly {
 
   final List<ScriptInstruction> instructions;
 
-  /// The function table, local bodies first, then the linked ones in library order.
-  final List<ScriptFunctionRecord> functions;
+  /// The library's own entry table, in table order; empty for a script, which carries none.
+  final List<ScriptLibraryEntry> entries;
 
   /// The data section, one 32-bit word per constant.
   final List<int> dataWords;
@@ -1069,7 +1093,7 @@ abstract final class ScriptDisassembler {
   /// image does not carry there is no instruction list, only a guess.
   static ScriptDisassembly disassemble(List<int> image) {
     final header = _layout(image);
-    final functions = _readFunctions(image, header);
+    final entries = _readEntries(image, header);
     final dataWords = <int>[
       for (var i = 0; i < header.dataCount; i++)
         uint32FromBytes(image, header.dataOffset + i * 4),
@@ -1087,7 +1111,6 @@ abstract final class ScriptDisassembler {
         info?.parameterKind ?? ScriptParameterKind.none,
         parameterWord,
         header,
-        functions,
       );
       final instruction = ScriptInstruction(
         index: index,
@@ -1101,7 +1124,6 @@ abstract final class ScriptDisassembler {
         rawHex: _hexBytes(image, offset, scriptInstructionBytes),
         info: info,
         resolved: resolution.value,
-        functionRecord: resolution.function,
         problem: info == null
             ? (_retiredOpcodes.containsKey(opcodeByte)
                   ? 'opcode 0x${_hex2(opcodeByte)} is retired (${_retiredOpcodes[opcodeByte]}); '
@@ -1138,7 +1160,7 @@ abstract final class ScriptDisassembler {
       header: header,
       imageSize: image.length,
       instructions: instructions,
-      functions: functions,
+      entries: entries,
       dataWords: dataWords,
       problems: problems,
     );
@@ -1147,11 +1169,10 @@ abstract final class ScriptDisassembler {
 
 /// The resolved parameter of one instruction.
 class _Resolution {
-  const _Resolution({this.value, this.text = '', this.function, this.problem});
+  const _Resolution({this.value, this.text = '', this.problem});
 
   final int? value;
   final String text;
-  final ScriptFunctionRecord? function;
   final String? problem;
 }
 
@@ -1159,7 +1180,6 @@ _Resolution _resolveParameter(
   ScriptParameterKind kind,
   int parameter,
   ScriptImageHeader header,
-  List<ScriptFunctionRecord> functions,
 ) {
   switch (kind) {
     case ScriptParameterKind.none:
@@ -1188,18 +1208,14 @@ _Resolution _resolveParameter(
             ? 'target $parameter is outside the ${header.instructionCount} instructions'
             : null,
       );
-    case ScriptParameterKind.functionRecord:
-      final record = parameter < functions.length ? functions[parameter] : null;
+    case ScriptParameterKind.libraryFunction:
+      final slot = (parameter >> 12) & 0xF;
+      final index = parameter & 0xFFF;
       return _Resolution(
         value: parameter,
-        text: record == null
-            ? 'fn $parameter'
-            : 'fn $parameter (entry ${record.entry}, ${record.inCount} in, '
-                  '${record.outCount} out)',
-        function: record,
-        problem: record == null
-            ? 'function record $parameter is at or above FunctionCount '
-                  '${functions.length}'
+        text: 'lib.$slot[$index]',
+        problem: slot >= header.libraryCount
+            ? 'library slot $slot is at or above LibraryCount ${header.libraryCount}'
             : null,
       );
     case ScriptParameterKind.literal:
@@ -1232,7 +1248,7 @@ ScriptImageHeader _layout(List<int> image) {
   final localCellCount = u16FromBytes(image, 4);
   final stackDepth = image[6];
   final functionCount = image[7];
-  final localFunctionCount = image[8];
+  final reserved8 = image[8];
   final libraryCount = image[9];
   final bindingCount = image[10];
   final instructionCount = u16FromBytes(image, 12);
@@ -1241,12 +1257,50 @@ ScriptImageHeader _layout(List<int> image) {
   final constantFileId = u16FromBytes(image, 18);
   final descriptionLength = uint32FromBytes(image, 20);
   final constantHash = uint32FromBytes(image, 24);
+  final isLibrary = properties & ScriptImageProperties.functionLibrary != 0;
+
+  // The two fields this layout removed. A file that still carries them is the previous
+  // link layout - the one that put function records between the library table and the code -
+  // and reading it with these offsets would decode the records as instructions. Refuse it by
+  // name instead (`Script.md:248`, `:270`).
+  if (reserved8 != 0) {
+    throw ScriptImageRefused([
+      'the header Reserved field at offset 8 is $reserved8, and this format keeps it 0: a file '
+          'in the previous link layout carries LocalFunctionCount there, so it cannot be read '
+          'with these offsets',
+    ]);
+  }
+  if (!isLibrary && functionCount != 0) {
+    throw ScriptImageRefused([
+      'the header states FunctionCount $functionCount at offset 7 for a script, and a script '
+          'carries no entry table: a file in the previous link layout has function records '
+          'there, so it cannot be read with these offsets',
+    ]);
+  }
+  if (isLibrary && libraryCount != 0) {
+    throw ScriptImageRefused([
+      'the header states LibraryCount $libraryCount at offset 9 for a function library, and a '
+          'library carries no library table (`Script.md:270`); such a file is refused at load',
+    ]);
+  }
+  if (libraryCount > 16) {
+    throw ScriptImageRefused([
+      'the header states LibraryCount $libraryCount at offset 9, above the 16 a CallLib\'s '
+          '4-bit slot addresses (`Script.md:270`)',
+    ]);
+  }
+  if (descriptionLength > 0 && descriptionLength < 4) {
+    throw ScriptImageRefused([
+      'DescriptionLength $descriptionLength at offset 20 is 1-3 bytes, too short for the '
+          'description block\'s 4-byte hash (`Script.md:272`)',
+    ]);
+  }
 
   final libraryOffset = scriptImageHeaderSize;
-  final functionOffset = libraryOffset + libraryCount * 2;
-  final codeOffset = align4(
-    functionOffset + functionCount * scriptFunctionRecordBytes,
-  );
+  final libraryTableBytes = isLibrary ? 0 : libraryCount * 2;
+  final entryTableOffset = libraryOffset + libraryTableBytes;
+  final entryTableBytes = isLibrary ? functionCount * scriptEntryBytes : 0;
+  final codeOffset = align4(entryTableOffset + entryTableBytes);
   final codeEnd = codeOffset + instructionCount * scriptInstructionBytes;
   final dataOffset = align4(codeEnd);
   final dataEnd = dataOffset + dataCount * 4;
@@ -1255,11 +1309,11 @@ ScriptImageHeader _layout(List<int> image) {
   final imageEnd = descriptionOffset + descriptionLength;
 
   // Every part the counts imply must be inside the file, in the order the parts sit
-  // (`Script.md:284`): a body that runs past the end is refused here, before any instruction
+  // (`Script.md:227`): a body that runs past the end is refused here, before any instruction
   // is decoded.
   final parts = <(String, int)>[
-    ('library table', functionOffset),
-    ('function records', codeOffset),
+    ('library table', entryTableOffset),
+    ('entry table', codeOffset),
     ('instruction words', codeEnd),
     ('data section', dataEnd),
     ('binding records', descriptionOffset),
@@ -1287,7 +1341,6 @@ ScriptImageHeader _layout(List<int> image) {
     localCellCount: localCellCount,
     stackDepth: stackDepth,
     functionCount: functionCount,
-    localFunctionCount: localFunctionCount,
     libraryCount: libraryCount,
     bindingCount: bindingCount,
     instructionCount: instructionCount,
@@ -1296,7 +1349,7 @@ ScriptImageHeader _layout(List<int> image) {
     descriptionLength: descriptionLength,
     constantHash: constantHash,
     libraryOffset: libraryOffset,
-    functionOffset: functionOffset,
+    entryTableOffset: entryTableOffset,
     codeOffset: codeOffset,
     codeEnd: codeEnd,
     dataOffset: dataOffset,
@@ -1307,17 +1360,18 @@ ScriptImageHeader _layout(List<int> image) {
   );
 }
 
-/// The function table, `FunctionCount` records of 4 bytes each (`Script.md:39`).
-List<ScriptFunctionRecord> _readFunctions(
+/// A library's entry table, `FunctionCount` entries of 4 bytes each (`Script.md:238`); empty for
+/// a script.
+List<ScriptLibraryEntry> _readEntries(
   List<int> image,
   ScriptImageHeader header,
 ) => [
   for (var i = 0; i < header.functionCount; i++)
-    ScriptFunctionRecord(
+    ScriptLibraryEntry(
       index: i,
-      entry: u16FromBytes(image, header.functionOffset + i * 4),
-      inCount: image[header.functionOffset + i * 4 + 2],
-      outCount: image[header.functionOffset + i * 4 + 3],
+      entry: u16FromBytes(image, header.entryTableOffset + i * scriptEntryBytes),
+      inCount: image[header.entryTableOffset + i * scriptEntryBytes + 2],
+      outCount: image[header.entryTableOffset + i * scriptEntryBytes + 3],
     ),
 ];
 

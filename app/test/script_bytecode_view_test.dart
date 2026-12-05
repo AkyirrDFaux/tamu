@@ -58,9 +58,9 @@ void main() {
       expect(find.text('imm 3'), findsOneWidget);
       expect(find.text('cell 12'), findsOneWidget);
       expect(find.text('-> 22'), findsOneWidget);
-      // Call (index 19) and Return (index 24) both name record 0, so the same
-      // parameter text is legitimately rendered twice.
-      expect(find.text('fn 0 (entry 24, 1 in, 1 out)'), findsNWidgets(2));
+      // Call (index 19) names the body at instruction 24 - the same instruction the
+      // unconditional `-> 22` above is not; `Return` carries no parameter at all.
+      expect(find.text('-> 24'), findsOneWidget);
       // The n-ary op and the vector op both carry their count.
       expect(find.text('Add'), findsOneWidget);
       expect(find.text('AddV'), findsOneWidget);

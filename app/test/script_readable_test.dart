@@ -106,10 +106,11 @@ void main() {
           index: 2,
           name: 'sum',
         ),
-        ScriptDescriptionEntry(
-          kind: ScriptDescriptionKind.functionRecord,
-          index: 0,
+        ScriptDescriptionEntry.localFunction(
+          entry: 5,
           name: 'add',
+          inCount: 2,
+          outCount: 1,
         ),
         ],
       );
@@ -378,10 +379,11 @@ void main() {
         length: 3,
         name: 'Eye.Width',
       ),
-      ScriptDescriptionEntry(
-        kind: ScriptDescriptionKind.functionRecord,
-        index: 0,
+      ScriptDescriptionEntry.localFunction(
+        entry: 0,
         name: 'open_lid',
+        inCount: 1,
+        outCount: 1,
       ),
       ScriptDescriptionEntry(
         kind: ScriptDescriptionKind.constant,
@@ -414,7 +416,9 @@ void main() {
       expect(description.bodyHash, scriptBodyHash(image));
       expect(description.cellNames[0], 'lid_timeout');
       expect(description.fieldNames[0x0102], 'Eye.Width');
-      expect(description.functionNames[0], 'open_lid');
+      expect(description.localFunctions[0]?.name, 'open_lid');
+      expect(description.localFunctions[0]?.inCount, 1);
+      expect(description.localFunctions[0]?.outCount, 1);
       expect(description.constantNames[0], 'span_ms');
       expect(description.fieldLengths[0x0102], 3);
       // The payload is exactly what the encoder writes, so the two sides cannot drift.

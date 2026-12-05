@@ -128,27 +128,75 @@ void main() {
       expect(image.length, header.imageEnd);
     });
 
-    test('the one padding lands before the code, after an odd table', () {
-      // 32 B header + one 2 B library id + one 4 B record = 38, rounded to 40.
+    test('the one padding lands before the code, after an odd library table', () {
+      // 32 B header + one 2 B library id = 34, rounded to 36.
       final image = ScriptEmitter.emit(
         _source(
           cellCount: 4,
           localCellCount: 4,
           libraries: const [0x010],
-          functions: const [ScriptSourceFunction(entry: 0)],
           instructions: [const ScriptSourceInstruction(0x46)],
         ),
       );
       final header = ScriptDisassembler.readHeader(image);
       expect(header.libraryOffset, 32);
-      expect(header.functionOffset, 34);
-      expect(header.codeOffset, 40);
-      expect(header.dataOffset, 44);
-      expect(image.length, 44);
+      expect(header.entryTableOffset, 34);
+      expect(header.codeOffset, 36);
+      expect(header.dataOffset, 40);
+      expect(image.length, 40);
       expect(
         ScriptDisassembler.disassemble(image).instructions.single.mnemonic,
         'Halt',
       );
+    });
+
+    test('a library entry table needs no padding: code follows it exactly', () {
+      // 32 B header + two 4 B entries = 40, already aligned (Script.md:238).
+      final image = ScriptEmitter.emit(
+        _source(
+          cellCount: 4,
+          localCellCount: 4,
+          functionLibrary: true,
+          entryTable: const [
+            ScriptSourceEntry(entry: 8, inCount: 2, outCount: 1),
+            ScriptSourceEntry(entry: 12),
+          ],
+          instructions: List<ScriptSourceInstruction>.filled(
+            4,
+            const ScriptSourceInstruction(0x84),
+          ),
+        ),
+      );
+      final header = ScriptDisassembler.readHeader(image);
+      expect(header.isFunctionLibrary, isTrue);
+      expect(header.functionCount, 2);
+      expect(header.libraryCount, 0);
+      expect(header.entryTableOffset, 32);
+      expect(header.codeOffset, 40);
+      expect(image.length, 56);
+      final entries = ScriptDisassembler.disassemble(image).entries;
+      expect(entries.map((e) => e.entry), [8, 12]);
+      expect(entries.first.inCount, 2);
+      expect(entries.first.outCount, 1);
+    });
+
+    test('a script states no entry table and a library no library table', () {
+      final script = _refusalOf(
+        _source(
+          entryTable: const [ScriptSourceEntry(entry: 0)],
+        ),
+      );
+      expect(script.code, ScriptRefusalCode.header);
+      expect(script.problem, contains('no entry table'));
+      final library = _refusalOf(
+        _source(
+          functionLibrary: true,
+          libraries: const [0x010],
+          entryTable: const [ScriptSourceEntry(entry: 0)],
+        ),
+      );
+      expect(library.code, ScriptRefusalCode.header);
+      expect(library.problem, contains('one level deep'));
     });
   });
 
@@ -202,10 +250,11 @@ void main() {
               index: 0,
               name: 'timer',
             ),
-            ScriptDescriptionEntry(
-              kind: ScriptDescriptionKind.functionRecord,
-              index: 0,
+            ScriptDescriptionEntry.localFunction(
+              entry: 0,
               name: 'sine',
+              inCount: 2,
+              outCount: 1,
             ),
           ]),
         ),
@@ -216,7 +265,9 @@ void main() {
       expect(block!.problem, isNull);
       expect(block.isVerified, isTrue, reason: block.refusal ?? '');
       expect(block.cellNames[0], 'timer');
-      expect(block.functionNames[0], 'sine');
+      expect(block.localFunctions[0]?.name, 'sine');
+      expect(block.localFunctions[0]?.inCount, 2);
+      expect(block.localFunctions[0]?.outCount, 1);
       expect(
         header.descriptionLength,
         4 +
@@ -226,10 +277,11 @@ void main() {
                 index: 0,
                 name: 'timer',
               ),
-              ScriptDescriptionEntry(
-                kind: ScriptDescriptionKind.functionRecord,
-                index: 0,
+              ScriptDescriptionEntry.localFunction(
+                entry: 0,
                 name: 'sine',
+                inCount: 2,
+                outCount: 1,
               ),
             ]).length,
       );
@@ -431,15 +483,17 @@ void main() {
       );
       expect(bindings.code, ScriptRefusalCode.header);
       expect(bindings.item, 256);
-      final functions = _refusalOf(
+      final entries = _refusalOf(
         _source(
-          functions: List<ScriptSourceFunction>.filled(
+          functionLibrary: true,
+          entryTable: List<ScriptSourceEntry>.filled(
             256,
-            const ScriptSourceFunction(entry: 0),
+            const ScriptSourceEntry(entry: 0),
           ),
         ),
       );
-      expect(functions.code, ScriptRefusalCode.header);
+      expect(entries.code, ScriptRefusalCode.header);
+      expect(entries.item, 256);
     });
 
     test('a library id outside the file table', () {
@@ -466,10 +520,11 @@ void main() {
       expect(refused.item, 256);
     });
 
-    test('a function record field wider than its own', () {
+    test('an entry field wider than its own', () {
       final refused = _refusalOf(
         _source(
-          functions: const [ScriptSourceFunction(entry: 0, inCount: 300)],
+          functionLibrary: true,
+          entryTable: const [ScriptSourceEntry(entry: 0, inCount: 300)],
         ),
       );
       expect(refused.code, ScriptRefusalCode.operand);
@@ -581,8 +636,7 @@ ScriptSource _source({
   int stackDepth = 1,
   List<ScriptSourceInstruction>? instructions,
   List<int> constants = const [],
-  List<ScriptSourceFunction> functions = const [],
-  int? localFunctionCount,
+  List<ScriptSourceEntry> entryTable = const [],
   List<ScriptSourceBinding> bindings = const [],
   List<int> libraries = const [],
   bool loadOnBoot = false,
@@ -598,8 +652,7 @@ ScriptSource _source({
   stackDepth: stackDepth,
   instructions: instructions ?? const [ScriptSourceInstruction(0x46)],
   constants: constants,
-  functions: functions,
-  localFunctionCount: localFunctionCount,
+  entryTable: entryTable,
   bindings: bindings,
   libraries: libraries,
   loadOnBoot: loadOnBoot,

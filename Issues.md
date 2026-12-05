@@ -2831,3 +2831,17 @@ functions are declared in, and every frame reports its own peak plus its peak al
 6) and 33 or more is refused at compile time, naming the function whose body reaches it and the
 depth. Every one of the doc's 67 instructions carries a stack effect and the table's effect strings
 match the doc exactly (checked by string comparison, not by eye).
+
+The body no longer carries a function table (card `t_66cdc8c2`, `Script.md` after `77f7bdb`): a
+`Call` names the callee's instruction index (patched by the compile after layout, like a branch
+target), `Return` carries no parameter, a script states `FunctionCount` 0 and `Reserved` 0 at offset
+8, and only a function library writes an entry table at offset 32. The local functions' names, in/out
+counts and scope moved into the description block, whose payload is now version 2 (kind 2 = local
+function, keyed by the body's entry instruction, in/out counts in the record's length; kind 4 =
+linked library function, keyed by the `CallLib` slot/index pair). A device file written by the
+previous app version carries a version-1 payload, so the readable view reports it unreadable and
+stays in the raw table - names are lost for that file, nothing is misparsed, and the loader's own
+hash check is unaffected. `app/test/fixtures/xmas/SCR_xmas_v3.bin` re-emits byte-identically (260 B,
+`059a6318...`) because that script has no local functions; the firmware-lane rig proof of the new
+bytes is `t_abe0be80`, and the app fixture pair for the linked call is
+`app/test/fixtures/script/` + `tool/script_fixture.dart`.
