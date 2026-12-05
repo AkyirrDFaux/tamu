@@ -179,11 +179,13 @@ void main() {
 
     test('cells, data words and the stack are the script\'s own counts', () {
       final report = compiled.report;
-      // Three variables, one cell each; the two BlockInfo constants are links,
-      // not data words, so the data section is empty.
+      // Three variables, one cell each; the two BlockInfo constants are links, not data words.
+      // The data section's five words are the const-folded Q16.16 literals (100.0, 1.0, 8.0,
+      // 15.0, 50.0): each was an `IntToNumber` of an integer literal before the fold, and a
+      // whole number in Q16.16 is above the 16-bit immediate, so it is a pooled word.
       expect(report.cellCount, 3);
       expect(report.localCellCount, 3);
-      expect(report.dataWords, 0);
+      expect(report.dataWords, 5);
       expect(report.stackDepth, greaterThanOrEqualTo(1));
       expect(report.stackDepth, lessThanOrEqualTo(scriptStackCells));
       // The body is small: the loop is the only repeated region and it yields.
@@ -193,14 +195,15 @@ void main() {
 
     test('the panel write is a field write of 100 as a Q16.16 number', () {
       final body = compiled.instructions;
-      expect(body[0].label, 'PushImm');
-      expect(body[0].parameter, 100);
-      expect(body[1].label, 'IntToNumber');
-      expect(body[2].label, 'WriteField');
+      // The constant fold computed 100 as Q16.16 (65,536 x 100) at compile time, so the body
+      // carries the word itself instead of an integer literal and the conversion that widened it.
+      expect(body[0].label, 'PushConst');
+      expect(compiled.source.constants[body[0].parameter], 100 << 16);
+      expect(body[1].label, 'WriteField');
       // The access operand: link 1 (the PANEL_BRIGHT field, the draft's second
       // field constant) in the high byte, one cell in the low byte. No status.
-      expect(body[2].parameter, 0x0101);
-      expect(body[3].label, isNot('Drop'));
+      expect(body[1].parameter, 0x0101);
+      expect(body[2].label, isNot('Drop'));
     });
 
     test('the lux read is a live field read with no status in front of the store', () {
@@ -228,20 +231,33 @@ void main() {
       expect(yielded, greaterThan(0));
     });
 
-    test('the thresholds are inserted conversions, not raw integers', () {
+    test('the thresholds are Q16.16 values, converted on the way in', () {
       final body = compiled.instructions;
-      // <= 15 and >= 50 compare a Number against a literal, so each literal is converted.
-      expect(
-        body.where((i) => i.label == 'LessOrEqual').length,
-        1,
-      );
+      // <= 15 and >= 50 compare a Number against a literal. Without the fold the literal is an
+      // integer and the compile inserts the conversion; with it, the conversion is computed and
+      // the comparison sees the Q16.16 word directly.
+      expect(body.where((i) => i.label == 'LessOrEqual').length, 1);
       expect(body.where((i) => i.label == 'GreaterOrEqual').length, 1);
       final le = body.indexWhere((i) => i.label == 'LessOrEqual');
-      expect(body[le - 1].label, 'IntToNumber');
-      expect(body[le - 2].parameter, 15);
+      expect(body[le - 1].label, 'PushConst');
+      expect(compiled.source.constants[body[le - 1].parameter], 15 << 16);
       final ge = body.indexWhere((i) => i.label == 'GreaterOrEqual');
-      expect(body[ge - 1].label, 'IntToNumber');
-      expect(body[ge - 2].parameter, 50);
+      expect(body[ge - 1].label, 'PushConst');
+      expect(compiled.source.constants[body[ge - 1].parameter], 50 << 16);
+
+      // The unoptimised compile of the same draft is where the conversion is an instruction.
+      final plain = compileScript(
+        xmasDarknessDraft(),
+        fieldTypes: const {0: DataType.number, 1: DataType.number},
+        optimize: false,
+      );
+      final plainBody = plain.instructions;
+      final plainLe = plainBody.indexWhere((i) => i.label == 'LessOrEqual');
+      expect(plainBody[plainLe - 1].label, 'IntToNumber');
+      expect(plainBody[plainLe - 2].parameter, 15);
+      final plainGe = plainBody.indexWhere((i) => i.label == 'GreaterOrEqual');
+      expect(plainBody[plainGe - 1].label, 'IntToNumber');
+      expect(plainBody[plainGe - 2].parameter, 50);
     });
 
     test('the image reads back as the emitted body', () {
@@ -265,8 +281,12 @@ void main() {
           reason: 'instruction $i parameter',
         );
       }
-      // The field constants are links now, not BlockInfo data words.
-      expect(disassembly.dataWords, isEmpty);
+      // The field constants are links now, not BlockInfo data words; the five data words are the
+      // folded Q16.16 literals, and the image carries exactly them.
+      expect(
+        disassembly.dataWords,
+        [100 << 16, 1 << 16, 8 << 16, 15 << 16, 50 << 16],
+      );
     });
 
     test('the image sets the encoding bit and keeps load-on-boot / run-on-load', () {
@@ -407,6 +427,9 @@ void main() {
       ];
       final bodies = {'f': fBody, 'g': gBody};
       final order = calleeFirst ? const ['g', 'f'] : const ['f', 'g'];
+      // The stack proof is measured on the LOWERING, not on the optimised stream: `chain` pushes
+      // literals, and a constant fold would legitimately collapse them into one push, which is a
+      // smaller proven depth than the arithmetic this test states.
       return compileScript(
         _draft(
           variables: [_value('v', DataType.number)],
@@ -422,6 +445,7 @@ void main() {
           for (final n in order)
             ScriptCompileFunction(name: n, body: bodies[n]!, inCount: 1),
         ],
+        optimize: false,
       );
     }
 

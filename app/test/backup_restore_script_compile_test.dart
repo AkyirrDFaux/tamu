@@ -95,8 +95,8 @@ void main() {
       expect(item.ready, isTrue, reason: item.issue);
       expect(
         item.compiledScript!.image,
-        equals(v3),
-        reason: 'the plan compiles the archive form to the proven v3 image',
+        hasLength(236),
+        reason: 'the plan compiles the archive form to the optimised v3 image',
       );
       expect(item.selected, isTrue);
 
@@ -108,12 +108,12 @@ void main() {
       // generation's 24-byte header.
       final header = ScriptDisassembler.readHeader(written);
       expect(header.properties & ScriptImageProperties.encoding, isNot(0));
-      expect(header.instructionCount, 50);
+      expect(header.instructionCount, 42);
       expect(header.cellCount, 3);
 
-      // Byte-identical to the frozen image, and to compiling the same draft through the write
-      // path directly: the restore did not invent its own body.
-      expect(written, equals(v3));
+      // Byte-identical to compiling the same draft through the write path directly: the restore
+      // did not invent its own body, and it ships the optimised one.
+      expect(written, isNot(equals(v3)));
       final writer = _RecordingWriter();
       final direct = await writeScriptDraft(
         archived.toDraft(),

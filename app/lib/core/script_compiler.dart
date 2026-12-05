@@ -61,6 +61,7 @@ import 'script_draft.dart';
 import 'script_emitter.dart';
 import 'script_frontend.dart' show parseScriptText;
 import 'script_instructions.dart';
+import 'script_optimizer.dart';
 import 'types.dart';
 
 part 'script_program_compiler.dart';
@@ -378,6 +379,7 @@ ScriptCompiled compileScript(
   List<ScriptCompileFunction> functions = const [],
   Map<int, DataType> fieldTypes = const {},
   Map<int, int> fieldCells = const {},
+  bool optimize = true,
 }) =>
     _Compiler(
       draft: draft,
@@ -385,6 +387,7 @@ ScriptCompiled compileScript(
       functions: functions,
       fieldTypes: fieldTypes,
       fieldCells: fieldCells,
+      optimize: optimize,
     ).run();
 
 /// The bindings [draft]'s declarations carry: one read record per input bound to a field and one
@@ -562,6 +565,7 @@ class _Compiler {
     required this.fieldTypes,
     required this.fieldCells,
     this.program,
+    this.optimize = true,
   });
 
   final ScriptDraft draft;
@@ -572,6 +576,10 @@ class _Compiler {
 
   /// The language front end a text compile lowers, or null for the editor's line model.
   final _ProgramFrontEnd? program;
+
+  /// Whether the emitted stream is optimised (`script_optimizer.dart`). A test that measures a
+  /// pass compiles with it off and on from the same source; nothing else does.
+  final bool optimize;
 
   /// The header's properties word, from the text compile or the editor's draft.
   int get _properties => program != null ? program!.properties : draft.properties;
@@ -595,6 +603,10 @@ class _Compiler {
   /// The emitted body, with unresolved labels.
   final List<_Emitted> _code = [];
 
+  /// The field length of each instruction the proof reads, in stream order: the emitted bodies'
+  /// own lengths, or the optimised stream's (an optimisation carries them through a rewrite).
+  List<int> _streamFieldCells = const [];
+
   /// The emitted index each source line starts at, for a `Jump` naming a line.
   ///
   /// A line index means a line in one body, so the table is rebuilt per body: a `Jump` in main
@@ -614,8 +626,9 @@ class _Compiler {
   late final Map<int, int> _bodyStart;
 
   /// Each body's entry instruction -> the function it belongs to, the inverse of [_bodyStart].
-  /// A `Call`'s parameter is the entry index, so this is how the proof finds the callee.
-  late final Map<int, int> _functionAtEntry;
+  /// A `Call`'s parameter is the entry index, so this is how the proof finds the callee. The
+  /// optimisation rebuilds it once the stream has moved.
+  late Map<int, int> _functionAtEntry;
   late final Map<int, int> _frameBase;
   late final Map<int, List<String>> _frameShares;
   int _mainEnd = 0;
@@ -665,7 +678,32 @@ class _Compiler {
     }
     _functionAtEntry = {for (final f in _laidOut) _bodyStart[f]!: f};
 
-    final instructions = _resolve();
+    // The optimisation runs on the resolved stream, where a label is already an instruction
+    // index: a pass deletes and rewrites whole instructions, and every branch target, `Call`
+    // target and body entry is a barrier it never removes, so the map below is all it takes to
+    // put the stream back together. A `Call`'s parameter is a body entry, so it maps the same way
+    // a branch does.
+    final bodyStartBefore = Map<int, int>.of(_bodyStart);
+    final mainEndBefore = _mainEnd;
+    var instructions = _resolve();
+    _streamFieldCells = [for (final e in _code) e.fieldCells];
+    if (optimize) {
+      final opt = optimizeScriptStream(
+        instructions,
+        fieldCells: _streamFieldCells,
+        data: _data,
+        targets: _streamTargets(),
+      );
+      instructions = _retarget(opt, instructions.length);
+      _streamFieldCells = opt.fieldCells;
+      _mainEnd = opt.map(mainEndBefore);
+      _bodyStart[0] = 0;
+      for (final f in _laidOut) {
+        _bodyStart[f] = opt.map(bodyStartBefore[f]!);
+      }
+      _functionAtEntry = {for (final f in _laidOut) _bodyStart[f]!: f};
+    }
+
     final compiledFunctions = [
       for (final f in _laidOut)
         ScriptCompiledFunction(
@@ -2175,6 +2213,49 @@ class _Compiler {
     return out;
   }
 
+  /// Every instruction index something lands on: the first instruction, each body's entry, and
+  /// each branch or `Call` target. An optimisation never removes one of these, so an arrival at
+  /// one still executes what it executed before.
+  Set<int> _streamTargets() {
+    final targets = <int>{0, ..._bodyStart.values};
+    for (final e in _code) {
+      final label = e.labelParameter;
+      if (label != null && label.at >= 0) targets.add(label.at);
+    }
+    return targets;
+  }
+
+  /// The optimised stream with every branch and `Call` parameter moved to where its target went.
+  ///
+  /// A parameter that named the end of the stream still names the end of the stream: a `switch`
+  /// emits `Jump` past its last arm, and that position is a boundary rather than an instruction.
+  List<ScriptSourceInstruction> _retarget(ScriptOptResult opt, int before) {
+    final out = <ScriptSourceInstruction>[];
+    for (final instruction in opt.instructions) {
+      if (!scriptInstructionBranches(instruction)) {
+        out.add(instruction);
+        continue;
+      }
+      if (instruction.parameter >= before) {
+        out.add(
+          ScriptSourceInstruction(instruction.opcode, opt.instructions.length & 0xFFFF),
+        );
+        continue;
+      }
+      final mapped = opt.map(instruction.parameter);
+      if (mapped >= opt.instructions.length) {
+        throw ScriptCompileRefused(
+          ScriptCompileFault.malformedSource,
+          instruction.parameter,
+          'instruction ${instruction.parameter} disappeared from under a branch or call that '
+          'targets it',
+        );
+      }
+      out.add(ScriptSourceInstruction(instruction.opcode, mapped & 0xFFFF));
+    }
+    return out;
+  }
+
   // -- proofs ----------------------------------------------------------------------------------
 
   _StackProofResult _prove(
@@ -2183,13 +2264,12 @@ class _Compiler {
   ) {
     final effects = <_Effect>[];
     for (var i = 0; i < instructions.length; i++) {
-      final e = _code[i];
       final info = instructions[i].info!;
       effects.add(
         _Effect.parse(
           info.stackEffect,
           parameter: instructions[i].parameter,
-          fieldCells: e.fieldCells,
+          fieldCells: i < _streamFieldCells.length ? _streamFieldCells[i] : 0,
         ),
       );
     }

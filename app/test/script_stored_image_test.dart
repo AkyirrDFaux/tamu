@@ -15,7 +15,9 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/script_draft.dart';
+import 'package:tamuapp/core/script_compiler.dart';
 import 'package:tamuapp/core/script_write.dart';
+import 'package:tamuapp/core/types.dart';
 
 class _RecordingWriter {
   final calls = <Uint8List>[];
@@ -60,9 +62,17 @@ void main() {
       expect(writer.calls, hasLength(1));
       expect(
         result.image,
-        equals(v3),
-        reason: 'an old stored script is recompiled to the image proven on xmas',
+        equals(
+          compileScript(
+            draft,
+            fieldTypes: const {0: DataType.number, 1: DataType.number},
+          ).image,
+        ),
+        reason: 'an old stored script is recompiled to the image the compile proves',
       );
+      // The frozen 248 B fixture is the pre-optimisation body; the shipped one is 236 B.
+      expect(v3, hasLength(248));
+      expect(result.image, hasLength(236));
     });
   });
 }

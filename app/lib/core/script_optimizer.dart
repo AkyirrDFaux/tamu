@@ -1,0 +1,401 @@
+/// The compiler's optimisations, applied to the emitted instruction stream.
+///
+/// Every pass here is a rewrite of [ScriptSourceInstruction] rows after the lowering and before
+/// the stack proof, so the image the emitter writes is still the one proof and emitter agree on.
+/// The rules are the same for every pass:
+///
+///  * **Behaviour is the oracle.** A rewrite is kept only when it produces the same cells, the
+///    same execution and the same faults. Nothing that can fault at run time is evaluated here
+///    (`Divide`/`Modulo` by zero, a Q16.16 result outside the cell, `Absolute` of `INT32_MIN`),
+///    and an instruction with an effect (a `WriteField`, a `Call`, `Delay`, `Yield`, `Halt`) is
+///    never removed or moved.
+///  * **A branch target is a barrier.** No pass rewrites, merges or deletes the instruction a
+///    branch, a `Call` or a body entry lands on, so an arrival at a target still executes what it
+///    executed before.
+///  * **Arithmetic is the VM's, exactly.** `Add`/`Subtract`/`Negate` wrap at 32 bits; `Multiply`
+///    is `(a * b) >> 16` with the floor an arithmetic shift gives; `Divide` is `(a << 16) / b`
+///    truncating toward zero. A fold computes those, not a reassociated version of them
+///    (`ScriptInterp.h` `ScrMulQ`/`ScrDivQ` are the reference).
+///  * **The stream is self-describing.** A row's meaning comes from `scriptInstructionTable`, so a
+///    pass reads the same mnemonic, arity and parameter kind the disassembler does.
+library;
+
+import 'script_disassembler.dart'
+    show ScriptInstructionInfo, ScriptParameterKind, scriptInstructionTable;
+import 'script_emitter.dart' show ScriptSourceInstruction, scriptOpcodeOfMnemonic;
+
+/// The name of one optimisation pass: what a caller enables, and the key an
+/// [ScriptOptResult.counts] entry is reported under.
+abstract final class ScriptOptPass {
+  /// An expression of literals, or of literals and constants, is computed here.
+  static const String fold = 'fold';
+
+  /// Every pass, in the order they run.
+  static const Set<String> all = {fold};
+}
+
+/// One row an optimisation can see: the instruction, the cells a field operation moves, where it
+/// stood before the passes, and whether a branch (or `Call`, or body entry) lands on it.
+///
+/// [origin] and [isTarget] are the two facts a pass needs to be safe across a deletion: a target is
+/// never removed, and the result tells the caller where every old index went.
+class ScriptOptRow {
+  ScriptOptRow(
+    this.instruction, {
+    required this.origin,
+    this.fieldCells = 0,
+    this.isTarget = false,
+  });
+
+  ScriptSourceInstruction instruction;
+  int fieldCells;
+  final int origin;
+  final bool isTarget;
+
+  /// The mnemonic, or `0xNN` for an opcode with no table row.
+  String get mnemonic => instruction.info?.mnemonic ?? '';
+}
+
+/// What one run of the passes did: the rewritten stream, its rows' field lengths, where each old
+/// instruction index went, and how many instructions each pass removed.
+class ScriptOptResult {
+  const ScriptOptResult({
+    required this.instructions,
+    required this.fieldCells,
+    required this.indexOf,
+    required this.removed,
+    required this.counts,
+  });
+
+  final List<ScriptSourceInstruction> instructions;
+
+  /// The field length of each [instructions] row, parallel to it.
+  final List<int> fieldCells;
+
+  /// Old instruction index to new one. A removed instruction maps to the index of the next
+  /// surviving instruction, which is where an arrival at it now lands; an index past the end maps
+  /// to [instructions]`.length`.
+  final List<int> indexOf;
+
+  /// How many instructions the run removed in total.
+  final int removed;
+
+  /// Instructions removed, per pass name.
+  final Map<String, int> counts;
+
+  /// The new index of the instruction that stood at [old].
+  int map(int old) => old < 0 || old >= indexOf.length ? old : indexOf[old];
+}
+
+/// Runs the passes named in [passes] over [instructions].
+///
+/// [fieldCells] is the parallel list of field lengths (`ReadField`/`WriteField` carry theirs);
+/// [data] is the data section, which a fold may append a pooled word to (the caller's own list, so
+/// the image carries it); [targets] is every instruction index a branch, a `Call` or a body entry
+/// lands on, which no pass may remove. Omitted, nothing is treated as a target and no fold can
+/// pool a word - a caller that wants folding to place a wide result must pass its data section.
+ScriptOptResult optimizeScriptStream(
+  List<ScriptSourceInstruction> instructions, {
+  List<int> fieldCells = const [],
+  List<int>? data,
+  Set<int> targets = const {},
+  Set<String> passes = ScriptOptPass.all,
+}) {
+  final rows = <ScriptOptRow>[
+    for (var i = 0; i < instructions.length; i++)
+      ScriptOptRow(
+        instructions[i],
+        origin: i,
+        fieldCells: i < fieldCells.length ? fieldCells[i] : 0,
+        isTarget: targets.contains(i),
+      ),
+  ];
+  final stream = _Stream(rows, data ?? <int>[]);
+  final counts = <String, int>{};
+  // A fold exposes another (the `1 + 2 * 3` case folds twice), and one pass can expose another
+  // (a strength reduction leaves two literals adjacent), so the chain runs until it is quiet.
+  for (var round = 0; round < 4; round++) {
+    var changed = false;
+    if (passes.contains(ScriptOptPass.fold)) changed = stream.fold(counts) || changed;
+    if (!changed) break;
+  }
+  return ScriptOptResult(
+    instructions: [for (final row in rows) row.instruction],
+    fieldCells: [for (final row in rows) row.fieldCells],
+    indexOf: _indexMap(rows, instructions.length),
+    removed: instructions.length - rows.length,
+    counts: counts,
+  );
+}
+
+/// Old index to new, for a stream whose survivors keep their [ScriptOptRow.origin].
+///
+/// A removed instruction maps to the index of the next survivor (where an arrival at it now
+/// lands); a removed tail maps to the stream's length, which is "no instruction here" - no branch
+/// may target it, and the caller refuses one that does.
+List<int> _indexMap(List<ScriptOptRow> rows, int oldLength) {
+  final indexOf = List<int>.filled(oldLength + 1, rows.length);
+  for (var i = 0; i < rows.length; i++) {
+    indexOf[rows[i].origin] = i;
+  }
+  indexOf[oldLength] = rows.length;
+  for (var i = oldLength - 1; i >= 0; i--) {
+    if (indexOf[i] == rows.length) indexOf[i] = indexOf[i + 1];
+  }
+  return indexOf;
+}
+
+/// The working copy a pass rewrites, with the data section a fold pools a wide result into.
+class _Stream {
+  _Stream(this.rows, this.data);
+
+  final List<ScriptOptRow> rows;
+  final List<int> data;
+
+  // -- constant folding -------------------------------------------------------------------------
+
+  /// Replaces `literal literal... op` with the one literal the instruction would have computed.
+  ///
+  /// A fold is skipped whenever the VM's own arithmetic could fault (a zero divisor, a Q16.16
+  /// product or quotient outside the cell, `Absolute` of `INT32_MIN`), because an image that
+  /// would have faulted must still fault. Returns whether anything was folded.
+  bool fold(Map<String, int> counts) {
+    var changed = false;
+    var i = 0;
+    while (i < rows.length) {
+      // A window may START on a target - an arrival there executes the whole window as the fall
+      // through did - but a target inside it ends the window, because an arrival at it would
+      // skip the pushes the fold is about to remove.
+      var j = i;
+      final values = <int>[];
+      final starts = <int>[];
+      var folded = false;
+      while (j < rows.length) {
+        if (j > i && rows[j].isTarget) break;
+        final literal = constantOf(rows[j]);
+        if (literal != null) {
+          values.add(literal);
+          starts.add(j);
+          j++;
+          continue;
+        }
+        final mnemonic = rows[j].mnemonic;
+        final arity = _foldArity(mnemonic, rows[j].instruction.parameter);
+        if (arity == null || values.length < arity) break;
+        final result = _foldOp(
+          mnemonic,
+          values.sublist(values.length - arity),
+        );
+        if (result == null) break;
+        final at = starts[starts.length - arity];
+        final dropped = j - at;
+        rows[at].instruction = literalPush(result);
+        rows[at].fieldCells = 0;
+        rows.removeRange(at + 1, j + 1);
+        counts[ScriptOptPass.fold] = (counts[ScriptOptPass.fold] ?? 0) + dropped;
+        values.length -= arity;
+        starts.length -= arity;
+        values.add(result);
+        starts.add(at);
+        j = at + 1;
+        folded = true;
+      }
+      if (folded) changed = true;
+      i = folded ? i : i + 1;
+    }
+    return changed;
+  }
+
+  /// The value a push row delivers, or null when the row is not a push of a constant.
+  ///
+  /// A `PushConst` reads the data section: it pushes the word at that offset, which is what the
+  /// image holds, so a constant reached through a `const` folds to the same value a literal does.
+  int? constantOf(ScriptOptRow row) {
+    switch (row.mnemonic) {
+      case 'PushImm':
+        return _signExtend16(row.instruction.parameter);
+      case 'PushConst':
+        final at = row.instruction.parameter;
+        if (at < 0 || at >= data.length) return null;
+        return data[at].toSigned(32);
+    }
+    return null;
+  }
+
+  /// The push of [value]: an immediate when it fits one, else a pooled data word.
+  ///
+  /// The shape is the compile's own (`_Compiler._pushLiteral`): a value the 16-bit immediate
+  /// cannot state is a `PushConst` of a word the data section holds, deduplicated in place.
+  ScriptSourceInstruction literalPush(int value) {
+    if (value >= -0x8000 && value <= 0x7FFF) {
+      return ScriptSourceInstruction.named('PushImm', value & 0xFFFF);
+    }
+    var index = data.indexOf(value);
+    if (index < 0) {
+      index = data.length;
+      data.add(value);
+    }
+    return ScriptSourceInstruction.named('PushConst', index);
+  }
+}
+
+/// The operands an instruction consumes, or null when it is not one this pass folds.
+int? _foldArity(String mnemonic, int parameter) {
+  switch (mnemonic) {
+    case 'Add':
+    case 'Subtract':
+    case 'Multiply':
+    case 'Divide':
+    case 'Modulo':
+    case 'Minimum':
+    case 'Maximum':
+    case 'And':
+    case 'Or':
+      return parameter >= 1 && parameter <= 16 ? parameter : null;
+    case 'Limit':
+      return 3;
+    case 'Absolute':
+    case 'Negate':
+    case 'Not':
+    case 'IntToNumber':
+    case 'NumberToInt':
+    case 'ToBool':
+      return 1;
+    case 'Xor':
+    case 'Equal':
+    case 'NotEqual':
+    case 'Less':
+    case 'LessOrEqual':
+    case 'Greater':
+    case 'GreaterOrEqual':
+      return 2;
+  }
+  return null;
+}
+
+/// What the VM computes for [operands], or null when the answer is not a value it would have
+/// produced without a fault.
+///
+/// Every branch mirrors `ScriptInterp.h`: `Add`/`Subtract`/`Negate` wrap at 32 bits, `Multiply`
+/// and `Divide` are the Q16.16 helpers with their range faults, `Modulo` answers 0 for a divisor
+/// of -1 (the host's `idiv` would overflow on `INT32_MIN`), `And`/`Or`/`Xor`/`Not` are the 0/1
+/// logic the VM folds, and `Minimum`/`Maximum`/`Limit`/the comparisons are signed.
+int? _foldOp(String mnemonic, List<int> operands) {
+  switch (mnemonic) {
+    case 'Add':
+      var acc = operands.first;
+      for (final x in operands.skip(1)) {
+        acc = _int32(acc + x);
+      }
+      return acc;
+    case 'Subtract':
+      var acc = operands.first;
+      for (final x in operands.skip(1)) {
+        acc = _int32(acc - x);
+      }
+      return acc;
+    case 'Multiply':
+      var acc = operands.first;
+      for (final x in operands.skip(1)) {
+        final scaled = (acc * x) >> 16;
+        if (scaled > _int32Max || scaled < _int32Min) return null;
+        acc = scaled;
+      }
+      return acc;
+    case 'Divide':
+      var acc = operands.first;
+      for (final x in operands.skip(1)) {
+        if (x == 0) return null;
+        final quotient = (acc << 16) ~/ x;
+        if (quotient > _int32Max || quotient < _int32Min) return null;
+        acc = quotient;
+      }
+      return acc;
+    case 'Modulo':
+      var acc = operands.first;
+      for (final x in operands.skip(1)) {
+        if (x == 0) return null;
+        acc = x == -1 ? 0 : acc.remainder(x);
+      }
+      return acc;
+    case 'Minimum':
+      var acc = operands.first;
+      for (final x in operands.skip(1)) {
+        if (x < acc) acc = x;
+      }
+      return acc;
+    case 'Maximum':
+      var acc = operands.first;
+      for (final x in operands.skip(1)) {
+        if (x > acc) acc = x;
+      }
+      return acc;
+    case 'And':
+      return operands.every((v) => v != 0) ? 1 : 0;
+    case 'Or':
+      return operands.any((v) => v != 0) ? 1 : 0;
+    case 'Xor':
+      return (operands[0] != 0) != (operands[1] != 0) ? 1 : 0;
+    case 'Not':
+      return operands[0] == 0 ? 1 : 0;
+    case 'IntToNumber':
+      // `Int << 16`, and a TYPE fault beyond the range a Q16.16 whole number can state.
+      if (operands[0] > 32767 || operands[0] < -32768) return null;
+      return operands[0] << 16;
+    case 'NumberToInt':
+      // `V / 65536`, rounding toward zero.
+      return operands[0] ~/ 65536;
+    case 'ToBool':
+      return operands[0] != 0 ? 1 : 0;
+    case 'Negate':
+      return _int32(-operands[0]);
+    case 'Absolute':
+      if (operands[0] == _int32Min) return null;
+      return operands[0].abs();
+    case 'Limit':
+      var value = operands[0];
+      if (value < operands[1]) value = operands[1];
+      if (value > operands[2]) value = operands[2];
+      return value;
+    case 'Equal':
+      return operands[0] == operands[1] ? 1 : 0;
+    case 'NotEqual':
+      return operands[0] != operands[1] ? 1 : 0;
+    case 'Less':
+      return operands[0] < operands[1] ? 1 : 0;
+    case 'LessOrEqual':
+      return operands[0] <= operands[1] ? 1 : 0;
+    case 'Greater':
+      return operands[0] > operands[1] ? 1 : 0;
+    case 'GreaterOrEqual':
+      return operands[0] >= operands[1] ? 1 : 0;
+  }
+  return null;
+}
+
+const int _int32Max = 2147483647;
+const int _int32Min = -2147483648;
+
+/// The 32-bit cell [value] wraps to (`Add`/`Subtract`/`Negate`, `ScriptInterp.h`).
+int _int32(int value) => value.toSigned(32);
+
+/// The value a 16-bit immediate means: sign-extended into the cell (`Script.md:105`).
+int _signExtend16(int word) {
+  final v = word & 0xFFFF;
+  return v >= 0x8000 ? v - 0x10000 : v;
+}
+
+/// The table row of [mnemonic], for a caller that wants the parameter kind. Unused names answer
+/// null: the passes recognise their own patterns, and an unknown mnemonic is not one.
+ScriptInstructionInfo? scriptInstructionNamed(String mnemonic) {
+  final opcode = scriptOpcodeOfMnemonic(mnemonic);
+  if (opcode == null) return null;
+  return scriptInstructionTable[opcode];
+}
+
+/// True when [instruction]'s parameter is an instruction index (`If`, `While`, `Jump`, `Call`,
+/// `WaitUntil`, `CallLib`'s replacement): what a pass must retarget when it moves instructions.
+bool scriptInstructionBranches(ScriptSourceInstruction instruction) {
+  final kind = instruction.info?.parameterKind;
+  return kind == ScriptParameterKind.branchTarget;
+}

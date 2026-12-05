@@ -31,6 +31,7 @@ import 'package:tamuapp/core/backup_script.dart';
 import 'package:tamuapp/core/script_description.dart' show scriptBodyHash;
 import 'package:tamuapp/core/script_document.dart';
 import 'package:tamuapp/core/script_draft.dart';
+import 'package:tamuapp/core/script_compiler.dart';
 import 'package:tamuapp/core/script_file.dart';
 import 'package:tamuapp/core/script_instructions.dart';
 import 'package:tamuapp/core/script_source_store.dart';
@@ -296,7 +297,18 @@ void main() {
       // The old body's program reads a field into a variable, which the language has no statement
       // for, so it is re-written by the previous generation's encoder (compiling to v3 on save).
       final second = await writeScriptDraft(draft, write: (bytes) async => true);
-      expect(second.image, equals(v3));
+      // The frozen 248 B fixture is the pre-optimisation body; the write path ships the
+      // optimised one, which is the same compile run on the same draft.
+      expect(v3, hasLength(248));
+      expect(
+        second.image,
+        equals(
+          compileScript(
+            draft,
+            fieldTypes: const {0: DataType.number, 1: DataType.number},
+          ).image,
+        ),
+      );
     });
   });
 

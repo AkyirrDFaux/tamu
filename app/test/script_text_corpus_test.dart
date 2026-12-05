@@ -326,6 +326,16 @@ void main() {
         reason: compile.diagnostics.map((d) => d.text).join('\n'),
       );
       final image = compile.compiled!.image;
+      // The optimisation's measurement: the same text compiled with the passes off and on. A
+      // corpus case is already minimal (each is a hand-assembled program's exact shape), so the
+      // two counts are expected to agree; a case that drops is a fold the corpus's own program
+      // allowed, and the grid row below still pins the image it compiles to.
+      final plain = compileScriptText(c.text, optimize: false).compiled!;
+      expect(
+        compile.compiled!.report.instructionCount,
+        lessThanOrEqualTo(plain.report.instructionCount),
+        reason: 'no pass may add an instruction to ${c.name}',
+      );
       final difference = _firstDifference(image, frozen!.image);
       final header = _headerDiff(image, frozen.image);
       final code = _codeDiff(image, frozen.image);
@@ -333,6 +343,7 @@ void main() {
       // ignore: avoid_print
       print(
         '${c.name.padRight(22)} '
+        'instr ${plain.report.instructionCount}/${compile.compiled!.report.instructionCount}, '
         'ours ${image.length.toString().padLeft(4)} B, '
         'corpus ${frozen.image.length.toString().padLeft(4)} B, '
         'code ${code == 'none' ? 'identical' : 'differs at $code'}, '

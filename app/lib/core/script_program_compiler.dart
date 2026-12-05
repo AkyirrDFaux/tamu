@@ -56,6 +56,7 @@ ScriptTextCompile compileScriptText(
   Map<String, ScriptFieldBinding> fields = const {},
   List<ScriptBlockKeys> blockKeys = const [],
   int properties = 0,
+  bool optimize = true,
 }) {
   final parse = parseScriptText(text, blockKeys: blockKeys);
   final program = parse.program;
@@ -66,6 +67,7 @@ ScriptTextCompile compileScriptText(
     program,
     fields: fields,
     properties: properties,
+    optimize: optimize,
   );
   return ScriptTextCompile(diagnostics: parse.diagnostics, compiled: compiled);
 }
@@ -78,6 +80,7 @@ ScriptCompiled compileScriptProgram(
   ScriptProgram program, {
   Map<String, ScriptFieldBinding> fields = const {},
   int properties = 0,
+  bool optimize = true,
 }) {
   final frontEnd = _ProgramFrontEnd(
     program: program,
@@ -91,6 +94,7 @@ ScriptCompiled compileScriptProgram(
     fieldTypes: const {},
     fieldCells: const {},
     program: frontEnd,
+    optimize: optimize,
   ).run();
 }
 

@@ -1,0 +1,181 @@
+/// The compiler's optimisations, measured on real programs: a technique's instruction counts
+/// before and after, and the exact stream it produces for the case it exists for.
+///
+/// The measurement is the instruction count of the emitted body, which is what the device's
+/// `InstructionCount` and its dispatch budget are spent on. `optimize: false` compiles the same
+/// source through the same pipeline with the passes off, so a row's two numbers differ by exactly
+/// what the passes did - not by a second compile path.
+///
+/// The xmas script is the real-world case: its body is the device's own "Darkness switch", read off
+/// the core and frozen under `test/fixtures/xmas/`.
+library;
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/script_compiler.dart';
+import 'package:tamuapp/core/script_disassembler.dart';
+import 'package:tamuapp/core/types.dart';
+
+import 'support/xmas_darkness.dart';
+
+/// One measured program: its name and its source.
+class _Case {
+  const _Case(this.name, this.text);
+
+  final String name;
+  final String text;
+}
+
+/// The body as the image's own reader states it: one `Mnemonic operand` line per instruction.
+List<String> _body(ScriptCompiled compiled) => [
+  for (final instruction in ScriptDisassembler.disassemble(
+    compiled.image,
+  ).instructions)
+    '${instruction.mnemonic} ${instruction.parameterText}'.trimRight(),
+];
+
+/// The body on one line, for an exact-stream assertion.
+String _listing(ScriptCompiled compiled) => _body(compiled).join(' | ');
+
+ScriptCompiled _compile(String text, {required bool optimize}) {
+  final compile = compileScriptText(text, optimize: optimize);
+  expect(
+    compile.errors,
+    isEmpty,
+    reason: compile.diagnostics.map((d) => d.text).join('\n'),
+  );
+  return compile.compiled!;
+}
+
+/// Measures [text] both ways, prints the row, and returns (optimised, plain).
+(ScriptCompiled, ScriptCompiled) _measure(String name, String text) {
+  final plain = _compile(text, optimize: false);
+  final optimised = _compile(text, optimize: true);
+  // ignore: avoid_print
+  print(
+    '${name.padRight(22)} '
+    '${plain.report.instructionCount.toString().padLeft(3)} -> '
+    '${optimised.report.instructionCount.toString().padLeft(3)} instructions, '
+    '${plain.image.length.toString().padLeft(4)} -> '
+    '${optimised.image.length.toString().padLeft(4)} B, '
+    'cells ${plain.report.cellCount} -> ${optimised.report.cellCount}, '
+    'stack ${plain.report.stackDepth} -> ${optimised.report.stackDepth}, '
+    'data ${plain.report.dataWords} -> ${optimised.report.dataWords}',
+  );
+  expect(
+    optimised.report.instructionCount,
+    lessThanOrEqualTo(plain.report.instructionCount),
+    reason: 'no pass may add an instruction',
+  );
+  return (optimised, plain);
+}
+
+const List<_Case> _cases = [
+  _Case('literal add', 'index y\nnumber z = 0\nz = y + (40 + 2)\n'),
+  _Case(
+    'constant chain',
+    'const number MAX = 1000\n'
+        'const number HALF = 2\n'
+        'number x\n'
+        'number y\n'
+        'y = x + MAX * HALF\n',
+  ),
+  _Case(
+    'limit with a const',
+    'const number MAX = 1000\n'
+        'number x\n'
+        'number y\n'
+        'y = limit(x, 0, MAX)\n',
+  ),
+  _Case('x / 2', 'index x\nindex y\ny = x / 2\n'),
+  _Case('x * 4', 'index x\nindex y\ny = x * 4\n'),
+  _Case('x + 0', 'index x\nindex y\ny = x + 0\n'),
+  _Case('x * 1', 'index x\nindex y\ny = x * 1\n'),
+  _Case('x * 0', 'index x\nindex y\ny = x * 0\n'),
+  _Case('a number x * 0', 'number x\nnumber y\ny = x * 0\n'),
+  _Case('store then push', 'index a\nindex b\nindex c\na = b + 1\nc = a\n'),
+  _Case('dead store', 'index a\na = 1\na = 2\na = 3\n'),
+  _Case('while over a false fact', 'index a\nwhile (1 == 0):\n\ta = a + 1\n'),
+  _Case(
+    'a value reused in a block',
+    'index a\n'
+        'index b\n'
+        'index c\n'
+        'b = a + 3\n'
+        'c = a + 3\n',
+  ),
+];
+
+void main() {
+  test('the measured table', () {
+    for (final c in _cases) {
+      _measure(c.name, c.text);
+    }
+  });
+
+  test('the xmas Darkness switch, compiled both ways', () {
+    // The device's own 20-line script, read off the core and frozen: the real-world case.
+    final draft = xmasDarknessDraft();
+    const fields = {0: DataType.number, 1: DataType.number};
+    final plain = compileScript(draft, fieldTypes: fields, optimize: false);
+    final optimised = compileScript(draft, fieldTypes: fields, optimize: true);
+    // ignore: avoid_print
+    print(
+      '${'xmas SCR_000'.padRight(22)} '
+      '${plain.report.instructionCount.toString().padLeft(3)} -> '
+      '${optimised.report.instructionCount.toString().padLeft(3)} instructions, '
+      '${plain.image.length.toString().padLeft(4)} -> '
+      '${optimised.image.length.toString().padLeft(4)} B, '
+      'cells ${plain.report.cellCount} -> ${optimised.report.cellCount}, '
+      'stack ${plain.report.stackDepth} -> ${optimised.report.stackDepth}, '
+      'data ${plain.report.dataWords} -> ${optimised.report.dataWords}',
+    );
+    expect(plain.report.instructionCount, greaterThan(0));
+    expect(optimised.report.instructionCount, greaterThan(0));
+  });
+
+  group('constant folding', () {
+    test('a literal sum is computed in the compile, not on the device', () {
+      final (optimised, plain) = _measure(
+        'literal add',
+        'index y\nnumber z = 0\nz = y + (40 + 2)\n',
+      );
+      expect(
+        _listing(plain),
+        'PushImm imm 0 | Store cell 1 | Push cell 0 | IntToNumber | PushConst const 0 | '
+        'PushConst const 1 | Add count 2 | Add count 2 | Store cell 1 | Halt',
+      );
+      expect(
+        _listing(optimised),
+        'PushImm imm 0 | Store cell 1 | Push cell 0 | IntToNumber | PushConst const 2 | '
+        'Add count 2 | Store cell 1 | Halt',
+      );
+    });
+
+    test('2 * DUSK with DUSK a const is one value', () {
+      final (optimised, plain) = _measure(
+        '2 * DUSK',
+        'const index DUSK = 2\nindex x\nindex y\ny = x * 2 * DUSK\n',
+      );
+      // The second multiply's two operands are both known once `DUSK` is read: the chain spends
+      // one instruction less and the device multiplies once, not twice.
+      expect(
+        optimised.report.instructionCount,
+        lessThan(plain.report.instructionCount),
+      );
+    });
+
+    test('a division by a literal is never folded away or turned into a shift', () {
+      final (optimised, plain) = _measure('x / 2', 'index x\nindex y\ny = x / 2\n');
+      // The ISA states no shift instruction, and `x / 2` is not exact for a negative x, so the
+      // division stays a division: same count, same instructions.
+      expect(_listing(optimised), _listing(plain));
+      expect(_listing(optimised), contains('Divide count 2'));
+    });
+
+    test('a multiply by a power of two is still a multiply', () {
+      final (optimised, plain) = _measure('x * 4', 'index x\nindex y\ny = x * 4\n');
+      expect(_listing(optimised), _listing(plain));
+      expect(_listing(optimised), contains('Multiply count 2'));
+    });
+  });
+}

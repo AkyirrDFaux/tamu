@@ -49,11 +49,14 @@ class _RecordingWriter {
 
 void main() {
   group('xmas\'s Darkness switch leaves the app as the proven v3 image', () {
-    test('the stored old-format draft compiles to exactly the frozen 248 B image', () async {
-      final fixture = File(
+    test('the stored old-format draft compiles to the optimised v3 image', () async {
+      // The 248 B fixture under `test/fixtures/xmas/` is the body the compile wrote BEFORE the
+      // optimiser existed; it is kept as a fixture, not as the expected output. The shipped body
+      // is the optimised one, so byte equality with the fixture would now be the defect.
+      final before = File(
         'test/fixtures/xmas/SCR_xmas_v3.bin',
       ).readAsBytesSync();
-      expect(fixture, hasLength(248), reason: 'the frozen access-form image');
+      expect(before, hasLength(248), reason: 'the frozen pre-optimisation image');
 
       final draft = xmasDarknessDraft();
       final writer = _RecordingWriter();
@@ -62,16 +65,20 @@ void main() {
       expect(result.written, isTrue);
       expect(writer.calls, hasLength(1), reason: 'one write, after one compile');
       final sent = writer.calls.single;
-      // Byte equality with the frozen fixture IS sha256 1a63b8fa...4eac5: the fixture is that
-      // image. Anything the compile changes here is a change to what the device runs.
-      expect(sent, hasLength(fixture.length));
-      expect(sent, equals(fixture));
-      expect(result.image, equals(fixture));
+
+      // The write path and the compile agree, and the body is the optimised one: 42 instructions
+      // (eight folded away), five data words (the Q16.16 literals the fold computed).
+      expect(sent, equals(compileScript(
+        draft,
+        fieldTypes: const {0: DataType.number, 1: DataType.number},
+      ).image));
+      expect(sent, hasLength(236));
+      expect(sent, isNot(equals(before)), reason: 'the fold reached the write path');
 
       final report = result.report;
-      expect(report.instructionCount, 50);
+      expect(report.instructionCount, 42);
       expect(report.cellCount, 3);
-      expect(report.dataWords, 0);
+      expect(report.dataWords, 5);
     });
 
     test('the old encoder is not what the write path sends', () async {

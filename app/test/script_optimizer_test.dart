@@ -1,0 +1,224 @@
+/// The compiler's optimisation passes, one exact instruction sequence at a time.
+///
+/// Every test here states the sequence it changes and the sequence it must leave alone. The
+/// arithmetic assertions are the VM's own (`ScriptInterp.h`): a Q16.16 `Multiply` of 2 and 3 is 0,
+/// not 6, and an integer `Add` of 2 and 3 is 5. A fold that used the host's notion of "2 * 3"
+/// instead would pass a naive test and change behaviour on the device.
+library;
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/script_disassembler.dart';
+import 'package:tamuapp/core/script_emitter.dart';
+import 'package:tamuapp/core/script_optimizer.dart';
+
+/// One instruction as a viewer prints it: mnemonic and parameter.
+ScriptSourceInstruction _i(String mnemonic, [int parameter = 0]) =>
+    ScriptSourceInstruction.named(mnemonic, parameter);
+
+List<String> _listing(List<ScriptSourceInstruction> code) => [
+  for (final instruction in code)
+    '${instruction.label} ${instruction.parameter}',
+];
+
+List<String> _optimised(
+  List<ScriptSourceInstruction> code, {
+  List<int> fieldCells = const [],
+  List<int>? data,
+  Set<int> targets = const {},
+  Set<String> passes = ScriptOptPass.all,
+}) => _listing(
+  optimizeScriptStream(
+    code,
+    fieldCells: fieldCells,
+    data: data,
+    targets: targets,
+    passes: passes,
+  ).instructions,
+);
+
+void main() {
+  group('constant folding', () {
+    test('an integer add of two literals folds to its sum', () {
+      expect(
+        _optimised([_i('PushImm', 2), _i('PushImm', 3), _i('Add', 2)]),
+        ['PushImm 5'],
+      );
+    });
+
+    test('a Q16.16 multiply folds to the VM product, not the host product', () {
+      // (2 * 3) >> 16 = 0: the VM multiplies fixed point, so the compiler must too.
+      expect(
+        _optimised([_i('PushImm', 2), _i('PushImm', 3), _i('Multiply', 2)]),
+        ['PushImm 0'],
+      );
+      // (32767 * 32767) >> 16 = 16383, which still fits the immediate.
+      expect(
+        _optimised([_i('PushImm', 0x7FFF), _i('PushImm', 0x7FFF), _i('Multiply', 2)]),
+        ['PushImm 16383'],
+      );
+    });
+
+    test('a wide result is pooled in the data section rather than truncated', () {
+      final data = <int>[196608, 131072]; // 3.0 and 2.0
+      final opt = optimizeScriptStream(
+        [_i('PushConst', 0), _i('PushConst', 1), _i('Multiply', 2)],
+        data: data,
+      );
+      // (3.0 * 2.0) = 6.0 = 0x60000, which no 16-bit immediate states: the fold pools it once.
+      expect(data, [196608, 131072, 393216]);
+      expect(_listing(opt.instructions), ['PushConst 2']);
+    });
+
+    test('subtract folds left to right from the deepest operand', () {
+      expect(
+        _optimised([_i('PushImm', 10), _i('PushImm', 3), _i('PushImm', 2), _i('Subtract', 3)]),
+        ['PushImm 5'],
+      );
+    });
+
+    test('a n-ary fold consumes its whole count', () {
+      expect(
+        _optimised([
+          _i('PushImm', 1),
+          _i('PushImm', 2),
+          _i('PushImm', 3),
+          _i('PushImm', 4),
+          _i('Add', 4),
+        ]),
+        ['PushImm 10'],
+      );
+    });
+
+    test('a fold exposes another and the chain continues', () {
+      // 1 + 2 * 3: the multiply folds to the VM's (2 * 3) >> 16 = 0, then the add to 1.
+      expect(
+        _optimised([
+          _i('PushImm', 1),
+          _i('PushImm', 2),
+          _i('PushImm', 3),
+          _i('Multiply', 2),
+          _i('Add', 2),
+        ]),
+        ['PushImm 1'],
+      );
+    });
+
+    test('a constant folds through the data section', () {
+      final data = <int>[65536]; // 1.0
+      expect(
+        _optimised(
+          [_i('PushConst', 0), _i('PushImm', 0x4000), _i('Multiply', 2)],
+          data: data,
+        ),
+        ['PushImm 16384'],
+      );
+      expect(data, [65536]);
+    });
+
+    test('a comparison of two literals folds to 0 or 1', () {
+      expect(
+        _optimised([_i('PushImm', 3), _i('PushImm', 5), _i('Less')]),
+        ['PushImm 1'],
+      );
+      expect(
+        _optimised([_i('PushImm', 3), _i('PushImm', 5), _i('GreaterOrEqual')]),
+        ['PushImm 0'],
+      );
+    });
+
+    test('Limit folds its three operands', () {
+      expect(
+        _optimised([_i('PushImm', 50), _i('PushImm', 0), _i('PushImm', 10), _i('Limit')]),
+        ['PushImm 10'],
+      );
+    });
+
+    test('Negate wraps at 32 bits, as the VM does', () {
+      // -(-32768) = 32768 which does not fit the immediate: it is pooled.
+      final data = <int>[];
+      expect(
+        _optimised([_i('PushImm', 0x8000), _i('Negate')], data: data),
+        ['PushConst 0'],
+      );
+      expect(data, [32768]);
+    });
+  });
+
+  group('nothing that could fault is folded', () {
+    test('a division by zero stays a division', () {
+      expect(
+        _optimised([_i('PushImm', 5), _i('PushImm', 0), _i('Divide', 2)]),
+        ['PushImm 5', 'PushImm 0', 'Divide 2'],
+      );
+    });
+
+    test('a modulo by zero stays a modulo', () {
+      expect(
+        _optimised([_i('PushImm', 5), _i('PushImm', 0), _i('Modulo')]),
+        ['PushImm 5', 'PushImm 0', 'Modulo 0'],
+      );
+    });
+
+    test('a Q16.16 product outside the cell stays a multiply', () {
+      // (32768 << 16) * (32768 << 16) >> 16 overflows the cell: the VM faults TYPE, so must this.
+      final data = <int>[0x40000000, 0x40000000];
+      expect(
+        _optimised([_i('PushConst', 0), _i('PushConst', 1), _i('Multiply', 2)], data: data),
+        ['PushConst 0', 'PushConst 1', 'Multiply 2'],
+      );
+    });
+
+    test('Absolute of INT32_MIN stays an instruction', () {
+      final data = <int>[-2147483648];
+      expect(
+        _optimised([_i('PushConst', 0), _i('Absolute')], data: data),
+        ['PushConst 0', 'Absolute 0'],
+      );
+    });
+
+    test('a division whose quotient leaves the cell stays a division', () {
+      // (INT32_MAX << 16) / 1 does not fit the cell.
+      final data = <int>[2147483647];
+      expect(
+        _optimised([_i('PushConst', 0), _i('PushImm', 0x10000), _i('Divide', 2)], data: data),
+        ['PushConst 0', 'PushImm 65536', 'Divide 2'],
+      );
+    });
+  });
+
+  group('the stream is put back together', () {
+    test('a branch target is never folded across or removed', () {
+      // Index 1 is a target: the first push is outside the window, so nothing folds.
+      expect(
+        _optimised(
+          [_i('PushImm', 2), _i('PushImm', 3), _i('Add', 2)],
+          targets: {1},
+        ),
+        ['PushImm 2', 'PushImm 3', 'Add 2'],
+      );
+    });
+
+    test('a removed instruction maps to the next survivor', () {
+      final opt = optimizeScriptStream(
+        [
+          _i('PushImm', 2),
+          _i('PushImm', 3),
+          _i('Add', 2),
+          _i('Store', 7),
+        ],
+      );
+      expect(_listing(opt.instructions), ['PushImm 5', 'Store 7']);
+      // The folded value takes the first operand's place; old 1 and 2 were removed, so they map
+      // to the next survivor (the `Store`) and old 3 is now instruction 1.
+      expect(opt.indexOf.take(4).toList(), [0, 1, 1, 1]);
+      expect(opt.removed, 2);
+      expect(opt.counts[ScriptOptPass.fold], 2);
+    });
+
+    test('when the optimiser is off the stream is what the compile emitted', () {
+      // The pass set is empty: not one row is touched, so a before/after measurement is honest.
+      final code = [_i('PushImm', 2), _i('PushImm', 3), _i('Add', 2)];
+      expect(_optimised(code, passes: const {}), _listing(code));
+    });
+  });
+}
