@@ -48,6 +48,10 @@
 #define SCR_BIND_NO_BLOCK 1
 #define SCR_BIND_NO_FIELD 2
 
+// One link's flags in the slot's LinkFlags table. Writability is not in the description - the
+// block's own ValueInfo answers it - so it is recorded where the link resolves.
+#define SCR_LINK_WRITABLE 0x01u
+
 struct ScrIo {
     void *Ctx = nullptr;
     bool (*Size)(void *Ctx, uint16_t FileId, uint32_t &Bytes) = nullptr;
@@ -201,6 +205,11 @@ struct ScrSlot {
     // The address table: one resolved pointer per link, 4 B each, this slot's own and never shared
     // (settled 2026-12-05). Null for a link whose block is gone: the next access faults.
     uint8_t **LinkAddr = nullptr;
+    // One byte per link: SCR_LINK_WRITABLE when the field the link resolved to is writable. The load
+    // refuses a WriteField naming a read-only field (step 11c), so this is the run-time guard for
+    // the one thing a load cannot see - a field that became read-only after the slot loaded. It is
+    // filled by the same resolution that fills LinkAddr, so it costs 1 B per link and no lookup.
+    uint8_t *LinkFlags = nullptr;
 
     // The fault record. At a load-failed slot FaultCode is the refusal code and FaultIp its item
     // (spec "Report Record": Error and Word). An access fault (SCR_ERR_ACCESS) additionally names
@@ -364,15 +373,22 @@ inline ScrBodyError ScrCheckConsts(ScrReader &R, uint32_t CodeOffset, uint32_t I
 
 // ---- Block accesses (the access operand, ScriptFile.h) ----------------------
 // Every ReadField and WriteField names a link this file declares and moves between 1 and that
-// link's cells, and a read fits its own StackDepth (it pushes Cells values). The item is the
-// parameter word, which carries both the link and the count.
+// link's cells, and a read fits its own StackDepth (it pushes Cells values - equality is legal: a
+// 32-cell field read at depth 0 needs all 32 cells and none more). A write additionally names a
+// link whose field is WRITABLE (code 12, spec's "a write binding names a read-only field"), which
+// is the one check that needs the registry rather than the file, so `Io` is passed in. The item is
+// the parameter word for the file-local checks and the link index for the writability one, where it
+// is the link - not the count - that is wrong.
 //
 // A library body is checked with LinkCount 0 - a library carries no link table (spec "Body": a
 // library that declares binding records is refused), so any access in one names a link that does
 // not exist and is refused here.
-inline ScrBodyError ScrCheckAccesses(ScrReader &R, uint32_t CodeOffset, uint32_t InstrCount,
-                                     uint32_t LinkOffset, uint16_t LinkCount, uint8_t StackDepth,
-                                     uint16_t FileId) {
+inline ScrBodyError ScrCheckAccesses(const ScrIo &Io, ScrReader &R, uint32_t CodeOffset,
+                                     uint32_t InstrCount, uint32_t LinkOffset, uint16_t LinkCount,
+                                     uint8_t StackDepth, uint16_t FileId) {
+    // One bit per link whose writability this walk already resolved, so a file that writes the same
+    // link many times costs one registry lookup, not one per instruction.
+    uint8_t Checked[32] = {};
     for (uint32_t i = 0; i < InstrCount; ++i) {
         uint16_t OpWord = 0, Param = 0;
         if (!R.U16(CodeOffset + i * 4u, OpWord) || !R.U16(CodeOffset + i * 4u + 2u, Param))
@@ -382,17 +398,30 @@ inline ScrBodyError ScrCheckAccesses(ScrReader &R, uint32_t CodeOffset, uint32_t
         const uint16_t Index = ScrAccessLink(Param);
         const uint8_t Cells = ScrAccessCells(Param);
         if (Index >= LinkCount) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
-        // "count larger than the stack has room for": a count of 0 has nothing to move at all, and a
-        // count EQUAL to StackDepth fits - the +1 this check used to add was the copy model's
-        // status word, which a ReadField no longer pushes, and the interpreter's own guard
-        // (`StackTop + Cells > StackDepth`) allows equality.
+        // "count larger than the stack has room for": a count of 0 has nothing to move at all.
         if (Cells == 0 || (uint32_t)Cells > StackDepth) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
         uint8_t Buf[SCR_LINK_DESC_SIZE];
         if (!R.Copy(LinkOffset + (uint32_t)Index * SCR_LINK_DESC_SIZE, Buf, SCR_LINK_DESC_SIZE))
             return ScrBodyFail(SCR_REFUSE_HEADER, FileId);
+        const ScrLink L = ScrReadLink(Buf);
         // "count larger than the field's declared length": the length the link declares, which the
         // registry agreed with at step 11.
-        if (Cells > ScrLinkCells(ScrReadLink(Buf))) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
+        if (Cells > ScrLinkCells(L)) return ScrBodyFail(SCR_REFUSE_OPERAND, Param);
+        // A write binds a writable field (code 12). Step 11 proved the link resolves, so a failure
+        // here is the file naming a link the load already refused; the read-only field is the case
+        // that matters, and it is the alias (the link index) that is wrong.
+        if (Op == ScrOpWriteField) {
+            const uint8_t Bit = (uint8_t)(1u << (Index & 7u));
+            if (!(Checked[Index >> 3] & Bit)) {
+                ValueInfo Meta;
+                uint8_t *Data = nullptr;
+                uint8_t Why = SCR_BIND_OK;
+                if (!Io.ResolveLink || !Io.ResolveLink(Io.Ctx, L.Block, L.Field, Meta, Data, Why) ||
+                    ValueIsReadOnly(Meta))
+                    return ScrBodyFail(SCR_REFUSE_BINDING, Index);
+                Checked[Index >> 3] |= Bit;
+            }
+        }
     }
     return ScrBodyOk();
 }
@@ -426,7 +455,8 @@ inline void ScrRelocate(uint16_t *Words, uint32_t FirstInstr, uint32_t Count, ui
 // the field is gone, the field has no value, or the field no longer covers the link's length. Null is
 // what an access turns into an SCR_ERR_ACCESS fault, so a link that lost its field is never read or
 // written at a stale address.
-inline uint8_t *ScrLinkResolve(const ScrIo &Io, const ScrLink &L) {
+inline uint8_t *ScrLinkResolve(const ScrIo &Io, const ScrLink &L, bool *Writable = nullptr) {
+    if (Writable) *Writable = false;
     if (!Io.ResolveLink) return nullptr;
     ValueInfo Meta;
     uint8_t *Data = nullptr;
@@ -434,6 +464,9 @@ inline uint8_t *ScrLinkResolve(const ScrIo &Io, const ScrLink &L) {
     if (!Io.ResolveLink(Io.Ctx, L.Block, L.Field, Meta, Data, Why)) return nullptr;
     if (!Data || !ValueReadable(Meta)) return nullptr;
     if ((uint32_t)L.Offset + (uint32_t)L.Length > (uint32_t)Meta.Size) return nullptr;
+    // Writability is the field's own, so it is recorded at the same moment the address is: a field
+    // that became read-only since the load is what the interpreter's write guard refuses.
+    if (Writable) *Writable = !ValueIsReadOnly(Meta);
     return Data + L.Offset;
 }
 
@@ -476,6 +509,7 @@ inline void ScrSlotBodyFree(const ScrIo &Io, ScrSlot &S) {
     S.Data = nullptr;
     S.Links = nullptr;
     S.LinkAddr = nullptr;
+    S.LinkFlags = nullptr;
 }
 
 // A present file's header and part table, or false when it is absent, too short for a header, or
@@ -616,9 +650,10 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     }
 
     // 11b. Every access instruction names a link this file declares and moves between 1 and that
-    //      link's cells. This is step 9's "its parameter lies inside its space" for the one parameter
-    //      that is a link index, and it needs the table step 11 just walked.
-    E = ScrCheckAccesses(R, P.CodeOffset, InstrCount, P.BindingOffset, H.BindingCount, H.StackDepth,
+    //      link's cells, and a WRITE names a link whose field is writable (code 12). This is step
+    //      9's "its parameter lies inside its space" for the one parameter that is a link index, and
+    //      it needs the table step 11 just walked.
+    E = ScrCheckAccesses(Io, R, P.CodeOffset, InstrCount, P.BindingOffset, H.BindingCount, H.StackDepth,
                          FileId);
     if (!E.Ok) return Refuse(E.Code, E.Item);
 
@@ -699,7 +734,7 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
         if (!E.Ok) return Refuse(E.Code, E.Item);
         // A library carries no binding table (it states BindingCount 0, refused at step 12 when it
         // does not), so an access in its body names a record that does not exist: OPERAND.
-        E = ScrCheckAccesses(LR, LP.CodeOffset, LibInstrCount, 0, 0, LH.StackDepth, LibId);
+        E = ScrCheckAccesses(Io, LR, LP.CodeOffset, LibInstrCount, 0, 0, LH.StackDepth, LibId);
         if (!E.Ok) return Refuse(E.Code, E.Item);
         E = ScrCheckLibRefs(R, P.CodeOffset, InstrCount, i, LibFunctionCount[i], FileId);
         if (!E.Ok) return Refuse(E.Code, E.Item);
@@ -725,7 +760,10 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     // 2026-12-05: "one resolved pointer per link, 4 B each, always resident", per slot, never
     // shared).
     const uint32_t AddrBytes = (uint32_t)H.BindingCount * sizeof(void *);
-    const uint32_t TotalBytes = CellBytes + StackBytes + CodeBytes + DataBytes + LinkBytes + AddrBytes;
+    // One flag byte per link, filled by the same resolution: writability is the field's own, and the
+    // write guard reads it without a lookup (SCR_LINK_WRITABLE).
+    const uint32_t FlagBytes = (uint32_t)H.BindingCount;
+    const uint32_t TotalBytes = CellBytes + StackBytes + CodeBytes + DataBytes + LinkBytes + AddrBytes + FlagBytes;
 
     void *Block = ScrMemAlloc(Io, TotalBytes);
     if (!Block) return Refuse(SCR_REFUSE_MEMORY, TotalBytes > 0xFFFFu ? 0xFFFFu : (uint16_t)TotalBytes);
@@ -747,6 +785,8 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     S->Links = (ScrLink *)Cursor;
     Cursor += LinkBytes;
     S->LinkAddr = (uint8_t **)Cursor;
+    Cursor += AddrBytes;
+    S->LinkFlags = Cursor;
     S->Block = Block;
 
     S->Slot = Slot;
@@ -766,6 +806,7 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     memset(S->Cells, 0, CellBytes);
     memset(S->Stack, 0, StackBytes);
     memset(S->LinkAddr, 0, AddrBytes);
+    if (FlagBytes) memset(S->LinkFlags, 0, FlagBytes);
 
     bool Copied = R.Copy(P.CodeOffset, S->Words, H.InstructionCount * SCR_INSTRUCTION_SIZE) &&
                   R.Copy(P.DataOffset, S->Data, (uint32_t)H.DataCount * SCR_DATA_WORD_SIZE) &&
@@ -856,10 +897,14 @@ inline ScrResult ScrLoad(const ScrIo &Io, ScrSlotTable &Slots, uint16_t FileId, 
     }
 
     // The address table is filled once, here: every link resolves to the address of its field's
-    // value plus the link's own byte offset. A static block's address cannot move; a dynamic one's
-    // is resolved again when the registry changes (ScriptInterp.h ScrRelinkDynamic), so nothing is
-    // looked up per access.
-    for (uint16_t i = 0; i < S->LinkCount; ++i) S->LinkAddr[i] = ScrLinkResolve(Io, S->Links[i]);
+    // value plus the link's own byte offset, and the same resolution records whether that field is
+    // writable. A static block's address cannot move; a dynamic one's is resolved again when the
+    // registry changes (ScriptInterp.h ScrRelinkDynamic), so nothing is looked up per access.
+    for (uint16_t i = 0; i < S->LinkCount; ++i) {
+        bool Writable = false;
+        S->LinkAddr[i] = ScrLinkResolve(Io, S->Links[i], &Writable);
+        if (S->LinkFlags) S->LinkFlags[i] = Writable ? SCR_LINK_WRITABLE : 0;
+    }
 
     // The slot becomes Stopped, or Running when the file asks to run on load.
     S->State = (uint8_t)(ScrPropRunOnLoad(H.Properties) ? ScrState::Running : ScrState::Stopped);

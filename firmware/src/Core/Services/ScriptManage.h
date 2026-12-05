@@ -78,7 +78,8 @@ static_assert(SCR_REPORT_SIZE == 8, "the report record is one 8-byte frame (spec
 // is fixed at 8 bytes and an access fault has to NAME the link, block and field it met (the card of
 // 2026-12-05). It answers, for a slot, the access its fault record holds:
 //   Link   (u8)  - the link the instruction named;
-//   Reason (u8)  - SCR_ACCESS_UNRESOLVED, 0 when the slot has no access fault;
+//   Reason (u8)  - SCR_ACCESS_UNRESOLVED or SCR_ACCESS_READ_ONLY, 0 when the slot has no access
+//                  fault;
 //   Block  (u16) - the block index that link described: type << 6 | instance;
 //   Field  (u16) - the block table's Field&Key: field << 8 | key.
 // Every byte is 0 at a slot whose fault is not an access fault, so the reply is never ambiguous.

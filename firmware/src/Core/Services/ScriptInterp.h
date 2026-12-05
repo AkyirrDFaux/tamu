@@ -49,6 +49,9 @@
 //     stale memory. A static link's address is resolved once and never moves; a dynamic link's is
 //     resolved again when the registry changes, and a block that is gone leaves it null, so the
 //     script stays loaded and faults at its next access.
+//   - A WRITE through a link whose field is read-only also faults SCR_ERR_ACCESS, with reason
+//     SCR_ACCESS_READ_ONLY: the load already refused such a link (code 12), so this is the case of a
+//     field that lost its writability after the slot loaded.
 //   - `Halt` leaves the instruction pointer at the `Halt` (the report then names the word that
 //     finished the script); `Yield` and `Delay` leave it at the next instruction.
 //   - A `WaitUntil` park is a Waiting state with the instruction pointer moved to the target; the
@@ -96,6 +99,10 @@
 // resolves, so a null address is exactly "no address to use" - the app reads the block and field
 // from the fault record and says which of them changed.
 #define SCR_ACCESS_UNRESOLVED 1 // the block or field is gone, or the field no longer covers the link
+// The link resolved, and the field it resolved to is read-only: a write through it is refused at
+// load (code 12), so this reason is reachable only when the field lost its writability after the
+// slot loaded. The load's rule is the same one the register path applies to a write binding.
+#define SCR_ACCESS_READ_ONLY 2
 
 // The per-dispatch instruction budget (spec "One Pass"). A dispatch executes at most this many
 // instructions; reaching for one more faults SCRIPT_ERR_BUDGET.
@@ -245,9 +252,10 @@ inline ScrStop ScrFault(ScrSlot &S, uint32_t Ip, uint8_t Code, const ScrWorld &W
     return ScrStop::Faulted;
 }
 
-// The one fault that names a block: a ReadField or WriteField whose link has no address. The record
-// carries the link the instruction named and the block and field that link described, so an app can
-// name both without the slot's description table (and CID 8 reports all four).
+// The one fault that names a block: a ReadField or WriteField whose link has no address, or a
+// WriteField whose field is read-only. The record carries the link the instruction named and the
+// block and field that link described, so an app can name both without the slot's description table
+// (and CID 8 reports all four).
 inline ScrStop ScrAccessFault(ScrSlot &S, uint32_t Ip, const ScrLink *L, uint8_t Link, uint8_t Reason,
                               const ScrWorld &W) {
     const ScrStop How = ScrFault(S, Ip, SCR_ERR_ACCESS, W);
@@ -311,10 +319,13 @@ inline const ScrLink *ScrLinkAt(const ScrSlot &S, uint8_t Index) {
 }
 
 // Re-resolves one link (null when it no longer resolves) - the whole of what a registry change does
-// to a slot.
+// to a slot. Writability is recorded with the address: a field that became read-only is what the
+// write guard refuses.
 inline void ScrRelinkOne(const ScrIo &Io, ScrSlot &S, uint16_t Index) {
     if (!S.LinkAddr || Index >= S.LinkCount) return;
-    S.LinkAddr[Index] = ScrLinkResolve(Io, S.Links[Index]);
+    bool Writable = false;
+    S.LinkAddr[Index] = ScrLinkResolve(Io, S.Links[Index], &Writable);
+    if (S.LinkFlags) S.LinkFlags[Index] = Writable ? SCR_LINK_WRITABLE : 0;
 }
 
 // Re-resolves every DYNAMIC link of a slot. A static block's address cannot move, so its link is
@@ -324,7 +335,9 @@ inline void ScrRelinkDynamic(const ScrIo &Io, ScrSlot &S, const ScrWorld &W) {
     if (!S.Links || !S.LinkAddr || !W.BlockDynamic) return;
     for (uint16_t i = 0; i < S.LinkCount; ++i) {
         if (!W.BlockDynamic(W.Ctx, S.Links[i].Block)) continue;
-        S.LinkAddr[i] = ScrLinkResolve(Io, S.Links[i]);
+        bool Writable = false;
+        S.LinkAddr[i] = ScrLinkResolve(Io, S.Links[i], &Writable);
+        if (S.LinkFlags) S.LinkFlags[i] = Writable ? SCR_LINK_WRITABLE : 0;
     }
 }
 
@@ -742,13 +755,22 @@ inline ScrStop ScrDispatch(ScrSlot &S, uint32_t NowMs, const ScrWorld &W) {
             case ScrOpWriteField: {
                 // Pops the link's `Cells` values (cell 0 deepest, as a read pushed them) and stores
                 // them at the link's address in ONE copy: a multi-cell value lands whole, and nothing
-                // runs between its cells.
+                // runs between its cells. A write also needs the field to still be WRITABLE: the
+                // load refused a write to a read-only field, so this can only fire on a field that
+                // lost its writability after the slot loaded, and it faults rather than overwriting
+                // a field the register path would refuse.
                 const uint8_t Index = ScrAccessLink(Param);
                 const uint8_t Cells = ScrAccessCells(Param);
                 const ScrLink *L = ScrLinkAt(S, Index);
                 uint8_t *Bytes = (S.LinkAddr && Index < S.LinkCount) ? S.LinkAddr[Index] : nullptr;
                 if (!L || !Bytes) {
                     How = ScrAccessFault(S, Ip, L, Index, SCR_ACCESS_UNRESOLVED, W);
+                    Advance = false;
+                    Done = true;
+                    break;
+                }
+                if (!S.LinkFlags || !(S.LinkFlags[Index] & SCR_LINK_WRITABLE)) {
+                    How = ScrAccessFault(S, Ip, L, Index, SCR_ACCESS_READ_ONLY, W);
                     Advance = false;
                     Done = true;
                     break;
