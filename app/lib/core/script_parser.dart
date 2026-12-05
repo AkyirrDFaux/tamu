@@ -1142,10 +1142,24 @@ class _ScriptParser {
     }
   }
 
+  /// The whole number a `vector`/`matrix` shape or a subscript writes, or null when the token is
+  /// not one.
+  ///
+  /// [scriptWholeIntValue] is the total reader for a decimal: a fraction (`1.5`) and a literal past
+  /// `int` (`99999999999999999999`) both answer null where [scriptIntValue] ran `int.parse` on the
+  /// text and threw. A subscript also accepts a hex literal (`v[0x2]`), which is whole by
+  /// construction and has its own radix, so it is read in radix 16; `int.tryParse` answers null
+  /// there too when the digits do not fit an `int`.
+  int? _wholeNumberOf(ScriptToken token) => token.kind == ScriptTokenKind.hex
+      ? int.tryParse(token.text.substring(2), radix: 16)
+      : scriptWholeIntValue(token);
+
   /// `subscript = "[" NUMBER ("," NUMBER)? "]"` (`Script Language.md:40,59`).
   ///
-  /// Both indices are written numbers, because "a vector element and a matrix element are
+  /// Both indices are written whole numbers, because "a vector element and a matrix element are
   /// compile-time cells" (`:176`); the matrix's row comes first and its column second (`:126`).
+  /// A fraction (`v[1.5]`) and a literal past `int` are refused with the same kind as a computed
+  /// index, quoting the literal, because neither is a number the text writes.
   (int, String, int?, String?) _subscript(_Line cursor) {
     final index = cursor.peek();
     if (index == null ||
@@ -1159,6 +1173,15 @@ class _ScriptParser {
       );
     }
     cursor.take();
+    final first = _wholeNumberOf(index);
+    if (first == null) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        index,
+        'a subscript\'s index is a whole number written in the text, and `${index.text}` is not '
+        'one (Script Language.md:117)',
+      );
+    }
     int? second;
     String? secondSource;
     if (cursor.match(',')) {
@@ -1174,11 +1197,19 @@ class _ScriptParser {
         );
       }
       cursor.take();
-      second = scriptIntValue(column);
+      second = _wholeNumberOf(column);
+      if (second == null) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          column,
+          'a matrix subscript takes its row first and its column second, each a whole number '
+          'written in the text, and `${column.text}` is not one (Script Language.md:126)',
+        );
+      }
       secondSource = column.text;
     }
     _expectSymbol(cursor, ']', '`]` after the index');
-    return (scriptIntValue(index), index.text, second, secondSource);
+    return (first, index.text, second, secondSource);
   }
 
   ScriptExpression _primary(_Line cursor) {
@@ -1390,8 +1421,17 @@ class _ScriptParser {
         );
       }
       cursor.take();
+      final count = _wholeNumberOf(length);
+      if (count == null) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          length,
+          '`vector<n>` takes a whole-number length, and `${length.text}` is not one '
+          '(Script Language.md:26)',
+        );
+      }
       _expectSymbol(cursor, '>', '`>` after the vector\'s length');
-      return ScriptType.vector(scriptIntValue(length));
+      return ScriptType.vector(count);
     }
     if (token.text == 'matrix') {
       _expectSymbol(cursor, '<', '`<` after `matrix`');
@@ -1405,6 +1445,15 @@ class _ScriptParser {
         );
       }
       cursor.take();
+      final rowsValue = _wholeNumberOf(rows);
+      if (rowsValue == null) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          rows,
+          '`matrix<r, c>` takes a whole-number row count, and `${rows.text}` is not one '
+          '(Script Language.md:26,125-128)',
+        );
+      }
       _expectSymbol(
         cursor,
         ',',
@@ -1420,9 +1469,18 @@ class _ScriptParser {
         );
       }
       cursor.take();
+      final columnsValue = _wholeNumberOf(columns);
+      if (columnsValue == null) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          columns,
+          '`matrix<r, c>` takes a whole-number column count, and `${columns.text}` is not one '
+          '(Script Language.md:26,125-128)',
+        );
+      }
       _expectSymbol(cursor, '>', '`>` after the columns of a matrix');
-      final r = scriptIntValue(rows);
-      final c = scriptIntValue(columns);
+      final r = rowsValue;
+      final c = columnsValue;
       if (r < 1 || c < 1) {
         _fail(
           ScriptDiagnostics.unexpectedToken,
