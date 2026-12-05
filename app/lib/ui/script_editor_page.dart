@@ -17,6 +17,8 @@ import '../core/device_db.dart' show DeviceDatabase;
 import '../core/diagnostics.dart';
 import '../core/register_client.dart';
 import '../core/script_client.dart';
+import '../core/script_completion.dart';
+import '../core/script_correction.dart';
 import '../core/script_description.dart' show scriptBodyHash;
 import '../core/script_diagnostics.dart';
 import '../core/script_document.dart';
@@ -28,6 +30,7 @@ import '../core/script_functions.dart';
 import '../core/script_highlight.dart';
 import '../core/script_instructions.dart';
 import '../core/script_readable.dart';
+import '../core/script_scope.dart';
 import '../core/script_source_store.dart';
 import '../core/script_symbolic.dart';
 import '../core/script_write.dart';
@@ -36,6 +39,7 @@ import '../core/types.dart';
 import '../core/notice.dart';
 import 'dialogs.dart';
 import 'formatters.dart';
+import 'script_completion_view.dart';
 import 'script_instruction_picker.dart';
 import 'script_readable_view.dart';
 import 'script_symbol_picker.dart';
@@ -133,6 +137,23 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
 
   bool _textEdited = false;
 
+  /// The setup the completion reads: the loaded device's block list, and each field's type where
+  /// the device states it. Empty until the read lands, and empty for a device that answers none -
+  /// the register sites then say "no setup" instead of inventing a block.
+  ScriptSetup _setup = const ScriptSetup();
+
+  /// The completion at the caret and the corrections for its line: what the pane under the field
+  /// offers. Recomputed when the caret moves or the text changes.
+  ScriptCompletionResult? _completion;
+  List<ScriptCorrection> _corrections = const [];
+
+  /// What [_completion] and [_corrections] were computed from, so a rebuild that changed neither
+  /// the text nor the caret does not scan the document again.
+  String? _completionText;
+  int? _completionCaret;
+  String? _correctionsText;
+  List<ScriptCorrection> _correctionsFor = const [];
+
   // ---------------------------------------------------------------------------
   // The symbolic view of the same document
   // ---------------------------------------------------------------------------
@@ -226,10 +247,14 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   void initState() {
     super.initState();
     _load();
+    // The pane follows the caret, so a keystroke and a click both refresh what is legal there.
+    _textController.addListener(_onCaretMoved);
+    _loadSetup();
   }
 
   @override
   void dispose() {
+    _textController.removeListener(_onCaretMoved);
     _documentDebounce?.cancel();
     _symbolicScroll.dispose();
     _textController.dispose();
@@ -474,6 +499,126 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       _compileDocumentText(text);
       setState(() {});
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Completion and correction at the caret
+  // ---------------------------------------------------------------------------
+
+  /// Reads the setup the completion offers: the device's block list and the fields' declared
+  /// types (`scriptSetupFromDevice`). A device that does not answer leaves the setup empty, and
+  /// the pane says so; nothing here guesses a block.
+  Future<void> _loadSetup() async {
+    try {
+      final client = RegisterClient(deviceId: widget.deviceId);
+      final read = await client.readBlocks();
+      if (read == null) return;
+      final layout = await client.readStaticFieldLayout();
+      if (!mounted) return;
+      setState(() {
+        _setup = scriptSetupFromDevice(
+          blocks: [
+            for (final block in read.blocks)
+              (type: block.type, name: block.name),
+          ],
+          layout: layout,
+        );
+        _completionText = null;
+      });
+      _refreshCompletion();
+    } catch (error) {
+      // A setup read that fails is not a page failure: the field still edits, and the pane offers
+      // the text's own names with no register sites.
+      AppDiagnostics.log('app', 'script editor: the block list could not be read: $error');
+    }
+  }
+
+  /// The caret moved (or the controller was notified for another reason): refresh the offers.
+  void _onCaretMoved() {
+    if (!mounted) return;
+    _refreshCompletion();
+  }
+
+  /// Recomputes the completion at the caret and the corrections of its line.
+  ///
+  /// Both are pure functions of the text and the setup ([scriptCompletionAt],
+  /// [scriptCorrections]), cached by their inputs, so a rebuild caused by something else costs
+  /// nothing and a keystroke costs one scan.
+  void _refreshCompletion() {
+    final text = _textController.text;
+    final selection = _textController.selection;
+    if (!selection.isValid || !selection.isCollapsed || text.isEmpty) {
+      if (_completion != null && mounted) setState(() => _completion = null);
+      return;
+    }
+    final caret = selection.baseOffset.clamp(0, text.length);
+    if (_completionText != text || _completionCaret != caret) {
+      final completion = scriptCompletionAt(text, caret, setup: _setup);
+      _completionText = text;
+      _completionCaret = caret;
+      if (mounted) setState(() => _completion = completion);
+    }
+    if (_correctionsText != text) {
+      _correctionsText = text;
+      _correctionsFor = scriptCorrections(text, setup: _setup);
+    }
+    final line = '\n'.allMatches(text.substring(0, caret)).length + 1;
+    final forLine = [
+      for (final correction in _correctionsFor)
+        if (correction.line == line) correction,
+    ];
+    if (!_sameCorrections(forLine, _corrections) && mounted) {
+      setState(() => _corrections = forLine);
+    }
+  }
+
+  static bool _sameCorrections(
+    List<ScriptCorrection> a,
+    List<ScriptCorrection> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].start != b[i].start ||
+          a[i].end != b[i].end ||
+          a[i].name != b[i].name) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Accepting a completion: the partial word is replaced and the document is the result.
+  void _acceptCompletion(ScriptCompletionItem item) {
+    final completion = _completion;
+    if (completion == null) return;
+    _replaceDocument(
+      insertCompletion(_textController.value, completion, item),
+    );
+  }
+
+  /// Applying a correction is always the reader's act: the offer's reason was on screen, and this
+  /// is the button under it. A correction with no replacement changes nothing.
+  void _applyCorrection(ScriptCorrection correction) {
+    _replaceDocument(applyCorrection(_textController.value, correction));
+  }
+
+  /// Writes [value] as the document: one history step, one compile, and the caret where the
+  /// insertion left it - the same shape as a symbolic edit (`_applySymbolicEdit`).
+  void _replaceDocument(TextEditingValue value) {
+    if (value.text == _textController.text) return;
+    _textController.value = value;
+    setState(() {
+      _documentText = value.text;
+      _textEdited = true;
+      _dirty = true;
+    });
+    // The offers described the old text; the listener's cache is keyed by the text, so clearing
+    // it forces the next refresh to read the new document.
+    _completionText = null;
+    _correctionsText = null;
+    _documentHistory.record(value.text);
+    _compileDocumentText(value.text);
+    _refreshCompletion();
   }
 
   /// Applies a symbolic edit to the SAME document the pane holds.

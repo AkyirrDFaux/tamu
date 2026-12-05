@@ -105,6 +105,14 @@ extension on _ScriptEditorPageState {
           controller: _textController,
           onChanged: _onDocumentChanged,
         ),
+        // What may be written at the caret, and what the line would rather say: the pane is the
+        // completion's list and the corrections' reasons, never a rewrite of its own.
+        ScriptCompletionView(
+          completion: _completion,
+          corrections: _corrections,
+          onAccept: _acceptCompletion,
+          onApply: _applyCorrection,
+        ),
         const SizedBox(height: Spacing.md),
         ScriptCardHeading(
           'Diagnostics',
