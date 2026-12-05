@@ -4355,6 +4355,38 @@ pruneRequesterTable(RestorePlan plan) async {
   return (prunes: prunes, failures: failures);
 }
 
+/// Records the source a restored script was written from, keyed by the TARGET's identity and the
+/// file name - the same key the editor looks a script up by when it opens it.
+///
+/// [draft] is the archive's own semantic form and [image] the v3 body `writeScriptDraft` compiled
+/// from it, so a reopen recompiles to the same bytes. The device key is the serial once the live
+/// read carried one (a serial IS the device, and survives a re-address), otherwise the address.
+///
+/// A store that cannot be written does not fail the restore: the file is on the device and can
+/// still be read as bytecode; only the reopen falls back to the by-name refusal. It is logged
+/// rather than dropped silently, like the editor's own `_rememberSource`.
+Future<void> _rememberRestoredSource(
+  ScriptSourceStore store,
+  LiveDevice target,
+  String fileName,
+  ScriptDraft draft,
+  List<int> image,
+) async {
+  try {
+    await store.put(
+      scriptSourceDeviceKey(deviceId: target.id, serial: target.serial),
+      fileName,
+      ScriptSourceRecord.of(draft, bodyHash: scriptBodyHash(image)),
+    );
+  } catch (error) {
+    AppDiagnostics.log(
+      'backup',
+      'could not keep the source of $fileName: $error. Reopening it will '
+          'refuse the body by name.',
+    );
+  }
+}
+
 /// Applies the ready + selected items of [plan], and returns what the run did - the [RestoreReport],
 /// whose every failure carries the reason it failed (device, target, kind, address, the code the
 /// device answered with and what that means).
@@ -4366,11 +4398,19 @@ pruneRequesterTable(RestorePlan plan) async {
 /// [unsavedStore] is where the settings panels keep the writes they have not saved. The run's final
 /// Save All is the same command their own "Save all" sends, so a save that lands confirms their
 /// entries ([confirmPendingSettings]); the app's singleton is used when none is given.
+///
+/// [sourceStore] is where a script's SOURCE is kept, so a restored script can be reopened for
+/// editing instead of being refused by name as a compiled body. A write accepted by the device is
+/// recorded against the bytes it now holds - the archive's own draft, which is what the body was
+/// compiled from (`backup_script.dart`), so no new file format and no device-side sidecar is
+/// needed. Null means "this caller keeps no source" (a tool that restores and exits); the app's
+/// windows pass [ScriptSourceStore.instance].
 Future<RestoreReport> applyRestorePlan(
   RestorePlan plan, {
   RestoreProgressCallback? onProgress,
   bool Function()? isCancelled,
   UnsavedSettings? unsavedStore,
+  ScriptSourceStore? sourceStore,
 }) async {
   // A dynamic block's values can only be written into a block that exists.
   onProgress?.call(
@@ -4640,6 +4680,20 @@ Future<RestoreReport> applyRestorePlan(
             break;
           }
           final image = result.image;
+          // The archive's draft is the source this body was compiled from, so recording it is
+          // what lets the editor reopen the restored script instead of refusing the app's own
+          // v3 body by name. Recorded only now, after the storage write accepted the image: the
+          // hash kept is the one of the bytes the device holds, so a later reopen can tell
+          // whether the source still describes them (`script_source_store.dart`).
+          if (sourceStore != null && slot >= 0) {
+            await _rememberRestoredSource(
+              sourceStore,
+              target,
+              name,
+              draft,
+              image,
+            );
+          }
           if (slot >= 0) {
             // Measured from the bytes this write put there, for EVERY script (changed or not): a
             // loaded script that did not change can still hold a link into a library that did.

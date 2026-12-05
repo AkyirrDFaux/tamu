@@ -9,6 +9,7 @@ import '../core/device_db.dart';
 import '../core/host_files.dart';
 import '../core/notifications.dart';
 import '../core/script_file.dart';
+import '../core/script_source_store.dart';
 import '../core/transport.dart' show UsbTransport;
 import '../core/types.dart';
 import '../core/notice.dart';
@@ -426,6 +427,9 @@ class _RestorePlanPageState extends State<RestorePlanPage> {
             total: p.determinate ? p.total : null,
           ),
           isCancelled: () => _wait.cancelled,
+          // A restored script's source is kept, so the editor reopens it instead of refusing
+          // the app's own v3 body by name (`script_source_store.dart`).
+          sourceStore: ScriptSourceStore.instance,
         ),
       );
       report = applied.value;

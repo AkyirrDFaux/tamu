@@ -41,6 +41,7 @@ import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/register_client.dart';
 import 'package:tamuapp/core/request_channel.dart';
 import 'package:tamuapp/core/script_client.dart';
+import 'package:tamuapp/core/script_source_store.dart';
 import 'package:tamuapp/core/service_request.dart';
 import 'package:tamuapp/core/sndb.dart';
 import 'package:tamuapp/core/storage_client.dart';
@@ -226,7 +227,12 @@ Future<int> runUpload(List<String> args, {RigOpener? openRig}) async {
   for (final difference in before) {
     stdout.writeln('  difference before: ${difference.line}');
   }
-  final result = await applyRestorePlan(plan);
+  final result = await applyRestorePlan(
+    plan,
+    // The restored script's source is kept beside the app's other settings, so opening it in
+    // the editor after a tool restore gives the draft instead of the by-name refusal.
+    sourceStore: ScriptSourceStore.instance,
+  );
   stdout.writeln(
     '\nAPPLIED written=${result.written} '
     'skipped=${result.skipped.length} failed=${result.failed}',

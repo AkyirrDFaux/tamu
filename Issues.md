@@ -2776,7 +2776,8 @@ through that path to 260 B, sha256
 `059a6318d4443d25e605b188086cef4b29ec3b343fa7ac6f8b733c5c5195aa1c` - byte-identical to the image
 proven on the device in t_f32a272a, frozen at `app/test/fixtures/xmas/SCR_xmas_v3.bin`.
 
-Three gaps remain; gap 1 is CLOSED (card t_2d793cab). (1) The restore/backup lane now writes the
+Gaps 1 and 4 are CLOSED (cards t_2d793cab, t_b2f25fc9 and t_64f503a6); the numbering is kept. (1)
+The restore/backup lane now writes the
 compiled body: `backup_restore.dart` (`RestoreKind.script`) goes `BackupScript.toDraft()` ->
 `compileArchivedScript` (`ScriptDraft` -> `compileScript` -> `ScriptEmitter`) -> `writeScriptDraft`,
 and `sameScript` compares the bytes the device holds with that compiled image - never with the
@@ -2785,18 +2786,21 @@ header's library table (`linkedLibraries` reads both generations). `BackupScript
 still carries no binding records, no per-constant field type and no frame layout, so an archived
 script that declares an input or output is REFUSED by name (`SCRIPT_COMPILE_NO_BINDING`, item = the
 declaration) and nothing is written; a v3 archive schema that could carry those is a Docs decision.
-A captured v3 body the app cannot decode is archived as its own bytes and restored unchanged (gap
-4). (2) A `Call` naming a GLOBAL function is
+A captured v3 body the app cannot decode is archived as its own bytes and restored unchanged. (2) A
+`Call` naming a GLOBAL function is
 refused by the write path (`SCRIPT_COMPILE_NO_FUNCTION`, item = the function index), because the
 compile does not write library reservation records; the editor can still author such a call, so
 that script cannot be uploaded (the old writer emitted a reservation record). (3) The core on the
 xmas rig is back on its pre-v3 generation (`2026.12.03 iter 5`) after t_db786278's authorised flash
 was undone, so a compiled body cannot be loaded there until the firmware lane deploys the v3
-loader - a firmware-lane step, not an app edit. (4) The editor cannot recover a source draft from a
-v3 image: `ScriptDraft.fromStoredImage` decides on the encoding bit and refuses one by name, because
-the compile stores neither the source lines nor an input specification, so a script the app has
-saved can be listed and decoded as bytecode but not reopened for editing. A stored source sidecar
-(or a v3-to-draft decoder) is its own card.
+loader - a firmware-lane step, not an app edit. (4) CLOSED (cards t_b2f25fc9, t_64f503a6): a script
+the app wrote is reopened from the source the app keeps beside its settings
+(`app/lib/core/script_source_store.dart`), keyed by the device's identity and file name and trusted
+only while the stored bytes' `scriptBodyHash` equals the one recorded when the app wrote them. Every
+app-written path records through it - the editor's Upload and Update-live, the Scripts page's
+Create, and now the restore lane, which records the archive's own draft against the body it
+compiled, so a restored script reopens for editing. A body with no record, or one whose bytes
+changed outside the app, keeps the by-name refusal.
 
 Every reachable authoring write now compiles. The Scripts page's "New script" button builds its
 declarations with `ScriptDraft.fromDeclarations` and writes through `writeScriptDraft`, so an empty
