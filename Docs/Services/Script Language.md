@@ -1,0 +1,237 @@
+The source text of a script: what an author writes, what the picker edits and what the app compiles into a `SCR_XXX` body. Its syntax is C's and its semantics are Lua's, and it is a subset of both rather than a language of its own. [[Services/Script|Script]] owns the file format this text compiles to; this document owns the text.
+### Provenance
+Syntax from C: a statement ends in a semicolon, a block is a brace, an operator is the C operator at C's precedence, and a declaration begins with its type. Semantics from Lua: one number type with real division, so `3 / 2` is 1.5 and no value is an integer that would truncate it, and nothing is converted behind the author's back.
+
+What is here is what the instruction set compiles, so the table below is where a C or Lua reader's reflex is wrong.
+#### Departures
+| Departure | Reason |
+| --------- | ------ |
+| One numeric type. `3 / 2` is 1.5, with no `int`, no integer promotion and no truncation. | The one numeric cell is Q16.16, and a second numeric type would be a second reading of the same 32 bits. |
+| `index` is a count, not a number. No arithmetic produces one, and no value narrows into it. | A Q16.16 cell holds a fraction, and a millisecond count is an integer over the whole 32 bits. |
+| A condition is a `bool`; `if (lux)` with a `number` is refused. | C reads 0 as false and Lua reads it as true, so neither truthiness is the script's. |
+| A comparison does not chain; `a < b < c` is refused. | Lua refuses the chain as well, and C's reading of it compares a `bool` against `c`. |
+| `&&` and `||` evaluate both sides; in C they short-circuit. | `And` and `Or` are one instruction over the cells their operands left, and the format has no branch for a lazy side. |
+| No `? :`; `select(c, a, b)` is the two-way choice. | `Select` is an instruction, and a ternary would be a second spelling of it. |
+| No bitwise operators, and `^` is not power; `pow(a, b)` names `Power`. | No instruction reads a cell as bits, and a cell is a number or an index. |
+| Assignment is a statement, never an expression. | `Store` pops the value and leaves nothing, so a store has no value to yield. |
+| Every declaration is at the top level; a function's parameters are its only locals. | A name is one cell for the life of the script, and a block-scoped name would be a second view of the cell space that the picker has no row for. |
+| No recursion; a call cycle is refused at compile. | Two frames share cells only when neither reaches the other, so a recursive frame would overwrite its caller's. |
+| Every loop yields; a loop whose back edge cannot be found is refused at compile. | `Yield` is the only word that gives the rest of a pass up, and an unyielded loop is the one way a script starves the device. |
+| `input x = FIELD;` is a live binding, not a copy of the field. | The file carries one binding record per declaration, which a one-off copy has nothing to compile to. |
+| A literal has no type of its own; it takes the type of the site that reads it. | A literal is a data word or a sign-extended parameter, not a typed constant. |
+| Division by zero faults and overflow saturates; C leaves both undefined. | A fault names its instruction and its code, and a saturated value keeps the pass running. |
+| No `for`, `do`, `switch`, `break`, `continue` or `goto`. | `While` and `If` are the only Flow instructions that branch, and every other form lowers to the same `Jump`. |
+| No `/* */`; a comment runs to the end of its line. | The line is the unit the picker shows and the printer emits, and a comment that spans lines has no place in either. |
+| No strings, tables, pointers or arrays that grow. | The cell space is fixed before the file is written, and every address in it is a compile-time number. |
+### Grammar
+The grammar is the whole of what a parser accepts, and nothing outside it parses. EBNF is used as usual: braces repeat, brackets are optional, a vertical bar alternates, a quoted token is written exactly, and `IDENT` is a lexer token.
+#### Tokens
+| Token | Form |
+| ----- | ---- |
+| `IDENT` | A letter or `_`, then letters, digits or `_`. |
+| `INTEGER` | Decimal digits, with no leading `0` unless the value is 0. |
+| `DECIMAL` | An `INTEGER`, a `.`, then digits; a leading digit is required, so `0.5` is a literal and `.5` is not. |
+| Hex literal | `0x` and up to eight hex digits, either case. It prints uppercase. |
+| Comment | `//` to the end of the line. |
+| Keywords | `input`, `output`, `const`, `function`, `number`, `index`, `bool`, `colour`, `vector`, `void`, `if`, `else`, `while`, `yield`, `wait`, `until`, `return`, `true`, `false`. |
+| Reserved names | `min`, `max`, `abs`, `limit`, `select`, `pow`, `time`, `delay`, `log`; these are the builtins and no declaration takes one. |
+#### Productions
+| Production | Rule |
+| ---------- | ---- |
+| `program` | `{ declaration } { statement }` |
+| `declaration` | `binding \| constant \| variable \| function` |
+| `binding` | `( "input" \| "output" ) type IDENT "=" IDENT ";"` |
+| `constant` | `"const" type IDENT "=" constant-value ";"` |
+| `constant-value` | `[ "-" ] literal \| vector-literal` |
+| `variable` | `type IDENT [ "=" expression ] ";"` |
+| `function` | `"function" ( type \| "void" ) IDENT "(" [ parameters ] ")" block` |
+| `parameters` | `parameter { "," parameter }` |
+| `parameter` | `type IDENT` |
+| `type` | `"number" \| "index" \| "bool" \| "colour" \| "vector" "<" INTEGER ">"` |
+| `block` | `"{" { statement } "}"` |
+| `statement` | `assignment \| call-statement \| if \| while \| yield \| wait \| return` |
+| `assignment` | `lvalue "=" expression ";"` |
+| `lvalue` | `IDENT [ "[" INTEGER "]" ]` |
+| `call-statement` | `call ";"` |
+| `if` | `"if" "(" expression ")" block [ "else" ( if \| block ) ]` |
+| `while` | `"while" "(" expression ")" block` |
+| `yield` | `"yield" ";"` |
+| `wait` | `"wait" "until" "(" expression ")" ";"` |
+| `return` | `"return" [ expression ] ";"` |
+| `expression` | `or` |
+| `or` | `and { "\|\|" and }` |
+| `and` | `equality { "&&" equality }` |
+| `equality` | `relational { ( "==" \| "!=" ) relational }` |
+| `relational` | `additive { ( "<" \| "<=" \| ">" \| ">=" ) additive }` |
+| `additive` | `multiplicative { ( "+" \| "-" ) multiplicative }` |
+| `multiplicative` | `unary { ( "*" \| "/" ) unary }` |
+| `unary` | `( "-" \| "!" ) unary \| postfix` |
+| `postfix` | `primary { "[" INTEGER "]" }` |
+| `primary` | `literal \| "(" expression ")" \| call \| vector-literal \| IDENT` |
+| `call` | `qualified "(" [ arguments ] ")"` |
+| `qualified` | `IDENT [ "." IDENT ]` |
+| `arguments` | `expression { "," expression }` |
+| `vector-literal` | `"{" expression { "," expression } "}"` |
+| `literal` | `INTEGER \| DECIMAL \| HEX \| "true" \| "false"` |
+
+A program is its declarations in order and then its body, which is the statements after them: the body runs as one block, from its first statement to its last. One statement per line is a convention the parser does not require and the printer emits: the parser groups by braces, so a block on one line parses and prints back on its own lines. A statement that begins with an `IDENT` is an assignment when the token after it, or after its subscript, is `=`; a call when that token is `(`; and a subscripted name followed by `(` is refused.
+#### Precedence
+| Level | Operators | Binding | Operands | Result |
+| ----- | --------- | ------- | -------- | ------ |
+| 1 | `f(...)`, `v[i]` | postfix | | |
+| 2 | unary `-`, `!` | prefix | number, bool | number, bool |
+| 3 | `*`, `/` | left | number, number | number |
+| 4 | `+`, `-` | left | number, number | number |
+| 5 | `<`, `<=`, `>`, `>=` | none | number, number | bool |
+| 6 | `==`, `!=` | none | one type, one type | bool |
+| 7 | `&&` | left | bool, bool | bool |
+| 8 | `\|\|` | left | bool, bool | bool |
+
+Levels 5 and 6 bind nothing because a comparison yields a `bool`, which neither level takes as an operand. A chain of one operator at one level is one n-ary instruction, `Add` over its count, `Subtract` and `Divide` folded left to right from the deepest operand; a change of operator at one level stays nested left to right, so `a + b - c` is `(a + b) - c`. A subscript's index is an `INTEGER` token rather than an expression, because a vector element is a compile-time cell index.
+### Types
+| Type | Cells | The cell holds |
+| ---- | ----- | -------------- |
+| `number` | 1 | Q16.16, -32768 to 32767.99998474. |
+| `index` | 1 | A signed 32-bit integer. |
+| `bool` | 1 | 0 or 1. |
+| `colour` | 1 | R in the lowest byte, then G, B and A. |
+| `vector<N>` | N | N `number` cells, element 0 in the lowest cell. |
+| `void` | 0 | No value; a function's result only. |
+
+Types are compile-time views of untyped cells, and the device has none: no instruction reads a type, converts by one or dispatches on one. A type decides what a cell holds and what an operation does, and the compile is the only place it exists. The cell space is filled kind by kind before the body is written: each `input` in the order declared, each `output` in the order declared, then each variable, one cell per scalar and `N` for a vector. A function's parameters take cells in that function's frame instead. A vector operation holds both operands on the 32-cell stack, so a bare vector addition reaches about fifteen elements before the stack runs out.
+#### Conversions
+| Site | Written | What the compile does |
+| ---- | ------- | --------------------- |
+| `number` | an `index` or `bool` value | Inserts `IntToNumber`; a `bool` is 0 or 1. |
+| `number` | a `colour` value | Refused; a colour is not a number. |
+| `bool` | a `number` value | Refused; the comparison is written, `x != 0`. |
+| `index` | a `number` value | Refused; nothing narrows a Q16.16 value and no construct takes an index from one. |
+| `vector<N>` | a `vector<M>` value | Refused unless `N` and `M` are the same. |
+| `number` | a `vector<N>` value | Refused; there is no scalar operation on a vector. |
+
+A `number` position is an assignment, an initialiser, an argument, a `return`, an element of a vector literal or an operand of arithmetic; a comparison's operand is not one, and compares in its own representation. A literal takes the type of its site. `0` at a `number` site is 0, and at an `index` site it is 0; a literal with a fractional part at an `index` site is refused. A `number` literal is rounded to the nearest Q16.16 value when the file is written, and the literal keeps its written decimal in the source, so two spellings that round to one cell stay two literals. `true` is 1 and `false` is 0. A hex literal at a `colour` site is the cell's 32-bit value, so the lowest byte is R: `0xFF8040FF` is R 0xFF, G 0x40, B 0x80, A 0xFF. A vector literal holds one expression per element, its length is the declared `N`, and a `const` vector is a run of data words. A constant's initialiser is a single literal, signed or not, or a single vector literal: the data section holds values, and nothing evaluates an expression before the file is written.
+### Arithmetic
+Every `+`, `-`, `*` and `/` is Q16.16 arithmetic, and the result is rounded to the nearest 1/65536. Division by zero faults the instruction that divides with `SCRIPT_ERR_OPERAND`, which is the machine's existing fault for an operand outside its space, and an element of a vector division faults the same way. Overflow saturates at the two ends of Q16.16, -32768 and 32767.99998474: a saturated result is not a fault and the pass continues.
+
+| Form | Result |
+| ---- | ------ |
+| `min(a, b, ...)`, `max(a, b, ...)` | The smallest or largest of two or more arguments, in any order; on two vectors of one length, element-wise. |
+| `abs(x)` | The magnitude of a `number`; `abs(-32768)` saturates at 32767.99998474 because its magnitude is out of range. |
+| `limit(x, lo, hi)` | `min(max(x, lo), hi)`, so bounds that cross return `hi`. |
+| `select(c, a, b)` | `a` when `c` is 1 and `b` when it is 0. |
+| `pow(a, b)` | `a` raised to `b`; faults `SCRIPT_ERR_TYPE` on a negative base with a fractional exponent or an exponent above 64. |
+| `time()` | The millisecond counter as an `index`. |
+| `x < y`, `x <= y`, `x > y`, `x >= y` | 1 when the two values compare so, 0 otherwise; two `index` values compare as signed integers, two `number` values as Q16.16. |
+| `x == y`, `x != y` | 1 when the two cells are equal or differ, 0 otherwise. |
+| `!x` | 1 for a 0 cell, 0 otherwise. |
+| `x && y`, `x \|\| y` | Boolean and, and boolean or, over 0 and 1 cells; a chain is one n-ary `And` or `Or`, and both sides are always evaluated. |
+
+An `index` operand of `+`, `-`, `*` or `/` is converted to `number` first. A comparison takes two operands of one representation, and a mix of `index` and `number` is refused, because a millisecond count passes the Q16.16 range after about nine hours. There is no integer promotion and no implicit narrowing: an operation's result is Q16.16 whatever its operands were declared. Operands are evaluated left to right, and a value used twice is compiled twice.
+### Bindings
+A binding is a declaration whose initialiser is a field name: `input number lux = LDR_LUX;` and `output number bright = PANEL_BRIGHT;`. The name on the right is a field of the device's [[Services/Register|Register]], not a variable; it is not in the program's scope, so no expression reads or assigns it, and the declaration's left name is what the body uses.
+
+The app resolves the field name against the device's own block metadata before the file is written. The binding record carries the field's `BlockInfo`, the cell range, the declared type and the range length, and the app's resolution is what fills them. Three failures stop the write: a field the device does not have is refused with `SCRIPT_COMPILE_NO_BINDING` and the declaration, a declared type or length that disagrees with the field with `SCRIPT_COMPILE_BINDING_TYPE`, and an `output` on a read-only field with `SCRIPT_COMPILE_READ_ONLY_BINDING`. Each names the declaration, and nothing is written. The device re-checks the same three at load with `SCRIPT_REFUSE_BINDING` and `SCRIPT_REFUSE_BINDING_TYPE` and the binding record's index, because the device it reaches can differ from the one the app compiled against.
+
+A read binding copies its field into the bound cells immediately before the script's dispatch, on every dispatch; a write binding copies the cells into the field immediately after it. Neither runs for a slot that does not execute, so a script in `Waiting`, `Paused` or `Finished` reads its inputs again only when it runs again, and a value written to an `output`'s name reaches the field at the end of that same dispatch.
+### Functions
+A local function is declared with its result type, or `void` for none, and is visible in the whole program including the bodies above it: `function number level(number x) { return limit(1 - x / DUSK, 0, 1); }`. A call to a name the program declares is a `Call` carrying the callee's instruction index, and the caller and callee counts are the compile's own. A call to a qualified name, `Panel.set(50)`, is a `CallLib` carrying the library's slot and the entry's index: the slot is the library file's position in this file's library table, and the index counts entries in that library's own entry table, whose `entry`, `in_count` and `out_count` the library states. `Panel` is the library file the app holds, named by the table the app shows. A local call has no table to name: a script carries no function table, and the names and counts of its own functions live only in the description block.
+
+Recursion is refused with `SCRIPT_COMPILE_RECURSION` and the cycle, because a frame is never live twice. A call nested past eight faults the ninth with `SCRIPT_ERR_STACK`. A call in an expression yields one value; a call as a statement discards its results, one `Drop` per word; a `void` function is only a statement; and a library entry that leaves more than one result is only a statement, since the language has no form that binds two. A `return` in a typed function carries a value of that type and is required before the body's end; a `void` function's `return` carries none and is optional. An argument is converted as a declaration's initialiser is.
+#### Builtins
+| Name | Result | Instruction | Note |
+| ---- | ------ | ----------- | ---- |
+| `min(a, b, ...)` | number | `Minimum` | Two or more; any order. |
+| `max(a, b, ...)` | number | `Maximum` | Two or more; any order. |
+| `min(v, w)`, `max(v, w)` | vector | `MinV`, `MaxV` | Two vectors of one length; element-wise. |
+| `abs(x)` | number | `Absolute` | A vector argument is refused; there is no `AbsV`. |
+| `limit(x, lo, hi)` | number | `Limit` | `min(max(x, lo), hi)`. |
+| `select(c, a, b)` | the type of `a` and `b` | `Select` | `a` when `c` is 1. |
+| `pow(a, b)` | number | `Power` | Faults as the table above states. |
+| `time()` | index | `GetTime` | The millisecond counter. |
+| `delay(ms)` | void | `Delay` | Parks until the span elapses; 0-65,535 ms. |
+| `log(code)` | void | `Log` | One log entry carrying the code. |
+### Execution Model
+A script body is a pass: it runs from its entry to the first `Yield`, then returns to the main loop. A dispatch runs instructions from the current one until `Halt`, a `Yield`, an instruction that parks the slot, a fault, or the 2,048-instruction budget, whichever comes first, and `yield;` is the statement that ends the pass. The pass that follows resumes at the statement after it, and the cells keep their values between passes.
+
+Every loop's back edge carries one `Yield`: the body's own last `yield;` when it ends there, and an emitted `Yield` otherwise, so each iteration ends a pass. A `while` whose back edge cannot be found is refused with `SCRIPT_COMPILE_NO_BACK_EDGE` rather than compiled without one, and a pass that runs past the 2,048-instruction budget faults with `SCRIPT_ERR_BUDGET`. Those two rules are what keeps a loop from starving the device: no compiled loop runs more than one iteration per pass, and no compiled loop is one the compiler could not close. A `yield` inside a function body yields the whole script, and the next pass resumes inside that call.
+
+`delay(ms)` parks the slot until the span has elapsed, and `wait until (cond)` parks it on a false condition, re-evaluating the condition on every pass until it reads 1. The end of the program is a `Halt` the compiler emits, which puts the slot in `Finished`; a finished script runs again only on a `Start`.
+### The Picker and the Printer
+One abstract syntax tree, two renderings of it: the printed text and the picker's rows. Neither is authoritative: both are derived from the tree, and an edit in either produces a new tree.
+
+The tree has one node kind per production above. A program holds its declarations in order and then its body's statements; a declaration is a binding, a constant, a variable or a function; a block holds statements; a statement is an assignment, a call, an `if` with an optional `else` branch, a `while`, a `yield`, a `wait` or a `return`; and an expression is a literal, a name, a subscript, a call or one operator node over its operands. There is no node the grammar does not name and no production without a node.
+
+The contract is a round trip. For every tree the picker builds, `parse(print(ast))` equals `ast`, and for every text the grammar accepts, `print(parse(text))` equals `print(ast)`, so the text a reader sees is normalised. The printer emits one statement per line, four spaces per level of nesting, an opening brace at the end of the header or `else` line and a closing brace alone on its line, one blank line between two functions and none elsewhere, a parenthesis only around a child whose precedence is lower than its parent's and around the right operand of a left-associative operator at the same precedence, and a literal as written, normalised to no leading or trailing zeros.
+
+The picker shows one row per node, indented as the printer indents: a declaration row, a statement row, and an expression row holding its operator and its operands as slots, nested by precedence. Every slot is a name, a literal, a field or a type, and the choices it offers are the program's own declarations, the device's fields and the builtins. Editing a slot produces a new node, the text is re-printed from it, and no picker edit produces text the grammar refuses.
+### Worked Examples
+Each example is a program, one statement per line; the braces carry the nesting and the printer adds the indentation. Between them they use every statement form, every declaration form and every operator in the grammar.
+#### The Darkness Switch
+xmas's slot-0 script in the new form: two bindings, one write before the loop, and a band in which no write happens.
+
+| Line | Statement |
+| ---- | --------- |
+| 1 | `// xmas slot 0: the panel follows the LDR, with a band where nothing is written.` |
+| 2 | `input number lux = LDR_LUX;` |
+| 3 | `output number bright = PANEL_BRIGHT;` |
+| 4 | `number prev;` |
+| 5 | `bool same = false;` |
+| 6 | `bright = 100;` |
+| 7 | `while (true) {` |
+| 8 | `same = lux == prev;` |
+| 9 | `if (!same && (lux <= 15 \|\| lux >= 50)) {` |
+| 10 | `if (lux <= 15) {` |
+| 11 | `bright = 100;` |
+| 12 | `} else {` |
+| 13 | `bright = 0;` |
+| 14 | `}` |
+| 15 | `prev = lux;` |
+| 16 | `}` |
+| 17 | `delay(250);` |
+| 18 | `yield;` |
+| 19 | `}` |
+
+Line 6 turns the panel on before the loop. Each later write follows a reading that differs from the last written one and lies outside the 15 to 50 band, so a reading inside the band leaves the panel as it was; `prev` is the last reading that wrote. The loop's own `yield;` is the `Yield` at its back edge, and `delay(250)` spends most of each pass parked.
+#### A Dusk Job
+A one-shot script: it waits for dusk, calls a library function with the level it computed, and writes three bound outputs.
+
+| Line | Statement |
+| ---- | --------- |
+| 1 | `// A one-shot dusk job: wait for dusk, then set the panel and the strip.` |
+| 2 | `input number lux = LDR_LUX;` |
+| 3 | `output number bright = PANEL_BRIGHT;` |
+| 4 | `output colour glow = STRIP_COLOUR;` |
+| 5 | `output vector<3> tint = STRIP_TINT;` |
+| 6 | `const number DUSK = 50;` |
+| 7 | `const number BIAS = -10;` |
+| 8 | `const vector<3> WARM = {1, 0.8, 0.6};` |
+| 9 | `function number level(number x) {` |
+| 10 | `return limit(1 - x / DUSK, 0, 1);` |
+| 11 | `}` |
+| 12 | `function void note(number x) {` |
+| 13 | `if (x != 0) {` |
+| 14 | `log(x);` |
+| 15 | `}` |
+| 16 | `}` |
+| 17 | `wait until (lux < DUSK);` |
+| 18 | `note(lux);` |
+| 19 | `bright = select(level(lux) > 0, level(lux) * 100 + BIAS, 0);` |
+| 20 | `tint = WARM;` |
+| 21 | `tint[2] = 0.2;` |
+| 22 | `glow = 0xFF8040FF;` |
+| 23 | `Panel.set(bright);` |
+
+Line 17 parks the slot until the reading is below dusk. Line 19 is the two-way choice the ternary would have been, and its `bright` reaches `PANEL_BRIGHT` at the end of the dispatch; line 20 copies a constant vector into the bound `tint`, so its three cells are `STRIP_TINT`'s, and line 21 overrides one element of it; and `Panel.set(bright)` is a `CallLib` into the `Panel` library whose result is discarded.
+### Not Stated by the Source
+Some of the format's words have no source form. Each is named here rather than given syntax nobody asked for.
+
+| Instruction or form | Why there is none |
+| ------------------- | ----------------- |
+| `Modulo` | `%` would be the integer remainder of two cells; with one number type and no narrowing, no expression produces the integer pair it takes, so the instruction has no source form. |
+| `Transform` | No matrix literal and no rotation form; a script that needs a 2x3 transform calls a library function. |
+| `ByteGet`, `BytePut` | A colour is written whole, and the source has no byte view of a cell. |
+| `Xor` | No operator and no builtin; `xor` is written `a != b` over two `bool` values. |
+| `NumberToInt` | A narrowing, which no site in the grammar asks for. `IntToNumber` is inserted where a value widens and is never written. |
+| `ReadFieldForeign`, `WriteFieldForeign` | A binding names a field on this device, and no field position takes a device address. |
+| `LoadScript`, `UnloadScript`, `Start`, `Stop`, `Pause`, `Resume`, `ReportInfo`, `Error` | The script verbs and a deliberate fault have no statement; a library function wraps one. |
+| `PushN`, `PullN`, `Nop`, `Copy`, `CopyFromConst`, `Push`, `PushImm`, `PushConst`, `Store`, `Drop` | The compiler's own words: a cell read is a name, a vector assignment or initialiser is a `Copy`, and a discarded result is a call statement. |
