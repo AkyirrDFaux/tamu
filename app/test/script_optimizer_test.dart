@@ -426,6 +426,39 @@ void main() {
     });
   });
 
+  group('loops', () {
+    test('a while over a constant false disappears with its body', () {
+      // A top-tested loop: the condition, `While exit`, the body, one `Yield`, the back edge.
+      // With a zero condition the `While` always jumps, so the body is unreachable and the whole
+      // loop is gone - the program is just its `Halt`.
+      expect(
+        _optimised([
+          _i('PushImm', 0),
+          _i('While', 5),
+          _i('PushImm', 1),
+          _i('Store', 0),
+          _i('Jump', 0),
+          _i('Halt'),
+        ]),
+        ['Halt 0'],
+      );
+    });
+
+    test('a while over a true condition keeps its body', () {
+      expect(
+        _optimised([
+          _i('PushImm', 1),
+          _i('While', 5),
+          _i('PushImm', 1),
+          _i('Store', 0),
+          _i('Jump', 0),
+          _i('Halt'),
+        ]),
+        ['PushImm 1', 'While 5', 'PushImm 1', 'Store 0', 'Jump 0', 'Halt 0'],
+      );
+    });
+  });
+
   group('unreachable code', () {
     test('a statement after a Return is removed', () {
       expect(

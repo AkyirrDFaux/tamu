@@ -229,6 +229,20 @@ void main() {
     });
   });
 
+  group('loops', () {
+    test('a while whose condition is a constant false costs nothing', () {
+      final (optimised, plain) = _measure(
+        'while over a false fact',
+        'index a\nwhile (1 == 0):\n\ta = a + 1\n',
+      );
+      // `1 == 0` folds to zero, the zero condition makes the loop a jump, and the body it never
+      // reaches is unreachable: what is left is the `Halt`.
+      expect(optimised.report.instructionCount, 1);
+      expect(_body(optimised), ['Halt']);
+      expect(plain.report.instructionCount, greaterThan(1));
+    });
+  });
+
   group('unreachable code', () {
     test('a statement after a Return costs nothing', () {
       final (optimised, plain) = _measure(

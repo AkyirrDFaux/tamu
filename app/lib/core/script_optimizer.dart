@@ -46,11 +46,15 @@ abstract final class ScriptOptPass {
   /// A store to a script cell that is overwritten before any read is dropped.
   static const String deadStore = 'dead-store';
 
+  /// A `while` whose condition is a constant false is dropped.
+  static const String loop = 'loop';
+
   /// Every pass, in the order they run.
   static const Set<String> all = {
     propagate,
     fold,
     strength,
+    loop,
     peephole,
     deadStore,
     unreachable,
@@ -147,6 +151,9 @@ ScriptOptResult optimizeScriptStream(
     if (passes.contains(ScriptOptPass.fold)) changed = stream.fold(counts) || changed;
     if (passes.contains(ScriptOptPass.strength)) {
       changed = stream.strength(counts) || changed;
+    }
+    if (passes.contains(ScriptOptPass.loop)) {
+      changed = stream.loop(counts) || changed;
     }
     if (passes.contains(ScriptOptPass.peephole)) {
       changed = stream.peephole(counts) || changed;
@@ -342,6 +349,31 @@ class _Stream {
         changed = true;
         i -= 1;
       }
+    }
+    return changed;
+  }
+
+  /// Drops a `while` whose condition is a constant false.
+  ///
+  /// The lowering emits the condition and then `While exit`: `PushImm 0; While exit` pops the zero
+  /// and jumps, so the loop never runs and both instructions are one `Jump exit`. The body becomes
+  /// unreachable by the same rewrite (its only entry was the `While`'s fall through), and the
+  /// reachability pass removes it - so the whole loop disappears, back edge and `Yield` included.
+  ///
+  /// `While` itself pops its condition (`1 -> 0`), which is why the pair is safe to replace when
+  /// nothing lands on the `While`: an arrival there must still find a value to pop.
+  bool loop(Map<String, int> counts) {
+    var changed = false;
+    for (var i = rows.length - 2; i >= 0; i--) {
+      if (rows[i + 1].mnemonic != 'While') continue;
+      if (rows[i + 1].isTarget) continue;
+      final condition = constantOf(rows[i]);
+      if (condition != 0) continue;
+      final exit = rows[i + 1].instruction.parameter;
+      rows[i].instruction = ScriptSourceInstruction.named('Jump', exit);
+      rows.removeAt(i + 1);
+      counts[ScriptOptPass.loop] = (counts[ScriptOptPass.loop] ?? 0) + 1;
+      changed = true;
     }
     return changed;
   }
