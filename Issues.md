@@ -2991,26 +2991,3 @@ same script written either way is the same bytes. Two consequences the owner sho
 - The rest of the document goes through: `switch` (one comparison and a branch per case, default
   last), `i++`/`i--`, `_` as a result position, multi-result calls, `for`/`while`/`if`, aliases,
   vector/struct brackets and the builtins.
-- **A fractional subscript throws instead of refusing by name** (found 2026-12-05, card
-  t_c989232a, off-device). The parser's `_subscript` accepts any decimal token and then
-  `scriptIntValue` runs `int.parse` on its text, so `v[1.5]` throws
-  `FormatException: Invalid radix-10 number` out of `parseScriptText` - the front end promises
-  that no input reaches an exception, and the editor's compile path would surface a crash rather
-  than a diagnostic. A subscript whose text holds a fraction should be refused with the named
-  diagnostic the message at `Script Language.md:117` already carries for a computed index. Not
-  fixed on this card: the parser is another card's area, and the completion never offers a
-  fraction (the index site offers `0`..`n-1` only).
-  The same fraction reached two completion/correction call sites, and **those are fixed** (review
-  round 1 of t_c989232a): `script_scope.dart`'s `scriptTypeAt` read a `vector<n>`/`matrix<r, c>`
-  length with `scriptIntValue` and `script_correction.dart`'s `_offerRange` read a literal
-  subscript the same way, so typing `1.` inside either crashed the pane. Both now ask
-  `scriptIsWholeDecimal` first: a fractional length is no type (the site answers nothing) and a
-  fractional subscript is offered as its whole part, or refused with the bound when that whole
-  part is itself outside the type. The parser's `_type`/`_subscript` calls remain the open item.
-  The same two sites also read a whole literal too large for `int`
-  (`99999999999999999999`): `scriptIsWholeDecimal` excluded only `.`, so `int.parse` threw on that
-  literal too (review round 2 of the same card). The reader is now `scriptWholeIntValue` (`int?`,
-  `int.tryParse`) and `scriptIsWholeDecimal` asks it, so a length or a subscript past `int`'s range
-  answers like a fraction: the type site says nothing and the correction refuses the subscript as
-  out of range, with the bound and no replacement. The parser's own `scriptIntValue` calls
-  (`_type`, `_subscript`) still throw on both a fraction and an oversize, which is the open item.
