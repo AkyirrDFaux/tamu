@@ -1,0 +1,184 @@
+/// The app's write path for a script (`lib/core/script_write.dart`): a [ScriptDraft] is COMPILED
+/// to a v3 body (`Docs/Services/Script.md`) and only then handed to the storage write.
+///
+/// The end-to-end case is xmas's own slot-0 "Darkness switch". Its stored file is the PREVIOUS
+/// generation (`test/fixtures/xmas/SCR_000.bin`, read off the core on 2026-12-05), and the image
+/// this path writes for it is frozen at `test/fixtures/xmas/SCR_xmas_v3.bin`: 260 B, sha256
+/// `059a6318d4443d25e605b188086cef4b29ec3b343fa7ac6f8b733c5c5195aa1c`, InstructionCount 55,
+/// CellCount 3, DataCount 2 - the image proven on xmas in t_f32a272a. Byte equality with that
+/// file is the acceptance, so no device is touched here.
+library;
+
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/script_compiler.dart';
+import 'package:tamuapp/core/script_draft.dart';
+import 'package:tamuapp/core/script_file.dart';
+import 'package:tamuapp/core/script_instructions.dart';
+import 'package:tamuapp/core/script_write.dart';
+import 'package:tamuapp/core/types.dart';
+
+import 'support/xmas_darkness.dart';
+
+ScriptSymbol _var(int i) => ScriptSymbol.variable(i);
+ScriptSymbol _const(int i) => ScriptSymbol.constant(i);
+
+ScriptLine _halt() => ScriptLine(instruction: ScriptSymbol.instruction(catFlow, 6));
+
+ScriptLine _set(List<ScriptSymbol> destination, List<ScriptSymbol> expression) =>
+    ScriptLine(
+      destinations: destination,
+      instruction: ScriptSymbol.instruction(catMath, 0),
+      operands: expression,
+    );
+
+/// A writer that records what it was handed: nothing may reach it when the compile refuses.
+class _RecordingWriter {
+  final calls = <Uint8List>[];
+
+  Future<bool> call(Uint8List image) async {
+    calls.add(image);
+    return true;
+  }
+}
+
+void main() {
+  group('xmas\'s Darkness switch leaves the app as the proven v3 image', () {
+    test('the stored old-format draft compiles to exactly the frozen 260 B image', () async {
+      final fixture = File(
+        'test/fixtures/xmas/SCR_xmas_v3.bin',
+      ).readAsBytesSync();
+      expect(fixture, hasLength(260), reason: 'the frozen, device-proven image');
+
+      final draft = xmasDarknessDraft();
+      final writer = _RecordingWriter();
+      final result = await writeScriptDraft(draft, write: writer.call);
+
+      expect(result.written, isTrue);
+      expect(writer.calls, hasLength(1), reason: 'one write, after one compile');
+      final sent = writer.calls.single;
+      // Byte equality with the frozen fixture IS sha256 059a6318...5195aa1c: the fixture is that
+      // image. Anything the compile changes here is a change to what the device runs.
+      expect(sent, hasLength(fixture.length));
+      expect(sent, equals(fixture));
+      expect(result.image, equals(fixture));
+
+      final report = result.report;
+      expect(report.instructionCount, 55);
+      expect(report.cellCount, 3);
+      expect(report.dataWords, 2);
+    });
+
+    test('the old encoder is not what the write path sends', () async {
+      final draft = xmasDarknessDraft();
+      final legacy = draft.toImage();
+      final writer = _RecordingWriter();
+      await writeScriptDraft(draft, write: writer.call);
+      expect(
+        writer.calls.single,
+        isNot(equals(legacy)),
+        reason: 'the draft was serialised in the previous generation, the write compiled it',
+      );
+    });
+  });
+
+  group('a refusal writes nothing and names its item', () {
+    test('an input with no binding record', () async {
+      final draft = ScriptDraft(
+        inputs: [
+          ScriptDraftValue(name: 'lux', type: DataType.number),
+        ],
+        lines: [_halt()],
+      );
+      final writer = _RecordingWriter();
+      await expectLater(
+        () => writeScriptDraft(draft, write: writer.call),
+        throwsA(
+          isA<ScriptCompileRefused>()
+              .having(
+                (e) => e.fault,
+                'fault',
+                ScriptCompileFault.unresolvedBinding,
+              )
+              .having((e) => e.fault.name, 'name', 'SCRIPT_COMPILE_NO_BINDING')
+              .having((e) => e.codeName, 'codeName', 'SCRIPT_REFUSE_BINDING')
+              .having((e) => e.item, 'item', 0)
+              .having((e) => e.problem, 'problem', contains('"lux"')),
+        ),
+      );
+      expect(writer.calls, isEmpty, reason: 'nothing reached the storage write');
+    });
+
+    test('a symbol naming a constant the draft does not hold', () async {
+      final draft = ScriptDraft(
+        variables: [
+          ScriptDraftValue(name: 'v', type: DataType.number),
+        ],
+        lines: [
+          _set([_var(0)], [_const(7)]),
+          _halt(),
+        ],
+      );
+      final writer = _RecordingWriter();
+      await expectLater(
+        () => writeScriptDraft(draft, write: writer.call),
+        throwsA(
+          isA<ScriptCompileRefused>()
+              .having(
+                (e) => e.fault,
+                'fault',
+                ScriptCompileFault.missingConstant,
+              )
+              .having((e) => e.fault.name, 'name', 'SCRIPT_COMPILE_NO_CONSTANT')
+              .having((e) => e.codeName, 'codeName', 'SCRIPT_REFUSE_OPERAND')
+              .having((e) => e.item, 'item', 7)
+              .having((e) => e.problem, 'problem', contains('constant 7')),
+        ),
+      );
+      expect(writer.calls, isEmpty, reason: 'nothing reached the storage write');
+    });
+
+    test('a Call naming a global function has no body to lay out', () async {
+      final draft = ScriptDraft(
+        lines: [ScriptLine.callTo(0), _halt()],
+        functions: [
+          ScriptFunction(name: 'Smooth', kind: ScriptFunctionKind.global),
+        ],
+      );
+      final writer = _RecordingWriter();
+      await expectLater(
+        () => writeScriptDraft(draft, write: writer.call),
+        throwsA(
+          isA<ScriptCompileRefused>()
+              .having(
+                (e) => e.fault,
+                'fault',
+                ScriptCompileFault.unresolvedCall,
+              )
+              .having((e) => e.fault.name, 'name', 'SCRIPT_COMPILE_NO_FUNCTION')
+              .having((e) => e.item, 'item', 0)
+              .having((e) => e.problem, 'problem', contains('"Smooth"')),
+        ),
+      );
+      expect(writer.calls, isEmpty, reason: 'nothing reached the storage write');
+    });
+  });
+
+  group('a compiled body is what a local function body becomes', () {
+    test('a local body is laid out and called', () async {
+      final body = [_halt()];
+      final draft = ScriptDraft(
+        lines: [ScriptLine.callTo(0), _halt()],
+        functions: [ScriptFunction(name: 'blink', body: body)],
+      );
+      final writer = _RecordingWriter();
+      final result = await writeScriptDraft(draft, write: writer.call);
+      expect(result.written, isTrue);
+      expect(writer.calls.single, hasLength(greaterThan(0)));
+      // The function record names the body's entry, which only a compile writes.
+      expect(result.report.frames.map((f) => f.name), contains('blink'));
+    });
+  });
+}

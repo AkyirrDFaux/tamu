@@ -1,6 +1,8 @@
 /// Editable in-memory model of a script (Docs/App/Service views/Script.md). The editor
-/// loads a `SCR_XXX` file into a [ScriptDraft], edits it, and serialises it back with
-/// [ScriptDraft.toImage] - working for stored scripts as well as loaded ones.
+/// loads a `SCR_XXX` file into a [ScriptDraft], edits it, and writes it back by COMPILING it to a
+/// v3 body (`lib/core/script_write.dart`), which is the only form a current loader accepts.
+/// [ScriptDraft.toImage] is the previous generation's encoder, kept for the backup lane's
+/// read/compare side, not for a write.
 library;
 
 import 'dart:typed_data';
@@ -413,6 +415,13 @@ class ScriptDraft {
         i: program[i].functionTarget!,
   };
 
+  /// Serialises this draft with the PREVIOUS generation's encoder (24-byte header, symbol stream).
+  ///
+  /// This is a READ-SIDE form: the backup/restore lane rebuilds an archived script's old-format
+  /// body with it, and compares an archive's semantics with a device's stored bytes. It is NOT the
+  /// editor's write path - `lib/core/script_write.dart` compiles the draft to the v3 body the
+  /// current loader accepts, and a v3 core refuses what this returns (`SCRIPT_REFUSE_HEADER`).
+  /// Never hand its bytes to a storage write.
   Uint8List toImage() {
     // The encoder's literal rule (Docs/Services/Script.md symbol kind 6): a small literal is
     // emitted as a predefine in its operand position rather than as a constant slot. Applied

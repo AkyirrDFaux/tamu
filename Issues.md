@@ -2765,46 +2765,32 @@ core, 16 on the Valu) and the app still queries it, so only the rationale needs 
 edit, which belongs to the parent with Akyirr's approval, not to a worker. Nothing in the file
 format, the slot numbering or any opcode changed.
 
-## E100 The app still writes the previous script file format, so nothing it stores has a v3 body (2026-12-04, card t_fd63054b)
+## E102 The editor writes v3 bodies; the archive restore lane still rebuilds the previous generation (2026-12-05, card t_553d11d0)
 
-`Docs/Services/Script.md` specifies the current file: a 32-byte header (`CellCount`,
-`InstructionCount`, `DataCount`), a run of 4-byte instructions, and `Properties` bit 3 set by the
-format (`Script.md:234-260`). The app's codec (`app/lib/core/script_file.dart`, 24-byte header, ValueInfo
-tables, the `Type|Subtype|Value` symbol stream with `Endline` terminators) and its editor
-(`script_draft.dart`) still write the previous generation, and `firmware/src/Core/Services/` carries
-no `PushImm`/`PushConst`/`CopyFromConst` yet, so the device and the app agree with each other and
-not with the document. The consequence for the new disassembler
-(`app/lib/core/script_disassembler.dart`, card `t_fd63054b`) is exact: it decodes the documented
-format and refuses every file the app can currently produce, naming the reason ("Properties bit 3
-(encoding) is clear ... the previous instruction format"), and the editor's Bytecode card shows that
-refusal under the file's own bytes. Both sides need the same follow-up - an app-side compiler to
-the documented encoding (with the interpreter card's `firmware/test/corpus/` images as its golden
-set) - before a stored script has a body to reconstruct. The disassembler, its table and its view
-are ready and independent of that migration.
+`app/lib/core/script_write.dart` is the editor's one write path: `writeScriptDraft` compiles the
+draft (`compileScript` -> `ScriptEmitter`) and only then hands the bytes to the storage write, so
+every named refusal (`ScriptCompileRefused`, `ScriptEmitRefused`) surfaces with its item and
+nothing is sent; the editor's Check action reports the same refusal. xmas's slot-0 "Darkness
+switch", read from its stored OLD-format file (`app/test/fixtures/xmas/SCR_000.bin`), compiles
+through that path to 260 B, sha256
+`059a6318d4443d25e605b188086cef4b29ec3b343fa7ac6f8b733c5c5195aa1c` - byte-identical to the image
+proven on the device in t_f32a272a, frozen at `app/test/fixtures/xmas/SCR_xmas_v3.bin`.
 
+Three gaps remain. (1) The restore/backup lane still writes the previous generation:
+`backup_restore.dart` (`RestoreKind.script`) rebuilds `script.toDraft().toImage()`, and
+`sameScript`/`backup_capture.dart` rebuild and compare with the same encoder. `BackupScript`'s
+semantic form carries no binding records, no per-constant field type and no frame layout, so
+compiling it would refuse every archived script with a declared input or output
+(`SCRIPT_COMPILE_NO_BINDING`) instead of restoring it; a v3 archive schema is its own card. Until
+then a restore still writes a body the v3 loader refuses. (2) A `Call` naming a GLOBAL function is
+refused by the write path (`SCRIPT_COMPILE_NO_FUNCTION`, item = the function index), because the
+compile does not write library reservation records; the editor can still author such a call, so
+that script cannot be uploaded (the old writer emitted a reservation record). (3) The core on the
+xmas rig is back on its pre-v3 generation (`2026.12.03 iter 5`) after t_db786278's authorised flash
+was undone, so a compiled body cannot be loaded there until the firmware lane deploys the v3
+loader - a firmware-lane step, not an app edit.
 
-## E101 The v3 compiler exists; the editor still saves the previous format, and xmas runs a pre-v3 script service (2026-12-05, card t_f32a272a)
-
-`app/lib/core/script_compiler.dart` now turns the editor's line model into a proven v3 body -
-cells, frame overlay, the stack proof, one `Yield` per loop back edge, the n-ary and vector
-lowerings, conversion insertion and the named refusals - and emits it through `ScriptEmitter`.
-xmas's own slot-0 "Darkness switch" (read off the core on 2026-12-05, frozen at
-`app/test/fixtures/xmas/SCR_000.bin`) compiles to 55 instructions, `CellCount` 3, `StackDepth` 2,
-`DataCount` 2, and that image loads and runs in the firmware's own VM on the host
-(`ScriptLoader.h` and `ScriptInterp.h`: state Running, one Yield per loop pass, Brightness 100 %
-when dark, 0 % when bright, held inside the 15-50 lux band, no fault).
-
-Two gaps remain. (1) The editor's save path (`script_file.dart`, `script_draft.dart`) still writes
-the previous generation, so nothing the app currently stores has a v3 body - wiring the compiler
-into the editor is a separate card, as is compiling the archive's scripts on save. (2) The core on
-the xmas rig answers with version `2026.12.03 iter 5`, i.e. a script service that PREDATES the v3
-loader (`ScriptLoader.h`, 2026-12-04). Measured 2026-12-05: the firmware lane's own corpus image
-(`loop_yield`, 76 B, a body its loader test accepts) is REFUSED by that core (management CID 1,
-flags 0x4E), while the old-format `SCR_000` loads into a free slot (flags 0x2E, state 3 Waiting,
-word 19) - so the refusal is the device's generation, not the image. Loading a compiled v3 script
-on xmas needs the current firmware deployed first; that is a firmware-lane flash, not an app edit.
-
-The stack proof follows the call graph, not the body order (card `t_146bb15c`): a callee is proved
+The compile's stack proof follows the call graph, not the body order (card `t_146bb15c`): a callee is proved
 before its caller, so a call site adds the callee's peak above the caller's depth whatever order the
 functions are declared in, and every frame reports its own peak plus its peak along its calls
 (`ScriptFrameReport.callPeakDepth`). The header's `StackDepth` is that worst case (a uint8 at offset

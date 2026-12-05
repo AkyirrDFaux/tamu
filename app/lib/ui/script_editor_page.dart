@@ -11,13 +11,16 @@ library;
 import 'package:flutter/material.dart';
 
 import '../core/script_client.dart';
+import '../core/script_compiler.dart';
 import '../core/script_draft.dart';
+import '../core/script_emitter.dart' show ScriptEmitRefused;
 import '../core/script_errors.dart';
 import '../core/script_fault.dart';
 import '../core/script_file.dart';
 import '../core/script_functions.dart';
 import '../core/script_instructions.dart';
 import '../core/script_readable.dart';
+import '../core/script_write.dart';
 import '../core/storage_client.dart';
 import '../core/types.dart';
 import '../core/notice.dart';
@@ -290,19 +293,32 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     if (draft == null) return;
     if (!await _ensureValid(draft)) return;
     setState(() => _busy = true);
-    final image = draft.toImage();
-    final ok = await _storage.writeFile(_fileName, image);
+    // The body is COMPILED first (`script_write.dart`): a draft that does not prove out throws
+    // before the storage write runs, so the device keeps the file it already holds.
+    final ScriptWrite result;
+    try {
+      result = await writeScriptDraft(
+        draft,
+        write: (image) => _storage.writeFile(_fileName, image),
+      );
+    } on ScriptCompileRefused catch (e) {
+      await _refuseCompile(e.text);
+      return;
+    } on ScriptEmitRefused catch (e) {
+      await _refuseCompile(e.text);
+      return;
+    }
     if (!mounted) return;
     setState(() {
       _busy = false;
-      if (ok) {
+      if (result.written) {
         _dirty = false;
         // The Bytecode card shows the file the device now holds.
-        _image = image;
+        _image = result.image;
       }
     });
-    showNotice(ok ? 'Uploaded $_fileName' : 'Upload failed');
-    if (ok && widget.loaded && mounted) {
+    showNotice(result.written ? 'Uploaded $_fileName' : 'Upload failed');
+    if (result.written && widget.loaded && mounted) {
       final reload = await confirmDialog(
         context,
         title: 'Apply live',
@@ -313,17 +329,55 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     }
   }
 
+  /// Reports a compile refusal by name and leaves the stored file untouched: nothing was sent.
+  Future<void> _refuseCompile(String text) async {
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _errors = [text];
+    });
+    await showTamuDialog<void>(
+      context,
+      title: 'Cannot upload',
+      body: Text(text),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('OK'),
+        ),
+      ],
+    );
+  }
+
   /// The assemble-time validation (Docs/Services/Script.md "Validation": block-end matching and
   /// type/size correctness, plus the assembly-time function checks - a cyclic call graph or
   /// nesting past the call-depth cap, Docs "Functions and Macros"). One list for both callers: the
   /// Check action that reports it and the upload path that refuses on it.
+  ///
+  /// The compile step's own refusal (`ScriptCompileRefused` / `ScriptEmitRefused`) is a problem
+  /// too: a body that cannot be proven would be a file the loader rejects, so Check names it and
+  /// the upload refuses on it instead of writing.
   List<String> _validate(ScriptDraft draft) => [
     ...validateScriptLines(draft.lines, draft.validationContext),
     ...validateScriptFunctions(
       mainLines: draft.lines,
       functions: draft.functions,
     ),
+    ..._compileProblems(draft),
   ];
+
+  /// The compile refusal as one named line, or empty when the draft compiles. The image is
+  /// discarded here: the write path compiles again to send it.
+  List<String> _compileProblems(ScriptDraft draft) {
+    try {
+      compileScript(draft, functions: scriptCompileFunctions(draft));
+      return const [];
+    } on ScriptCompileRefused catch (e) {
+      return [e.text];
+    } on ScriptEmitRefused catch (e) {
+      return [e.text];
+    }
+  }
 
   /// Runs [_validate]. Returns true when clean; otherwise records the problems, surfaces them,
   /// and returns false so the script is not assembled/uploaded.
@@ -357,16 +411,27 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       final draft = _draft;
       if (draft == null) return;
       if (!await _ensureValid(draft)) return;
-      final image = draft.toImage();
-      final written = await _storage.writeFile(_fileName, image);
+      final ScriptWrite result;
+      try {
+        result = await writeScriptDraft(
+          draft,
+          write: (image) => _storage.writeFile(_fileName, image),
+        );
+      } on ScriptCompileRefused catch (e) {
+        await _refuseCompile(e.text);
+        return;
+      } on ScriptEmitRefused catch (e) {
+        await _refuseCompile(e.text);
+        return;
+      }
       if (!mounted) return;
-      if (!written) {
+      if (!result.written) {
         showNotice('Upload failed');
         return;
       }
       setState(() {
         _dirty = false;
-        _image = image;
+        _image = result.image;
       });
     }
     await _client.unload(_slot);
