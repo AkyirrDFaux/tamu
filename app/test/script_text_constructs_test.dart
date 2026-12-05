@@ -266,6 +266,73 @@ void main() {
       expect(fromPrinted.ok, isTrue, reason: fromPrinted.refusalText);
       expect(sha256Hex(fromPrinted.image!), sha256Hex(fromText.image!));
     });
+
+    // `Script Language.md:112`: "a struct argument fills the parameters a field at a time in field
+    // order", and `arguments = expression ("," expression)*` with `primary` including
+    // `struct-literal` (`:57-67`), so a literal in an argument position is legal text.
+    test('a struct literal as an argument fills the parameter field by field', () {
+      const call = 'struct pair:\n'
+          '\tnumber x\n'
+          '\tnumber y\n'
+          '(number r) fn take(pair p):\n'
+          '\treturn p.x\n'
+          'number n = take({x: 1, y: 2})\n';
+      final result = compile(call);
+      expect(result.ok, isTrue, reason: result.refusalText);
+      final listing = stream(result);
+      debugPrint('struct literal argument listing: ${listing.join(' | ')}');
+      // The literal needs no cell of its own: x then y reach the stack in declaration order, and
+      // the one `Call` pops them into the callee's frame.
+      expect(listing.sublist(0, 2), ['PushConst 0', 'PushConst 1']);
+      expect(listing[2], startsWith('Call '));
+      expect(listing.where((line) => line.startsWith('Call ')), hasLength(1));
+      expect(result.compiled!.source.constants, [65536, 131072]);
+    });
+
+    test('a literal argument the struct cannot fill refuses with its name and line', () {
+      const missing = 'struct pair:\n'
+          '\tnumber x\n'
+          '\tnumber y\n'
+          '(number r) fn take(pair p):\n'
+          '\treturn p.x\n'
+          'number n = take({x: 1})\n';
+      final result = compile(missing);
+      expect(result.ok, isFalse);
+      debugPrint('refusal: ${result.refusalText}');
+      expect(result.errors.single.name, 'SCRIPT_COMPILE_STRUCT_FIELDS');
+      expect(result.errors.single.line, 6);
+
+      const unknown = 'struct pair:\n'
+          '\tnumber x\n'
+          '\tnumber y\n'
+          '(number r) fn take(pair p):\n'
+          '\treturn p.x\n'
+          'number n = take({x: 1, z: 2})\n';
+      final other = compile(unknown);
+      expect(other.ok, isFalse);
+      debugPrint('refusal: ${other.refusalText}');
+      // Two refusals: the field it names and the one it leaves out.
+      expect(
+        other.errors.map((error) => error.name).toSet(),
+        {'SCRIPT_COMPILE_STRUCT_FIELDS'},
+      );
+      expect(other.errors.map((error) => error.line).toSet(), {6});
+    });
+
+    // `Script Language.md:18`: `constant-value = "-"? literal | bracketed`, which holds no struct
+    // literal, so a constant of braces never reaches the compiler: the parser refuses it first.
+    test('a constant struct literal is refused by the grammar, not lowered', () {
+      const bad = 'struct pair:\n'
+          '\tnumber x\n'
+          '\tnumber y\n'
+          'const pair k = {x: 1, y: 2}\n';
+      final result = compile(bad);
+      expect(result.ok, isFalse);
+      debugPrint('refusal: ${result.refusalText}');
+      expect(result.errors.single.name, 'SCRIPT_PARSE_UNEXPECTED_TOKEN');
+      expect(result.errors.single.line, 4);
+      expect(result.errors.single.column, 16);
+    });
   });
 
   group('matrix', () {

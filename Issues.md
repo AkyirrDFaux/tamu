@@ -2980,7 +2980,10 @@ same script written either way is the same bytes. Two consequences the owner sho
 - Known limits of that lowering, for the next card: `floor`/`ceil`/`round` are computed exactly
   from `Modulo`/`Add`/`Subtract`/`Negate` (`floor(x) = x - frac`), and a tie in `round` rounds up,
   which is the one choice `:134` leaves open; a struct literal is lowered as a declaration, an
-  initializer or a constant, not as a function argument; a bracketed literal still fills a struct's
+  initializer or a function argument (each field one value in declaration order, `:112`), and never
+  as a constant: `constant-value = "-"? literal | bracketed` (`:18`) holds no struct literal, so
+  `const pair k = {x: 1, y: 2}` is refused by the parser with `SCRIPT_PARSE_UNEXPECTED_TOKEN`
+  (4:16) and never reaches the compile; a bracketed literal still fills a struct's
   fields in order because the document's own corpus writes it (`:75` vs `:121-124`); and
   `printScriptDraft` prints a matrix and `.*`/`./` (the draft's `Set` `*` on two compounds is
   printed `.*`), but it cannot print a struct literal because a draft holds no struct declarations -

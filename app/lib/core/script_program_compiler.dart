@@ -2436,6 +2436,39 @@ class _ProgramEmitter {
         '${destination.type.text} (Script Language.md:121-124)',
       );
     }
+    final ordered = _orderedFields(struct, value);
+    if (destination.alias != null) {
+      for (var at = 0; at < struct.fields.length; at++) {
+        _value(
+          ordered[at].value,
+          ctx,
+          want: _programDataType(struct.fields[at].type),
+        );
+      }
+      _storeContainer(destination);
+      return;
+    }
+    for (var at = 0; at < struct.fields.length; at++) {
+      _value(
+        ordered[at].value,
+        ctx,
+        want: _programDataType(struct.fields[at].type),
+      );
+      _store(destination, at);
+    }
+  }
+
+  /// The literal's entries in the struct's declaration order, one per field
+  /// (`Script Language.md:121-124`).
+  ///
+  /// "The order carries no meaning, so the same record is written in any order and the literal is
+  /// not a positional list" (`:122`), so each entry is resolved by name and a field the struct does
+  /// not have, one it leaves out, and one named twice are each refused. The declaration path and
+  /// the argument path share this resolution, so both read a literal the same way.
+  List<ScriptFieldInit> _orderedFields(
+    ScriptStructDecl struct,
+    ScriptStructLiteral value,
+  ) {
     final byName = <String, ScriptFieldInit>{
       for (final field in value.fields) field.name: field,
     };
@@ -2460,25 +2493,7 @@ class _ProgramEmitter {
         '"${struct.name}" has no field "${byName.keys.first}" (Script Language.md:124)',
       );
     }
-    if (destination.alias != null) {
-      for (var at = 0; at < struct.fields.length; at++) {
-        _value(
-          ordered[at].value,
-          ctx,
-          want: _programDataType(struct.fields[at].type),
-        );
-      }
-      _storeContainer(destination);
-      return;
-    }
-    for (var at = 0; at < struct.fields.length; at++) {
-      _value(
-        ordered[at].value,
-        ctx,
-        want: _programDataType(struct.fields[at].type),
-      );
-      _store(destination, at);
-    }
+    return ordered;
   }
 
   int _wordFor(ScriptType type, ScriptExpression value, int line) {
@@ -2959,6 +2974,10 @@ class _ProgramEmitter {
   }
 
   void _argument(ScriptExpression argument, ScriptType parameter, _Ctx ctx) {
+    if (argument is ScriptStructLiteral) {
+      _structLiteralArgument(argument, parameter, ctx);
+      return;
+    }
     final cells = _cellsOf(parameter, argument.line);
     if (cells > 1) {
       final source = _containerSlot(argument, ctx);
@@ -2975,6 +2994,39 @@ class _ProgramEmitter {
       return;
     }
     _value(argument, ctx, want: _programDataType(parameter));
+  }
+
+  /// `{x: 1, y: 2}` as a call's argument: the literal's cells reach the callee in the struct's
+  /// declaration order, exactly as a declaration fills them (`Script Language.md:112`: "a struct
+  /// argument fills the parameters a field at a time in field order").
+  ///
+  /// The parameter names the struct, so the literal needs no destination slot of its own: each
+  /// field is one value pushed in order, and the `Call` pops them into the callee's frame. A
+  /// parameter that is no struct, and a literal that does not name every field of one, are the
+  /// same refusals the declaration path raises.
+  void _structLiteralArgument(
+    ScriptStructLiteral value,
+    ScriptType parameter,
+    _Ctx ctx,
+  ) {
+    final struct = parameter.kind == ScriptTypeKind.named
+        ? front.structs[parameter.name]
+        : null;
+    if (struct == null) {
+      _refuse(
+        value.line,
+        'braces fill a struct literal, and this argument\'s parameter is '
+        '${parameter.text} (Script Language.md:121-124)',
+      );
+    }
+    final ordered = _orderedFields(struct, value);
+    for (var at = 0; at < struct.fields.length; at++) {
+      _value(
+        ordered[at].value,
+        ctx,
+        want: _programDataType(struct.fields[at].type),
+      );
+    }
   }
 
   void _callValue(ScriptCall call, _Ctx ctx, {DataType? want}) {

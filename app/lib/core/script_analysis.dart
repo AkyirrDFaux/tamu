@@ -838,6 +838,27 @@ class _Analyzer {
         '${call.arguments.length} (Script Language.md:111-130)',
       );
     }
+    // `Script Language.md:112`: "a struct argument fills the parameters a field at a time in field
+    // order", so a literal in an argument position is read against the parameter it fills, exactly
+    // as a declaration's initializer is (`:121-124`). A literal that names a field the struct does
+    // not have, or leaves one out, is refused here rather than reaching the lowering.
+    final declaration = _functions[callee.name];
+    if (declaration == null) return;
+    for (
+      var at = 0;
+      at < call.arguments.length && at < declaration.parameters.length;
+      at++
+    ) {
+      final argument = call.arguments[at];
+      if (argument is ScriptStructLiteral) {
+        _checkShape(
+          declaration.parameters[at].type,
+          argument,
+          argument.line,
+          argument.column,
+        );
+      }
+    }
   }
 
   /// `Script Language.md:129-136`: every builtin that acts on a value hangs off the value it acts
