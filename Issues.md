@@ -2782,3 +2782,32 @@ the documented encoding (with the interpreter card's `firmware/test/corpus/` ima
 set) - before a stored script has a body to reconstruct. The disassembler, its table and its view
 are ready and independent of that migration.
 
+
+## E101 The v3 compiler exists; the editor still saves the previous format, and xmas runs a pre-v3 script service (2026-12-05, card t_f32a272a)
+
+`app/lib/core/script_compiler.dart` now turns the editor's line model into a proven v3 body -
+cells, frame overlay, the stack proof, one `Yield` per loop back edge, the n-ary and vector
+lowerings, conversion insertion and the named refusals - and emits it through `ScriptEmitter`.
+xmas's own slot-0 "Darkness switch" (read off the core on 2026-12-05, frozen at
+`app/test/fixtures/xmas/SCR_000.bin`) compiles to 55 instructions, `CellCount` 3, `StackDepth` 2,
+`DataCount` 2, and that image loads and runs in the firmware's own VM on the host
+(`ScriptLoader.h` and `ScriptInterp.h`: state Running, one Yield per loop pass, Brightness 100 %
+when dark, 0 % when bright, held inside the 15-50 lux band, no fault).
+
+Two gaps remain. (1) The editor's save path (`script_file.dart`, `script_draft.dart`) still writes
+the previous generation, so nothing the app currently stores has a v3 body - wiring the compiler
+into the editor is a separate card, as is compiling the archive's scripts on save. (2) The core on
+the xmas rig answers with version `2026.12.03 iter 5`, i.e. a script service that PREDATES the v3
+loader (`ScriptLoader.h`, 2026-12-04). Measured 2026-12-05: the firmware lane's own corpus image
+(`loop_yield`, 76 B, a body its loader test accepts) is REFUSED by that core (management CID 1,
+flags 0x4E), while the old-format `SCR_000` loads into a free slot (flags 0x2E, state 3 Waiting,
+word 19) - so the refusal is the device's generation, not the image. Loading a compiled v3 script
+on xmas needs the current firmware deployed first; that is a firmware-lane flash, not an app edit.
+
+The stack proof follows the call graph, not the body order (card `t_146bb15c`): a callee is proved
+before its caller, so a call site adds the callee's peak above the caller's depth whatever order the
+functions are declared in, and every frame reports its own peak plus its peak along its calls
+(`ScriptFrameReport.callPeakDepth`). The header's `StackDepth` is that worst case (a uint8 at offset
+6) and 33 or more is refused at compile time, naming the function whose body reaches it and the
+depth. Every one of the doc's 67 instructions carries a stack effect and the table's effect strings
+match the doc exactly (checked by string comparison, not by eye).
