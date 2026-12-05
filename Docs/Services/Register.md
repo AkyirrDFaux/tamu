@@ -25,6 +25,8 @@ Memory with 32-bit alignment, covering system, static and dynamic blocks. It is 
 | Dynamic            | 0x3F0-0x3F3 | Instances 0-63 per type; global index 0-255 across the four banks |
 | Reserved           | 0x3F8-0x3FF |                 |
 Scripts are not a block type: the Scripts range is retired, and dynamic allocation covers the addresses it held.
+
+A block name and a field name are stored as written, spaces included, and no form rewrites them. A script writes an underscore where the stored name holds a space, because an identifier holds no space, and the comparison replaces every `_` in the written name with a space and compares the result literally, with nothing collapsed: `Lux_value` names a stored `Lux value`, and `a__b` names only a stored `a  b`. The fold runs on the script side alone, so a name read from the device is the stored name. Two stored names in one block that become identical under the fold are an ambiguity: a script's reference to either is refused, naming both stored names, and a block that would hold two fields differing only by space versus underscore is refused at creation, where the fix is easy. The fold covers block names as well as field names.
 ### System + Static Memory Blocks
 Basic flat memory, directly accessible internally by the device, with a compile-time layout. A write of a different type fails; a write of a different length to a `Name`, `Filename` or `Text` field does not - those are fixed-size character fields, typically 8 or 16 bytes, where a shorter value is null-padded at the end and a longer one is cut off to fit the field (the write succeeds, clamped to the field width).
 
