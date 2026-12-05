@@ -36,18 +36,20 @@ The stack is `SCRIPT_STACK_CELLS` cells of 4 bytes: a constant of 32 cells, 128 
 A vector operation holds both its operands and its result on this stack, so it needs `2n` cells plus its own temporaries, and the app splits a vector wider than the stack allows into runs: a bare vector addition reaches about `n` = 15 before the temporaries run out. The size is the named constant `SCRIPT_STACK_CELLS`, 32 cells; a per-script size is a change to that one constant.
 
 Every instruction has one fixed stack effect, so the depth at a given instruction is one number for every path that reaches it. The app proves that depth at every instruction before the file is written and places the maximum in the header; the device only compares each push against it. The stack carries one instruction's work: operands, partial results and the results a callee leaves. The return word of a call lives on the call stack, which holds 8, and a ninth nested call faults.
-#### Function Records
-A function record is 4 bytes.
+#### Function Entries
+A library file carries an entry table of 4-byte entries, one per function it exports; a script carries none, because a local function is compiled into its own body.
 
 | Name | Size | Note |
 | ---- | ---- | ---- |
-| `entry` | uint16 | Instruction index of the body's first instruction, in its owner's instruction array. |
+| `entry` | uint16 | Instruction index of the body's first instruction, in the library's own instruction array. |
 | `in_count` | uint8 | Words the caller pushes before the call. |
 | `out_count` | uint8 | Words the callee leaves on the stack. |
 
-The record carries no argument or result address: with a stack, the arguments are where the calling convention puts them. Arguments are pushed left to right before the call, results are left on the stack left to right, and the callee pops its arguments in push order. A call site therefore pops `in_count` words and pushes `out_count`, both fixed by the record it names, and no record exists for a body the script cannot call.
+An entry table is what a caller links to: `CallLib` names an entry by its library's slot and the entry's index, and the loader resolves `entry` from the table the library itself carries, so a caller states no count about a file it does not own. A local function needs no entry at run time, because `Call` carries its instruction index and the arguments are already on the stack.
+
+An entry carries no argument or result address: with a stack, the arguments are where the calling convention puts them. Arguments are pushed left to right before the call, results are left on the stack left to right, and the callee pops its arguments in push order. A call site therefore pops `in_count` words and pushes `out_count`, fixed by the callee the app compiled in; a library's entry states the two numbers for it, and a local body's are the app's alone.
 #### Loaded Script
-A loaded slot holds the cell space, the `SCRIPT_STACK_CELLS` cells of the stack, the fault record and a copy of the body: this file's instructions, data words, function records and binding records, sized as in the file, plus those of every linked body. It is allocated once at load, as one block, and never resized or shared; a failed allocation is refused with `SCRIPT_REFUSE_MEMORY` and the byte count it asked for as its item. The appended bodies share this file's address spaces and each of those is 16 bits, so a file and its libraries above 65,535 instructions or 65,535 data words in total cannot be represented and are refused with `SCRIPT_REFUSE_MEMORY` and item `0xFFFF`.
+A loaded slot holds the cell space, the `SCRIPT_STACK_CELLS` cells of the stack, the fault record and a copy of the body: this file's instructions, data words and binding records, sized as in the file, plus the instructions and data of every linked body. It is allocated once at load, as one block, and never resized or shared; a failed allocation is refused with `SCRIPT_REFUSE_MEMORY` and the byte count it asked for as its item. The appended bodies share this file's address spaces and each of those is 16 bits, so a file and its libraries above 65,535 instructions or 65,535 data words in total cannot be represented and are refused with `SCRIPT_REFUSE_MEMORY` and item `0xFFFF`.
 
 The body is copied into RAM at load and the VM executes that copy. Rewriting the stored file under a running script cannot reach it.
 ### Execution Model
@@ -87,13 +89,14 @@ A fault sets the state to Error, records the offending instruction and its code 
 
 An instruction that faces the outside world never faults: a field operation, a `Log` and a script verb carry their outcome as a status word, and only an internal failure sets Error.
 #### Proven by the App
-Before the file is written, the app proves the stack depth at every instruction and that one depth reaches every branch target and every call, that no two live frames share a cell, that every cell index and constant offset exists, and that every body ends with `Return` and the main body with `Halt`. A file that fails these proofs is never written, so a load refusal means the device found something the app could not see. The device re-checks what the file makes cheap at load: index ranges, branch and entry targets, function records, constant offsets, and every binding against the metadata [[Services/Register|Register]] holds. It trusts the depth the app computed and guards it with one comparison per push.
+Before the file is written, the app proves the stack depth at every instruction and that one depth reaches every branch target and every call, that no two live frames share a cell, that every cell index and constant offset exists, and that every body ends with `Return` and the main body with `Halt`. A file that fails these proofs is never written, so a load refusal means the device found something the app could not see. The device re-checks what the file makes cheap at load: index ranges, branch and call targets, library function indices, constant offsets, and every binding against the metadata [[Services/Register|Register]] holds. It trusts the depth the app computed and guards it with one comparison per push.
 ### Instruction Encoding
 #### Instruction Format
 An instruction is exactly two words, 4 bytes: an opcode word and a parameter word, each 16 bits and little endian. The opcode word carries the opcode byte in bits 15-8 and 0 in bits 7-0. The parameter word carries the instruction's one parameter, and 0 where the opcode has none, so every instruction is 4 bytes and the instruction part is addressed by index.
 
 A parameter carries no type tag: the opcode fixes its space and its width. The spaces are these.
-- A branch target and a function entry are instruction indices in the instruction-word part, which holds at most 65,535 instructions - 256 KB at 4 B per instruction.
+- A branch target is an instruction index in the instruction-word part, which holds at most 65,535 instructions - 256 KB at 4 B per instruction. A `Call`'s parameter is one, and so is every entry a library's table holds.
+- A library function reference is the library slot in the high 4 bits and the function index in the low 12: the slot indexes this file's library table, so a file names at most 16 libraries, and the index counts entries in that library's own table, so it addresses at most 4,096 functions of one library.
 - A cell index is 16 bits, so the addressable cell space is 65,536 cells, and `CellCount` is a `uint16` that counts the whole loaded cell space.
 - A constant is a data-word offset in the data section. One data word is 4 bytes and holds one constant or one cell of a wide literal.
 - A literal is the parameter word, sign-extended into the 32-bit cell; a value outside -32,768 to 32,767 is a constant in the data section.
@@ -142,9 +145,10 @@ An opcode number keeps its value reserved when it is retired and is never reused
 | Flow | `If` | 0x4000 | Branch target | 1 | 0 | Jumps to the target when the popped cell is 0. | `BOUNDS` on a target outside the instruction-word part |
 | Flow | `While` | 0x4100 | Branch target | 1 | 0 | Jumps to the target when the popped cell is 0; a non-zero cell falls through into the body. | `BOUNDS` on a target outside the instruction-word part |
 | Flow | `Jump` | 0x4300 | Branch target | 0 | 0 | Unconditional jump. | `BOUNDS` on a target outside the instruction-word part |
-| Flow | `Call` | 0x4400 | Function record index | `in_count` | `out_count` | Pushes the return word on the call stack and jumps to the record's entry; the callee pops its arguments in push order and leaves `out_count` results. | `STACK` on a ninth nested call |
-| Flow | `Return` | 0x4500 | Function record index | 0 | 0 | Pops the return word from the call stack and jumps to it, with the record's `out_count` results on the stack. | `STACK` on an empty call stack |
+| Flow | `Call` | 0x4400 | Branch target | `in_count` | `out_count` | Pushes the return word on the call stack and jumps to the callee's entry; the callee pops its arguments in push order and leaves `out_count` results, both counts the app proved when it compiled the body in. | `STACK` on a ninth nested call; `BOUNDS` on a target outside the instruction-word part |
+| Flow | `Return` | 0x4500 | 0 | 0 | 0 | Pops the return word from the call stack and jumps to it, with the callee's results on the stack. | `STACK` on an empty call stack |
 | Flow | `Halt` | 0x4600 | 0 | 0 | 0 | The script enters Finished at this instruction. | - |
+| Flow | `CallLib` | 0x4700 | Library slot, function index | `in_count` | `out_count` | Pushes the return word on the call stack and jumps to the entry the loader resolved for the pair; the counts are that entry's, and the callee pops its arguments in push order and leaves `out_count` results. | `STACK` on a ninth nested call |
 | Time | `Delay` | 0x6000 | Span | 0 | 0 | Parks the script until the span has elapsed and yields. | - |
 | Time | `WaitUntil` | 0x6100 | Branch target | 1 | 0 | Parks the script on a zero condition with the instruction pointer at the target; a non-zero condition falls through. | `BOUNDS` on a target outside the instruction-word part |
 | Time | `GetTime` | 0x6200 | 0 | 0 | 1 | Pushes the millisecond counter as a signed 32-bit integer. | - |
@@ -196,6 +200,8 @@ A field operation pushes the values it fetched and then its status, so the statu
 
 `Copy` and `CopyFromConst` are the two range copies, and pop 2 push 0 is why they are copies and not pushes: the destination index is on top of the stack and the source index or constant offset beneath it. A container store and a multi-value binding use `Copy`, and a copy whose source is a run of data words uses `CopyFromConst`. The count is the parameter word, so one copy moves up to 65,535 cells.
 
+`Call` and `CallLib` both push the return word on the call stack and jump to a first instruction, and the parameter is the whole difference: `Call` carries the instruction index of a function compiled into this body, patched like a branch target, and `CallLib` carries the library slot in the high 4 bits and the function index in the low 12. The loader refuses a `CallLib` whose slot is at or above `LibraryCount` or whose index is at or above that library's `FunctionCount`, with `SCRIPT_REFUSE_TARGET` and the parameter word as its item, so a bad pair never reaches execution; it then replaces the pair with the instruction index of the resolved entry, so the call costs one jump whichever opcode names it.
+
 Every other conversion is statically decidable and is lowered to nothing by the app. Q8.8 does not appear: a literal that was Q8.8 is a Q16.16 constant, and the eight distinct values the rig uses are exact in Q16.16.
 #### Retired and Reserved
 | Category | Opcode bytes | Retired as |
@@ -211,26 +217,27 @@ Every other conversion is statically decidable and is lowered to nothing by the 
 #### Emitted by the App
 These instructions are produced by the app rather than written by an author.
 - A `Yield` at every loop back edge, which reproduces one iteration per pass, and a `Yield` wherever an author asks for one.
-- Every branch target, every `Jump` that closes a `While` body, the cell indices a `Copy` reads from the stack, the arguments a call site pushes, and the record index of `Call` and `Return`, plus `Halt` at the end of the main body and `Return` at the end of every function body.
+- Every branch target, every `Jump` that closes a `While` body, the cell indices a `Copy` reads from the stack, the arguments a call site pushes, the instruction index a `Call` carries, the library slot and function index a `CallLib` carries, plus `Halt` at the end of the main body and `Return` at the end of every function body.
 - `Drop` for a status the author ignores, and a conversion word where the written representation differs from the stored one, which is `IntToNumber`, `NumberToInt`, `ToBool`, `ByteGet` or `BytePut` and nothing else.
 - Container element access as cell arithmetic: an element read is a `Push` of the cell at the container's index plus the element offset, and a container store is one `Store` per cell in descending cell order or one `Copy` of a cell range. No `Compose` or `Extract` word exists.
 - An authored n-ary `Minimum`, `Maximum`, `And` or `Or` is one instruction whose parameter is its operand count, and an element-wise container operation is one vector instruction of the container's element count, whose two operand vectors the app pushes before it and whose result it stores.
 - The `PushImm` of a zero for `Transform` when the transform has no skew, and the data section: one data word per constant, one data word per cell of a wide literal, and the offset each `PushConst` and `CopyFromConst` carries.
 ### File Format
 #### Script File
-A script file is a 32-byte header followed by its parts in the order below. The header, the library table and the function records run together with no padding between them, so an odd `LibraryCount` puts the function records at 2 mod 4; the padding lands once, before the code. Instructions, data words and function records are 4 bytes and a binding record is 12 bytes, so every part behind the code is a whole number of 4-byte units and no further padding falls between them. The description block alone is arbitrary bytes, and it is last, so nothing follows it that needs aligning.
+A script file is a 32-byte header followed by its parts in the order below. The header and the library table run together with no padding between them, so an odd `LibraryCount` leaves the code at 2 mod 4 and the padding lands once, before the code. Instructions and data words are 4 bytes and a binding record is 12 bytes, so every part behind the code is a whole number of 4-byte units and no further padding falls between them. The description block alone is arbitrary bytes, and it is last, so nothing follows it that needs aligning.
 
 | Part | Size | Note |
 | ---- | ---- | ---- |
 | Header | 32 B | Below. |
 | Library table | `LibraryCount` x 2 B | File ids, in link order. |
-| Function records | `FunctionCount` x 4 B | Local bodies first, then the linked ones in library order. |
 | Code | `InstructionCount` x 4 B | The code: this file's instructions, an opcode word and a parameter word each. |
 | Data section | `DataCount` x 4 B | The constants, one data word each. |
 | Binding records | `BindingCount` x 12 B | Binding Record below. |
 | Description block | `DescriptionLength` B | Absent when the length is 0. |
 
-The code comes first and the data section directly behind it. The code starts at 32 plus the library table and the function records, rounded up to a 4-byte boundary; the data section starts at the code's end, `4 x InstructionCount` bytes later. A constant's offset counts data words from the first data word, so the first constant is offset 0 and the last is `DataCount` - 1. A branch target and a function entry index instructions from the first instruction in the same way.
+A library file carries no library table and no binding records, so its entry table of `FunctionCount` x 4 B entries starts at offset 32, directly behind its header, and its code follows it.
+
+The code comes first and the data section directly behind it. The code starts at 32 plus the library table, rounded up to a 4-byte boundary; the data section starts at the code's end, `4 x InstructionCount` bytes later. A constant's offset counts data words from the first data word, so the first constant is offset 0 and the last is `DataCount` - 1. A branch target and a library's entry index instructions from the first instruction in the same way.
 #### Header
 | Offset | Name                 | Size   | Note                                                                            |
 | ------ | -------------------- | ------ | ------------------------------------------------------------------------------- |
@@ -238,9 +245,9 @@ The code comes first and the data section directly behind it. The code starts at
 | 2      | `CellCount`          | uint16 | Cells of the loaded cell space, this file's own bodies and every linked body.   |
 | 4      | `LocalCellCount`     | uint16 | Cells of this file's own bodies.                                                |
 | 6      | `StackDepth`         | uint8  | Cells the app proved across the whole call graph, 1-32.                         |
-| 7      | `FunctionCount`      | uint8  | Records in the table.                                                           |
-| 8      | `LocalFunctionCount` | uint8  | Records that address this file's own instructions.                              |
-| 9      | `LibraryCount`       | uint8  | Files in the library table.                                                     |
+| 7      | `FunctionCount`      | uint8  | Entries in this file's entry table: a library's own functions, 0 in a script.   |
+| 8      | Reserved             | uint8  | 0.                                                                              |
+| 9      | `LibraryCount`       | uint8  | Files in the library table, 0 in a library and at most 16.                      |
 | 10     | `BindingCount`       | uint8  | Records in the binding table.                                                   |
 | 11     | Reserved             | uint8  | 0.                                                                              |
 | 12     | `InstructionCount`   | uint16 | This file's own instructions, 4 B each, at most 65,535.                         |
@@ -260,19 +267,19 @@ The code comes first and the data section directly behind it. The code starts at
 | Reserved (bit 4) | Not used by a script file. |
 | Slot (bits 8-15) | The uint8 slot a load-on-boot script loads into. |
 
-The header's two count relations are equalities: `CellCount` = `LocalCellCount` + the sum of the `CellCount` of every file in the library table, and `FunctionCount` = `LocalFunctionCount` + the sum of the `FunctionCount` of every file in it. A broken cell relation, or a `LocalCellCount` above `CellCount`, is refused with `SCRIPT_REFUSE_STACK` and the value that failed; a broken function relation is refused with `SCRIPT_REFUSE_HEADER` and the file id. A record's `entry` indexes its own body's instruction array, so the loader checks a local record's `entry` against this file's array and a library's against that library's array.
+The header's fields fill its 32 bytes exactly, and there is one count relation, the cell one: `CellCount` = `LocalCellCount` + the sum of the `CellCount` of every file in the library table. A broken relation, or a `LocalCellCount` above `CellCount`, is refused with `SCRIPT_REFUSE_STACK` and the value that failed. The function count is no relation between files: a caller states no count of a file it does not own, so `Call` carries the callee's instruction index and `CallLib` a slot and an index the loader resolves against the callee's own entry table. A script states 0 in `FunctionCount` and a library states 0 in `LibraryCount`, because the entry table belongs to a library and the library table to a script; a `LibraryCount` above 16 exceeds the 4-bit slot a `CallLib` carries, and either is refused with `SCRIPT_REFUSE_HEADER` and the file id. A library's `entry` indexes that library's own instruction array, so the loader checks an entry against the array it belongs to.
 
 A header whose `Reserved` field is not 0, or whose `DescriptionLength` is 1-3 - too short for the description block's 4-byte hash - is inconsistent and refused with `SCRIPT_REFUSE_HEADER`.
 #### Body
 The instructions are the body, and the data section behind them is read from the same file. An instruction is decoded by the opcode in the high byte of its first word, and its second word is the parameter, so the body decodes from its first word alone.
 
-A branch target and a function entry are instruction indices, and every instruction is two words, so a target inside an instruction is impossible by arithmetic. The loader checks that a target lies inside the instruction-word part and nothing more.
+A branch target, a `Call` target and a library entry are instruction indices, and every instruction is two words, so a target inside an instruction is impossible by arithmetic. The loader checks that a target lies inside the instruction-word part and nothing more.
 
 A body's addresses are checked against its own counts: this file's cell indices against `LocalCellCount` and its constant offsets against `DataCount`, a library's against that library's own `CellCount` and `DataCount`. A binding's range is checked against `CellCount`, because a binding mirrors a field into the whole loaded cell space and may name a linked body's cells.
 
-A library body is linked, not copied into the file. The file's own function-record part already lists the linked bodies' records after the local ones, in library order. At load the loader appends the library's instructions after the script's own, its data after the script's own data, and its cells after the script's own. The cell base of the first linked body is the header's `LocalCellCount`, and each later one is the previous library's cell base plus its `CellCount`; the data base of the first linked body is the file's `DataCount`, and each later one is the previous library's data base plus its `DataCount`. It then rebases the appended range in full: the instruction-word base is added to every branch target and to each appended record's `entry`; the data base is added to every constant offset a parameter carries; the cell base is added to every cell index a parameter carries, that is to every `Push` and `Store`; the record base - the index of the library's first record in the calling file's table - is added to every `Call` and `Return` record operand. An address the script forms on the stack - the source and destination of a `Copy`, the index of a `PushN` or `PullN`, the constant offset of a `CopyFromConst` - is a cell or data value rather than a parameter, so the loader neither rebases nor range-checks it and the app writes it against the whole loaded cell space; its range is a runtime `OPERAND` fault, and only a constant offset a parameter carries, in `PushConst` and the four field operations, is checked at load. A library that a record needs and does not find refuses the load.
+A library body is linked, not copied into the file. At load the loader appends the library's instructions after the script's own, its data after the script's own data, and its cells after the script's own. The cell base of the first linked body is the header's `LocalCellCount`, and each later one is the previous library's cell base plus its `CellCount`; the data base of the first linked body is the file's `DataCount`, and each later one is the previous library's data base plus its `DataCount`. It then rebases the appended range in full: the instruction-word base is added to every branch target and every `Call` target; the data base is added to every constant offset a parameter carries; the cell base is added to every cell index a parameter carries, that is to every `Push` and `Store`; and each `CallLib` pair is replaced by that library's instruction-word base plus the `entry` its own table holds for it. An address the script forms on the stack - the source and destination of a `Copy`, the index of a `PushN` or `PullN`, the constant offset of a `CopyFromConst` - is a cell or data value rather than a parameter, so the loader neither rebases nor range-checks it and the app writes it against the whole loaded cell space; its range is a runtime `OPERAND` fault, and only a constant offset a parameter carries, in `PushConst` and the four field operations, is checked at load. A `CallLib` slot is checked against `LibraryCount` and every library the table names is checked for presence, so no call reaches a body that was not appended.
 
-Linking is one level deep, a chosen limit rather than one the format derives: a library that names a library of its own, whose records address another body rather than its own (`LocalFunctionCount` not `FunctionCount`), or that declares binding records is refused with `SCRIPT_REFUSE_HEADER` and that library's file id. A binding is a script's own block I/O and the header has one `BindingCount` with no local counterpart, so a library's bindings could only be dropped.
+Linking is one level deep, a chosen limit rather than one the format derives: a library that names a library of its own, which is a `LibraryCount` above 0, or that declares binding records is refused with `SCRIPT_REFUSE_HEADER` and that library's file id. A binding is a script's own block I/O and the header has one `BindingCount` with no local counterpart, so a library's bindings could only be dropped.
 #### Description Block
 | Offset | Name | Size | Note |
 | ------ | ---- | ---- | ---- |
@@ -281,7 +288,7 @@ Linking is one level deep, a chosen limit rather than one the format derives: a 
 
 The description block is optional. Its hash covers the file's bytes from offset 0 through the last binding record, so a body edited outside the app no longer matches the metadata the app holds, and the load logs that mismatch.
 
-The hash is CRC-32 in the ISO-HDLC form the image CRC uses: reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF` and the register inverted at the end, so `CRC32("123456789")` is `0xCBF43926`. `ConstantHash` in the header is the same function over the whole `CON_XXX` file. **OPEN** - the payload's fields are undecided. The payload carries the names, types, prose, input UI specifications and struct view of the script ([[App/Service Views/Script|the app]]); none of it reaches the device's execution.
+The hash is CRC-32 in the ISO-HDLC form the image CRC uses: reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF` and the register inverted at the end, so `CRC32("123456789")` is `0xCBF43926`. `ConstantHash` in the header is the same function over the whole `CON_XXX` file. **OPEN** - the payload's fields are undecided. The payload carries the names, types, prose, input UI specifications and struct view of the script, and the names, in and out counts and scope of its local functions ([[App/Service Views/Script|the app]]); none of it reaches the device's execution, because a local function is compiled into the body and no table on the device describes it.
 #### Data Section
 The data section holds this file's own constants, one data word each and in no fixed order. A literal wider than a cell occupies consecutive data words in cell order, so a `Name` occupies four data words and a `Matrix` one data word per element in row-major order. A constant is read by its data-word offset from the first data word: `PushConst` pushes one data word, and `CopyFromConst` copies a run of them into cells. A constant is written once by the app, at compile time, and the file's bytes are its only copy; the loaded slot carries its own copy of the data section beside the code that reads it.
 
@@ -289,19 +296,19 @@ A script that shares constants with other scripts names a device-scope constant 
 #### Load Order
 A load checks in this order and refuses at the first failure, naming the code and the item.
 1. The file id is inside the file table and the file is present.
-2. The header is complete and the parts its counts imply are inside the file.
+2. The header is complete, the parts its counts imply are inside the file, and its counts fit its kind: a script states 0 in `FunctionCount`, a library states 0 in `LibraryCount`, and no file names more than 16 libraries.
 3. Properties bit 3 is set: a previous-format file is refused rather than decoded.
 4. The named slot is below `MAX_SCRIPTS` and free: a slot at or above `MAX_SCRIPTS` refuses with `SCRIPT_REFUSE_OPERAND` and the slot as its item, and an occupied slot with `SCRIPT_REFUSE_OCCUPIED`, the item the slot, leaving the occupant untouched and creating no record.
 5. `CellCount` and `StackDepth` fit this target, and `LocalCellCount` fits inside `CellCount`: a `StackDepth` outside 1-32, a `CellCount` above this target's cell budget or a `LocalCellCount` above `CellCount` refuses with `SCRIPT_REFUSE_STACK`.
 6. Every library file in the table is present.
 7. The constant file `ConstantFileId` names is present and its bytes hash to `ConstantHash`: an absent file refuses with `SCRIPT_REFUSE_CONSTANT`, a mismatch with `SCRIPT_REFUSE_CONSTANT_HASH`, and an id of `0xFFFF` skips the check.
-8. `LocalFunctionCount` is at most `FunctionCount`, and every record's entry and every branch target lies inside the instruction-word part.
+8. Every branch target, every `Call` target and every `CallLib` slot lies inside its space: a slot at or above `LibraryCount`, or a target outside the instruction-word part, refuses with `SCRIPT_REFUSE_TARGET` and the parameter word.
 9. Every instruction decodes: its opcode is assigned and its parameter lies inside its space.
 10. Every constant offset is below `DataCount`.
 11. Every binding's block field exists, its type and size match the field, and a write binding names a writable field.
-12. Every library file's header is complete, the parts its counts imply are inside the file, its own `StackDepth` does not exceed the calling file's `StackDepth`, its counts close this file's counts exactly, and its cells fit: a short header, a declared part outside the file or a record count that leaves records outside the table refuses with `SCRIPT_REFUSE_HEADER`, a `StackDepth` outside 1-32 or one above the calling file's, or a cell sum that does not equal `CellCount`, with `SCRIPT_REFUSE_STACK`.
-13. Every library file passes the body checks before it is appended: its words decode, every index is inside its own space, its branch targets and record entries lie inside its own instruction-word part, and every constant offset is inside its own data section. An unassigned opcode refuses with `SCRIPT_REFUSE_ENCODING`, an index or constant offset outside its space with `SCRIPT_REFUSE_OPERAND`, and a branch target or record entry outside its instruction-word part with `SCRIPT_REFUSE_TARGET`.
-14. The cells, the stack, the word copy, the data copy and the records are allocated in one block, the body is copied, the linked bodies are appended and rebased - branch targets, cell indices, constant offsets, record `entry` and record operands - and the slot becomes Stopped or Running.
+12. Every library file's header is complete, the parts its counts imply are inside the file, its `LibraryCount` is 0, its own `StackDepth` does not exceed the calling file's `StackDepth`, its cells close this file's cell relation exactly, and its cells fit: a short header, a declared part outside the file, a library that names a library of its own or a library that declares binding records refuses with `SCRIPT_REFUSE_HEADER`; a `StackDepth` outside 1-32 or one above the calling file's, or a cell sum that does not equal `CellCount`, with `SCRIPT_REFUSE_STACK`.
+13. Every library file passes the body checks before it is appended: its words decode, every index is inside its own space, its branch targets lie inside its own instruction-word part, and every constant offset is inside its own data section; every `CallLib` into it names a function index below its `FunctionCount`, and the entry that index holds is resolved here. An unassigned opcode refuses with `SCRIPT_REFUSE_ENCODING`, an index or constant offset outside its space with `SCRIPT_REFUSE_OPERAND`, and a branch target outside its instruction-word part, or a `CallLib` pair that library cannot resolve, with `SCRIPT_REFUSE_TARGET`.
+14. The cells, the stack, the word copy and the data copy are allocated in one block, the body is copied, the linked bodies are appended and rebased - branch targets, `Call` targets, cell indices, constant offsets, and each `CallLib` pair replaced by the instruction index of its entry - and the slot becomes Stopped or Running.
 15. A description block whose hash does not match the file is logged and the load proceeds.
 ### Binding Record
 A binding record is 12 bytes: its fields take 11 and one byte is reserved, so the `ValueInfo` word stays 4-byte aligned in a table read sequentially.
@@ -322,13 +329,13 @@ A failure names its kind. A refusal is a load result of `uint8` where 0 is a loa
 | ---- | ---- | ---------- |
 | 0 | `SCRIPT_REFUSE_NONE` | The script loaded. |
 | 1 | `SCRIPT_REFUSE_ID` | The file id is outside the file table or no such file exists. |
-| 2 | `SCRIPT_REFUSE_HEADER` | The header is short, or a part it declares lies outside the file. |
+| 2 | `SCRIPT_REFUSE_HEADER` | The header is short, a part it declares lies outside the file, or a count contradicts the file's kind. |
 | 3 | `SCRIPT_REFUSE_ENCODING` | Properties bit 3 is clear, or an opcode is unassigned. |
 | 4 | `SCRIPT_REFUSE_OCCUPIED` | The named slot already holds a loaded script. |
 | 5 | `SCRIPT_REFUSE_STACK` | `StackDepth` is 0 or above this target's limit, `CellCount` is above this target's cell budget, or the cell space cannot be allocated. |
 | 6 | `SCRIPT_REFUSE_LIBRARY` | A library file in the table is absent. |
-| 7 | `SCRIPT_REFUSE_TARGET` | A branch target or a function entry lies outside the instruction-word part. |
-| 8 | `SCRIPT_REFUSE_OPERAND` | A cell index, constant offset, function record index or immediate lies outside its space. |
+| 7 | `SCRIPT_REFUSE_TARGET` | A branch target, a `Call` target or a library entry lies outside the instruction-word part, or a `CallLib` pair names no function. |
+| 8 | `SCRIPT_REFUSE_OPERAND` | A cell index, constant offset or immediate lies outside its space. |
 | 9 | `SCRIPT_REFUSE_CONSTANT` | `ConstantFileId` names a constant file that is not present. |
 | 10 | `SCRIPT_REFUSE_CONSTANT_HASH` | The constant file is present and its bytes hash to a value other than `ConstantHash`. |
 | 11 | Reserved | Not used by this format; no load produces it. |
@@ -346,8 +353,8 @@ The item that travels with a refusal is the offending thing rather than a messag
 | 4 | The slot. |
 | 5 | The value that failed: `StackDepth`, `CellCount`, `LocalCellCount` or a library's `StackDepth`. |
 | 6 | The absent library's file id. |
-| 7 | The branch target or record `entry`. |
-| 8 | The cell index, constant offset, record index or slot. |
+| 7 | The branch target, `Call` target or `CallLib` parameter word. |
+| 8 | The cell index, constant offset or slot. |
 | 9, 10 | The constant file id. |
 | 12, 13 | The binding record index. |
 | 14 | The bytes the load asked for, `0xFFFF` above 65,535. |
