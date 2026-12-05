@@ -20,6 +20,85 @@ Widget _editorCard(List<Widget> children) => Card(
 );
 
 extension on _ScriptEditorPageState {
+  /// The document as TEXT: the language highlighted from the parser's own tokens, and every
+  /// diagnostic at its own span.
+  ///
+  /// This is the pane the owner asked for - "text editor + a symbolic viewer built on top of that"
+  /// - and it is the page's document: Upload compiles this text (`_document`), so nothing here is
+  /// a preview of some other model. It never rewrites what was typed: a highlight is a style over
+  /// a range, so an indent stays one tab and an alignment keeps its spaces.
+  Widget _textCard(ScriptDraft draft) {
+    final theme = Theme.of(context);
+    final document = _document(draft);
+    final refusal = document.refusal;
+    final text = document.text;
+    final edited = _documentText != null;
+    final lines = text == null ? 0 : '\n'.allMatches(text).length + 1;
+    return _editorCard([
+      ScriptCardHeading(
+        'Text',
+        icon: Icons.code,
+        count: text == null ? null : '${text.length} chars · $lines lines',
+      ),
+      Text(
+        'The document this editor compiles. The highlighting is the parser\'s own lexing, and a '
+        'diagnostic is underlined where it happens, with the compiler\'s name for it.',
+        style: theme.textTheme.bodySmall,
+      ),
+      const SizedBox(height: Spacing.sm),
+      if (refusal != null)
+        // The draft cannot be written as the language's text at all (an input with no field, an
+        // instruction with no statement). That refusal is named, and nothing is invented here.
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: Spacing.sm),
+          child: Text(
+            refusal,
+            style: theme.textTheme.bodySmall?.copyWith(color: kError),
+          ),
+        )
+      else ...[
+        if (edited)
+          Padding(
+            padding: const EdgeInsets.only(bottom: Spacing.sm),
+            child: Text(
+              'You have typed into this text, so it is the document: Upload compiles exactly what '
+              'stands here, and the cards below still edit the draft it was printed from.',
+              style: theme.textTheme.bodySmall?.copyWith(color: kOrange),
+            ),
+          ),
+        ScriptTextEditor(
+          controller: _textController,
+          onChanged: _onDocumentChanged,
+        ),
+        const SizedBox(height: Spacing.md),
+        ScriptCardHeading(
+          'Diagnostics',
+          count: _textSpans.isEmpty
+              ? null
+              : '${_textSpans.where((p) => p.diagnostic.severity == ScriptDiagnosticSeverity.error).length} '
+                    'error(s), '
+                    '${_textSpans.where((p) => p.diagnostic.severity == ScriptDiagnosticSeverity.warning).length} '
+                    'warning(s)',
+        ),
+        if (_textRefusal != null && _textSpans.isEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: Spacing.sm),
+            child: Text(
+              _textRefusal!,
+              style: theme.textTheme.bodySmall?.copyWith(color: kError),
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.only(top: Spacing.sm),
+          child: ScriptDiagnosticsView(
+            diagnostics: _textSpans,
+            onTap: _selectDiagnostic,
+          ),
+        ),
+      ],
+    ]);
+  }
+
   Widget _controlsCard() {
     final theme = Theme.of(context);
     return _editorCard([

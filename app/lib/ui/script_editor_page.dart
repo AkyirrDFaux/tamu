@@ -8,6 +8,8 @@
 /// loaded script, applies it live by reloading.
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../core/device_db.dart' show DeviceDatabase;
@@ -15,12 +17,14 @@ import '../core/diagnostics.dart';
 import '../core/register_client.dart';
 import '../core/script_client.dart';
 import '../core/script_description.dart' show scriptBodyHash;
+import '../core/script_diagnostics.dart';
 import '../core/script_document.dart';
 import '../core/script_draft.dart';
 import '../core/script_errors.dart';
 import '../core/script_fault.dart';
 import '../core/script_file.dart';
 import '../core/script_functions.dart';
+import '../core/script_highlight.dart';
 import '../core/script_instructions.dart';
 import '../core/script_readable.dart';
 import '../core/script_source_store.dart';
@@ -33,6 +37,7 @@ import 'formatters.dart';
 import 'script_instruction_picker.dart';
 import 'script_readable_view.dart';
 import 'script_symbol_picker.dart';
+import 'script_text_editor.dart';
 import 'script_value_dialog.dart';
 import 'script_widgets.dart';
 import 'theme.dart';
@@ -96,6 +101,35 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
 
   final _statusText = <ScriptValueCategory, List<String>>{};
 
+  // ---------------------------------------------------------------------------
+  // The document's text
+  // ---------------------------------------------------------------------------
+
+  /// The document as TEXT, when the user has typed into the pane.
+  ///
+  /// Null means "the draft prints the document" - the state the page opens in, and the state a
+  /// draft-card edit puts it back in. A non-null value is the document the user wrote, and it is
+  /// what Upload compiles: `Script Language.md:1` makes the text the whole program, so the pane
+  /// and the cards can never be compiled against two different documents in one keystroke.
+  String? _documentText;
+
+  /// The pane's controller: the text and its painted spans.
+  final ScriptHighlightingController _textController =
+      ScriptHighlightingController();
+
+  /// The diagnostics the last compile of the text produced, placed on the text: what the field
+  /// underlines and the card lists, so a row and its underline are one range.
+  List<ScriptDiagnosticSpan> _textSpans = const [];
+
+  /// The last compile's refusal, in `NAME (line N): sentence` form: a text that does not compile
+  /// keeps the device's file, and the pane says which name refused it and where.
+  String? _textRefusal;
+
+  /// The text compile runs when typing pauses, not on every keystroke.
+  Timer? _documentDebounce;
+
+  bool _textEdited = false;
+
   /// Which program the instructions card is editing: null = the main program, otherwise an
   /// index into [ScriptDraft.functions]. A local/macro function's body is edited like the main
   /// program; the app lays it out at assembly.
@@ -138,12 +172,25 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   int get _slot => widget.slot ?? widget.fileId;
 
   /// State update used by the part-file extensions (setState is @protected).
-  void _rebuild(VoidCallback fn) => setState(fn);
+  ///
+  /// It mirrors the draft's printed text into the pane afterwards, so a card edit and the text the
+  /// page would compile stay one document while the user has not typed into the pane.
+  void _rebuild(VoidCallback fn) {
+    setState(fn);
+    _syncDocument();
+  }
 
   @override
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _documentDebounce?.cancel();
+    _textController.dispose();
+    super.dispose();
   }
 
   @override
@@ -218,6 +265,10 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       // so it is read once per open: a field the device does not answer for stays out of the map
       // and the compile names it, instead of the write guessing a type or a size.
       await _scriptFields(draft);
+      // The pane opens on the document the draft prints, with its diagnostics already placed.
+      _syncDocument();
+      final opened = _documentText == null ? _document(draft).text : null;
+      if (opened != null) _compileDocumentText(opened);
       await _refresh();
     } catch (e) {
       // A device read can fail/time out (busy bus) or the file can be malformed: show a
@@ -315,7 +366,96 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     }
   }
 
-  void _touch() => setState(() => _dirty = true);
+  void _touch() {
+    setState(() => _dirty = true);
+    _syncDocument();
+  }
+
+  // ---------------------------------------------------------------------------
+  // The document's text
+  // ---------------------------------------------------------------------------
+
+  /// The document's text, and the refusal when the draft cannot be written as one.
+  ///
+  /// The pane's own text once it has been edited; otherwise what the draft prints
+  /// (`script_document.dart`) - the same function Upload hands the compile, so the pane can never
+  /// show a document the write path would not compile.
+  ({String? text, String? refusal}) _document(ScriptDraft draft) {
+    final edited = _documentText;
+    if (edited != null) return (text: edited, refusal: null);
+    try {
+      return (text: printScriptDraft(draft), refusal: null);
+    } on ScriptDocumentRefusal catch (e) {
+      // An unbound input is the usual case: the language states an input as a `:=` alias, so a
+      // draft with a bound-less one has no text at all. The card shows the named refusal rather
+      // than inventing a document.
+      return (text: null, refusal: e.text);
+    }
+  }
+
+  /// Mirrors the draft's printed text into the pane while the user has not typed into it.
+  ///
+  /// Called after every draft edit, so the pane always opens on the document the cards describe.
+  /// Once the user types, the pane is the document and this does nothing: replacing typed text
+  /// would be exactly the reformat the card forbids.
+  void _syncDocument() {
+    if (_documentText != null) return;
+    final draft = _draft;
+    if (draft == null) return;
+    final document = _document(draft);
+    final text = document.text;
+    if (text == null) return;
+    if (_textController.text != text) _textController.text = text;
+  }
+
+  /// A keystroke in the pane: the text is the document now, and a compile follows when typing
+  /// stops.
+  void _onDocumentChanged(String text) {
+    setState(() {
+      _documentText = text;
+      _textEdited = true;
+      _dirty = true;
+    });
+    _documentDebounce?.cancel();
+    _documentDebounce = Timer(
+      const Duration(milliseconds: 300),
+      () => _compileDocumentText(text),
+    );
+  }
+
+  /// Compiles the document's text for the pane's diagnostics.
+  ///
+  /// The compile is the same one Upload runs (`compileScriptDocument`), so a diagnostic the pane
+  /// shows is the diagnostic that would refuse the write, with the compiler's own name and line.
+  void _compileDocumentText(String text) {
+    final draft = _draft;
+    if (!mounted || draft == null) return;
+    final compile = compileScriptDocument(
+      text,
+      fields: _fields,
+      properties: draft.properties,
+    );
+    final spans = scriptHighlightSpans(text);
+    final placed = scriptDiagnosticSpans(
+      text,
+      compile.diagnostics,
+      spans: spans,
+    );
+    setState(() {
+      _textSpans = placed;
+      _textRefusal = compile.ok ? null : compile.refusalText;
+    });
+    _textController.setDiagnostics(placed, highlight: spans);
+  }
+
+  /// Selects a diagnostic's span in the pane, so the row a reader taps and the underline are the
+  /// same range.
+  void _selectDiagnostic(ScriptDiagnosticSpan placed) {
+    _textController.selection = TextSelection(
+      baseOffset: placed.offset,
+      extentOffset: placed.end,
+    );
+  }
 
   // ---------------------------------------------------------------------------
   // Persistence / validity
@@ -325,14 +465,21 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
     final draft = _draft;
     if (draft == null) return;
     if (!await _ensureValid(draft)) return;
+    final document = _document(draft);
+    final text = document.text;
+    if (text == null) {
+      await _refuseCompile(document.refusal ?? 'the document has no text');
+      return;
+    }
     setState(() => _busy = true);
-    // The document's TEXT is compiled (`script_write.dart` -> `compileScriptDocument`): a draft
+    // The document's TEXT is compiled (`script_write.dart` -> `compileScriptDocument`): a document
     // that does not prove out refuses by name before the storage write runs, so the device keeps
-    // the file it already holds. There is no second path and no draft-compile fallback.
+    // the file it already holds. There is no second path and no draft-compile fallback, and the
+    // text is the pane's own text when the user typed one (`_document`).
     final ScriptTextWrite result;
     try {
       result = await writeScriptText(
-        printScriptDraft(draft),
+        text,
         fields: await _scriptFields(draft),
         properties: draft.properties,
         write: (image) => _storage.writeFile(_fileName, image),
@@ -354,7 +501,21 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         _image = result.image;
       }
     });
-    if (result.written) await _rememberSource(draft, result.image!);
+    if (result.written) {
+      // The source record describes the DRAFT the pane prints. A text the user wrote is not that
+      // draft, so no record is kept for it: a record that recompiles to a different script would
+      // be worse than none, and reopening falls back to the by-name refusal. The store keeps text
+      // once the document layer does (TODO.md, the text editor's opening).
+      if (_textEdited) {
+        AppDiagnostics.log(
+          'app',
+          'Uploaded $_fileName from edited text: no source record is kept for it, so reopening '
+          'this file will refuse the compiled body by name.',
+        );
+      } else {
+        await _rememberSource(draft, result.image!);
+      }
+    }
     showNotice(result.written ? 'Uploaded $_fileName' : 'Upload failed');
     if (result.written && widget.loaded && mounted) {
       final reload = await confirmDialog(
@@ -508,14 +669,20 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   /// The compile step's own refusal (`ScriptDocumentRefusal` from the printer, or the compile's
   /// named fault) is a problem too: a body that cannot be proven would be a file the loader
   /// rejects, so Check names it and the upload refuses on it instead of writing.
-  List<String> _validate(ScriptDraft draft) => [
-    ...validateScriptLines(draft.lines, draft.validationContext),
-    ...validateScriptFunctions(
-      mainLines: draft.lines,
-      functions: draft.functions,
-    ),
-    ..._compileProblems(draft),
-  ];
+  List<String> _validate(ScriptDraft draft) {
+    // A document the user typed is checked by compiling THAT text: the line model's validation
+    // reads the draft's instructions, which are no longer this document, and two opinions about
+    // two different documents is exactly what the pane exists to avoid.
+    if (_documentText != null) return _compileTextProblems(draft);
+    return [
+      ...validateScriptLines(draft.lines, draft.validationContext),
+      ...validateScriptFunctions(
+        mainLines: draft.lines,
+        functions: draft.functions,
+      ),
+      ..._compileProblems(draft),
+    ];
+  }
 
   /// The compile refusal as one named line, or empty when the draft compiles. The image is
   /// discarded here: the write path compiles the same text again to send it.
@@ -523,22 +690,29 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   /// It goes through the same door the upload does - `printScriptDraft` then
   /// `compileScriptDocument` - so Check and Upload can never disagree about a script.
   List<String> _compileProblems(ScriptDraft draft) {
-    try {
-      final text = printScriptDraft(draft);
-      final compile = compileScriptDocument(
-        text,
-        fields: _fields,
-        properties: draft.properties,
-      );
-      if (compile.ok) return const [];
-      return [
-        compile.refusalText,
-        for (final error in compile.errors) error.text,
-      ].where((line) => line.isNotEmpty).toList();
-    } on ScriptDocumentRefusal catch (e) {
-      return [e.text];
-    }
+    final document = _document(draft);
+    final text = document.text;
+    if (text == null) return [document.refusal ?? 'the document has no text'];
+    return _compileProblemsOf(text, draft);
   }
+
+  /// [text]'s own compile, as named lines: the same function the pane's diagnostics come from.
+  List<String> _compileProblemsOf(String text, ScriptDraft draft) {
+    final compile = compileScriptDocument(
+      text,
+      fields: _fields,
+      properties: draft.properties,
+    );
+    if (compile.ok) return const [];
+    return [
+      compile.refusalText,
+      for (final error in compile.errors) error.text,
+    ].where((line) => line.isNotEmpty).toList();
+  }
+
+  /// The problems of the pane's own text, which is the whole of the validation when it was typed.
+  List<String> _compileTextProblems(ScriptDraft draft) =>
+      _compileProblemsOf(_textController.text, draft);
 
   /// Runs [_validate]. Returns true when clean; otherwise records the problems, surfaces them,
   /// and returns false so the script is not assembled/uploaded.
@@ -572,10 +746,16 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       final draft = _draft;
       if (draft == null) return;
       if (!await _ensureValid(draft)) return;
+      final document = _document(draft);
+      final text = document.text;
+      if (text == null) {
+        await _refuseCompile(document.refusal ?? 'the document has no text');
+        return;
+      }
       final ScriptTextWrite result;
       try {
         result = await writeScriptText(
-          printScriptDraft(draft),
+          text,
           fields: await _scriptFields(draft),
           properties: draft.properties,
           write: (image) => _storage.writeFile(_fileName, image),
@@ -597,7 +777,9 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         _dirty = false;
         _image = result.image;
       });
-      await _rememberSource(draft, result.image!);
+      // Same rule as `_save`: a text the user typed is not the draft, so it keeps no source
+      // record (see the comment there).
+      if (!_textEdited) await _rememberSource(draft, result.image!);
     }
     await _client.unload(_slot);
     final ok = await _client.load(widget.fileId, _slot);
@@ -728,6 +910,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       children: [
         if (widget.loaded) _controlsCard(),
         if (!widget.loaded) _storedNotice(),
+        _textCard(draft),
         _functionCard(draft),
         _valueSection(draft, ScriptValueCategory.input),
         _valueSection(draft, ScriptValueCategory.output),

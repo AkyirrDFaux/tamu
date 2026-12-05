@@ -130,6 +130,12 @@ const Color kSymVariable = Color(0xFF64B5F6); // blue
 const Color kSymConstant = Color(0xFFCE93D8); // purple
 const Color kSymPredefine = Color(0xFF81C784); // green
 
+/// The text editor's comment ink. The other kinds it paints take a token above (see
+/// `script_text_editor.dart`, [ScriptSyntaxPalette]); a comment needed one of its own because
+/// every grey the palette has carries a different meaning here (punctuation is `kTextMuted`, a
+/// disabled row is `kTextDisabled`) and a comment must stay readable: this is 6.00:1 on a card.
+const Color kSynComment = Color(0xFFB0BEC5);
+
 // ---------------------------------------------------------------------------
 // Scales
 // ---------------------------------------------------------------------------
