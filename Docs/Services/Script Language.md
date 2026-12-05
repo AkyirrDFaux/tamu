@@ -6,7 +6,7 @@ The text is the whole [[Services/Script|Script]], and every declaration sits abo
 - A header ends in `:` and takes its condition or its parameter list in parentheses: `while (true):`, never `while true:`. The headers are `struct`, `fn`, `if`, `else`, `else if`, `while` and `for`, and nothing else opens a block. A line deeper than the one above it under anything but a header is refused with its line number.
 - An `else if (cond):` on one line is an `else` whose block holds one `if`, the same tree as `else` alone with the `if` indented under it, and the printer writes the shorter form.
 - A comment runs from `//` to the end of its line, and there is no other comment form.
-- `:=` declares a name and `=` stores into one already declared, so an assignment never declares anything.
+- `:=` binds a name to a field; `=` initialises a declaration or stores into a name already declared, so an assignment never declares anything.
 - The printer writes one statement per line, one blank line between two functions and none elsewhere, and no line it writes is one the grammar refuses.
 ### Lexical Rules
 A token is one of the forms below, and a character that begins none of them is refused with its line number.
@@ -29,9 +29,9 @@ declaration    = binding | constant | variable | struct | fn-declaration
 
 binding        = ( "input" | "output" | "sync" ) type IDENT ":=" field eol
 field          = IDENT "." IDENT
-constant       = "const" type IDENT ":=" constant-value eol
+constant       = "const" type IDENT "=" constant-value eol
 constant-value = ( "-"? literal ) | bracketed
-variable       = type IDENT ( ":=" expression )? eol
+variable       = type IDENT ( "=" expression )? eol
 struct         = "struct" IDENT ":" eol INDENT ( scalar-type IDENT eol )+ DEDENT
 fn-declaration = "(" result-list? ")" "fn" IDENT "(" parameter-list? ")" ":" eol block
 result-list    = parameter ( "," parameter )*
@@ -101,9 +101,9 @@ There is one numeric type and no `int` and `float` split: every number is Q16.16
 
 A `number` position is an assignment, an initialiser, an argument, a `return`, an element of a bracketed literal or an operand of arithmetic, and a comparison's operand is not one: it compares in its own representation. A literal takes the type of its site, `true` is 1 and `false` is 0, and a hex literal at a `colour` site is the cell's 32-bit value, so `0xFF8040FF` is R 0xFF, G 0x40, B 0x80, A 0xFF. A bracketed literal holds one expression per element, filling a vector's elements or a struct's fields in order, and a count that disagrees with a vector's n is refused with `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration.
 ### Bindings
-A binding names a field of the device's [[Services/Register|Register]] and the cell or cells that mirror it, written with `:=` because it declares a name rather than storing into one. `input` reads the field into its cells, `output` writes its cells into the field, and `sync` does both, for a field the body reads and writes: `input number lux := LDR.LUX`, `output number bright := Panel.Brightness`, `sync number gain := Panel.Gain`.
+A binding names a field of the device's [[Services/Register|Register]] and the cell or cells that mirror it, written with `:=` because it links the name to a field rather than storing into it. `input` reads the field into its cells, `output` writes its cells into the field, and `sync` does both, for a field the body reads and writes: `input number lux := LDR.LUX`, `output number bright := Panel.Brightness`, `sync number gain := Panel.Gain`.
 
-The name before `:=` is the body's own and the name after it is the field's, written `Block.Field`. The field is reachable through no other form: no expression reads or writes `LDR.LUX`, and the binding's left name is what the body names.
+The name before the binding's `:=` is the body's own and the name after it is the field's, written `Block.Field`. The field is reachable through no other form: no expression reads or writes `LDR.LUX`, and the binding's left name is what the body names.
 
 An `input`'s cells hold the field's copy, and a store into one is refused with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name, because the next dispatch overwrites it. An `output`'s cells are the body's to write and are read back as what the body last wrote, and a `sync`'s cells are both.
 
@@ -117,15 +117,15 @@ A struct may be a binding when its fields match the block's keys exactly, in cou
 
 No struct holds another: a field's type is a scalar or a vector, never a struct's name, and a bracketed literal that fills a struct's field is a vector's literal.
 ### Constants
-A `const` is a compile-time value: one signed literal or one bracketed literal, and its name is never assignable. `const number DUSK := 50` is one data word, and `const vector<3> WARM := [1, 0.8, 0.6]` is three, so a constant is a run of data words in the file's data section rather than a cell. Nothing evaluates an expression before the file is written, so no initialiser is more than a literal. An assignment to a constant's name is refused with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name.
+A `const` is a compile-time value: one signed literal or one bracketed literal, and its name is never assignable. `const number DUSK = 50` is one data word, and `const vector<3> WARM = [1, 0.8, 0.6]` is three, so a constant is a run of data words in the file's data section rather than a cell. Nothing evaluates an expression before the file is written, so no initialiser is more than a literal. An assignment to a constant's name is refused with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name.
 ### Variables
-A variable is a cell or a run of cells the body owns: `number prev := 0`, `index n`, `bool lit := false`. The initialiser is optional, and a variable without one starts at 0. A variable is one cell per scalar and n per `vector<n>`, and a struct variable is its fields' cells. A declaration inside a block declares a variable of the same kind: it takes its cells in the order its declaration is written, among the variables, and its name is visible from its line to the end of that block. An assignment targets a variable, an `output`'s name, a `sync`'s name, a parameter, a field of one of them, or one element of a vector, `tint[0] = 0.2`, whose index is a cell offset the compile fixes.
+A variable is a cell or a run of cells the body owns: `number prev = 0`, `index n`, `bool lit = false`. The initialiser is optional, and a variable without one starts at 0. A variable is one cell per scalar and n per `vector<n>`, and a struct variable is its fields' cells. A declaration inside a block declares a variable of the same kind: it takes its cells in the order its declaration is written, among the variables, and its name is visible from its line to the end of that block. An assignment targets a variable, an `output`'s name, a `sync`'s name, a parameter, a field of one of them, or one element of a vector, `tint[0] = 0.2`, whose index is a cell offset the compile fixes.
 ### Functions
 A signature is its results first, then `fn`, then its name and its parameters: `(number x, number y) fn g(number z, number w):` states two results and two parameters, and `() fn note(number v):` states no results. A function is visible in the whole program, above its declaration or below it.
 
 The parameter count and the result count are part of the signature, and a call site of another count is refused at compile and names the call. Results are returned in declaration order, `return a, b` for the two of `g`, and a body that states results carries every one of them on every path. A body that states none writes `return` alone or falls off its last line.
 
-A call's results are taken by a parenthesised list of targets, `(lo, hi, -) = ends(quad)`, or by a struct whose fields match them in count and type, `eye e := corners(quad)`. A `-` drops the one result in its position: it holds that position so the count still matches the signature, and it is no value, so it appears in no other place — not in an argument list, not as a declaration's name, and not alone, where `- = g(x)` is refused.
+A call's results are taken by a parenthesised list of targets, `(lo, hi, -) = ends(quad)`, or by a struct whose fields match them in count and type, `eye e = corners(quad)`. A `-` drops the one result in its position: it holds that position so the count still matches the signature, and it is no value, so it appears in no other place — not in an argument list, not as a declaration's name, and not alone, where `- = g(x)` is refused.
 
 Structs flatten in both directions: a struct argument fills the parameters in field order, one argument per field, and a struct result fills a target's fields in order.
 
@@ -190,10 +190,10 @@ xmas's slot-0 light switch, in the settled form: two bindings, three constants, 
 // xmas slot 0: the panel lights when the room goes dark and the Script ends when the light returns.
 input number lux := LDR.LUX
 output number bright := Panel.Brightness
-const number ON := 100
-const number DARK := 15
-const number LIGHT := 50
-number prev := 0
+const number ON = 100
+const number DARK = 15
+const number LIGHT = 50
+number prev = 0
 bright = ON
 while (true):
 	if (lux <= DARK):
@@ -215,9 +215,9 @@ A short [[Services/Script|Script]] that walks a `vector<4>` with a selector and 
 input vector<4> quad := Panel.Quads
 output number spread := Panel.Spread
 (index seen, number low, number high) fn ends(vector<4> v):
-	number lo := v[0]
-	number hi := v[0]
-	index last := 0
+	number lo = v[0]
+	number hi = v[0]
+	index last = 0
 	for (number t, index i, v):
 		last = i
 		if (i == 0):
@@ -243,7 +243,7 @@ Every row is a place where a C or a Lua reader's reflex is wrong.
 | No header line: the setup holds the slot and the file name carries the name. | A header would be a second copy of a fact the storage already holds. |
 | No semicolon and no brace: the line ends a statement and a tab opens a block. | The line is the unit the picker shows and the printer emits. |
 | A header ends in `:` and its condition is parenthesised, `while (true):`. | One mark names the block and one names the condition, so neither is read off the line's shape. |
-| `:=` declares and `=` stores. | A declaration binds a name to a cell and a store writes one, and the two never mean each other. |
+| `:=` links a name to a field and `=` declares or stores. | A link names the field a block reads or writes, and a store writes a cell, so the two never mean each other. |
 | One numeric type: `3 / 2` is 1.5, with no `int`, no promotion and no truncation. | Every cell is Q16.16, and a second numeric type would be a second reading of the same 32 bits. |
 | `index` is a count, not a number: no arithmetic produces one and no value narrows into it. | A Q16.16 cell holds a fraction, and a count uses the whole 32 bits. |
 | `and`, `or` and `not` are words, not `&&`, `\|\|` and `!`. | A condition reads as the words the logic instructions are named for, and no symbolic logical operator exists. |
