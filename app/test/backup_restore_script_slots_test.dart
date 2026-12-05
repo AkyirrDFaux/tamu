@@ -6,8 +6,9 @@ import 'package:tamuapp/core/backup_format.dart';
 import 'package:tamuapp/core/backup_script.dart';
 import 'package:tamuapp/core/request_channel.dart';
 import 'package:tamuapp/core/script_client.dart';
+import 'package:tamuapp/core/script_disassembler.dart';
+import 'package:tamuapp/core/script_emitter.dart';
 import 'package:tamuapp/core/script_file.dart';
-import 'package:tamuapp/core/script_instructions.dart';
 
 import 'support/restore_core.dart';
 import 'support/restore_script_fixtures.dart';
@@ -55,37 +56,27 @@ BackupScript _hexConstantScript(int slot, String name, String hex) =>
       lines: const [],
     );
 
-/// The image a script item writes, so a test can seed the device with the SAME bytes (unchanged) or
-/// different ones (changed).
-List<int> _image(BackupScript script) => script.toDraft().toImage();
+/// The body a restore WRITES for [script]: the compiled v3 image, so a case can seed the device
+/// with the SAME bytes (unchanged) or different ones (changed).
+List<int> _image(BackupScript script) =>
+    compileArchivedScript(script.toDraft()).image;
 
-/// A script that CALLS one global function living in [library], so the image it writes carries a
-/// function-reservation record naming that library - the measurement a library change has to act on
-/// (and that a script which merely belongs to the same run does not have).
-BackupScript _libraryCaller(
-  int slot,
-  String name,
-  int library, {
-  int memoryOffset = 0x20,
-  int instructionOffset = 0x40,
-}) => BackupScript(
-  slot: slot,
-  functionName: name,
-  properties: const [],
-  inputs: const [],
-  outputs: const [],
-  variables: const [],
-  constants: const [],
-  lines: [BackupLine.of(ScriptLine.callTo(0))],
-  functions: [
-    BackupFunction(
-      name: 'Blink',
-      kind: 'Global',
-      library: library,
-      memoryOffset: memoryOffset,
-      instructionOffset: instructionOffset,
-    ),
-  ],
+/// A v3 body that LINKS the library file [library]: the header's library table names it
+/// (`Docs/Services/Script.md` "File Format"), which is what a restore measures a link from.
+///
+/// Written as a RAW file - a script the app stores as its own bytes, because it cannot decode it
+/// into a draft. That is the one route a v3 library link reaches a restore by today: an authored
+/// `Call` into a global function is refused by the compile (Issues.md E102 gap 2), so the semantic
+/// form never carries one.
+List<int> _v3Linker(int library) => ScriptEmitter.emit(
+  ScriptSource(
+    cellCount: 0,
+    localCellCount: 0,
+    stackDepth: 1,
+    instructions: [ScriptSourceInstruction.named('Halt')],
+    libraries: [library],
+    slot: 5,
+  ),
 );
 
 RestorePlan _plan(
@@ -558,44 +549,51 @@ void main() {
   });
 
   test(
-    'a changed library reloads exactly the script whose file references it',
+    'a changed library reloads exactly the script whose file links it',
     () async {
-      // Slot 1 calls a global function in the library; slot 2 does not. Both images are byte-identical
-      // to what the device holds, so the ONLY thing that can justify a reload is the measured link.
-      final caller = _libraryCaller(1, 'Beacon', 10);
+      // Slot 5 holds a v3 body that names SCR_00A in its library table; the library changed and
+      // slot 5's own bytes did not, so the ONLY thing that can justify a reload is the measured
+      // link. The body travels as a RAW file: an authored `Call` into a global function is refused
+      // by the compile (E102 gap 2), so a v3 library table is the reachable form of a link.
+      final linker = _v3Linker(10);
       final plain = _script(2, 'Selector');
-      final library = _script(
-        10,
-        'ForceBlink',
-        properties: ['Function library'],
-      );
-      final fake = _FakeCore(loaded: {1: 1, 2: 2});
-      fake.files['SCR_001'] = _image(caller);
+      final library = _script(10, 'ForceBlink', properties: ['Function library']);
+      final fake = _FakeCore(loaded: {2: 2, 5: 5});
+      fake.files['SCR_005'] = linker; // byte-identical: its own image did not change
       fake.files['SCR_002'] = _image(plain);
-      fake.files['SCR_00A'] = const [1, 2, 3];
+      fake.files['SCR_00A'] = const [1, 2, 3]; // the library differs
       install(fake);
-      final device = _device([caller, plain, library]);
-      final plan = _plan(device, _live());
+      final device = _device(
+        [plain, library],
+        files: [BackupFile(name: 'SCR_005', kind: 'Script', data: base64Encode(linker))],
+      );
+      final raw = device.files.single;
+      final plan = _plan(
+        device,
+        _live(),
+        extra: [
+          RestoreItem(
+            kind: RestoreKind.file,
+            device: device,
+            file: raw,
+            selected: true,
+          ),
+        ],
+      );
+      expect(plan.items.every((i) => i.ready), isTrue);
 
       final result = await applyRestorePlan(plan);
 
       final reload = result.scriptReload.single;
       print('linked library -> ${_reloadLine(reload)}');
-      expect(reload.changed.keys, [10]);
+      expect(reload.changed.keys, [10], reason: 'only the library changed');
       expect(reload.reloaded.keys, [
-        1,
-      ], reason: 'only the script that references it');
-      expect(reload.reloaded[1]!.why, contains('SCR_00A'));
-      expect(
-        reload.reloaded[1]!.why,
-        contains('function reservation'),
-        reason: 'the reason quotes the record it was decided from',
-      );
-      expect(reload.leftAlone, {
-        2: 2,
-      }, reason: 'the script that links nothing is not disturbed');
-      expect(fake.unloads, [1]);
-      expect(fake.loads, [1]);
+        5,
+      ], reason: 'only the script whose file names it');
+      expect(reload.reloaded[5]!.why, contains('SCR_00A'));
+      expect(reload.leftAlone, {2: 2}, reason: 'the script that links nothing is not disturbed');
+      expect(fake.unloads, [5]);
+      expect(fake.loads, [5]);
       expect(result.failed, 0, reason: result.failures.toString());
     },
   );
@@ -804,15 +802,14 @@ void main() {
 
     final result = await applyRestorePlan(plan);
 
-    // LENIENT: the file on the device is the image this script has always written. Read it back
-    // through the codec so the assertion is about the BYTES, not about rebuilding them the same
-    // way the write did.
-    expect(core.files['SCR_001'], script.toDraft().toImage());
-    expect(
-      BackupScript.fromImage(1, core.files['SCR_001']!).constants.single.value,
-      {'hex': '1234'},
-      reason: 'the odd digit is dropped, as before - it is not a refusal',
-    );
+    // LENIENT: the file on the device is the compiled v3 body this script has always written,
+    // carrying the constant `0x12 0x34` as its one data word (the odd `5` is dropped, not a
+    // refusal). Read the DATA back out of the image, so the assertion is about the bytes the write
+    // put there.
+    final written = core.files['SCR_001']!;
+    final header = ScriptDisassembler.readHeader(written);
+    expect(header.properties & ScriptImageProperties.encoding, isNot(0));
+    expect(ScriptDisassembler.disassemble(written).dataWords, [0x3412]);
 
     // COUNTED: one line, naming the script slot and the constant it was read from, and no failure.
     expect(result.hexWarnings, hasLength(1));
@@ -836,7 +833,12 @@ void main() {
 
     final result = await applyRestorePlan(_plan(_device([script]), _live()));
 
-    expect(core.files['SCR_001'], script.toDraft().toImage());
+    expect(
+      ScriptDisassembler.disassemble(
+        core.files['SCR_001']!,
+      ).dataWords,
+      [0x3412],
+    );
     expect(result.hexWarnings, isEmpty);
     expect(result.counts, isNot(contains('read short')));
   });

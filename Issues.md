@@ -2776,13 +2776,17 @@ through that path to 260 B, sha256
 `059a6318d4443d25e605b188086cef4b29ec3b343fa7ac6f8b733c5c5195aa1c` - byte-identical to the image
 proven on the device in t_f32a272a, frozen at `app/test/fixtures/xmas/SCR_xmas_v3.bin`.
 
-Four gaps remain. (1) The restore/backup lane still writes the previous generation:
-`backup_restore.dart` (`RestoreKind.script`) rebuilds `script.toDraft().toImage()`, and
-`sameScript`/`backup_capture.dart` rebuild and compare with the same encoder. `BackupScript`'s
-semantic form carries no binding records, no per-constant field type and no frame layout, so
-compiling it would refuse every archived script with a declared input or output
-(`SCRIPT_COMPILE_NO_BINDING`) instead of restoring it; a v3 archive schema is its own card. Until
-then a restore still writes a body the v3 loader refuses. (2) A `Call` naming a GLOBAL function is
+Three gaps remain; gap 1 is CLOSED (card t_2d793cab). (1) The restore/backup lane now writes the
+compiled body: `backup_restore.dart` (`RestoreKind.script`) goes `BackupScript.toDraft()` ->
+`compileArchivedScript` (`ScriptDraft` -> `compileScript` -> `ScriptEmitter`) -> `writeScriptDraft`,
+and `sameScript` compares the bytes the device holds with that compiled image - never with the
+previous generation's encoder on either side. A v3 archive that links a library is measured from its
+header's library table (`linkedLibraries` reads both generations). `BackupScript`'s semantic form
+still carries no binding records, no per-constant field type and no frame layout, so an archived
+script that declares an input or output is REFUSED by name (`SCRIPT_COMPILE_NO_BINDING`, item = the
+declaration) and nothing is written; a v3 archive schema that could carry those is a Docs decision.
+A captured v3 body the app cannot decode is archived as its own bytes and restored unchanged (gap
+4). (2) A `Call` naming a GLOBAL function is
 refused by the write path (`SCRIPT_COMPILE_NO_FUNCTION`, item = the function index), because the
 compile does not write library reservation records; the editor can still author such a call, so
 that script cannot be uploaded (the old writer emitted a reservation record). (3) The core on the

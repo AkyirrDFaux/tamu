@@ -104,10 +104,12 @@ Future<BackupDevice?> captureDevice(
   ];
 
   // Scripts: decode every SCR_XXX file into the semantic form and DROP the binary copy. A file is
-  // archived only when it has no semantic form; the restore rebuilds it from that form
-  // (`BackupScript.toDraft().toImage()`) and skips a matching file item, so keeping both would
-  // store the same script twice and let one overwrite the other. A file that fails to parse keeps
-  // its bytes, which is the right fallback: the binary is then the last good copy.
+  // archived only when it has no semantic form; the restore rebuilds it from that form with the
+  // compiler (`BackupScript.toDraft()` -> `compileArchivedScript`) and skips a matching file item,
+  // so keeping both would store the same script twice and let one overwrite the other. A file that
+  // fails to parse keeps its bytes, which is the right fallback: the binary is then the last good
+  // copy. A v3 body this app wrote is such a file today - the app has no v3-to-draft decoder
+  // (`Issues.md` E102 gap 4), so it is archived as its own bytes and restored unchanged.
   final scripts = <BackupScript>[];
   final semanticallyArchived = <String>{};
   for (final file in files) {

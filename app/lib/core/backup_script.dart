@@ -487,7 +487,9 @@ class BackupScript {
     );
   }
 
-  /// Rebuilds the editable draft (and thus the `SCR_XXX` image via `toImage`).
+  /// Rebuilds the editable draft, which the restore compiles to the v3 image it writes
+  /// (`compileArchivedScript` in `backup_restore.dart`). [toImage] stays the READ-side encoder of
+  /// the previous generation - never the form a write sends.
   ///
   /// [warnings] is the archive-import side of the hex ruling (`hex_bytes.dart`), the same list
   /// `decodeSemantic` takes: a hex-carrying value whose digits do not pair up still decodes - a

@@ -339,14 +339,23 @@ void main() {
     expect(result.failed, 0, reason: result.failures.toString());
   });
 
-  test('a file a restored script calls into is never deleted', () async {
+  test('a file the archive script links is never deleted, even when that script '
+      'cannot be compiled', () async {
     // Slot 1 calls a global function living in SCR_007, which this archive does not carry (a
-    // partial archive). Deleting SCR_007 would break the script this run just installed.
+    // partial archive). The compile refuses that call by name (the write path lays out bodies, not
+    // library links - Issues.md E102 gap 2), so the script is not written: SCR_007 is still the
+    // file the device's copy of that script runs against, and deleting it would break the script
+    // this run did not replace.
     final table = {'SCR_000': 4, 'SCR_001': 0, 'SCR_007': 24};
     final loaded = {1: 1};
     final device = _device([_libraryCaller(1, 'Beacon', 7)]);
     install(_FakeCore(loaded: loaded, table: table));
     final plan = _plan(device, _live(), table, loaded);
+
+    final item = plan.items.single;
+    expect(item.ready, isFalse);
+    expect(item.issue, contains('SCRIPT_COMPILE_NO_FUNCTION'));
+    expect(item.issue, contains('item 0'));
 
     final planRows = _planFileRows(plan);
     final result = await applyRestorePlan(plan);
@@ -356,11 +365,17 @@ void main() {
     print('library link -> ${_fileReport(prune)}');
     expect(planRows, [
       'SCR_000',
-    ], reason: 'SCR_007 backs a library the script calls');
+    ], reason: 'SCR_007 backstops the archive script that could not be written');
     expect(prune.deleted.keys, ['SCR_000']);
     expect(core.table.containsKey('SCR_007'), isTrue);
     expect(prune.remaining, {'SCR_001', 'SCR_007'});
-    expect(result.failed, 0, reason: result.failures.toString());
+    // The refusal is reported as the row's own failure - never counted as written, never silent.
+    expect(result.failed, 1);
+    expect(
+      result.reasons.single.code,
+      contains('SCRIPT_COMPILE_NO_FUNCTION'),
+    );
+    expect(core.files.containsKey('SCR_001'), isFalse);
   });
 
   test('a file a slot still holds is kept, so a running script is not broken', () async {

@@ -107,10 +107,19 @@ BackupScript _script(int slot, String name, {int lines = 0}) => BackupScript(
   outputs: const [],
   variables: const [],
   constants: const [],
-  lines: [for (var i = 0; i < lines; i++) BackupLine.of(ScriptLine.callTo(0))],
+  // A Nop per line: something the compile lays out, so a fixture's length really differs.
+  lines: [
+    for (var i = 0; i < lines; i++)
+      BackupLine.of(
+        ScriptLine(instruction: ScriptSymbol.instruction(catService, 4)),
+      ),
+  ],
 );
 
-List<int> _image(BackupScript script) => script.toDraft().toImage();
+/// The body a restore WRITES for [script]: the compiled v3 image, which is what the device holds
+/// after a restore and what the classification compares against.
+List<int> _image(BackupScript script) =>
+    compileArchivedScript(script.toDraft()).image;
 
 /// [data] (the archive's file) with [size] bytes' worth of the device's own storage padding
 /// appended: the same script, stored in a longer file.
@@ -189,30 +198,49 @@ void main() {
     expect(byField['Extra']!.selected, isFalse);
   });
 
-  test('a script is the same when its image rebuilds identically', () {
+  test('a script is the same only when the device holds the image the restore writes', () {
     final script = _script(1, 'Blink', lines: 2);
     final archive = _device(scripts: [script]);
     final live = _live(blocks: [_pwmBlock(const [])]);
-    final padded = _padded(_image(script));
-    final inventory = LiveInventory(
-      fileNames: {'SCR_001'},
-      fileSizes: {'SCR_001': padded.length},
-      files: {'SCR_001': padded},
-    );
-    final plan = _plan(archive, live, inventory: inventory);
-    final item = plan.items.single;
-    print(
-      'script: image=${_image(script).length} B, device file=${padded.length} B, '
-      'class=${_word(item.diff)}',
+    // The body the restore would write, which is what a restored device holds.
+    final written = _image(script);
+
+    final same = _plan(
+      archive,
+      live,
+      inventory: LiveInventory(
+        fileNames: {'SCR_001'},
+        fileSizes: {'SCR_001': written.length},
+        files: {'SCR_001': written},
+      ),
     );
     expect(
-      item.diff,
+      same.items.single.diff,
       DiffKind.same,
-      reason:
-          'the stored file carries padding the encoder regenerates, so the '
-          'semantic form is the same',
+      reason: 'the stored body IS the image this restore would write',
     );
-    expect(item.diffNote, isNull);
+    expect(same.items.single.diffNote, isNull);
+
+    // A padded copy: the same program in a longer file. The write shortens it, so the row is a
+    // REPLACE - classifying it "the same" would hide a write the run is about to make (and the
+    // reload that follows it).
+    final padded = _padded(written);
+    final changed = _plan(
+      archive,
+      live,
+      inventory: LiveInventory(
+        fileNames: {'SCR_001'},
+        fileSizes: {'SCR_001': padded.length},
+        files: {'SCR_001': padded},
+      ),
+    );
+    final item = changed.items.single;
+    print(
+      'script: written=${written.length} B, device file=${padded.length} B, '
+      'class=${_word(item.diff)}',
+    );
+    expect(item.diff, DiffKind.change);
+    expect(item.diffNote, contains('SCR_001'));
   });
 
   test(

@@ -700,6 +700,11 @@ class RestoreItem {
   /// it cannot change the result.
   List<int>? resolvedBytes;
 
+  /// The v3 body a script item writes, compiled during [RestorePlan.resolve] and reused by the
+  /// classification, so the plan, the diff and the apply all read the same bytes. Null for every
+  /// other kind, and for a script whose compile refused - [issue] names that refusal.
+  ScriptCompiled? compiledScript;
+
   /// The hex strings this row's value was read from with a digit left over, each already
   /// attributed to the row (`hex_bytes.dart`, Akyirr's ruling 2026-11-12). Empty for every row
   /// whose value is not hex-encoded or whose digits pair up.
@@ -915,6 +920,7 @@ class RestorePlan {
       item.targetBlock = null;
       item.targetEntry = null;
       item.resolvedBytes = null;
+      item.compiledScript = null;
       item.issue = null;
       item.hexWarnings.clear();
       final target = item.targetDevice;
@@ -971,6 +977,21 @@ class RestorePlan {
         case RestoreKind.script:
           if (target.capabilities & Capability.scripts == 0) {
             item.issue = 'No script support';
+            break;
+          }
+          // The archive's script is COMPILED here, so an entry the compile cannot turn into a v3
+          // body is refused by name before the plan can offer it: the row stays unticked, the file
+          // sweep keeps the files an archive script needs, and the apply never asks the storage for
+          // a write. `compileArchivedScript` states what an archive cannot express (a declared
+          // input/output has no binding record) and the compile names the offending item.
+          try {
+            item.compiledScript = compileArchivedScript(item.script!.toDraft());
+          } on ScriptCompileRefused catch (refusal) {
+            item.issue = 'Cannot compile: ${refusal.text}';
+          } on ScriptEmitRefused catch (refusal) {
+            item.issue = 'Cannot compile: ${refusal.text}';
+          } on FormatException catch (error) {
+            item.issue = 'Cannot rebuild the script: ${error.message}';
           }
         case RestoreKind.subscription:
           if (target.capabilities & Capability.subscriptionRequest == 0) {
@@ -1156,9 +1177,9 @@ class RestorePlan {
   ///
   ///  * an ENTRY compares the VALUE BYTES the restore would write ([RestoreItem.resolvedBytes])
   ///    against the bytes the walk read for that address - no extra request;
-  ///  * a SEMANTIC SCRIPT compares the IMAGE the archive rebuilds to against the image the
-  ///    device's `SCR_XXX` rebuilds to, so stored padding is not a difference while a changed
-  ///    instruction is;
+  ///  * a SEMANTIC SCRIPT compares the v3 IMAGE the restore would write (the compiled archive
+  ///    script) against the bytes the device holds, so a body the write would not change is the
+  ///    same and a previous-generation or differently-compiled one is a replace;
   ///  * a RAW FILE compares its bytes against the device's;
   ///  * a SUBSCRIPTION compares its identity ([requesterKey]) and then its trigger and timing;
   ///  * an SNDB entry compares the serial's address in the roster.
@@ -1238,8 +1259,8 @@ class RestorePlan {
           item.diffNote = 'the bytes of $name could not be read back';
           return;
         }
-        final same = sameScript(script, held);
-        if (same == null) return; // the archive's own script cannot be rebuilt
+        final same = sameScript(script, held, compiled: item.compiledScript);
+        if (same == null) return; // the archive's own script cannot be compiled
         if (same) {
           item.diff = DiffKind.same;
           return;
@@ -1640,8 +1661,10 @@ int? _scriptIdOf(RestoreItem item) => switch (item.kind) {
 ///   plus every FUNCTION LIBRARY such a script's image references. A library the archive carries
 ///   is one of those scripts; a library it does not carry is still needed, because deleting the
 ///   file a restored script calls into would break the script this run just installed.
-/// * [leftOut] - the ids of archive scripts whose item is unticked or unplaceable. Not selected,
-///   so not stale: the file stays and the report names it as kept by selection.
+/// * [leftOut] - the ids of archive scripts whose item is unticked or unplaceable, plus the
+///   library files those scripts name. Not selected, so not stale: the file stays and the report
+///   names it as kept by selection. A script the compile refused is still the script the device
+///   may be running, so its libraries are kept for the same reason.
 /// * [uncovered] - archive script ids with NO item at all. Non-empty means this run is not the
 ///   whole of the target's scripts, and both readers decline: nothing can be told from stale.
 ///
@@ -1667,6 +1690,10 @@ int? _scriptIdOf(RestoreItem item) => switch (item.kind) {
         needed.addAll(scriptLibrariesOf(item));
       } else {
         leftOut.add(id);
+        // The account this run cannot write is still on the device: an unticked script keeps
+        // running, and one the compile refused keeps the old file it held. Deleting a library it
+        // calls into would break that script, so its libraries are left out with it.
+        leftOut.addAll(scriptLibrariesOf(item));
       }
     }
     for (final script in source.scripts) {
@@ -2766,23 +2793,39 @@ _bringUpScripts(List<RestoreItem> items) async {
   return results;
 }
 
-/// One linked global function as a script FILE records it: the library's file id, and the offsets
-/// inside that library the function was assembled into.
+/// One linked global function as a script FILE records it: the library's file id, and (for a
+/// previous-generation reservation record) the offsets inside that library the function was
+/// assembled into. A v3 body links a library by FILE (`Script.md:226`, `:273`), so its link carries
+/// the id and no per-function offsets - null there, and the report prints the file alone.
 typedef ScriptLibraryLink = ({
   int library,
-  int memoryOffset,
-  int instructionOffset,
+  int? memoryOffset,
+  int? instructionOffset,
 });
 
-/// The links a script IMAGE carries into function libraries, read from its function-reservation
-/// records - one 16-byte record per referenced global function, whose first `u16` is the library's
+/// The links a script IMAGE carries into function libraries.
+///
+/// A v3 body (`Script.md` "File Format") carries them in its library table: `LibraryCount` 16-bit
+/// file ids, in link order. A file written by the previous generation carries one 16-byte
+/// reservation record per referenced global function instead, whose first `u16` is the library's
 /// file id ([BackupFunctionReservation.of]).
 ///
-/// `null` means the bytes could not be read as a script file at all (a raw `SCR_XXX` whose image
-/// never parsed, which is why it travels as bytes). That is a different answer from "carries no
-/// link", and the reload phase words its report from the difference rather than claiming a link it
-/// never saw.
+/// `null` means the bytes could not be read as a script file of either generation (a raw `SCR_XXX`
+/// whose image never parsed, which is why it travels as bytes). That is a different answer from
+/// "carries no link", and the reload phase words its report from the difference rather than
+/// claiming a link it never saw.
 List<ScriptLibraryLink>? linkedLibraries(List<int> image) {
+  final ScriptImageHeader? header = ScriptDisassembler.tryReadHeader(image);
+  if (header != null) {
+    return [
+      for (var i = 0; i < header.libraryCount; i++)
+        (
+          library: u16FromBytes(image, header.libraryOffset + 2 * i),
+          memoryOffset: null,
+          instructionOffset: null,
+        ),
+    ];
+  }
   final ScriptFileData data;
   try {
     data = ScriptFileData.parse(image);
@@ -2809,12 +2852,18 @@ ScriptLibraryLink _linkOf(List<int> record) {
   );
 }
 
-/// One measured link as a report reads it: the library's file name and the offsets the reservation
-/// record carries, so the claim names the bytes it came from.
-String _linkText(ScriptLibraryLink link) =>
-    '${scriptFileName(link.library)} (memory 0x'
-    '${link.memoryOffset.toRadixString(16)}, instruction 0x'
-    '${link.instructionOffset.toRadixString(16)})';
+/// One measured link as a report reads it: the library's file name, and - when the record states
+/// them - the offsets the reservation record carries, so the claim names the bytes it came from.
+String _linkText(ScriptLibraryLink link) {
+  final memory = link.memoryOffset;
+  final instruction = link.instructionOffset;
+  if (memory == null || instruction == null) {
+    return scriptFileName(link.library);
+  }
+  return '${scriptFileName(link.library)} (memory 0x'
+      '${memory.toRadixString(16)}, instruction 0x'
+      '${instruction.toRadixString(16)})';
+}
 
 /// What a restore MEASURED about the script files it wrote: per target, the script file ids whose
 /// stored image differs from the image this run wrote, and why it judged them different.
@@ -2857,32 +2906,53 @@ class ScriptChanges {
       _links[targetId] ?? const {};
 }
 
-/// Whether the archive's semantic script and the script file the device holds describe the same
-/// script; null when the archive's own script cannot be rebuilt into an image at all (the apply
-/// reports that, so there is nothing to classify).
+/// Compiles the draft an ARCHIVED script rebuilds to: the v3 body a restore writes.
 ///
-/// The two are compared as the IMAGE each semantic form REBUILDS to - the archive's script, and
-/// the device's `SCR_XXX` decoded and encoded again - not as raw bytes. A stored file may carry
-/// padding, or a header detail its encoder regenerates, and neither is a difference the restore
-/// would leave behind; a changed instruction or operand is one, and it survives the re-encode. A
-/// file that does not decode has no semantic form to compare, so its bytes are the only fact
-/// there is and they are compared directly.
-bool? sameScript(BackupScript script, List<int> held) {
+/// The input is [BackupScript.toDraft]'s draft - the setup archive's semantic script, not the
+/// editor's working copy - and it goes through the same `compileScript` -> [ScriptEmitter] steps an
+/// authored save does. The restore needs the image itself (to compare it with what the device holds
+/// and to record what it wrote), which is why this is the compile half on its own; the write half is
+/// `writeScriptDraft`.
+///
+/// An archive carries no binding records: its per-script form holds a declaration's name, type and
+/// size, never the block field it mirrors. A script that declares an input or output is therefore
+/// refused by name ([ScriptCompileFault.unresolvedBinding]) rather than written with a binding
+/// nobody stated, and a `Call` naming a global function is refused for the reason
+/// `scriptCompileFunctions` gives. The caller reports the refusal; nothing is written.
+ScriptCompiled compileArchivedScript(ScriptDraft draft) =>
+    compileScript(draft, functions: scriptCompileFunctions(draft));
+
+/// Whether [held] already IS the body a restore writes for [script], byte for byte; null when the
+/// archive's script cannot be compiled at all (the plan reports that as the row's own issue, so
+/// there is nothing to classify).
+///
+/// The comparison is [what the restore writes][compileArchivedScript] - the compiled v3 image -
+/// against the bytes the device holds, never the previous generation's encoder on either side. The
+/// emitter is deterministic, so one script always compiles to one image: a device body equal to it
+/// is a file the write would not change, and anything else (a previous-generation file, a body with
+/// a different operand, a padded copy the write would shorten) is a difference this restore leaves
+/// behind. A script that is written again is reloaded, so classifying it "the same" when the write
+/// does change bytes would under-report a real disturbance.
+bool? sameScript(
+  BackupScript script,
+  List<int> held, {
+  ScriptCompiled? compiled,
+}) {
   final List<int> archive;
-  try {
-    archive = script.toDraft().toImage();
-  } on FormatException {
-    return null;
+  if (compiled != null) {
+    archive = compiled.image;
+  } else {
+    try {
+      archive = compileArchivedScript(script.toDraft()).image;
+    } on ScriptCompileRefused {
+      return null;
+    } on ScriptEmitRefused {
+      return null;
+    } on FormatException {
+      return null;
+    }
   }
-  try {
-    final onDevice = BackupScript.fromImage(
-      script.slot,
-      held,
-    ).toDraft().toImage();
-    return sameBytes(onDevice, archive);
-  } on FormatException {
-    return sameBytes(held, archive);
-  }
+  return sameBytes(held, archive);
 }
 
 /// Whether a live requester entry carries the trigger and timing the archive names.
@@ -3117,7 +3187,8 @@ reloadChangedScripts(RestorePlan plan, ScriptChanges changes) async {
     // A changed library invalidates every link into it (see above), so its file ids are quoted in
     // the reason the other slots were reloaded. Which scripts actually hold such a link is not
     // assumed from "this is one of the archive's scripts" - it is read out of the image this run
-    // wrote ([linkedLibraries], recorded in [changes]), one reservation record per global call.
+    // wrote ([linkedLibraries], recorded in [changes]): the v3 library table, or a
+    // previous-generation reservation record per global call.
     final librariesChanged = [
       for (final id in changed.keys)
         if (libraries.contains(id)) id,
@@ -3159,8 +3230,8 @@ reloadChangedScripts(RestorePlan plan, ScriptChanges changes) async {
         reason = 'its image changed ($why)';
       } else if (staleLinks.isNotEmpty) {
         reason =
-            'its file holds a function reservation naming '
-            '${staleLinks.map(_linkText).join(', ')}, whose image changed';
+            'its file links ${staleLinks.map(_linkText).join(', ')}, whose '
+            'image changed';
       } else if (measured == null && librariesChanged.isNotEmpty) {
         // The image cannot be read as a script file, so its reservations cannot be inspected. Run
         // nothing stale rather than claim a link that was never seen - and say why.
@@ -4539,20 +4610,27 @@ Future<RestoreReport> applyRestorePlan(
         final name = scriptFileName(slot);
         try {
           final scriptWarnings = <HexTruncation>[];
-          final image = item.script!
-              .toDraft(warnings: scriptWarnings)
-              .toImage();
+          final draft = item.script!.toDraft(warnings: scriptWarnings);
           // A script value read with a hex digit left over still becomes the bytes it always did
           // (the import stays lenient), and the dropped digit is now a report line naming this
-          // script's slot and the value - the same treatment the SNDB serial gets below. Collected
-          // AFTER the image built, so a script whose semantic form cannot be rebuilt at all reports
-          // its failure and no warning about bytes nobody wrote.
+          // script's slot and the value - the same treatment the SNDB serial gets below.
+          //
+          // The BODY is the compiled v3 image, written through the app's one write-side path:
+          // `writeScriptDraft` compiles the archive's draft before its writer runs, so a refusal
+          // stops here with nothing read from the device and nothing written to it.
+          List<int>? held;
+          final result = await writeScriptDraft(
+            draft,
+            write: (image) async {
+              // Measure BEFORE the write, so "changed" is a fact about this device rather than an
+              // assumption about restores: what it held now against what is about to be written.
+              held = await store.readFile(name);
+              store.trace.clear();
+              return store.writeFile(name, image);
+            },
+          );
           runWarnings.addAll(scriptWarnings);
-          // Measure BEFORE the write, so "changed" is a fact about this device rather than an
-          // assumption about restores: what it held now against what is about to be written.
-          final held = await store.readFile(name);
-          store.trace.clear();
-          if (!await store.writeFile(name, image)) {
+          if (!result.written) {
             failItem(
               item,
               'the script file could not be written, so the device does not '
@@ -4561,25 +4639,46 @@ Future<RestoreReport> applyRestorePlan(
             );
             break;
           }
+          final image = result.image;
           if (slot >= 0) {
             // Measured from the bytes this write put there, for EVERY script (changed or not): a
             // loaded script that did not change can still hold a link into a library that did.
             changes.noteLinks(target.id, slot, linkedLibraries(image));
-            if (held == null) {
+            final heldImage = held;
+            if (heldImage == null) {
               changes.note(
                 target.id,
                 slot,
                 'the device did not return $name, so its old image is unknown',
               );
-            } else if (!sameBytes(held, image)) {
+            } else if (!sameBytes(heldImage, image)) {
               changes.note(
                 target.id,
                 slot,
-                'the device held ${held.length} byte(s), this run wrote '
+                'the device held ${heldImage.length} byte(s), this run wrote '
                 '${image.length}',
               );
             }
           }
+        } on ScriptCompileRefused catch (refusal) {
+          // A plan is compiled when it is resolved, so an unready row never reaches this; a plan
+          // applied without resolving does, and it must still report the refusal by name and write
+          // nothing - never an old-format fallback.
+          failItem(
+            item,
+            'the archived script cannot be compiled, so nothing was written '
+            'and the device keeps the file it held',
+            clientReason: refusal.text,
+          );
+          break;
+        } on ScriptEmitRefused catch (refusal) {
+          failItem(
+            item,
+            'the archived script cannot be emitted, so nothing was written '
+            'and the device keeps the file it held',
+            clientReason: refusal.text,
+          );
+          break;
         } catch (error) {
           AppDiagnostics.log(
             'backup',
