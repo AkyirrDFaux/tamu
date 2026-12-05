@@ -1,0 +1,83 @@
+{
+  "name": "access_struct",
+  "description": "A struct alias: the four-cell, 16-byte region of field 0x104 is read in one instruction and written back in one instruction, in reverse, so both the count and the element order are pinned.",
+  "image": [
+    "0x0008",
+    "0x0004",
+    "0x0004",
+    "0x0005",
+    "0x0000",
+    "0x0001",
+    "0x000B",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x8100",
+    "0x0004",
+    "0xC200",
+    "0x0000",
+    "0xC200",
+    "0x0001",
+    "0xC200",
+    "0x0002",
+    "0xC200",
+    "0x0003",
+    "0xC100",
+    "0x0000",
+    "0xC100",
+    "0x0001",
+    "0xC100",
+    "0x0002",
+    "0xC100",
+    "0x0003",
+    "0x8200",
+    "0x0004",
+    "0x4600",
+    "0x0000",
+    "0x0000",
+    "0x0104",
+    "0x0000",
+    "0x0010"
+  ],
+  "fields": [
+    {
+      "target": 260,
+      "type": 16,
+      "size": 16,
+      "writable": true,
+      "value": [
+        65536,
+        131072,
+        196608,
+        262144
+      ]
+    }
+  ],
+  "stack_depth": 5,
+  "ticks": 1,
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "0": 262144,
+      "1": 196608,
+      "2": 131072,
+      "3": 65536
+    },
+    "fields": {
+      "0x00000104": [
+        262144,
+        196608,
+        131072,
+        65536
+      ]
+    },
+    "stack": []
+  }
+}

@@ -17,7 +17,9 @@
 //     "cells":       {"0": 65536},                   // initial cell contents, index -> u32
 //     "stack_depth": 4,                              // the header's StackDepth, asserted against the image
 //     "fields":      [{"target": 257, "type": 6, "size": 4, "writable": false,
-//                      "value": [458752], "status": 0}],   // optional block fields
+//                      "value": [458752], "status": 0}],   // optional block fields ("target" is
+//                                                          // the BlockInfo a link's block and
+//                                                          // Field&Key make)
 //     "ticks":       1,                              // dispatches to run (default 1)
 //     "tick_ms":     0,                              // ms added to the clock per tick (default 0)
 //     "expect": {
@@ -28,6 +30,7 @@
 //       "stack":    [],                              // optional: deepest first
 //       "words":    {"1": 7},                        // optional: parameter word by instruction index
 //       "log":      [3],                             // optional: log codes, in order
+//       "fields":   {"257": [7]},                     // optional: a field's cells after the run
 //       "refusal":  7, "item": 9                     // a loader-side case instead of a run
 //     }
 //   }
@@ -208,12 +211,18 @@ static bool StateFromName(const std::string &Name, uint8_t &Out) {
 
 // ---- The world a case describes -------------------------------------------
 struct CorpusField {
-    uint32_t Target = 0;
+    uint32_t Target = 0; // the BlockInfo a link's (Block, Field) pair makes
     uint16_t Type = (uint16_t)DataType::Number;
-    uint8_t Size = 4;
+    uint16_t Size = 4;
     bool Writable = true;
-    std::vector<uint32_t> Value;
+    std::vector<uint32_t> Value; // its cells; their memory is what a link resolves to
     uint8_t Status = 0;
+
+    uint8_t *Bytes() {
+        const size_t Span = ScrCellSpan(Size);
+        if (Value.size() < Span) Value.resize(Span, 0);
+        return (uint8_t *)Value.data();
+    }
 };
 
 struct CorpusWorld {
@@ -225,6 +234,30 @@ static CorpusField *FieldAt(CorpusWorld &W, uint32_t Target) {
     for (CorpusField &F : W.Fields)
         if (F.Target == Target) return &F;
     return nullptr;
+}
+
+// A link resolves to the field's bytes: a script reads and writes the register's own memory, and a
+// value another writer changed is what the next access sees.
+static bool CorpusResolveLink(void *Ctx, uint16_t Block, uint16_t FieldKey, ValueInfo &Meta,
+                              uint8_t *&Data, uint8_t &Why) {
+    CorpusWorld &W = *(CorpusWorld *)Ctx;
+    const uint32_t Target = ((uint32_t)Block << 16) | FieldKey;
+    for (CorpusField &F : W.Fields) {
+        if (F.Target != Target) continue;
+        Meta.Type = F.Type;
+        Meta.Size = F.Size;
+        Meta.Flags = 0;
+        Data = F.Bytes();
+        Why = SCR_BIND_OK;
+        return true;
+    }
+    for (const CorpusField &F : W.Fields) {
+        if ((F.Target >> 16) != Block) continue;
+        Why = SCR_BIND_NO_FIELD;
+        return false;
+    }
+    Why = SCR_BIND_NO_BLOCK;
+    return false;
 }
 static bool CorpusFieldCount(void *Ctx, uint16_t, uint32_t Target, uint16_t &Cells) {
     CorpusField *F = FieldAt(*(CorpusWorld *)Ctx, Target);
@@ -282,14 +315,10 @@ static bool CorpusReadFile(void *Ctx, uint16_t Id, uint32_t Offset, void *Dst, u
     if (Len) memcpy(Dst, F->data() + Offset, Len);
     return true;
 }
-static bool CorpusResolve(void *Ctx, uint32_t Target, ValueInfo &Meta, bool &Writable) {
-    CorpusField *F = FieldAt(((CorpusStore *)Ctx)->World, Target);
-    if (!F) return false;
-    Meta.Type = F->Type;
-    Meta.Size = F->Size;
-    Meta.Flags = 0;
-    Writable = F->Writable;
-    return true;
+// The same resolve, for the loader: it fills the address table of the slot a case loads.
+static bool CorpusResolveBinding(void *Ctx, uint16_t Block, uint16_t FieldKey, ValueInfo &Meta,
+                                 uint8_t *&Data, uint8_t &Why) {
+    return CorpusResolveLink(&((CorpusStore *)Ctx)->World, Block, FieldKey, Meta, Data, Why);
 }
 
 // The whole file as 16-bit words, each little endian: word `i` is bytes `2i` (low), `2i+1` (high).
@@ -376,7 +405,7 @@ static bool RunCase(const std::string &Path) {
             CorpusField Field;
             Field.Target = AsU32(*FJ.Get("target"));
             Field.Type = (uint16_t)AsU32(*FJ.Get("type"));
-            Field.Size = (uint8_t)AsU32(*FJ.Get("size"));
+            Field.Size = (uint16_t)AsU32(*FJ.Get("size"));
             const JVal *WritableJ = FJ.Get("writable");
             Field.Writable = WritableJ ? AsU32(*WritableJ) != 0 : true;
             if (const JVal *ValueJ = FJ.Get("value")) {
@@ -396,7 +425,7 @@ static bool RunCase(const std::string &Path) {
     Io.Ctx = &Store;
     Io.Size = CorpusSize;
     Io.Read = CorpusReadFile;
-    Io.ResolveBinding = CorpusResolve;
+    Io.ResolveLink = CorpusResolveBinding;
     ScrSlotTable Table;
     ScrResult R = ScrLoad(Io, Table, 0x010, 0);
 
@@ -466,6 +495,7 @@ static bool RunCase(const std::string &Path) {
     World.FieldCount = CorpusFieldCount;
     World.FieldRead = CorpusFieldRead;
     World.FieldWrite = CorpusFieldWrite;
+    World.ResolveLink = CorpusResolveLink;
     World.Log = CorpusLog;
     for (uint32_t Tick = 0; Tick < Ticks; ++Tick) ScrTick(L, Tick * TickMs, World);
 
@@ -502,6 +532,26 @@ static bool RunCase(const std::string &Path) {
             char What[64];
             snprintf(What, sizeof(What), "stack[%u]", (unsigned)i);
             ExpectEq(L.Stack[i], AsU32(StackJ->Arr[i]), Case, What);
+        }
+    }
+    // The fields the run must have left in these values, by BlockInfo: a write-only alias has no
+    // cell to check, so its result is read here.
+    if (const JVal *FieldsJ = ExpectJ->Get("fields")) {
+        for (const auto &P : FieldsJ->Obj) {
+            const uint32_t Target = (uint32_t)strtoul(P.first.c_str(), nullptr, 0);
+            CorpusField *F = FieldAt(Store.World, Target);
+            if (!F) {
+                Expect(false, Case, "an expected field is not in the case's world");
+                continue;
+            }
+            const size_t Cells = P.second.Arr.size();
+            for (size_t i = 0; i < Cells; ++i) {
+                char What[80];
+                snprintf(What, sizeof(What), "field 0x%08X cell %u", Target, (unsigned)i);
+                const uint32_t Want = AsU32(P.second.Arr[i]);
+                const uint32_t Got = i < F->Value.size() ? F->Value[i] : 0;
+                ExpectEq(Got, Want, Case, What);
+            }
         }
     }
     // The log, in order.

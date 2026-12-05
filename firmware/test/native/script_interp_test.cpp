@@ -41,7 +41,7 @@ struct Image {
     uint8_t StackDepth = 8;
     std::vector<uint16_t> Words; // opcode word, parameter word, per instruction
     std::vector<uint32_t> Data;
-    std::vector<ScrBinding> Bindings;
+    std::vector<ScrLink> Links;
 };
 
 static void Put16(std::vector<uint8_t> &B, uint16_t V) {
@@ -61,7 +61,7 @@ static std::vector<uint8_t> BuildFile(const Image &I) {
     B.push_back(0); // FunctionCount: a script carries no entry table
     B.push_back(0); // Reserved (offset 8)
     B.push_back(0); // LibraryCount
-    B.push_back((uint8_t)I.Bindings.size());
+    B.push_back((uint8_t)I.Links.size());
     B.push_back(0); // Reserved
     // The header counts 4-byte instructions, then two reserved bytes (offset 14).
     Put16(B, (uint16_t)(I.Words.size() / 2u));
@@ -76,36 +76,44 @@ static std::vector<uint8_t> BuildFile(const Image &I) {
     while (B.size() % SCR_PART_ALIGN) Put16(B, 0x0000);
     for (uint16_t W : I.Words) Put16(B, W);
     for (uint32_t D : I.Data) Put32(B, D);
-    for (const ScrBinding &R : I.Bindings) {
-        Put32(B, R.Target);
-        Put16(B, R.Cell);
-        B.push_back(R.Kind);
-        B.push_back(R.Reserved);
-        Put16(B, R.Value.Type);
-        B.push_back(R.Value.Size);
-        B.push_back(R.Value.Flags);
+    for (const ScrLink &L : I.Links) {
+        Put16(B, L.Block);
+        Put16(B, L.Field);
+        Put16(B, L.Offset);
+        Put16(B, L.Length);
     }
     return B;
 }
 
 // ---- The byte source, the Register and the outside world --------------------
 struct Field {
-    uint32_t Target = 0;
+    uint32_t Target = 0; // the BlockInfo a link's (Block, Field) pair makes
     uint16_t Type = (uint16_t)DataType::Number;
-    uint8_t Size = 4;
+    uint16_t Size = 4;   // bytes
     bool Writable = true;
-    std::vector<uint32_t> Value; // cells the field holds
-    uint8_t Status = 0;          // what a read or write answers (0, REGISTER, TIMEOUT)
+    std::vector<uint32_t> Value; // the field's cells; their memory IS what a link resolves to
+    uint8_t Status = 0;          // what a foreign read or write answers
+
+    // The field's bytes, grown to cover its declared size: a resolved address points into this, so a
+    // script's write lands in Value and a reader sees it.
+    uint8_t *Bytes() {
+        const size_t Span = ScrCellSpan(Size);
+        if (Value.size() < Span) Value.resize(Span, 0);
+        return (uint8_t *)Value.data();
+    }
 };
 
 struct Store {
     std::vector<uint16_t> Ids;
     std::vector<std::vector<uint8_t>> Files;
     std::vector<Field> Fields;
+    std::vector<uint16_t> Dynamic; // block indices the registry counts as dynamic
+    uint32_t Generation = 0;       // the registry's structural counter
     std::vector<uint32_t> Logs;
     std::vector<uint32_t> Writes; // the first word of every write, in order
     uint32_t LastWriteTarget = 0;
     uint16_t LastWriteDevice = 0;
+    uint16_t LastWriteCount = 0;
     uint32_t ReadDevice = 0;
     uint8_t VerbStatus = 0;
     uint32_t LastVerb = 0xFFFF, LastVerbA = 0, LastVerbB = 0;
@@ -140,18 +148,40 @@ static bool StoreRead(void *Ctx, uint16_t Id, uint32_t Offset, void *Dst, uint32
     if (Len) memcpy(Dst, F->data() + Offset, Len);
     return true;
 }
-static bool StoreResolve(void *Ctx, uint32_t Target, ValueInfo &Meta, bool &Writable) {
+// A link's (Block, Field) pair against the store's fields: (Block << 16) | Field IS the BlockInfo
+// the Register decodes, so a test still writes a field as one word.
+static bool StoreResolveLink(void *Ctx, uint16_t Block, uint16_t FieldKey, ValueInfo &Meta,
+                             uint8_t *&Data, uint8_t &Why) {
     Store *S = (Store *)Ctx;
-    for (const Field &F : S->Fields) {
+    const uint32_t Target = ((uint32_t)Block << 16) | FieldKey;
+    for (Field &F : S->Fields) {
         if (F.Target != Target) continue;
         Meta.Type = F.Type;
         Meta.Size = F.Size;
         Meta.Flags = 0;
-        Writable = F.Writable;
+        Data = F.Bytes();
+        Why = SCR_BIND_OK;
         return true;
     }
+    // The store's blocks are the ones its fields name: a BlockInfo's type is its high 10 bits and
+    // its instance the next 6 (Core/Services/RegisterDefs.h decodes the same layout).
+    for (const Field &F : S->Fields) {
+        if ((F.Target >> 16) != Block) continue;
+        Why = SCR_BIND_NO_FIELD;
+        return false;
+    }
+    Why = SCR_BIND_NO_BLOCK;
     return false;
 }
+
+// The registry's own ranges, as the store declares them: a dynamic link is re-resolved on a change,
+// a static one is never touched.
+static bool StoreBlockDynamic(void *Ctx, uint16_t Block) {
+    for (uint16_t B : ((Store *)Ctx)->Dynamic)
+        if (B == Block) return true;
+    return false;
+}
+static uint32_t StoreGeneration(void *Ctx) { return ((Store *)Ctx)->Generation; }
 // Register holds a field's length in cells; this is the one place the interpreter asks for it.
 static bool WorldFieldCount(void *Ctx, uint16_t Device, uint32_t Target, uint16_t &Cells) {
     (void)Device;
@@ -175,10 +205,15 @@ static uint8_t WorldFieldWrite(void *Ctx, uint16_t Device, uint32_t Target, cons
     Store *S = (Store *)Ctx;
     S->LastWriteTarget = Target;
     S->LastWriteDevice = Device;
+    S->LastWriteCount = Count;
     Field *F = S->FieldAt(Target);
     if (!F || !F->Writable) return SCR_ERR_REGISTER;
     if (F->Status != SCR_ERR_NONE) return F->Status;
-    F->Value.assign(Cells, Cells + Count);
+    // One Register write over the field's first Count cells: the rest of the field keeps its value,
+    // so a partial write is still a single whole-field write with an updated front.
+    const uint16_t Span = ScrCellSpan(F->Size);
+    if (F->Value.size() < Span) F->Value.resize(Span, 0);
+    for (uint16_t i = 0; i < Count && i < Span; ++i) F->Value[i] = Cells[i];
     S->Writes.push_back(Count ? Cells[0] : 0);
     return SCR_ERR_NONE;
 }
@@ -199,6 +234,9 @@ static ScrWorld MakeWorld(Store &S) {
     W.FieldCount = WorldFieldCount;
     W.FieldRead = WorldFieldRead;
     W.FieldWrite = WorldFieldWrite;
+    W.ResolveLink = StoreResolveLink;
+    W.BlockDynamic = StoreBlockDynamic;
+    W.Generation = StoreGeneration;
     W.Log = WorldLog;
     W.Verb = WorldVerb;
     W.Info = WorldInfo;
@@ -219,7 +257,7 @@ struct Machine {
         Io.Ctx = &S;
         Io.Size = StoreSize;
         Io.Read = StoreRead;
-        Io.ResolveBinding = StoreResolve;
+        Io.ResolveLink = StoreResolveLink;
         Io.Warn = nullptr;
         Io.Alloc = nullptr;
         Io.Free = nullptr;
@@ -230,6 +268,13 @@ struct Machine {
     }
     ScrWorld World() { return MakeWorld(S); }
     ScrStop Tick(uint32_t Now) { return ScrTick(*L, Now, World()); }
+    // A structural change to the registry: the counter moves, and the pass re-resolves this slot's
+    // dynamic links before it dispatches anything (ScriptManage.h Tick does this for every slot).
+    void RegistryChanged() {
+        ++S.Generation;
+        ScrWorld W = World();
+        ScrRelinkDynamic(Io, *L, W);
+    }
     ScrStop Dispatch(uint32_t Now) { return ScrDispatch(*L, Now, World()); }
     void Set(uint16_t Cell, uint32_t Value) { L->Cells[Cell] = Value; }
     void SetCells(std::initializer_list<std::pair<uint16_t, uint32_t>> V) {
@@ -986,69 +1031,242 @@ static void TestParking() {
     }
 }
 
-//---- 10. Bindings ----------------------------------------------------------
-static void TestBindings() {
-    // A read binding copies the field in before the dispatch; a write binding copies the cells out
-    // after it. Both are refreshed on every dispatch, not only when the field changed.
+//---- 10. Block access ------------------------------------------------------
+// A read or a write of a field is ONE access instruction over a link's cells, through the slot's
+// address table. The address is resolved at load - and again for a dynamic link when the registry
+// changes - so an access costs no lookup at all, and a value another writer changed is seen at once
+// because the address IS the field's memory.
+static void TestAccess() {
     Field In;
     In.Target = 0x00000101u;
     In.Value = {458752}; // 7.0
     Field Out;
     Out.Target = 0x00000102u;
 
-    ScrBinding Read{};
-    Read.Target = In.Target;
-    Read.Cell = 0;
-    Read.Kind = SCR_BINDING_KIND_READ;
-    Read.Value.Type = (uint16_t)DataType::Number;
-    Read.Value.Size = 4;
-    ScrBinding Write{};
-    Write.Target = Out.Target;
-    Write.Cell = 1;
-    Write.Kind = SCR_BINDING_KIND_WRITE;
-    Write.Value.Type = (uint16_t)DataType::Number;
-    Write.Value.Size = 4;
+    ScrLink ReadIn{};
+    ReadIn.Block = 0;
+    ReadIn.Field = 0x0101;
+    ReadIn.Length = 4;
+    ScrLink WriteOut{};
+    WriteOut.Block = 0;
+    WriteOut.Field = 0x0102;
+    WriteOut.Length = 4;
 
+    // One dispatch: read the input into cell 0, then write cell 0 to the output. The two
+    // instructions are the whole of the block access - nothing is copied around the dispatch.
     Prog P(4, 2);
-    P.push(0).store(1).halt();
-    P.I.Bindings = {Read, Write};
+    P.op(ScrOpReadField, ScrAccessOperand(0, 1)).store(0);
+    P.push(0).op(ScrOpWriteField, ScrAccessOperand(1, 1)).halt();
+    P.I.Links = {ReadIn, WriteOut};
 
     Machine M;
     CHECK(M.Load(P.I, {In, Out}));
+    // The addresses are the fields' own memory, resolved once, and the second link is the same
+    // block's other field.
+    CHECK(M.L->LinkAddr[0] == (uint8_t *)M.S.Fields[0].Value.data());
+    CHECK(M.L->LinkAddr[1] == (uint8_t *)M.S.Fields[1].Value.data());
     CHECK(M.Tick(0) == ScrStop::Halted);
     CHECK_EQ(M.Cell(0), 458752);
-    CHECK_EQ(M.Cell(1), 458752);
-    CHECK_EQ(M.S.LastWriteTarget, Out.Target);
-    CHECK_EQ((int)M.S.Writes.size(), 1);
-    CHECK_EQ(M.S.Writes[0], 458752);
+    CHECK_EQ(M.S.Fields[1].Value[0], 458752);
+    CHECK_EQ(M.Top(), 0);
+    CHECK_EQ(M.Fault(), SCR_ERR_NONE);
 
-    // A finished slot does not execute, so its bindings do not run again (spec "Binding Refresh").
-    M.S.Fields[0].Value = {131072};
+    // A finished slot does not execute again, so nothing is read or written a second time.
+    M.S.Fields[0].Value[0] = 131072;
     CHECK(M.Tick(1) == ScrStop::Skipped);
     CHECK_EQ(M.Cell(0), 458752);
-    CHECK_EQ((int)M.S.Writes.size(), 1);
+    CHECK_EQ(M.S.Fields[1].Value[0], 458752);
 
-    // A failed read binding leaves the bound cell as it was (the reading in the header).
-    Field Bad = In;
-    Bad.Status = SCR_ERR_REGISTER;
-    Machine M2;
-    CHECK(M2.Load(P.I, {Bad, Out}));
-    M2.Set(0, 1234);
-    CHECK(M2.Tick(0) == ScrStop::Halted);
-    CHECK_EQ(M2.Cell(0), 1234);
-    CHECK_EQ(M2.Cell(1), 1234);
-
-    // A faulted dispatch writes no outputs, so the field keeps its previous value.
-    Field Out2 = Out;
-    Out2.Value = {999};
-    Prog Q(4, 1);
-    Q.op(ScrOpDrop).halt(); // underflow: a fault before any store
-    Q.I.Bindings = {Write};
+    // A live read: the field's memory is the address, so a value another writer changed is read at
+    // the next access with no refresh and no re-resolution (a value is not a structure).
+    Prog R(4, 2);
+    R.op(ScrOpReadField, ScrAccessOperand(0, 1)).store(0).op(ScrOpYield).op(ScrOpJump, 0).halt();
+    R.I.Links = {ReadIn};
     Machine M3;
-    CHECK(M3.Load(Q.I, {Out2}));
+    CHECK(M3.Load(R.I, {In}));
+    CHECK(M3.Tick(0) == ScrStop::Yielded);
+    CHECK_EQ(M3.Cell(0), 458752);
+    M3.S.Fields[0].Value[0] = 131072;
+    CHECK(M3.Tick(1) == ScrStop::Yielded);
+    CHECK_EQ(M3.Cell(0), 131072);
+}
+
+// A multi-cell field is one instruction over the link's cells: a 3-cell read pushes three values and
+// a 3-cell write pops three, landing as ONE copy - the atomicity the card asks for.
+static void TestAccessMultiCell() {
+    Field V;
+    V.Target = 0x00000103u;
+    V.Type = (uint16_t)DataType::Vector;
+    V.Size = 12;
+    V.Value = {65536, 131072, 196608}; // 1.0 2.0 3.0
+    ScrLink Vec{};
+    Vec.Block = 0;
+    Vec.Field = 0x0103;
+    Vec.Length = 12;
+    // An element link is the same field four bytes in, which is what an element write is.
+    ScrLink Elem = Vec;
+    Elem.Offset = 4;
+    Elem.Length = 4;
+
+    // Read the three cells, store them, then write them back through the same link.
+    Prog P(8, 8);
+    P.op(ScrOpReadField, ScrAccessOperand(0, 3)).store(0).store(1).store(2); // element 2 -> 0 ...
+    P.push(2).push(1).push(0).op(ScrOpWriteField, ScrAccessOperand(0, 3)).halt();
+    P.I.Links = {Vec};
+    Machine M;
+    CHECK(M.Load(P.I, {V}));
+    CHECK(M.Tick(0) == ScrStop::Halted);
+    CHECK_EQ(M.Cell(0), 196608); // element 2, the top of the three
+    CHECK_EQ(M.Cell(1), 131072); // element 1
+    CHECK_EQ(M.Cell(2), 65536);  // element 0, the deepest
+    CHECK_EQ(M.S.Fields[0].Value[0], 65536);
+    CHECK_EQ(M.S.Fields[0].Value[1], 131072);
+    CHECK_EQ(M.S.Fields[0].Value[2], 196608);
+    CHECK_EQ(M.Top(), 0);
+
+    // The element link points four bytes into the field, and a one-cell write through it lands on
+    // the middle element alone.
+    ScrLink Elem2 = Elem;
+    Prog Q(4, 2);
+    Q.imm(999).op(ScrOpWriteField, ScrAccessOperand(0, 1)).halt();
+    Q.I.Links = {Elem2};
+    Machine M2;
+    CHECK(M2.Load(Q.I, {V}));
+    CHECK(M2.L->LinkAddr[0] == (uint8_t *)M2.S.Fields[0].Value.data() + 4);
+    CHECK(M2.Tick(0) == ScrStop::Halted);
+    CHECK_EQ(M2.S.Fields[0].Value[0], 65536);
+    CHECK_EQ(M2.S.Fields[0].Value[1], 999);
+    CHECK_EQ(M2.S.Fields[0].Value[2], 196608);
+
+    // A count past the link's cells is refused at load; a count past the stack at run time faults.
+    Prog Deep(8, 6);
+    Deep.push(0).push(1).push(2).push(3).push(4).op(ScrOpReadField, ScrAccessOperand(0, 3)).halt();
+    Deep.I.Links = {Vec};
+    Machine M3;
+    CHECK(M3.Load(Deep.I, {V}));
     CHECK(M3.Tick(0) == ScrStop::Faulted);
-    CHECK_EQ((int)M3.S.Writes.size(), 0);
-    CHECK_EQ(M3.S.Fields[0].Value[0], 999);
+    CHECK_EQ(M3.Fault(), SCR_ERR_STACK);
+}
+
+//---- 10b. A link that loses its field --------------------------------------
+// The three cases the card asks for, plus the rule that an arrangement which differs in UNRELATED
+// blocks changes nothing. A link is re-resolved only when the registry changes and only if it is
+// dynamic; a link with no address faults at its next access and names the block and field.
+static void TestAccessFault() {
+    Field A;
+    A.Target = 0x00000101u;
+    A.Value = {458752};
+
+    ScrLink Link{};
+    Link.Block = 0;
+    Link.Field = 0x0101;
+    Link.Length = 4;
+
+    Prog P(4, 2);
+    P.op(ScrOpReadField, ScrAccessOperand(0, 1)).store(0).halt();
+    P.I.Links = {Link};
+
+    // 1. The block is removed after the load: the registry change re-resolves the link to nothing,
+    // and the next access faults, naming the block and field.
+    {
+        Machine M;
+        M.S.Dynamic = {0}; // block 0 is a dynamic one
+        CHECK(M.Load(P.I, {A}));
+        CHECK(M.L->LinkAddr[0] != nullptr);
+        M.S.Fields.clear();
+        M.RegistryChanged();
+        CHECK(M.L->LinkAddr[0] == nullptr); // no address: the script is still loaded
+        CHECK(M.Tick(0) == ScrStop::Faulted);
+        CHECK_EQ(M.State(), (uint8_t)ScrState::Error);
+        CHECK_EQ(M.Fault(), SCR_ERR_ACCESS);
+        CHECK_EQ(M.FaultIp(), 0);
+        CHECK_EQ(M.L->FaultLink, 0);
+        CHECK_EQ(M.L->FaultBlock, 0);
+        CHECK_EQ(M.L->FaultField, 0x0101);
+        CHECK_EQ(M.L->FaultReason, SCR_ACCESS_UNRESOLVED);
+        CHECK_EQ((int)M.S.Logs.size(), 1);
+        CHECK_EQ(M.S.Logs[0], SCR_ERR_ACCESS);
+        CHECK_EQ(M.Top(), 0); // a faulted access leaves the stack as it was
+    }
+
+    // 2. The block is there and its field list shrank: the field index is gone, and the fault names
+    // that field.
+    {
+        Field Other = A;
+        Other.Target = 0x00000102u;
+        Machine M;
+        M.S.Dynamic = {0};
+        CHECK(M.Load(P.I, {A}));
+        M.S.Fields = {Other}; // 0x101 is gone, 0x102 remains
+        M.RegistryChanged();
+        CHECK(M.Tick(0) == ScrStop::Faulted);
+        CHECK_EQ(M.Fault(), SCR_ERR_ACCESS);
+        CHECK_EQ(M.L->FaultField, 0x0101);
+        CHECK_EQ(M.L->FaultReason, SCR_ACCESS_UNRESOLVED);
+    }
+
+    // 3. The field is there and got shorter than the link: the same named fault.
+    {
+        Field Short = A;
+        Short.Size = 2; // the link covers four bytes
+        Machine M;
+        M.S.Dynamic = {0};
+        CHECK(M.Load(P.I, {A}));
+        M.S.Fields = {Short};
+        M.RegistryChanged();
+        CHECK(M.Tick(0) == ScrStop::Faulted);
+        CHECK_EQ(M.Fault(), SCR_ERR_ACCESS);
+        CHECK_EQ(M.L->FaultBlock, 0);
+        CHECK_EQ(M.L->FaultField, 0x0101);
+    }
+
+    // 4. An arrangement that differs in UNRELATED blocks loads and runs untouched: the guard is the
+    // link's own block, field, offset and length, and nothing else about the setup matters.
+    {
+        Field Unrelated;
+        Unrelated.Target = 0x00020101u; // a block this script never names
+        Unrelated.Type = (uint16_t)DataType::Text;
+        Unrelated.Size = 16;
+        Machine M;
+        M.S.Dynamic = {0x201}; // and the unrelated block is the dynamic one
+        CHECK(M.Load(P.I, {A, Unrelated}));
+        Unrelated.Type = (uint16_t)DataType::Index;
+        Unrelated.Size = 1;
+        M.S.Fields = {Unrelated};
+        M.S.Fields.push_back(A); // the script's own field is exactly as the file expects
+        M.RegistryChanged();
+        CHECK(M.Tick(0) == ScrStop::Halted);
+        CHECK_EQ(M.Fault(), SCR_ERR_NONE);
+        CHECK_EQ(M.Cell(0), 458752);
+    }
+
+    // 5. A STATIC link is never re-resolved: a registry change does not touch its address, so a
+    // static block's link cannot be lost by one.
+    {
+        Machine M;
+        CHECK(M.Load(P.I, {A})); // block 0 is static here
+        const uint8_t *Addr = M.L->LinkAddr[0];
+        M.RegistryChanged();
+        CHECK(M.L->LinkAddr[0] == Addr);
+        CHECK(M.Tick(0) == ScrStop::Halted);
+        CHECK_EQ(M.Cell(0), 458752);
+    }
+
+    // Start clears the access fault's names with the rest of the record.
+    {
+        Machine M;
+        M.S.Dynamic = {0};
+        CHECK(M.Load(P.I, {A}));
+        M.S.Fields.clear();
+        M.RegistryChanged();
+        CHECK(M.Tick(0) == ScrStop::Faulted);
+        CHECK(M.L->FaultField != 0);
+        ScrSlotStart(*M.L);
+        CHECK_EQ(M.L->FaultLink, 0);
+        CHECK_EQ(M.L->FaultReason, 0);
+        CHECK_EQ(M.L->FaultBlock, 0);
+        CHECK_EQ(M.L->FaultField, 0);
+    }
 }
 
 //---- 11. Field instructions ------------------------------------------------
@@ -1060,51 +1278,32 @@ static void TestFieldInstructions() {
     B.Target = 0x00000102u;
     B.Status = SCR_ERR_REGISTER; // the field that refuses
 
-    // ReadField: pops one placeholder, pushes the value and then the status.
+    ScrLink LA{};
+    LA.Block = 0;
+    LA.Field = 0x0101; // field A
+    LA.Length = 4;
+
+    // ReadField: one cell, pushed with no status - an address either resolves or faults.
     {
         Prog P(6, 2);
-        P.imm(0).op(ScrOpReadField, 0).store(1).store(2).halt();
-        P.I.Data = {A.Target};
+        P.op(ScrOpReadField, ScrAccessOperand(0, 1)).store(0).halt();
+        P.I.Links = {LA};
         Machine M;
         CHECK(M.Load(P.I, {A}));
         CHECK(M.Tick(0) == ScrStop::Halted);
-        CHECK_EQ(M.Cell(1), 0);       // the status, on top
-        CHECK_EQ(M.Cell(2), 131072);  // the value beneath it
+        CHECK_EQ(M.Cell(0), 131072);
         CHECK_EQ(M.Top(), 0);
     }
-    // A refused read pushes a blank value and the status: the same stack effect either way.
+    // WriteField: pops the value and stores it at the link's address - one copy, no status.
     {
         Prog P(6, 2);
-        P.imm(0).op(ScrOpReadField, 0).store(1).store(2).halt();
-        P.I.Data = {B.Target};
-        Machine M;
-        CHECK(M.Load(P.I, {B}));
-        CHECK(M.Tick(0) == ScrStop::Halted); // an external failure never faults
-        CHECK_EQ(M.Cell(1), SCR_ERR_REGISTER);
-        CHECK_EQ(M.Cell(2), 0);
-        CHECK_EQ(M.Top(), 0);
-    }
-    // WriteField: pops the value, pushes the status.
-    {
-        Prog P(6, 2);
-        P.imm(77).op(ScrOpWriteField, 0).store(1).halt();
-        P.I.Data = {A.Target};
+        P.imm(77).op(ScrOpWriteField, ScrAccessOperand(0, 1)).halt();
+        P.I.Links = {LA};
         Machine M;
         CHECK(M.Load(P.I, {A}));
         CHECK(M.Tick(0) == ScrStop::Halted);
-        CHECK_EQ(M.Cell(1), 0);
         CHECK_EQ(M.S.Fields[0].Value[0], 77);
-    }
-    // A field the world does not know pushes its status alone.
-    {
-        Prog P(6, 2);
-        P.imm(0).op(ScrOpReadField, 0).store(1).halt();
-        P.I.Data = {0x00000909u};
-        Machine M;
-        CHECK(M.Load(P.I, {A}));
-        CHECK(M.Tick(0) == ScrStop::Halted);
-        CHECK_EQ(M.Cell(1), SCR_ERR_REGISTER);
-        CHECK_EQ(M.Top(), 1); // the count is unknown, so the placeholder is not popped
+        CHECK_EQ(M.Top(), 0);
     }
     // ReadFieldForeign: the device address is the deepest of the count + 1 words it pops.
     {
@@ -1352,7 +1551,9 @@ int main() {
     TestStackFaults();
     TestBudgetAndYield();
     TestParking();
-    TestBindings();
+    TestAccess();
+    TestAccessMultiCell();
+    TestAccessFault();
     TestFieldInstructions();
     TestService();
     TestStartClears();

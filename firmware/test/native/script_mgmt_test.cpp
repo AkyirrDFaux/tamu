@@ -52,7 +52,7 @@ struct Image {
     uint8_t StackDepth = 8;
     std::vector<uint16_t> Words; // opcode word, parameter word, per instruction
     std::vector<uint32_t> Data;
-    std::vector<ScrBinding> Bindings;
+    std::vector<ScrLink> Links;
 };
 
 static void Put16(std::vector<uint8_t> &B, uint16_t V) {
@@ -72,7 +72,7 @@ static std::vector<uint8_t> BuildFile(const Image &I) {
     B.push_back(0); // FunctionCount: a script carries no entry table
     B.push_back(0); // Reserved (offset 8)
     B.push_back(0); // LibraryCount
-    B.push_back((uint8_t)I.Bindings.size());
+    B.push_back((uint8_t)I.Links.size());
     B.push_back(0); // Reserved
     // t_77dc5388: the header counts 4-byte instructions, then two reserved bytes at offset 14.
     Put16(B, (uint16_t)(I.Words.size() / 2u));
@@ -87,14 +87,11 @@ static std::vector<uint8_t> BuildFile(const Image &I) {
     while (B.size() % SCR_PART_ALIGN) Put16(B, 0x0000);
     for (uint16_t W : I.Words) Put16(B, W);
     for (uint32_t D : I.Data) Put32(B, D);
-    for (const ScrBinding &R : I.Bindings) {
-        Put32(B, R.Target);
-        Put16(B, R.Cell);
-        B.push_back(R.Kind);
-        B.push_back(R.Reserved);
-        Put16(B, R.Value.Type);
-        B.push_back(R.Value.Size);
-        B.push_back(R.Value.Flags);
+    for (const ScrLink &L : I.Links) {
+        Put16(B, L.Block);
+        Put16(B, L.Field);
+        Put16(B, L.Offset);
+        Put16(B, L.Length);
     }
     return B;
 }
@@ -115,30 +112,113 @@ struct Store {
     }
 };
 
+static Store *StoreHook = nullptr; // the file table the rig's Io hooks resolve (one rig at a time)
+
 static bool StoreSize(void *Ctx, uint16_t Id, uint32_t &Bytes) {
-    const std::vector<uint8_t> *F = ((Store *)Ctx)->Find(Id);
+    (void)Ctx;
+    const std::vector<uint8_t> *F = StoreHook->Find(Id);
     if (!F) return false;
     Bytes = (uint32_t)F->size();
     return true;
 }
 static bool StoreRead(void *Ctx, uint16_t Id, uint32_t Offset, void *Dst, uint32_t Len) {
-    const std::vector<uint8_t> *F = ((Store *)Ctx)->Find(Id);
+    (void)Ctx;
+    const std::vector<uint8_t> *F = StoreHook->Find(Id);
     if (!F || Offset > F->size() || Len > F->size() - Offset) return false;
     if (Len) memcpy(Dst, F->data() + Offset, Len);
     return true;
 }
-static bool StoreResolve(void *, uint32_t, ValueInfo &, bool &) { return false; }
+// ---- A world with block fields ---------------------------------------------
+// The CIDs themselves need no field, but CID 8 reports what a RUNNING access met, so the rig holds
+// a small field table the links resolve against - and the table is editable, which is how "the block
+// went away" is produced.
+struct WorldField {
+    uint32_t Target = 0; // the BlockInfo a link's (Block, Field) pair makes
+    uint16_t Type = (uint16_t)DataType::Number;
+    uint16_t Size = 4;
+    bool Writable = true;
+    std::vector<uint32_t> Value;
+
+    uint8_t *Bytes() {
+        const size_t Span = ScrCellSpan(Size);
+        if (Value.size() < Span) Value.resize(Span, 0);
+        return (uint8_t *)Value.data();
+    }
+};
+
+struct World {
+    std::vector<WorldField> Fields;
+    std::vector<uint16_t> Dynamic; // block indices the registry counts as dynamic
+    uint32_t Generation = 0;
+
+    WorldField *At(uint32_t Target) {
+        for (WorldField &F : Fields)
+            if (F.Target == Target) return &F;
+        return nullptr;
+    }
+    void Changed() { ++Generation; }
+};
+
+static World *WorldHook = nullptr; // the field table the link hooks resolve
+
+static bool StoreResolveLink(void *Ctx, uint16_t Block, uint16_t FieldKey, ValueInfo &Meta,
+                             uint8_t *&Data, uint8_t &Why) {
+    (void)Ctx;
+    World *W = WorldHook;
+    const uint32_t Target = ((uint32_t)Block << 16) | FieldKey;
+    WorldField *F = W->At(Target);
+    if (!F) {
+        // The world's blocks are the ones its fields name (type 10 bits, instance 6).
+        for (const WorldField &G : W->Fields) {
+            if ((G.Target >> 16) != Block) continue;
+            Why = SCR_BIND_NO_FIELD;
+            return false;
+        }
+        Why = SCR_BIND_NO_BLOCK;
+        return false;
+    }
+    Meta.Type = F->Type;
+    Meta.Size = F->Size;
+    Meta.Flags = 0;
+    Data = F->Bytes();
+    Why = SCR_BIND_OK;
+    return true;
+}
+static bool WorldBlockDynamic(void *Ctx, uint16_t Block) {
+    (void)Ctx;
+    for (uint16_t B : WorldHook->Dynamic)
+        if (B == Block) return true;
+    return false;
+}
+static uint32_t WorldGeneration(void *Ctx) {
+    (void)Ctx;
+    return WorldHook->Generation;
+}
+static uint8_t WorldFieldRead(void *Ctx, uint16_t, uint32_t Target, uint32_t *Cells, uint16_t Count) {
+    (void)Ctx;
+    WorldField *F = WorldHook->At(Target);
+    if (!F) return SCR_ERR_REGISTER;
+    for (uint16_t i = 0; i < Count; ++i) Cells[i] = i < F->Value.size() ? F->Value[i] : 0;
+    return SCR_ERR_NONE;
+}
 
 // ---- The rig: a manager over an in-RAM file table ---------------------------
 struct Rig {
     Store S;
+    World F;
     ScriptManager M;
 
     Rig() {
-        M.Io.Ctx = &S;
+        StoreHook = &S;
+        WorldHook = &F;
+        M.Io.Ctx = nullptr; // the hooks reach this rig's store and world through the statics above
         M.Io.Size = StoreSize;
         M.Io.Read = StoreRead;
-        M.Io.ResolveBinding = StoreResolve;
+        M.Io.ResolveLink = StoreResolveLink;
+        M.World.ResolveLink = StoreResolveLink;
+        M.World.BlockDynamic = WorldBlockDynamic;
+        M.World.Generation = WorldGeneration;
+        M.World.FieldRead = WorldFieldRead;
     }
 
     uint16_t AddFile(const Image &I, uint16_t Id = 0x010) {
@@ -886,6 +966,70 @@ static void TestWriteCells() {
     CHECK(!R.Answered(SCR_CID_WRITE_CELLS, F1, sizeof(F1), 1, 2));
 }
 
+static void TestAccessFaultNames() {
+    Rig R;
+    WorldField Field;
+    Field.Target = 0x00000101u;
+    Field.Value = {458752};
+    R.F.Fields = {Field};
+    R.F.Dynamic = {0}; // block 0 is a dynamic one, so a registry change re-resolves it
+
+    ScrLink Link{};
+    Link.Block = 0;
+    Link.Field = 0x0101;
+    Link.Length = 4;
+
+    Prog P(4, 2);
+    P.op(ScrOpReadField, ScrAccessOperand(0, 1)).store(0).halt();
+    P.I.Links = {Link};
+    R.AddFile(P.I, 0x010);
+    CHECK_EQ(R.Load(0x010, 0), SCR_REFUSE_NONE);
+
+    const uint8_t Slot0 = 0;
+    std::vector<uint8_t> B = R.Request(SCR_CID_ACCESS_FAULT, &Slot0, 1);
+    Print("CID 8 before a fault", B);
+    CHECK_EQ((int)B.size(), 6);
+    for (uint8_t V : B) CHECK_EQ(V, 0);
+
+    // With the block there the read succeeds, and CID 8 stays empty.
+    R.Action(0, ScrActionStart);
+    R.M.Tick(0);
+    CHECK(R.M.Loaded(0)->State == (uint8_t)ScrState::Finished);
+
+    // The block goes away, the registry moves, and the script runs again: the pass re-resolves the
+    // dynamic link to nothing, CID 3 says ACCESS, and CID 8 names the link, the reason, the block
+    // and the field.
+    R.F.Fields.clear();
+    R.F.Changed();
+    R.Action(0, ScrActionStart);
+    R.M.Tick(1);
+    const std::vector<uint8_t> Rep = R.Report(0);
+    Print("CID 3 after the block is gone", Rep);
+    CHECK_EQ(Rep[SCR_REPORT_OFF_STATE], (uint8_t)ScrState::Error);
+    CHECK_EQ(Rep[SCR_REPORT_OFF_ERROR], SCR_ERR_ACCESS);
+
+    B = R.Request(SCR_CID_ACCESS_FAULT, &Slot0, 1);
+    Print("CID 8 after the block is gone", B);
+    CHECK_EQ((int)B.size(), 6);
+    CHECK_EQ(B[0], 0);    // the link
+    CHECK_EQ(B[1], SCR_ACCESS_UNRESOLVED);
+    CHECK_EQ(B[2], 0x00); // the block index: type 0, instance 0
+    CHECK_EQ(B[3], 0x00);
+    CHECK_EQ(B[4], 0x01); // the Field&Key: field 1, key 1
+    CHECK_EQ(B[5], 0x01);
+
+    // Start clears the fault and the names with it.
+    R.Action(0, ScrActionStart);
+    B = R.Request(SCR_CID_ACCESS_FAULT, &Slot0, 1);
+    CHECK_EQ((int)B.size(), 6);
+    for (uint8_t V : B) CHECK_EQ(V, 0);
+
+    // A slot that holds nothing has nothing to answer, and a request without its slot is malformed.
+    const uint8_t Slot9 = 9;
+    CHECK(R.Request(SCR_CID_ACCESS_FAULT, &Slot9, 1).empty());
+    CHECK(R.Request(SCR_CID_ACCESS_FAULT, nullptr, 0).empty());
+}
+
 //---- The pass: one dispatch per slot, in slot order -------------------------
 static void TestPass() {
     Rig R;
@@ -956,7 +1100,7 @@ static void TestBootLoad() {
 }
 
 int main() {
-    std::printf("### script management CIDs (0-7) over the real loader and interpreter\n");
+    std::printf("### script management CIDs (0-8) over the real loader and interpreter\n");
     TestSlotMap();
     TestLoad();
     TestUnload();
@@ -970,6 +1114,7 @@ int main() {
     TestMove();
     TestWriteCells();
     TestPass();
+    TestAccessFaultNames();
     TestVerbs();
     TestBootLoad();
 

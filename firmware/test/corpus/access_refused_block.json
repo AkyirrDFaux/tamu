@@ -1,0 +1,47 @@
+{
+  "name": "access_refused_block",
+  "description": "A link whose block is not registered is refused BINDING (12) with the link's index: the load says which of the three failed, and the app names the block from its own copy of the file.",
+  "image": [
+    "0x0008",
+    "0x0001",
+    "0x0001",
+    "0x0002",
+    "0x0000",
+    "0x0001",
+    "0x0002",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x8100",
+    "0x0001",
+    "0x4600",
+    "0x0000",
+    "0x0005",
+    "0x0101",
+    "0x0000",
+    "0x0004"
+  ],
+  "fields": [
+    {
+      "target": 257,
+      "type": 6,
+      "size": 4,
+      "writable": true,
+      "value": [
+        1
+      ]
+    }
+  ],
+  "stack_depth": 2,
+  "ticks": 1,
+  "expect": {
+    "refusal": 12,
+    "item": 0
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "name": "access_vector",
+  "description": "A multi-cell alias: one ReadField of link 0 moves the Vector<3> field's three cells onto the stack, and one WriteField of the same link moves them back. Two instructions, not six, so nothing can interleave between the cells of the value.",
+  "image": [
+    "0x0008",
+    "0x0003",
+    "0x0003",
+    "0x0004",
+    "0x0000",
+    "0x0001",
+    "0x0009",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x8100",
+    "0x0003",
+    "0xC200",
+    "0x0000",
+    "0xC200",
+    "0x0001",
+    "0xC200",
+    "0x0002",
+    "0xC100",
+    "0x0002",
+    "0xC100",
+    "0x0001",
+    "0xC100",
+    "0x0000",
+    "0x8200",
+    "0x0003",
+    "0x4600",
+    "0x0000",
+    "0x0000",
+    "0x0103",
+    "0x0000",
+    "0x000C"
+  ],
+  "fields": [
+    {
+      "target": 259,
+      "type": 16,
+      "size": 12,
+      "writable": true,
+      "value": [
+        65536,
+        131072,
+        196608
+      ]
+    }
+  ],
+  "stack_depth": 4,
+  "ticks": 1,
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "0": 196608,
+      "1": 131072,
+      "2": 65536
+    },
+    "fields": {
+      "0x00000103": [
+        65536,
+        131072,
+        196608
+      ]
+    },
+    "stack": []
+  }
+}

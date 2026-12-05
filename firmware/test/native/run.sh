@@ -580,9 +580,10 @@ echo
 # the loader accepts, the n-ary folds, the six vector operations, the conversions, the stack
 # manipulation, the stack and call-stack faults, the 2,048-instruction budget, a Yield at a loop's
 # back edge (one iteration per dispatch, proven by the same loop without one faulting BUDGET),
-# bindings refreshed around a dispatch and not around a skipped one, the field instructions'
-# status words, the script verbs, and the park/wake of Delay/WaitUntil/GetTime.
-echo "### native script interpreter tests (all instructions, faults, budget, yield, bindings)"
+# the block accesses through the slot's address table (a multi-cell move, an element link, a static
+# link that a registry change never touches, and the three ways a link loses its field), the foreign
+# instructions' status words, the script verbs, and the park/wake of Delay/WaitUntil/GetTime.
+echo "### native script interpreter tests (all instructions, faults, budget, yield, access links)"
 build_run "script_interp" "script_interp_test.cpp" -DUSE_SCRIPTS
 echo
 
@@ -607,7 +608,7 @@ echo
 # boundary. The streamed replies are cut through ScriptReply.h (the device's own arithmetic) and
 # each 4-byte fragment header written by Packet.h's WriteFragInfo, so a shift, drop or repeat in the
 # join fails here rather than on the rig.
-echo "### native script management-CID tests (CIDs 0-7 over the real loader and VM)"
+echo "### native script management-CID tests (CIDs 0-8 over the real loader and VM)"
 build_run "script_mgmt" "script_mgmt_test.cpp" -DUSE_SCRIPTS
 echo
 
@@ -637,6 +638,13 @@ if [ "$(grep -c 'define SCR_REPORT_SIZE 8' "$MGMT_H")" != 1 ]; then
     echo "FAIL $MGMT_H: the report record must be one 8-byte frame"
     MGMT_FAIL=1
 fi
+# t_09660db9: CID 8 names an access fault's link, reason, block and field, and the device dispatch
+# must accept it (the bound it refuses above is the last CID).
+if [ "$(grep -c 'define SCR_CID_ACCESS_FAULT 8' "$MGMT_H")" != 1 ] ||
+   ! grep -q 'if (Cid > SCR_CID_ACCESS_FAULT)' "$MGMT_DEV"; then
+    echo "FAIL $MGMT_DEV: CID 8 must be dispatched (the bound is SCR_CID_ACCESS_FAULT, not 7)"
+    MGMT_FAIL=1
+fi
 if ! grep -q 'Mgr.Handle(Cid, Payload, Len, Frag, Frags)' "$MGMT_DEV" ||
    ! grep -q 'SendFragFragment(Frame, F, Split.Frags, N);' "$MGMT_DEV" ||
    ! grep -q 'SendResponse(Frame, Reply, Total);' "$MGMT_DEV"; then
@@ -652,16 +660,18 @@ if ! grep -q 'ScrReplySplitFor(Total, Cid == SCR_CID_SLOT_MAP)' "$MGMT_DEV" ||
     echo "FAIL $MGMT_DEV: the CID 0/5 fragment cut must be ScriptReply.h's (ScrReplySplitFor / ScrReplyFragLen), or the native test proves nothing"
     MGMT_FAIL=1
 fi
-[ $MGMT_FAIL = 0 ] && echo "PASS: CIDs 0-7 are served by the new manager, and its pass and boot load are the device's"
+[ $MGMT_FAIL = 0 ] && echo "PASS: CIDs 0-8 are served by the new manager, and its pass and boot load are the device's"
 fail=$((fail + MGMT_FAIL))
 echo
 
 # t_5fa3b72f: the golden corpus (firmware/test/corpus/) - hand-assembled SCR_XXX images with their
 # starting cells, fields and expected final cells/stack/state/log. This is the harness the app's
-# Dart test reads too; test/corpus/README.md states the schema. t_c8c7c154: 15 images, of which
-# three link a two-function library file (`libraries`) - one CallLib run, a bad slot and a bad
-# index, the last two refused at load with TARGET and the parameter word.
-echo "### native script golden corpus (15 images through the real loader and interpreter)"
+# Dart test reads too; test/corpus/README.md states the schema. t_c8c7c154: images that link a
+# two-function library file (`libraries`) - one CallLib run, a bad slot and a bad index, the last two
+# refused at load with TARGET and the parameter word. t_09660db9: the access cases - a read-only and
+# a write-only alias, a multi-cell move, a struct, an element link, and the three load refusals a
+# link can meet.
+echo "### native script golden corpus (images through the real loader and interpreter)"
 build_run "script_corpus" "script_corpus_test.cpp" -DUSE_SCRIPTS
 echo
 

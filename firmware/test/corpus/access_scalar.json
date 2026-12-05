@@ -1,0 +1,75 @@
+{
+  "name": "access_scalar",
+  "description": "A read-only alias and a write-only alias: ReadField of link 0 (field 0x101, a read-only 4-byte row) puts its value in cell 0, and a WriteField of link 1 (field 0x102) stores that cell into the writable row. No copy runs before or after the dispatch: the two instructions are the access.",
+  "image": [
+    "0x0008",
+    "0x0001",
+    "0x0001",
+    "0x0002",
+    "0x0000",
+    "0x0002",
+    "0x0005",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x8100",
+    "0x0001",
+    "0xC200",
+    "0x0000",
+    "0xC100",
+    "0x0000",
+    "0x8200",
+    "0x0101",
+    "0x4600",
+    "0x0000",
+    "0x0000",
+    "0x0101",
+    "0x0000",
+    "0x0004",
+    "0x0000",
+    "0x0102",
+    "0x0000",
+    "0x0004"
+  ],
+  "fields": [
+    {
+      "target": 257,
+      "type": 6,
+      "size": 4,
+      "writable": false,
+      "value": [
+        458752
+      ]
+    },
+    {
+      "target": 258,
+      "type": 6,
+      "size": 4,
+      "writable": true,
+      "value": [
+        0
+      ]
+    }
+  ],
+  "stack_depth": 2,
+  "ticks": 1,
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "0": 458752
+    },
+    "fields": {
+      "0x00000102": [
+        458752
+      ]
+    },
+    "stack": []
+  }
+}

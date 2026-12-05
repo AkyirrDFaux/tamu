@@ -61,7 +61,7 @@ struct Image {
     std::vector<ScrFunction> Functions; // a library's own entry table
     std::vector<uint16_t> Words; // opcode word, parameter word, in instruction order
     std::vector<uint32_t> Data;
-    std::vector<ScrBinding> Bindings;
+    std::vector<ScrLink> Links;
 
     bool HasDescription = false;
     bool BadDescriptionHash = false;
@@ -94,7 +94,7 @@ static std::vector<uint8_t> Build(Image I) {
     B.push_back(I.FunctionCount);
     B.push_back(I.Reserved8);
     B.push_back(I.LibraryCount);
-    B.push_back((uint8_t)I.Bindings.size());
+    B.push_back((uint8_t)I.Links.size());
     B.push_back(I.Reserved);
     Put16(B, I.InstructionCount);
     Put16(B, I.Reserved16);
@@ -115,14 +115,11 @@ static std::vector<uint8_t> Build(Image I) {
     while (B.size() % SCR_PART_ALIGN) Put16(B, 0x0000);
     for (uint16_t W : I.Words) Put16(B, W);
     for (uint32_t D : I.Data) Put32(B, D);
-    for (const ScrBinding &R : I.Bindings) {
-        Put32(B, R.Target);
-        Put16(B, R.Cell);
-        B.push_back(R.Kind);
-        B.push_back(R.Reserved);
-        Put16(B, R.Value.Type);
-        B.push_back(R.Value.Size);
-        B.push_back(R.Value.Flags);
+    for (const ScrLink &L : I.Links) {
+        Put16(B, L.Block);
+        Put16(B, L.Field);
+        Put16(B, L.Offset);
+        Put16(B, L.Length);
     }
     if (I.HasDescription) {
         uint32_t Hash = Bootloader::Crc32(B.data(), (uint32_t)B.size());
@@ -139,10 +136,11 @@ struct Store {
     std::vector<std::vector<uint8_t>> Files;
 
     struct Field {
-        uint32_t Target;
+        uint32_t Target; // the BlockInfo the link's (Block, Field) pair makes
         uint16_t Type;
-        uint8_t Size;
+        uint16_t Size;
         bool Writable;
+        std::vector<uint8_t> Value; // the field's bytes, the memory a link resolves to
     };
     std::vector<Field> Fields;
 
@@ -174,16 +172,31 @@ static bool StoreRead(void *Ctx, uint16_t Id, uint32_t Offset, void *Dst, uint32
     if (Len) memcpy(Dst, F->data() + Offset, Len);
     return true;
 }
-static bool StoreResolve(void *Ctx, uint32_t Target, ValueInfo &Meta, bool &Writable) {
+// A link's (Block, Field) pair against the store's fields. The pair is exactly the BlockInfo the
+// Register decodes - (Block << 16) | Field - so the test's fields are still written as one word.
+static bool StoreResolveLink(void *Ctx, uint16_t Block, uint16_t Field, ValueInfo &Meta, uint8_t *&Data,
+                             uint8_t &Why) {
     Store *S = (Store *)Ctx;
-    for (const Store::Field &F : S->Fields) {
+    const uint32_t Target = ((uint32_t)Block << 16) | Field;
+    for (Store::Field &F : S->Fields) {
         if (F.Target != Target) continue;
         Meta.Type = F.Type;
         Meta.Size = F.Size;
         Meta.Flags = 0;
-        Writable = F.Writable;
+        if (F.Value.size() < F.Size) F.Value.resize(F.Size, 0);
+        Data = F.Value.data();
+        Why = SCR_BIND_OK;
         return true;
     }
+    // The store's blocks are the ones its fields name: a BlockInfo's type is its high 10 bits and
+    // its instance the next 6 (Core/Services/RegisterDefs.h decodes the same layout), so a target
+    // that shares those bits with a declared field is a block that is there and a field that is not.
+    for (const Store::Field &F : S->Fields) {
+        if ((F.Target >> 16) != Block) continue;
+        Why = SCR_BIND_NO_FIELD;
+        return false;
+    }
+    Why = SCR_BIND_NO_BLOCK;
     return false;
 }
 static void StoreWarn(void *Ctx, uint8_t Code, uint16_t) { ((Store *)Ctx)->Warnings.push_back(Code); }
@@ -203,7 +216,7 @@ static ScrIo MakeIo(Store &S) {
     Io.Ctx = &S;
     Io.Size = StoreSize;
     Io.Read = StoreRead;
-    Io.ResolveBinding = StoreResolve;
+    Io.ResolveLink = StoreResolveLink;
     Io.Warn = StoreWarn;
     Io.Alloc = StoreAlloc;
     Io.Free = StoreFree;
@@ -540,7 +553,8 @@ static void TestRefuseOperand() {
     CHECK_EQ(R.Code, SCR_REFUSE_OPERAND);
     CHECK_EQ(R.Item, 2);
 
-    // ReadField 3 with two data words: the field address is a constant too.
+    // A ReadField whose param names record 3 of a file that declares none: the access operand's
+    // record index is a space the loader checks, so this is OPERAND with the parameter word.
     Image Rf = Base();
     Rf.Words[0] = 0x8100;
     Rf.Words[1] = 3;
@@ -595,91 +609,202 @@ static void TestRefuseConstant() {
     CHECK_EQ(R.Code, SCR_REFUSE_NONE);
 }
 
-static void TestRefuseBinding() {
+static void TestRefuseLink() {
     Store S;
     ScrIo Io = MakeIo(S);
     ScrSlotTable T = Fresh();
 
-    S.Fields.push_back({0x00000401u, (uint16_t)DataType::Number, 4, true});
+    // Block 0 (type 0, instance 0) has field 1 in three shapes; block 2 is another block entirely.
+    S.Fields.push_back({0x00000101u, (uint16_t)DataType::Number, 4, true, {}});
+    S.Fields.push_back({0x00000102u, (uint16_t)DataType::Vector, 12, true, {}});
+    S.Fields.push_back({0x00020101u, (uint16_t)DataType::Text, 16, true, {}});
 
-    ScrBinding Read{};
-    Read.Target = 0x00000401u;
-    Read.Cell = 0;
-    Read.Kind = SCR_BINDING_KIND_READ;
-    Read.Value.Type = (uint16_t)DataType::Number;
-    Read.Value.Size = 4;
+    ScrLink Read{};
+    Read.Block = 0;
+    Read.Field = 0x0101; // field 1, key 1 - the store's 0x00000101
+    Read.Offset = 0;
+    Read.Length = 4;
 
-    // Absent field.
+    // The block is not registered at all: code 12, and the item is the link's index.
     Image A = Base();
-    ScrBinding Absent = Read;
-    Absent.Target = 0x00000409u;
-    A.Bindings = {Absent};
+    ScrLink NoBlock = Read;
+    NoBlock.Block = 5; // no such block
+    A.Links = {NoBlock};
     S.Add(0x080, Build(A));
     ScrResult R = ScrLoad(Io, T, 0x080, 0);
     CHECK_EQ(R.Code, SCR_REFUSE_BINDING);
     CHECK_EQ(R.Item, 0);
 
-    // Present but a different type.
-    Image Ty = Base();
-    ScrBinding Wrong = Read;
-    Wrong.Value.Type = (uint16_t)DataType::Index;
-    Ty.Bindings = {Wrong};
-    S.Add(0x081, Build(Ty));
-    R = ScrLoad(Io, T, 0x081, 1);
-    CHECK_EQ(R.Code, SCR_REFUSE_BINDING_TYPE);
+    // The block is registered and has no such field: its own code, so the app can say which of the
+    // three the load refused.
+    Image F = Base();
+    ScrLink NoField = Read;
+    NoField.Field = 0x0202; // block 0, field 2 - not declared
+    F.Links = {NoField};
+    S.Add(0x086, Build(F));
+    R = ScrLoad(Io, T, 0x086, 6);
+    CHECK_EQ(R.Code, SCR_REFUSE_BINDING_FIELD);
     CHECK_EQ(R.Item, 0);
 
-    // Present but a different size.
-    Image Sz = Base();
-    ScrBinding Size = Read;
-    Size.Value.Size = 8;
-    Sz.Bindings = {Size};
-    S.Add(0x082, Build(Sz));
+    // The field is there and the link reaches past it: a length mismatch, and the item is the link.
+    Image Lg = Base();
+    ScrLink Long = Read;
+    Long.Length = 8; // the field is 4 bytes
+    Lg.Links = {Long};
+    S.Add(0x082, Build(Lg));
     R = ScrLoad(Io, T, 0x082, 2);
     CHECK_EQ(R.Code, SCR_REFUSE_BINDING_TYPE);
     CHECK_EQ(R.Item, 0);
 
-    // A write binding to a read-only field.
-    S.Fields[0].Writable = false;
-    Image Wo = Base();
-    ScrBinding Write = Read;
-    Write.Kind = SCR_BINDING_KIND_WRITE;
-    Wo.Bindings = {Write};
-    S.Add(0x083, Build(Wo));
-    R = ScrLoad(Io, T, 0x083, 3);
-    CHECK_EQ(R.Code, SCR_REFUSE_BINDING);
+    // An offset within the field but a length past its end: the same refusal.
+    Image Off = Base();
+    ScrLink Past = Read;
+    Past.Offset = 4;
+    Past.Length = 4; // [4, 8) of a 4-byte field
+    Off.Links = {Past};
+    S.Add(0x084, Build(Off));
+    R = ScrLoad(Io, T, 0x084, 4);
+    CHECK_EQ(R.Code, SCR_REFUSE_BINDING_TYPE);
     CHECK_EQ(R.Item, 0);
 
-    // A range that ends above the cell space: eight cells, the range starts at 6 with 3 cells.
-    S.Fields[0].Writable = true;
-    S.Fields[0].Size = 12;
-    S.Fields[0].Type = (uint16_t)DataType::Vector;
-    Image Rg = Base();
-    ScrBinding Range{};
-    Range.Target = 0x00000401u;
-    Range.Cell = 6;
-    Range.Kind = SCR_BINDING_KIND_READ;
-    Range.Value.Type = (uint16_t)DataType::Vector;
-    Range.Value.Size = 12;
-    Rg.Bindings = {Range};
-    S.Add(0x084, Build(Rg));
-    R = ScrLoad(Io, T, 0x084, 4);
-    CHECK_EQ(R.Code, SCR_REFUSE_OPERAND);
-    CHECK_EQ(R.Item, 6);
+    // A zero length has nothing to reach: also the third check.
+    Image Zero = Base();
+    ScrLink Empty = Read;
+    Empty.Length = 0;
+    Zero.Links = {Empty};
+    S.Add(0x087, Build(Zero));
+    R = ScrLoad(Io, T, 0x087, 7);
+    CHECK_EQ(R.Code, SCR_REFUSE_BINDING_TYPE);
+    CHECK_EQ(R.Item, 0);
 
-    // And a binding the Register accepts loads.
-    ScrBinding Ok = Range;
-    Ok.Cell = 4;
+    // And the links a Register accepts load, with their addresses resolved: offset 0 is the field's
+    // first byte, offset 4 is four bytes further in.
+    ScrLink Vec{};
+    Vec.Block = 0;
+    Vec.Field = 0x0102; // the 12-byte vector
+    Vec.Offset = 0;
+    Vec.Length = 12;
+    ScrLink Elem = Vec;
+    Elem.Offset = 4;
+    Elem.Length = 4;
     Image Good = Base();
-    Good.Bindings = {Ok};
+    Good.Links = {Vec, Elem};
     S.Add(0x085, Build(Good));
     R = ScrLoad(Io, T, 0x085, 5);
     CHECK_EQ(R.Code, SCR_REFUSE_NONE);
-    if (R.Slot && R.Slot->Bindings) {
-        CHECK_EQ(R.Slot->BindingCount, 1);
-        CHECK_EQ(R.Slot->Bindings[0].Cell, 4);
-        CHECK_EQ(R.Slot->Bindings[0].Value.Size, 12);
+    if (R.Slot && R.Slot->Links && R.Slot->LinkAddr) {
+        CHECK_EQ(R.Slot->LinkCount, 2);
+        CHECK_EQ(R.Slot->Links[0].Length, 12);
+        const uint8_t *Base0 = S.Fields[1].Value.data();
+        CHECK(R.Slot->LinkAddr[0] == Base0);
+        CHECK(R.Slot->LinkAddr[1] == Base0 + 4);
+    } else {
+        CHECK(false);
     }
+}
+
+// The access operand (ScriptFile.h "The access operand"): a link index and a cell count, checked
+// against the file's own table, the link's length and the file's StackDepth.
+static void TestRefuseAccess() {
+    Store S;
+    ScrIo Io = MakeIo(S);
+
+    S.Fields.push_back({0x00000101u, (uint16_t)DataType::Number, 4, true, {}});
+    S.Fields.push_back({0x00000102u, (uint16_t)DataType::Vector, 12, true, {}});
+
+    ScrLink One{};
+    One.Block = 0;
+    One.Field = 0x0101;
+    One.Length = 4;
+    ScrLink Three{};
+    Three.Block = 0;
+    Three.Field = 0x0102;
+    Three.Length = 12;
+
+    struct Case {
+        const char *What;
+        uint16_t OpWord;
+        uint16_t Param;
+        uint8_t Code;
+        uint16_t Item;
+    };
+    const uint16_t ReadField = (uint16_t)((uint16_t)ScrOpReadField << 8);
+    const uint16_t WriteField = (uint16_t)((uint16_t)ScrOpWriteField << 8);
+    const Case Cases[] = {
+        // A link the file does not declare.
+        {"a read naming link 2 of 2", ReadField, ScrAccessOperand(2, 1), SCR_REFUSE_OPERAND, ScrAccessOperand(2, 1)},
+        {"a count of 0", ReadField, ScrAccessOperand(0, 0), SCR_REFUSE_OPERAND, ScrAccessOperand(0, 0)},
+        // A count past the link's own length.
+        {"a count of 2 on a one-cell link", ReadField, ScrAccessOperand(0, 2), SCR_REFUSE_OPERAND, ScrAccessOperand(0, 2)},
+        // The shapes that load: a 3-cell read fits StackDepth 6, and a write of the same link.
+        {"a three-cell read", ReadField, ScrAccessOperand(1, 3), SCR_REFUSE_NONE, 0},
+        {"a one-cell write", WriteField, ScrAccessOperand(0, 1), SCR_REFUSE_NONE, 0},
+    };
+
+    uint16_t FileId = 0x090;
+    for (const Case &C : Cases) {
+        Image I = Base();
+        I.StackDepth = 6;
+        I.Words = {C.OpWord, C.Param, 0x4600, 0};
+        I.Links = {One, Three};
+        S.Add(FileId, Build(I));
+        ScrSlotTable One_ = Fresh();
+        ScrResult R = ScrLoad(Io, One_, FileId, 0);
+        if (R.Code != C.Code) std::printf("FAIL access case '%s': code %u, want %u\n", C.What, R.Code, C.Code);
+        CHECK_EQ(R.Code, C.Code);
+        CHECK_EQ(R.Item, C.Item);
+        ScrUnload(Io, One_, 0);
+        ++FileId;
+    }
+
+    // "count larger than the stack has room for", stated with the file's own StackDepth 2: a read
+    // of two cells needs three, so the file cannot run what it asks for.
+    Image Small = Base();
+    Small.StackDepth = 2;
+    Small.Words = {ReadField, ScrAccessOperand(0, 2), 0x4600, 0};
+    Small.Links = {One};
+    S.Add(0x0A1, Build(Small));
+    ScrSlotTable One_ = Fresh();
+    ScrResult R = ScrLoad(Io, One_, 0x0A1, 0);
+    CHECK_EQ(R.Code, SCR_REFUSE_OPERAND);
+    CHECK_EQ(R.Item, ScrAccessOperand(0, 2));
+    ScrUnload(Io, One_, 0);
+}
+
+// The fourth case the card asks for: a setup that differs in unrelated blocks loads and runs
+// untouched. The same file, loaded against a registry with other blocks added, removed and changed,
+// is the same load - the guard is the link's own block, field, offset and length.
+static void TestUnrelatedRegistryLoads() {
+    Store S;
+    ScrIo Io = MakeIo(S);
+    ScrSlotTable T = Fresh();
+
+    S.Fields.push_back({0x00000101u, (uint16_t)DataType::Number, 4, true, {}});
+    S.Fields.push_back({0x00020101u, (uint16_t)DataType::Text, 16, true, {}}); // never named by the file
+    ScrLink Ok{};
+    Ok.Block = 0;
+    Ok.Field = 0x0101;
+    Ok.Length = 4;
+    Image I = Base();
+    I.StackDepth = 4;
+    I.Words = {0x8100, ScrAccessOperand(0, 1), 0x4600, 0}; // ReadField link 0, one cell
+    I.Links = {Ok};
+    S.Add(0x0A0, Build(I));
+    ScrResult R = ScrLoad(Io, T, 0x0A0, 0);
+    CHECK_EQ(R.Code, SCR_REFUSE_NONE);
+
+    // Another arrangement: the file's own block keeps its field (the address is the same shape), an
+    // unrelated block is gone and another changed type. The load is the same.
+    Store Other;
+    Other.Fields.push_back({0x00000101u, (uint16_t)DataType::Number, 4, true, {}});
+    Other.Fields.push_back({0x00020101u, (uint16_t)DataType::Index, 2, false, {}});
+    ScrIo Io2 = MakeIo(Other);
+    Other.Add(0x0A0, Build(I));
+    ScrSlotTable T2 = Fresh();
+    R = ScrLoad(Io2, T2, 0x0A0, 0);
+    CHECK_EQ(R.Code, SCR_REFUSE_NONE);
+    if (R.Slot && R.Slot->Links) CHECK_EQ(R.Slot->Links[0].Block, 0);
+    ScrUnload(Io2, T2, 0);
 }
 
 static void TestRefuseMemory() {
@@ -722,7 +847,7 @@ static void TestAccept() {
     CHECK_EQ(L.InstructionCount, 4);
     CHECK_EQ(L.DataCount, 2);
     CHECK_EQ(L.LibraryCount, 0);
-    CHECK_EQ(L.BindingCount, 0);
+    CHECK_EQ(L.LinkCount, 0);
     CHECK(L.FaultCode == SCR_REFUSE_NONE);
     CHECK_EQ(L.FaultIp, SCR_NO_INSTRUCTION);
     CHECK_EQ(L.Ip, 0);
@@ -917,6 +1042,23 @@ static void TestLibraryBodyRefused() {
     CHECK_EQ(R.Code, SCR_REFUSE_OPERAND);
     CHECK_EQ(R.Item, 9);
 
+    // A library body carries no binding table, so it can reach no block: an access in one names a
+    // record that does not exist and is refused with the operand, whatever record it names.
+    Image LibAccess;
+    LibAccess.Properties = SCR_PROP_ENCODING | SCR_PROP_FUNCTION_LIBRARY;
+    LibAccess.CellCount = 4;
+    LibAccess.LocalCellCount = 4;
+    LibAccess.StackDepth = 3;
+    LibAccess.Words = {0x8100, ScrAccessOperand(0, 1), 0x4600, 0}; // ReadField record 0, one cell
+    S.Add(0x029, Build(LibAccess));
+    Image M1 = Main;
+    M1.Libraries = {0x029};
+    S.Add(0x019, Build(M1));
+    ScrSlotTable T2 = Fresh();
+    R = ScrLoad(Io, T2, 0x019, 0);
+    CHECK_EQ(R.Code, SCR_REFUSE_OPERAND);
+    CHECK_EQ(R.Item, ScrAccessOperand(0, 1));
+
     // A library's entry table is checked against the library's own array: entry 6 of a
     // two-instruction body is a TARGET refusal whose item is that entry.
     Image BadEntry;
@@ -965,11 +1107,11 @@ static void TestLibraryBodyRefused() {
     LibCalls.StackDepth = 3;
     LibCalls.Words = {0x4700, ScrLibOperand(0, 0), 0x4500, 0};
     LibCalls.Functions = {{0, 0, 1}};
-    S.Add(0x028, Build(LibCalls));
+    S.Add(0x02A, Build(LibCalls));
     Image M6 = Main;
-    M6.Libraries = {0x028};
-    S.Add(0x018, Build(M6));
-    R = ScrLoad(Io, T, 0x018, 7);
+    M6.Libraries = {0x02A};
+    S.Add(0x01A, Build(M6));
+    R = ScrLoad(Io, T, 0x01A, 7);
     CHECK_EQ(R.Code, SCR_REFUSE_TARGET);
     CHECK_EQ(R.Item, ScrLibOperand(0, 0));
 
@@ -1024,13 +1166,11 @@ static void TestLibraryBodyRefused() {
     WithBind.LocalCellCount = 4;
     WithBind.StackDepth = 3;
     WithBind.Words = {0x4600, 0};
-    ScrBinding B{};
-    B.Target = 0x00000401u;
-    B.Cell = 0;
-    B.Kind = SCR_BINDING_KIND_READ;
-    B.Value.Type = (uint16_t)DataType::Number;
-    B.Value.Size = 4;
-    WithBind.Bindings = {B};
+    ScrLink B{};
+    B.Block = 0;
+    B.Field = 0x0101;
+    B.Length = 4;
+    WithBind.Links = {B};
     S.Add(0x025, Build(WithBind));
     Image M5 = Main;
     M5.Libraries = {0x025};
@@ -1103,7 +1243,7 @@ int main() {
 
     // The parts the spec's table sizes.
     static_assert(sizeof(ScrFunction) == 4, "a library entry is 4 bytes");
-    static_assert(sizeof(ScrBinding) == 12, "a binding record is 12 bytes");
+    static_assert(sizeof(ScrLink) == SCR_LINK_DESC_SIZE, "a link description is 8 bytes");
     static_assert(SCR_HEADER_SIZE == 32, "the header is 32 bytes");
 
     // ScrLayout: a library's entry table starts directly behind its header at 32, a script's code
@@ -1124,8 +1264,8 @@ int main() {
         CHECK_EQ(P.CodeOffset, 40);  // 32 + 8, already 4-byte aligned
         CHECK_EQ(P.DataOffset, 56);  // 40 + 16
         CHECK_EQ(P.BindingOffset, 68);
-        CHECK_EQ(P.DescriptionOffset, 80);
-        CHECK_EQ(P.End, 87);
+        CHECK_EQ(P.DescriptionOffset, 76); // a link is 8 B
+        CHECK_EQ(P.End, 83);
     }
     {
         // A script: one library id (so the code starts at 2 mod 4 and one halfword pads it), no
@@ -1142,8 +1282,8 @@ int main() {
         CHECK_EQ(P.CodeOffset, 36);  // 34 rounded up to 36
         CHECK_EQ(P.DataOffset, 52);
         CHECK_EQ(P.BindingOffset, 64);
-        CHECK_EQ(P.DescriptionOffset, 76);
-        CHECK_EQ(P.End, 83);
+        CHECK_EQ(P.DescriptionOffset, 72); // a link is 8 B, not the copy model's 12
+        CHECK_EQ(P.End, 79);
     }
 
     TestRefuseId();
@@ -1155,7 +1295,9 @@ int main() {
     TestRefuseTarget();
     TestRefuseOperand();
     TestRefuseConstant();
-    TestRefuseBinding();
+    TestRefuseLink();
+    TestRefuseAccess();
+    TestUnrelatedRegistryLoads();
     TestRefuseMemory();
     TestAccept();
     TestAcceptRunOnLoad();

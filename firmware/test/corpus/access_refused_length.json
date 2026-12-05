@@ -1,0 +1,47 @@
+{
+  "name": "access_refused_length",
+  "description": "A link that reaches past its field - four bytes of a four-byte row, from offset 4 - is refused BINDING_TYPE (13) with the link's index: the third failure is the layout.",
+  "image": [
+    "0x0008",
+    "0x0001",
+    "0x0001",
+    "0x0002",
+    "0x0000",
+    "0x0001",
+    "0x0002",
+    "0x0000",
+    "0x0000",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x8100",
+    "0x0001",
+    "0x4600",
+    "0x0000",
+    "0x0000",
+    "0x0101",
+    "0x0004",
+    "0x0004"
+  ],
+  "fields": [
+    {
+      "target": 257,
+      "type": 6,
+      "size": 4,
+      "writable": true,
+      "value": [
+        1
+      ]
+    }
+  ],
+  "stack_depth": 2,
+  "ticks": 1,
+  "expect": {
+    "refusal": 13,
+    "item": 0
+  }
+}
