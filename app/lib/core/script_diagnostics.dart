@@ -1,0 +1,146 @@
+/// The front end's diagnostics: a named error or warning with the line and column that produced
+/// it (`Docs/Services/Script Language.md` "Compile-Time Checks").
+///
+/// The names are the app's, as `Docs/Services/Script.md` states for the error model ("the
+/// human-readable names are the app's"), and the ones the document quotes are used verbatim:
+/// `SCRIPT_COMPILE_VECTOR_LENGTH` (`:75`), `SCRIPT_COMPILE_BINDING_TYPE` (`:81`),
+/// `SCRIPT_COMPILE_READ_ONLY_NAME` (`:120`), `SCRIPT_COMPILE_RECURSION` (`:115`) and
+/// `SCRIPT_COMPILE_NO_BACK_EDGE` (`:119`). The `SCRIPT_PARSE_*` names are this front end's own,
+/// for the lexical and grammatical refusals the document states in words without naming a code.
+library;
+
+/// One diagnostic: a stable name, a severity, a place and one sentence.
+class ScriptDiagnostic {
+  const ScriptDiagnostic({
+    required this.name,
+    required this.severity,
+    required this.line,
+    required this.column,
+    required this.message,
+  });
+
+  /// The stable name the app shows and the tests assert, e.g. `SCRIPT_COMPILE_RECURSION`.
+  final String name;
+
+  final ScriptDiagnosticSeverity severity;
+
+  /// The 1-based source line.
+  final int line;
+
+  /// The 1-based column of the offending token.
+  final int column;
+
+  /// One sentence naming what to do about it.
+  final String message;
+
+  /// `NAME (line:column): message`.
+  String get text => '$name ($line:$column): $message';
+
+  @override
+  String toString() => text;
+}
+
+/// An error refuses the file; a warning is shown and the file is still written
+/// (`Script Language.md:119`: an undecidable loop "warns that its trip count cannot be proven, and
+/// still compiles").
+enum ScriptDiagnosticSeverity { error, warning }
+
+/// Every name the front end reports.
+///
+/// The `SCRIPT_PARSE_*` half belongs to the lexical pass and the parser; the `SCRIPT_COMPILE_*`
+/// half is the checks the document names, plus the two it states in words without naming.
+abstract final class ScriptDiagnostics {
+  // --- layout and syntax -----------------------------------------------------------------------
+
+  /// `Script Language.md:4`: "A space in a line's leading run is refused."
+  static const spaceIndent = 'SCRIPT_PARSE_SPACE_INDENT';
+
+  /// `Script Language.md:4`: a block is "the run of lines indented exactly one tab deeper".
+  static const indent = 'SCRIPT_PARSE_INDENT';
+
+  /// `Script Language.md:5`: "A header ends in `:`".
+  static const missingColon = 'SCRIPT_PARSE_MISSING_COLON';
+
+  /// A token the grammar has no place for.
+  static const unexpectedToken = 'SCRIPT_PARSE_UNEXPECTED_TOKEN';
+
+  /// A character outside the language's alphabet.
+  static const unexpectedCharacter = 'SCRIPT_PARSE_UNEXPECTED_CHARACTER';
+
+  /// `Script Language.md:7`: a decimal has no leading zero, and "a point takes a digit on both
+  /// sides".
+  static const malformedNumber = 'SCRIPT_PARSE_MALFORMED_NUMBER';
+
+  /// A `type` the program does not declare (`Script Language.md:25`).
+  static const unknownType = 'SCRIPT_PARSE_UNKNOWN_TYPE';
+
+  /// `Script Language.md:75`: "A struct's fields are the five scalar types, so no struct holds
+  /// another."
+  static const structFieldType = 'SCRIPT_PARSE_STRUCT_FIELD_TYPE';
+
+  /// `Script Language.md:95`: "comparisons do not chain: `a < b < c` is refused."
+  static const chainedComparison = 'SCRIPT_PARSE_CHAINED_COMPARISON';
+
+  /// A condition is an expression (`Script Language.md:38`), so `=` there is the `==` mistake.
+  static const assignInCondition = 'SCRIPT_PARSE_ASSIGN_IN_CONDITION';
+
+  /// `Script Language.md:12`: `program = declaration* statement*`.
+  static const declarationOrder = 'SCRIPT_PARSE_DECLARATION_ORDER';
+
+  // --- checks the document names ---------------------------------------------------------------
+
+  /// `Script Language.md:75`: "a count that disagrees with the vector's n is refused with
+  /// `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration."
+  static const vectorLength = 'SCRIPT_COMPILE_VECTOR_LENGTH';
+
+  /// `Script Language.md:81`: a struct binding "that matches in part is refused with
+  /// `SCRIPT_COMPILE_BINDING_TYPE` and the declaration."
+  static const bindingType = 'SCRIPT_COMPILE_BINDING_TYPE';
+
+  /// `Script Language.md:79,120`: a store into an `input`, or into a constant's name, "is refused
+  /// with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name."
+  static const readOnlyName = 'SCRIPT_COMPILE_READ_ONLY_NAME';
+
+  /// `Script Language.md:115`: "A call cycle is refused with `SCRIPT_COMPILE_RECURSION`".
+  static const recursion = 'SCRIPT_COMPILE_RECURSION';
+
+  /// `Script Language.md:119`: "A loop proven never to end, with no `yield`, `delay` or `end` in
+  /// its body, is refused with `SCRIPT_COMPILE_NO_BACK_EDGE` and names the loop."
+  static const noBackEdge = 'SCRIPT_COMPILE_NO_BACK_EDGE';
+
+  // --- checks the document states without naming a code ----------------------------------------
+
+  /// `Script Language.md:117`: "An index at or above the vector's n is an error, and nothing is
+  /// written." The document names no code for it.
+  static const indexRange = 'SCRIPT_COMPILE_INDEX_RANGE';
+
+  /// `Script Language.md:109`: "`break` leaves the innermost loop", so a `break` with no loop
+  /// around it is refused. The document names no code for it.
+  static const breakOutsideLoop = 'SCRIPT_COMPILE_BREAK_OUTSIDE_LOOP';
+
+  /// `Script Language.md:111-113`: a call takes its signature's parameters and a results-assignment
+  /// takes one target per result. The document names no code for it.
+  static const callArity = 'SCRIPT_COMPILE_CALL_ARITY';
+
+  /// `Script Language.md:122`: "A builtin is a name the language predeclares, so a call to one
+  /// needs no declaration" - every other call needs one. The app already names this
+  /// `SCRIPT_COMPILE_NO_FUNCTION` (`script_compiler.dart`).
+  static const noFunction = 'SCRIPT_COMPILE_NO_FUNCTION';
+
+  /// `Script Language.md:119`: an undecidable loop's warning. The document says the compile warns
+  /// "that its trip count cannot be proven" without naming a code.
+  static const tripCount = 'SCRIPT_COMPILE_TRIP_COUNT';
+
+  /// `Script Language.md:75`: a bracketed literal fills a struct's fields in order, so its count
+  /// must equal the field count. The document names a code only for the vector case.
+  static const structFields = 'SCRIPT_COMPILE_STRUCT_FIELDS';
+
+  /// `Script Language.md:103`: "A condition is a `bool`". The document names no code for a
+  /// condition of another type.
+  static const conditionType = 'SCRIPT_COMPILE_CONDITION_TYPE';
+
+  /// `Script Language.md:113`: "`return a, b` leaves the results in declaration order, and a body
+  /// that states results carries every one of them on every path." The document names no code for
+  /// a `return` whose count disagrees with the result list.
+  static const returnCount = 'SCRIPT_COMPILE_RETURN_COUNT';
+}

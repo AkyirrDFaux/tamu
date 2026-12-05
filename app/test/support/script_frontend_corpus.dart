@@ -1,0 +1,485 @@
+/// The front end's corpora: snippets that must parse clean, snippets that must be refused by name,
+/// and snippets that must warn without being refused.
+///
+/// Every snippet is written in the language of `Docs/Services/Script Language.md`, and the comment
+/// above each one names the production it covers. Tabs are written `\t` so the file itself holds no
+/// indentation of its own.
+library;
+
+import 'package:tamuapp/core/script_frontend.dart';
+
+/// One snippet and the production it covers.
+class ScriptSnippet {
+  const ScriptSnippet(this.name, this.text);
+
+  final String name;
+  final String text;
+}
+
+/// One snippet and the refusal it must produce.
+class ScriptRefusalCase {
+  const ScriptRefusalCase({
+    required this.name,
+    required this.text,
+    required this.diagnostic,
+    required this.line,
+    this.blockKeys = const [],
+  });
+
+  final String name;
+  final String text;
+
+  /// The name the refusal must carry, e.g. `SCRIPT_COMPILE_RECURSION`.
+  final String diagnostic;
+
+  /// The 1-based line the refusal must point at.
+  final int line;
+
+  /// The device metadata the caller knows, for the struct-binding check.
+  final List<ScriptBlockKeys> blockKeys;
+}
+
+/// The valid corpus: one or more snippets for every production the grammar lists.
+const List<ScriptSnippet> scriptValidCorpus = [
+  ScriptSnippet(
+    'binding: input, output and sync to Block.Field',
+    'input number value := Block.Field\n'
+        'output bool lit := Block.Light\n'
+        'sync number gain := Block.Gain\n'
+        'number scaled = value + gain\n'
+        'lit = scaled > 10\n'
+        'gain = scaled\n',
+  ),
+  ScriptSnippet(
+    'constant: decimal, hex, negative, fraction and bracketed',
+    'const number LOW = 0\n'
+        'const number HIGH = 65535\n'
+        'const number MASK = 0xFF\n'
+        'const number NEG = -3\n'
+        'const number HALF = 1.5\n'
+        'const vector<3> ORIGIN = [0, 0, 0]\n',
+  ),
+  ScriptSnippet(
+    'variable: with and without an initializer, every scalar type',
+    'number total = 0\n'
+        'index count\n'
+        'bool ready = false\n'
+        'colour tint\n'
+        'vector<3> v = [1, 2, 3]\n',
+  ),
+  ScriptSnippet(
+    'struct: typed fields, a bracketed literal in field order, member access',
+    'struct Sample:\n'
+        '\tnumber x\n'
+        '\tnumber y\n'
+        '\tnumber z\n'
+        'Sample s = [1, 2, 3]\n'
+        's.y = 5\n'
+        'number x = s.x\n',
+  ),
+  ScriptSnippet(
+    'function: results first, a parameter, and a function with no results',
+    '(number lo, number hi) fn ends(vector<3> v):\n'
+        '\treturn v[0], v[1]\n'
+        '\n'
+        '() fn note(number v):\n'
+        '\tlog(v)\n',
+  ),
+  ScriptSnippet(
+    'results-assignment: every result, and `-` dropping one while keeping the count',
+    '(number lo, number hi) fn ends(vector<3> v):\n'
+        '\treturn v[0], v[1]\n'
+        '\n'
+        'vector<3> v = [1, 2, 3]\n'
+        'number lo = 0\n'
+        'number hi = 0\n'
+        '(lo, hi) = ends(v)\n'
+        '(lo, -) = ends(v)\n',
+  ),
+  ScriptSnippet(
+    'if / else if / else, the document\'s own branch example',
+    'input number value := Block.Field\n'
+        'output number band := Block.Out\n'
+        'if (value < 10):\n'
+        '\tband = 1\n'
+        'else if (value < 20):\n'
+        '\tband = 2\n'
+        'else:\n'
+        '\tband = 3\n',
+  ),
+  ScriptSnippet(
+    'while: proven never to end, and its body ends the pass',
+    'number n = 0\n'
+        'while (true):\n'
+        '\tn = n + 1\n'
+        '\tdelay(250)\n',
+  ),
+  ScriptSnippet(
+    'for, indexed: the document\'s three-part counter',
+    'index n = 4\n'
+        'number total = 0\n'
+        'for (index i = 0, i < 4, i = i + 1):\n'
+        '\ttotal = total + i * n\n',
+  ),
+  ScriptSnippet(
+    'for, selector: element and position over a vector',
+    'vector<3> v = [1, 2, 3]\n'
+        'number total = 0\n'
+        'for (number t, index i, v):\n'
+        '\ttotal = total + t + i\n',
+  ),
+  ScriptSnippet(
+    'break: leaves the innermost loop',
+    'for (index i = 0, i < 4, i = i + 1):\n'
+        '\tbreak\n',
+  ),
+  ScriptSnippet(
+    'expression: precedence, comparison, arithmetic, unary minus and `!`',
+    'number a = 1\n'
+        'number b = 2\n'
+        'number c = 3\n'
+        'number r = a + b * c - a / b\n'
+        'bool t = a < b && b < c || !(a == c)\n',
+  ),
+  ScriptSnippet(
+    'expression: a short-circuit chain and its tree',
+    'bool a = true\n'
+        'bool b = false\n'
+        'bool c = true\n'
+        'bool both = a && b && c\n'
+        'bool either = a || b || c\n',
+  ),
+  ScriptSnippet(
+    'literal: hex, negative, fraction, true and false',
+    'number h = 0xFF\n'
+        'number m = -1\n'
+        'number d = 1.5\n'
+        'bool yes = true\n'
+        'bool no = false\n',
+  ),
+  ScriptSnippet(
+    'comment: a whole-line comment and a trailing one, with blank lines free',
+    '// The binding the body reads.\n'
+        'input number value := Block.Field // trailing comment\n'
+        '\n'
+        'number n = 0\n'
+        'n = n + 1\n',
+  ),
+  ScriptSnippet(
+    'subscript: an lvalue and an expression index, each a literal',
+    'vector<3> v = [1, 2, 3]\n'
+        'v[0] = 7\n'
+        'number first = v[1]\n'
+        'number second = v[2]\n',
+  ),
+  ScriptSnippet(
+    'variable in a block, and an if inside a for',
+    'for (index i = 0, i < 4, i = i + 1):\n'
+        '\tnumber half = 2\n'
+        '\tif (i < 2):\n'
+        '\t\thalf = 1\n'
+        '\telse:\n'
+        '\t\thalf = 2\n',
+  ),
+  ScriptSnippet(
+    'nested loops, each with its own depth',
+    'for (index i = 0, i < 2, i = i + 1):\n'
+        '\tfor (index j = 0, j < 2, j = j + 1):\n'
+        '\t\tbreak\n',
+  ),
+  ScriptSnippet(
+    'end inside a branch, and yield as a statement',
+    'number n = 0\n'
+        'if (n < 1):\n'
+        '\tend\n'
+        'yield\n',
+  ),
+  ScriptSnippet(
+    'struct binding: the block is unknown, so nothing is compared',
+    'struct Sample:\n'
+        '\tnumber x\n'
+        '\tnumber y\n'
+        'sync Sample s := Block.Sample\n'
+        's.x = 1\n',
+  ),
+  ScriptSnippet(
+    'call statement: a declared function called twice',
+    '() fn tick():\n'
+        '\tlog(1)\n'
+        '\n'
+        'tick()\n'
+        'tick()\n',
+  ),
+  ScriptSnippet(
+    'builtin: select and limit, nested calls',
+    'number a = 1\n'
+        'number b = 2\n'
+        'number c = limit(select(a > b, a, b), 0, 10)\n',
+  ),
+];
+
+/// The refusal corpus: one snippet per diagnostic the front end reports.
+const List<ScriptRefusalCase> scriptRefusalCorpus = [
+  ScriptRefusalCase(
+    name: 'layout: a space in the leading run',
+    text: 'number n = 1\n  number m = 2\n',
+    diagnostic: ScriptDiagnostics.spaceIndent,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'layout: a tab and a space mixed in one level',
+    text: 'for (index i = 0, i < 4, i = i + 1):\n\t number m = 2\n',
+    diagnostic: ScriptDiagnostics.spaceIndent,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'layout: an indented line with no header above it',
+    text: 'number n = 1\n\tnumber m = 2\n',
+    diagnostic: ScriptDiagnostics.indent,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'layout: a header whose block is missing',
+    text: 'number n = 1\nif (true):\nnumber m = 2\n',
+    diagnostic: ScriptDiagnostics.indent,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'layout: a header without its colon',
+    text: 'number n = 1\nif (true)\n\tn = 2\n',
+    diagnostic: ScriptDiagnostics.missingColon,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'condition: a store where a comparison belongs, pointing at `==`',
+    text: 'number x = 0\nif (x = 1):\n\tx = 2\n',
+    diagnostic: ScriptDiagnostics.assignInCondition,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'number: a decimal with a leading zero',
+    text: 'number n = 007\n',
+    diagnostic: ScriptDiagnostics.malformedNumber,
+    line: 1,
+  ),
+  ScriptRefusalCase(
+    name: 'number: a point without a digit after it',
+    text: 'number n = 1.\n',
+    diagnostic: ScriptDiagnostics.malformedNumber,
+    line: 1,
+  ),
+  ScriptRefusalCase(
+    name: 'number: a point without a digit before it',
+    text: 'number n = .5\n',
+    diagnostic: ScriptDiagnostics.malformedNumber,
+    line: 1,
+  ),
+  ScriptRefusalCase(
+    name: 'expression: comparisons do not chain',
+    text: 'number a = 1\nnumber b = 2\nbool c = a < b < a\n',
+    diagnostic: ScriptDiagnostics.chainedComparison,
+    line: 3,
+  ),
+  ScriptRefusalCase(
+    name: 'type: a name that is not a declared type',
+    text: 'Widget w = 1\n',
+    diagnostic: ScriptDiagnostics.unknownType,
+    line: 1,
+  ),
+  ScriptRefusalCase(
+    name: 'struct: a field that is another struct',
+    text:
+        'struct Inner:\n'
+        '\tnumber x\n'
+        '\n'
+        'struct Outer:\n'
+        '\tInner i\n',
+    diagnostic: ScriptDiagnostics.structFieldType,
+    line: 5,
+  ),
+  ScriptRefusalCase(
+    name: 'declaration: a constant after the body has started',
+    text: 'number n = 1\nn = 2\nconst number K = 1\n',
+    diagnostic: ScriptDiagnostics.declarationOrder,
+    line: 3,
+  ),
+  ScriptRefusalCase(
+    name: 'call: fewer arguments than the signature states',
+    text:
+        '(number r) fn one(number a):\n'
+        '\treturn a\n'
+        '\n'
+        'number x = 0\n'
+        'x = one()\n',
+    diagnostic: ScriptDiagnostics.callArity,
+    line: 5,
+  ),
+  ScriptRefusalCase(
+    name: 'call: more result targets than the signature states',
+    text:
+        '(number a) fn one():\n'
+        '\treturn 1\n'
+        '\n'
+        'number x = 0\n'
+        '(x, -) = one()\n',
+    diagnostic: ScriptDiagnostics.callArity,
+    line: 5,
+  ),
+  ScriptRefusalCase(
+    name: 'call: a name that is neither a function nor a builtin',
+    text: 'number n = 0\nn = missing(1)\n',
+    diagnostic: ScriptDiagnostics.noFunction,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'call: a member is not a function the language declares',
+    text: 'number n = 1\nnumber m = n.floor()\n',
+    diagnostic: ScriptDiagnostics.noFunction,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'return: fewer values than the function states',
+    text: '(number a, number b) fn pair():\n\treturn 1\n',
+    diagnostic: ScriptDiagnostics.returnCount,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'vector: a bracketed literal whose count disagrees with n',
+    text: 'vector<3> v = [1, 2]\n',
+    diagnostic: ScriptDiagnostics.vectorLength,
+    line: 1,
+  ),
+  ScriptRefusalCase(
+    name: 'struct: a bracketed literal whose count disagrees with the fields',
+    text: 'struct Sample:\n\tnumber x\n\tnumber y\n\nSample s = [1]\n',
+    diagnostic: ScriptDiagnostics.structFields,
+    line: 5,
+  ),
+  ScriptRefusalCase(
+    name: 'subscript: an index at or above the vector\'s n',
+    text: 'vector<3> v = [1, 2, 3]\nnumber n = v[3]\n',
+    diagnostic: ScriptDiagnostics.indexRange,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'binding: a struct whose fields are not the block\'s keys',
+    text:
+        'struct Sample:\n'
+        '\tnumber x\n'
+        '\tnumber y\n'
+        '\tnumber z\n'
+        '\n'
+        'sync Sample s := Block.Sample\n',
+    diagnostic: ScriptDiagnostics.bindingType,
+    line: 6,
+    blockKeys: [
+      ScriptBlockKeys(
+        field: 'Block.Sample',
+        fields: [
+          ScriptBlockField('x', ScriptType.number()),
+          ScriptBlockField('y', ScriptType.number()),
+        ],
+      ),
+    ],
+  ),
+  ScriptRefusalCase(
+    name: 'break: outside any loop',
+    text: 'number n = 0\nbreak\n',
+    diagnostic: ScriptDiagnostics.breakOutsideLoop,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'recursion: a call cycle, naming the cycle',
+    text:
+        '() fn ping():\n'
+        '\tpong()\n'
+        '\n'
+        '() fn pong():\n'
+        '\tping()\n'
+        '\n'
+        'ping()\n',
+    diagnostic: ScriptDiagnostics.recursion,
+    line: 1,
+  ),
+  ScriptRefusalCase(
+    name: 'loop: proven never to end with no pass-ender in the body',
+    text: 'number n = 0\nwhile (true):\n\tn = n + 1\n',
+    diagnostic: ScriptDiagnostics.noBackEdge,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'condition: an `index` where a `bool` is required',
+    text: 'index n = 0\nif (n):\n\tn = 1\n',
+    diagnostic: ScriptDiagnostics.conditionType,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'store: an `input` is the body\'s to read',
+    text: 'input number value := Block.Field\nvalue = 1\n',
+    diagnostic: ScriptDiagnostics.readOnlyName,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'store: a constant\'s name',
+    text: 'const number K = 1\nK = 2\n',
+    diagnostic: ScriptDiagnostics.readOnlyName,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'statement: `i++` is not a statement the language has',
+    text: 'index i = 0\ni++\n',
+    diagnostic: ScriptDiagnostics.unexpectedToken,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'expression: a `{x: 0}` struct literal is not the language\'s form',
+    text: 'struct Sample:\n\tnumber x\n\nSample s = {x: 0}\n',
+    diagnostic: ScriptDiagnostics.unexpectedToken,
+    line: 4,
+  ),
+  ScriptRefusalCase(
+    name: 'statement: `switch` is not a statement the language has',
+    text: 'number n = 0\nswitch (n):\n\tn = 1\n',
+    diagnostic: ScriptDiagnostics.unexpectedToken,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'operator: `.*` is not an operator the language has',
+    text: 'vector<3> a = [1, 2, 3]\nvector<3> b = [1, 2, 3]\nvector<3> c = a .* b\n',
+    diagnostic: ScriptDiagnostics.unexpectedToken,
+    line: 3,
+  ),
+  ScriptRefusalCase(
+    name: 'subscript: a subscript takes one number, not a row and a column',
+    text: 'vector<3> v = [1, 2, 3]\nnumber n = v[0, 1]\n',
+    diagnostic: ScriptDiagnostics.unexpectedToken,
+    line: 2,
+  ),
+];
+
+/// The warning corpus: a loop whose trip count cannot be proven still compiles
+/// (`Script Language.md:119`).
+const List<ScriptRefusalCase> scriptWarningCorpus = [
+  ScriptRefusalCase(
+    name: 'while: a condition that is not a literal',
+    text: 'number n = 0\nwhile (n < 4):\n\tn = n + 1\n',
+    diagnostic: ScriptDiagnostics.tripCount,
+    line: 2,
+  ),
+  ScriptRefusalCase(
+    name: 'for: a bound that comes from a binding',
+    text:
+        'input number limit := Block.Limit\n'
+        'number total = 0\n'
+        'for (index i = 0, i < limit, i = i + 1):\n'
+        '\ttotal = total + i\n',
+    diagnostic: ScriptDiagnostics.tripCount,
+    line: 3,
+  ),
+  ScriptRefusalCase(
+    name: 'for, selector: a source whose count is unknown',
+    text: 'number total = 0\nfor (number t, index i, values):\n\ttotal = total + t\n',
+    diagnostic: ScriptDiagnostics.tripCount,
+    line: 2,
+  ),
+];

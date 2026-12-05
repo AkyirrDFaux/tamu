@@ -1,0 +1,885 @@
+/// The checks that follow parsing: names, call signatures, shapes, loops and the call graph.
+///
+/// Every diagnostic here is one sentence of `Docs/Services/Script Language.md` applied to the tree:
+///
+/// | diagnostic | the document |
+/// | --- | --- |
+/// | `SCRIPT_COMPILE_READ_ONLY_NAME` | `:79` an `input`'s cells are the body's to read, "a store into one is refused with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name"; `:120` the same for a constant's name |
+/// | `SCRIPT_COMPILE_VECTOR_LENGTH` | `:75` "a count that disagrees with the vector's n is refused with `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration" |
+/// | `SCRIPT_COMPILE_STRUCT_FIELDS` | `:75` a bracketed literal "fills ... a struct's fields in order" |
+/// | `SCRIPT_COMPILE_INDEX_RANGE` | `:117` "An index at or above the vector's n is an error, and nothing is written" |
+/// | `SCRIPT_COMPILE_BINDING_TYPE` | `:81` "A struct that matches in part is refused with `SCRIPT_COMPILE_BINDING_TYPE` and the declaration" |
+/// | `SCRIPT_COMPILE_CALL_ARITY` | `:111-113` a signature's parameters and results are what a call and a results-assignment take |
+/// | `SCRIPT_COMPILE_NO_FUNCTION` | `:122` a builtin needs no declaration, so every other call needs one |
+/// | `SCRIPT_COMPILE_RETURN_COUNT` | `:113` "a body that states results carries every one of them on every path" |
+/// | `SCRIPT_COMPILE_BREAK_OUTSIDE_LOOP` | `:109` "`break` leaves the innermost loop" |
+/// | `SCRIPT_COMPILE_RECURSION` | `:115` "A call cycle is refused with `SCRIPT_COMPILE_RECURSION`" |
+/// | `SCRIPT_COMPILE_NO_BACK_EDGE` | `:119` "A loop proven never to end, with no `yield`, `delay` or `end` in its body, is refused with `SCRIPT_COMPILE_NO_BACK_EDGE` and names the loop" |
+/// | `SCRIPT_COMPILE_TRIP_COUNT` | `:119` a loop whose limit cannot be proven warns and still compiles |
+/// | `SCRIPT_COMPILE_CONDITION_TYPE` | `:103` "A condition is a `bool`" |
+/// | `SCRIPT_COMPILE_STRUCT_FIELD_TYPE` | `:75` "A struct's fields are the five scalar types" |
+///
+/// The analysis writes the loop verdict onto the loop node ([ScriptLoopTermination]) as well as into
+/// the diagnostic list, because the app shows a warning without refusing the file.
+library;
+
+import 'script_ast.dart';
+import 'script_diagnostics.dart';
+
+/// One field the device's block reports, with the type its cells hold.
+///
+/// `Script Language.md:81`: "A struct binds when its fields match the block's keys exactly, in
+/// count, type and order".
+class ScriptBlockField {
+  const ScriptBlockField(this.name, this.type);
+
+  final String name;
+  final ScriptType type;
+}
+
+/// One block field the caller knows about, with the keys under it.
+///
+/// [field] is written the way a binding writes it (`Block.Sample`), so the analysis can compare a
+/// struct binding's fields with the block's keys without inventing a name form.
+class ScriptBlockKeys {
+  const ScriptBlockKeys({required this.field, required this.fields});
+
+  /// `Block.Field`, exactly as a binding's `:=` names it.
+  final String field;
+
+  /// The keys under that field, in the order the device holds them.
+  final List<ScriptBlockField> fields;
+}
+
+/// What the checks decided: the diagnostics, and the loop verdicts already written on the tree.
+class ScriptAnalysis {
+  const ScriptAnalysis(this.diagnostics);
+
+  final List<ScriptDiagnostic> diagnostics;
+
+  List<ScriptDiagnostic> get errors => diagnostics
+      .where((d) => d.severity == ScriptDiagnosticSeverity.error)
+      .toList(growable: false);
+
+  List<ScriptDiagnostic> get warnings => diagnostics
+      .where((d) => d.severity == ScriptDiagnosticSeverity.warning)
+      .toList(growable: false);
+}
+
+/// A callable's shape, as `Script Language.md:111-113` and the builtin table state it.
+class _Signature {
+  const _Signature({
+    required this.parameters,
+    required this.results,
+    this.resultType,
+    this.minimumArguments,
+  });
+
+  final int parameters;
+  final int results;
+  final ScriptType? resultType;
+
+  /// The least argument count when the callable is variadic (`min`/`max` take two or more).
+  final int? minimumArguments;
+}
+
+/// `Script Language.md:123-130`, the names the language predeclares.
+const Map<String, _Signature> _builtins = {
+  'min': _Signature(parameters: 0, results: 1, minimumArguments: 2),
+  'max': _Signature(parameters: 0, results: 1, minimumArguments: 2),
+  'abs': _Signature(parameters: 1, results: 1),
+  'limit': _Signature(parameters: 3, results: 1),
+  'select': _Signature(parameters: 3, results: 1),
+  'pow': _Signature(parameters: 2, results: 1),
+  'time': _Signature(parameters: 0, results: 1),
+  'delay': _Signature(parameters: 1, results: 0),
+  'log': _Signature(parameters: 1, results: 0),
+};
+
+/// Runs the checks over [program], with [blockKeys] when the caller knows the device's blocks.
+ScriptAnalysis analyseScript(
+  ScriptProgram program, {
+  List<ScriptBlockKeys> blockKeys = const [],
+}) => _Analyzer(program, blockKeys).run();
+
+class _Analyzer {
+  _Analyzer(this._program, List<ScriptBlockKeys> blockKeys)
+    : _blockKeys = {for (final keys in blockKeys) keys.field: keys};
+
+  final ScriptProgram _program;
+  final Map<String, ScriptBlockKeys> _blockKeys;
+  final List<ScriptDiagnostic> _diagnostics = [];
+
+  final Map<String, ScriptStructDecl> _structs = {};
+  final Map<String, ScriptBindingDecl> _bindings = {};
+  final Map<String, ScriptConstDecl> _constants = {};
+  final Map<String, ScriptFunctionDecl> _functions = {};
+  final List<Map<String, ScriptType>> _scopes = [];
+
+  int _loopDepth = 0;
+
+  /// The result count of the function being walked, so `return` can be counted.
+  int? _resultCount;
+
+  ScriptAnalysis run() {
+    _scopes.add({});
+    for (final declaration in _program.declarations) {
+      switch (declaration) {
+        case ScriptStructDecl struct:
+          _structs[struct.name] = struct;
+        case ScriptBindingDecl binding:
+          _bindings[binding.name] = binding;
+        case ScriptConstDecl constant:
+          _constants[constant.name] = constant;
+        case ScriptFunctionDecl function:
+          _functions[function.name] = function;
+        case ScriptVarDecl variable:
+          _declare(variable.name, variable.type);
+      }
+    }
+    // The declarations' own checks, after every name is known so a struct type resolves.
+    for (final declaration in _program.declarations) {
+      switch (declaration) {
+        case ScriptBindingDecl binding:
+          _checkBinding(binding);
+        case ScriptConstDecl constant:
+          _checkConstant(constant);
+        case ScriptVarDecl variable:
+          _checkVariable(variable);
+        case ScriptStructDecl():
+        case ScriptFunctionDecl():
+          break;
+      }
+    }
+    for (final statement in _program.statements) {
+      _statement(statement);
+    }
+    for (final function in _program.functions) {
+      _function(function);
+    }
+    _checkRecursion();
+    return ScriptAnalysis(List.unmodifiable(_diagnostics));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Scopes and types
+  // ---------------------------------------------------------------------------------------------
+
+  void _declare(String name, ScriptType type) {
+    if (_scopes.isEmpty) _scopes.add({});
+    _scopes.last[name] = type;
+  }
+
+  void _push() => _scopes.add({});
+  void _pop() => _scopes.removeLast();
+
+  ScriptType? _lookup(String name) {
+    for (final scope in _scopes.reversed) {
+      final type = scope[name];
+      if (type != null) return type;
+    }
+    final binding = _bindings[name];
+    if (binding != null) return binding.type;
+    return _constants[name]?.type;
+  }
+
+  /// The type of [expression], or null where the front end cannot tell and therefore must not
+  /// refuse (`Script Language.md:117` is about a shape, not an inferred type).
+  ScriptType? _typeOf(ScriptExpression expression) {
+    switch (expression) {
+      case ScriptLiteral literal:
+        return literal.boolean != null
+            ? const ScriptType.bool()
+            : const ScriptType.number();
+      case ScriptBracket():
+        return null;
+      case ScriptNameRef name:
+        final base = _lookup(name.name);
+        if (name.member == null) return base;
+        if (base == null || base.kind != ScriptTypeKind.named) return null;
+        final struct = _structs[base.name];
+        for (final field in struct?.fields ?? const <ScriptStructField>[]) {
+          if (field.name == name.member) return field.type;
+        }
+        return null;
+      case ScriptCall call:
+        return _signatureOf(call.callee)?.resultType;
+      case ScriptIndex index:
+        final target = _typeOf(index.target);
+        return target?.kind == ScriptTypeKind.vector
+            ? const ScriptType.number()
+            : null;
+      case ScriptUnary unary:
+        return unary.op == ScriptUnaryOp.not
+            ? const ScriptType.bool()
+            : _typeOf(unary.operand);
+      case ScriptBinary binary:
+        if (binary.isComparison ||
+            binary.op == ScriptBinaryOp.and ||
+            binary.op == ScriptBinaryOp.or) {
+          return const ScriptType.bool();
+        }
+        final left = _typeOf(binary.left);
+        if (left?.kind == ScriptTypeKind.vector) return left;
+        final right = _typeOf(binary.right);
+        if (right?.kind == ScriptTypeKind.vector) return right;
+        return const ScriptType.number();
+    }
+    // Unreachable for a node the switch knows; the class is open so the analyzer asks.
+    return null;
+  }
+
+  _Signature? _signatureOf(ScriptNameRef callee) {
+    if (callee.member != null) return null;
+    final function = _functions[callee.name];
+    if (function != null) {
+      return _Signature(
+        parameters: function.parameters.length,
+        results: function.results.length,
+        resultType: function.results.length == 1
+            ? function.results.first.type
+            : null,
+      );
+    }
+    return _builtins[callee.name];
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Declarations
+  // ---------------------------------------------------------------------------------------------
+
+  void _checkBinding(ScriptBindingDecl binding) {
+    if (binding.type.kind != ScriptTypeKind.named) return;
+    final keys = _blockKeys[binding.field.text];
+    // "when the block is known": without the device's keys there is nothing to compare.
+    if (keys == null) return;
+    final struct = _structs[binding.type.name];
+    if (struct == null) return;
+    final matches =
+        struct.fields.length == keys.fields.length &&
+        List.generate(struct.fields.length, (index) {
+          final declared = struct.fields[index];
+          final held = keys.fields[index];
+          return declared.name == held.name && declared.type == held.type;
+        }).every((same) => same);
+    if (matches) return;
+    _error(
+      ScriptDiagnostics.bindingType,
+      binding.line,
+      binding.column,
+      '`${binding.name}` binds `${binding.type.text}` to `${binding.field.text}`, whose keys are '
+      '${_keysText(keys)}; a struct binds only when its fields match the block\'s keys exactly, in '
+      'count, type and order (Script Language.md:81)',
+    );
+  }
+
+  String _keysText(ScriptBlockKeys keys) => keys.fields
+      .map((field) => '${field.type.text} ${field.name}')
+      .join(', ');
+
+  void _checkConstant(ScriptConstDecl constant) {
+    _checkShape(constant.type, constant.value, constant.line, constant.column);
+    _expression(constant.value);
+  }
+
+  void _checkVariable(ScriptVarDecl variable) {
+    final initializer = variable.initializer;
+    if (initializer != null) {
+      _checkShape(variable.type, initializer, variable.line, variable.column);
+      _expression(initializer);
+    }
+  }
+
+  void _function(ScriptFunctionDecl function) {
+    _push();
+    for (final parameter in function.parameters) {
+      _declare(parameter.name, parameter.type);
+    }
+    final outerResults = _resultCount;
+    _resultCount = function.results.length;
+    for (final statement in function.body) {
+      _statement(statement);
+    }
+    _resultCount = outerResults;
+    _pop();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Statements
+  // ---------------------------------------------------------------------------------------------
+
+  void _statement(ScriptStatement statement) {
+    switch (statement) {
+      case ScriptVarDecl variable:
+        _checkVariable(variable);
+        _declare(variable.name, variable.type);
+      case ScriptAssign assignment:
+        _checkStore(assignment.target);
+        final targetType = _lvalueType(assignment.target);
+        if (targetType != null) {
+          _checkShape(
+            targetType,
+            assignment.value,
+            assignment.line,
+            assignment.column,
+          );
+        }
+        _expression(assignment.value);
+      case ScriptResultAssign assignment:
+        _checkResults(assignment);
+        _expression(assignment.call);
+      case ScriptCallStmt call:
+        _expression(call.call);
+      case ScriptIf branch:
+        for (final arm in branch.branches) {
+          _condition(arm.condition);
+          _push();
+          for (final inner in arm.body) {
+            _statement(inner);
+          }
+          _pop();
+        }
+        final elseBody = branch.elseBody;
+        if (elseBody != null) {
+          _push();
+          for (final inner in elseBody) {
+            _statement(inner);
+          }
+          _pop();
+        }
+      case ScriptWhile loop:
+        _condition(loop.condition);
+        _push();
+        _loopDepth++;
+        for (final inner in loop.body) {
+          _statement(inner);
+        }
+        _loopDepth--;
+        _pop();
+        loop.termination = _whileTermination(loop);
+      case ScriptForIndex loop:
+        _push();
+        _declare(loop.counter, const ScriptType.index());
+        _expression(loop.start);
+        _condition(loop.condition);
+        _checkStore(loop.stepTarget);
+        _expression(loop.stepValue);
+        _loopDepth++;
+        for (final inner in loop.body) {
+          _statement(inner);
+        }
+        _loopDepth--;
+        _pop();
+        loop.termination = _forIndexTermination(loop);
+      case ScriptForSelector loop:
+        _push();
+        _declare(loop.element, loop.elementType);
+        _declare(loop.index, const ScriptType.index());
+        _expression(loop.source);
+        _loopDepth++;
+        for (final inner in loop.body) {
+          _statement(inner);
+        }
+        _loopDepth--;
+        _pop();
+        loop.termination = _selectorTermination(loop);
+      case ScriptBreak broken:
+        if (_loopDepth == 0) {
+          _error(
+            ScriptDiagnostics.breakOutsideLoop,
+            broken.line,
+            broken.column,
+            '`break` leaves the innermost loop, and this `break` is outside one '
+            '(Script Language.md:109)',
+          );
+        }
+      case ScriptReturn returned:
+        final expected = _resultCount ?? 0;
+        if (returned.values.length != expected) {
+          _error(
+            ScriptDiagnostics.returnCount,
+            returned.line,
+            returned.column,
+            'this `return` carries ${returned.values.length} value(s), but the function states '
+            '$expected result(s): a body carries every result on every path '
+            '(Script Language.md:113)',
+          );
+        }
+        for (final value in returned.values) {
+          _expression(value);
+        }
+      case ScriptYield():
+      case ScriptEnd():
+        break;
+    }
+  }
+
+  /// `Script Language.md:79,120`: an `input`'s cells and a constant are read-only.
+  void _checkStore(ScriptLvalue target) {
+    final name = target.name.name;
+    final binding = _bindings[name];
+    if (binding != null && binding.kind == ScriptBindingKind.input) {
+      _error(
+        ScriptDiagnostics.readOnlyName,
+        target.line,
+        target.column,
+        '`$name` is an `input`, so its cells are the body\'s to read and a store into one is '
+        'refused (Script Language.md:79)',
+      );
+      return;
+    }
+    if (_constants.containsKey(name)) {
+      _error(
+        ScriptDiagnostics.readOnlyName,
+        target.line,
+        target.column,
+        '`$name` is a constant, so a store to it is refused with '
+        '`SCRIPT_COMPILE_READ_ONLY_NAME` (Script Language.md:120)',
+      );
+      return;
+    }
+    final type = _lvalueType(target);
+    final index = target.index;
+    if (type != null && index != null && type.kind == ScriptTypeKind.vector) {
+      final length = type.vectorLength ?? 0;
+      if (index < 0 || index >= length) {
+        _error(
+          ScriptDiagnostics.indexRange,
+          target.line,
+          target.column,
+          'the subscript $index is outside `vector<$length>`: an index at or above n is an error, '
+          'and nothing is written (Script Language.md:117)',
+        );
+      }
+    }
+  }
+
+  ScriptType? _lvalueType(ScriptLvalue target) {
+    final base = _lookup(target.name.name);
+    if (base == null) return null;
+    final member = target.name.member;
+    if (member == null) return target.index == null ? base : _elementOf(base);
+    if (base.kind != ScriptTypeKind.named) return null;
+    final struct = _structs[base.name];
+    for (final field in struct?.fields ?? const <ScriptStructField>[]) {
+      if (field.name == member) {
+        return target.index == null ? field.type : _elementOf(field.type);
+      }
+    }
+    return null;
+  }
+
+  ScriptType? _elementOf(ScriptType type) =>
+      type.kind == ScriptTypeKind.vector ? const ScriptType.number() : null;
+
+  /// `Script Language.md:111-113`: a results-assignment takes one target per result.
+  void _checkResults(ScriptResultAssign assignment) {
+    final signature = _signatureOf(assignment.call.callee);
+    if (signature == null) return;
+    if (signature.results != assignment.targets.length) {
+      _error(
+        ScriptDiagnostics.callArity,
+        assignment.line,
+        assignment.column,
+        '`${assignment.call.callee.text}` states ${signature.results} result(s), but this takes '
+        '${assignment.targets.length}: a `-` in a position drops a result while keeping the count '
+        '(Script Language.md:113)',
+      );
+    }
+  }
+
+  void _condition(ScriptExpression condition) {
+    _expression(condition);
+    final type = _typeOf(condition);
+    if (type == null) return;
+    if (type.kind != ScriptTypeKind.bool) {
+      _error(
+        ScriptDiagnostics.conditionType,
+        condition.line,
+        condition.column,
+        'a condition is a `bool`, and this one is `${type.text}` (Script Language.md:103)',
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Expressions
+  // ---------------------------------------------------------------------------------------------
+
+  void _expression(ScriptExpression expression) {
+    switch (expression) {
+      case ScriptLiteral():
+      case ScriptNameRef():
+        break;
+      case ScriptBracket bracket:
+        for (final element in bracket.elements) {
+          _expression(element);
+        }
+      case ScriptUnary unary:
+        _expression(unary.operand);
+      case ScriptBinary binary:
+        _expression(binary.left);
+        _expression(binary.right);
+      case ScriptIndex index:
+        _expression(index.target);
+        final type = _typeOf(index.target);
+        if (type != null && type.kind == ScriptTypeKind.vector) {
+          final length = type.vectorLength ?? 0;
+          if (index.index < 0 || index.index >= length) {
+            _error(
+              ScriptDiagnostics.indexRange,
+              index.line,
+              index.column,
+              'the subscript ${index.indexSource} is outside `vector<$length>`: an index at or '
+              'above n is an error, and nothing is written (Script Language.md:117)',
+            );
+          }
+        }
+      case ScriptCall call:
+        _checkCall(call);
+        for (final argument in call.arguments) {
+          _expression(argument);
+        }
+    }
+  }
+
+  void _checkCall(ScriptCall call) {
+    final callee = call.callee;
+    if (callee.member != null) {
+      _error(
+        ScriptDiagnostics.noFunction,
+        callee.line,
+        callee.column,
+        '`${callee.text}` is a member, and the language declares no method: a call names a '
+        'declared function or a builtin (Script Language.md:55,122)',
+      );
+      return;
+    }
+    final signature = _signatureOf(callee);
+    if (signature == null) {
+      _error(
+        ScriptDiagnostics.noFunction,
+        callee.line,
+        callee.column,
+        '`${callee.name}` is neither a declared function nor a builtin: a builtin needs no '
+        'declaration, so every other call needs one (Script Language.md:122)',
+      );
+      return;
+    }
+    final minimum = signature.minimumArguments;
+    final wrong = minimum != null
+        ? call.arguments.length < minimum
+        : call.arguments.length != signature.parameters;
+    if (wrong) {
+      final expects = minimum != null
+          ? 'at least $minimum'
+          : '${signature.parameters}';
+      _error(
+        ScriptDiagnostics.callArity,
+        callee.line,
+        callee.column,
+        '`${callee.text}` takes $expects argument(s), and this call passes '
+        '${call.arguments.length} (Script Language.md:111-130)',
+      );
+    }
+  }
+
+  /// `Script Language.md:75`: a bracketed literal fills a vector's elements or a struct's fields,
+  /// and its count must agree with the declaration.
+  void _checkShape(
+    ScriptType declared,
+    ScriptExpression value,
+    int line,
+    int column,
+  ) {
+    if (value is! ScriptBracket) return;
+    switch (declared.kind) {
+      case ScriptTypeKind.vector:
+        final length = declared.vectorLength ?? 0;
+        if (value.elements.length != length) {
+          _error(
+            ScriptDiagnostics.vectorLength,
+            line,
+            column,
+            '`${declared.text}` holds $length element(s), and this literal writes '
+            '${value.elements.length} (Script Language.md:75)',
+          );
+        }
+      case ScriptTypeKind.named:
+        final struct = _structs[declared.name];
+        if (struct == null) return;
+        if (value.elements.length != struct.fields.length) {
+          _error(
+            ScriptDiagnostics.structFields,
+            line,
+            column,
+            '`${declared.text}` holds ${struct.fields.length} field(s) and this literal writes '
+            '${value.elements.length}: a bracketed literal fills the fields in order '
+            '(Script Language.md:75)',
+          );
+        }
+      case ScriptTypeKind.number:
+      case ScriptTypeKind.indexCell:
+      case ScriptTypeKind.bool:
+      case ScriptTypeKind.colour:
+        break;
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Loops (`Script Language.md:119`)
+  // ---------------------------------------------------------------------------------------------
+
+  ScriptLoopTermination _whileTermination(ScriptWhile loop) {
+    if (_isTrueLiteral(loop.condition)) {
+      if (!_hasPassEnder(loop.body)) {
+        _error(
+          ScriptDiagnostics.noBackEdge,
+          loop.line,
+          loop.column,
+          'the `while (true)` on line ${loop.line} is proven never to end, and its body holds no '
+          '`yield`, `delay` or `end`, so no pass can end (Script Language.md:119)',
+        );
+      }
+      return ScriptLoopTermination.neverEnds;
+    }
+    if (_isFalseLiteral(loop.condition)) return ScriptLoopTermination.proven;
+    _warnUnproven(loop.line, loop.column, 'the `while` on line ${loop.line}');
+    return ScriptLoopTermination.undecidable;
+  }
+
+  ScriptLoopTermination _forIndexTermination(ScriptForIndex loop) {
+    if (_isTrueLiteral(loop.condition)) {
+      if (!_hasPassEnder(loop.body)) {
+        _error(
+          ScriptDiagnostics.noBackEdge,
+          loop.line,
+          loop.column,
+          'the `for` on line ${loop.line} is proven never to end, and its body holds no `yield`, '
+          '`delay` or `end`, so no pass can end (Script Language.md:119)',
+        );
+      }
+      return ScriptLoopTermination.neverEnds;
+    }
+    final condition = loop.condition;
+    if (condition is ScriptBinary &&
+        condition.isComparison &&
+        condition.right is ScriptLiteral) {
+      return ScriptLoopTermination.proven;
+    }
+    _warnUnproven(loop.line, loop.column, 'the `for` on line ${loop.line}');
+    return ScriptLoopTermination.undecidable;
+  }
+
+  ScriptLoopTermination _selectorTermination(ScriptForSelector loop) {
+    final type = _typeOf(loop.source);
+    if (type != null && type.kind == ScriptTypeKind.vector) {
+      return ScriptLoopTermination.proven;
+    }
+    _warnUnproven(
+      loop.line,
+      loop.column,
+      'the selector loop on line ${loop.line}',
+    );
+    return ScriptLoopTermination.undecidable;
+  }
+
+  /// `Script Language.md:119`: "A loop whose limit comes from a binding warns that its trip count
+  /// cannot be proven, and still compiles."
+  void _warnUnproven(int line, int column, String loop) {
+    _diagnostics.add(
+      ScriptDiagnostic(
+        name: ScriptDiagnostics.tripCount,
+        severity: ScriptDiagnosticSeverity.warning,
+        line: line,
+        column: column,
+        message:
+            '$loop cannot have its trip count proven, so it is a warning and the file is still '
+            'written; where its body holds no `yield`, `delay` or `end` it may hold the pass to '
+            'the instruction budget (Script Language.md:119)',
+      ),
+    );
+  }
+
+  bool _isTrueLiteral(ScriptExpression expression) =>
+      expression is ScriptLiteral && expression.boolean == true;
+
+  bool _isFalseLiteral(ScriptExpression expression) =>
+      expression is ScriptLiteral && expression.boolean == false;
+
+  /// Whether [body] can end a pass: a `yield`, an `end`, or a call to the `delay` builtin
+  /// (`Script Language.md:109,129`).
+  bool _hasPassEnder(List<ScriptStatement> body) {
+    for (final statement in body) {
+      switch (statement) {
+        case ScriptYield():
+        case ScriptEnd():
+          return true;
+        case ScriptCallStmt call:
+          final callee = call.call.callee;
+          if (callee.member == null && callee.name == 'delay') return true;
+        case ScriptIf branch:
+          for (final arm in branch.branches) {
+            if (_hasPassEnder(arm.body)) return true;
+          }
+          final elseBody = branch.elseBody;
+          if (elseBody != null && _hasPassEnder(elseBody)) return true;
+        case ScriptWhile loop:
+          if (_hasPassEnder(loop.body)) return true;
+        case ScriptForIndex loop:
+          if (_hasPassEnder(loop.body)) return true;
+        case ScriptForSelector loop:
+          if (_hasPassEnder(loop.body)) return true;
+        case ScriptVarDecl():
+        case ScriptAssign():
+        case ScriptResultAssign():
+        case ScriptBreak():
+        case ScriptReturn():
+          break;
+      }
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Recursion (`Script Language.md:115`)
+  // ---------------------------------------------------------------------------------------------
+
+  void _checkRecursion() {
+    final done = <String>{};
+    final reported = <String>{};
+    for (final function in _program.functions) {
+      if (done.contains(function.name)) continue;
+      final path = <String>[];
+      _walkCalls(function.name, path, done, reported);
+    }
+  }
+
+  void _walkCalls(
+    String name,
+    List<String> path,
+    Set<String> done,
+    Set<String> reported,
+  ) {
+    final at = path.indexOf(name);
+    if (at >= 0) {
+      final cycle = [...path.sublist(at), name];
+      final key = (cycle.toSet().toList()..sort()).join('|');
+      if (reported.add(key)) {
+        final first = _functions[cycle.first]!;
+        _error(
+          ScriptDiagnostics.recursion,
+          first.line,
+          first.column,
+          'the call cycle ${cycle.join(' -> ')} is refused: a frame is never live twice '
+          '(Script Language.md:115)',
+        );
+      }
+      return;
+    }
+    if (done.contains(name)) return;
+    final function = _functions[name];
+    if (function == null) return;
+    path.add(name);
+    final calls = <ScriptCall>[];
+    for (final statement in function.body) {
+      _callsInStatement(statement, calls);
+    }
+    for (final call in calls) {
+      final callee = call.callee;
+      if (callee.member != null) continue;
+      _walkCalls(callee.name, path, done, reported);
+    }
+    path.removeLast();
+    done.add(name);
+  }
+
+  void _callsInStatement(ScriptStatement statement, List<ScriptCall> calls) {
+    switch (statement) {
+      case ScriptVarDecl variable:
+        final initializer = variable.initializer;
+        if (initializer != null) _callsInExpression(initializer, calls);
+      case ScriptAssign assignment:
+        _callsInExpression(assignment.value, calls);
+      case ScriptResultAssign assignment:
+        _callsInExpression(assignment.call, calls);
+      case ScriptCallStmt call:
+        _callsInExpression(call.call, calls);
+      case ScriptIf branch:
+        for (final arm in branch.branches) {
+          _callsInExpression(arm.condition, calls);
+          for (final inner in arm.body) {
+            _callsInStatement(inner, calls);
+          }
+        }
+        for (final inner in branch.elseBody ?? const <ScriptStatement>[]) {
+          _callsInStatement(inner, calls);
+        }
+      case ScriptWhile loop:
+        _callsInExpression(loop.condition, calls);
+        for (final inner in loop.body) {
+          _callsInStatement(inner, calls);
+        }
+      case ScriptForIndex loop:
+        _callsInExpression(loop.start, calls);
+        _callsInExpression(loop.condition, calls);
+        _callsInExpression(loop.stepValue, calls);
+        for (final inner in loop.body) {
+          _callsInStatement(inner, calls);
+        }
+      case ScriptForSelector loop:
+        _callsInExpression(loop.source, calls);
+        for (final inner in loop.body) {
+          _callsInStatement(inner, calls);
+        }
+      case ScriptReturn returned:
+        for (final value in returned.values) {
+          _callsInExpression(value, calls);
+        }
+      case ScriptBreak():
+      case ScriptYield():
+      case ScriptEnd():
+        break;
+    }
+  }
+
+  void _callsInExpression(ScriptExpression expression, List<ScriptCall> calls) {
+    switch (expression) {
+      case ScriptLiteral():
+      case ScriptNameRef():
+        break;
+      case ScriptBracket bracket:
+        for (final element in bracket.elements) {
+          _callsInExpression(element, calls);
+        }
+      case ScriptUnary unary:
+        _callsInExpression(unary.operand, calls);
+      case ScriptBinary binary:
+        _callsInExpression(binary.left, calls);
+        _callsInExpression(binary.right, calls);
+      case ScriptIndex index:
+        _callsInExpression(index.target, calls);
+      case ScriptCall call:
+        calls.add(call);
+        for (final argument in call.arguments) {
+          _callsInExpression(argument, calls);
+        }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Reporting
+  // ---------------------------------------------------------------------------------------------
+
+  void _error(String name, int line, int column, String message) {
+    _diagnostics.add(
+      ScriptDiagnostic(
+        name: name,
+        severity: ScriptDiagnosticSeverity.error,
+        line: line,
+        column: column,
+        message: message,
+      ),
+    );
+  }
+}

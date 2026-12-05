@@ -1,0 +1,1304 @@
+/// The script language's parser: lines -> [ScriptProgram] (`Docs/Services/Script Language.md`
+/// "Grammar").
+///
+/// The grammar is recursive descent, one function per production, and it is read from the document
+/// rather than approximated:
+///  * `program = declaration* statement*`, so a `const`, a binding, a struct or a function after the
+///    body's first statement is refused ([ScriptDiagnostics.declarationOrder]); a `variable` is the
+///    one production that may sit either side (`Script Language.md:12,62`);
+///  * a block is the run of lines exactly one tab deeper than its header (`:4`), and a header ends
+///    in `:` (`:5`);
+///  * `block = INDENT statement+ DEDENT`, so a header with no deeper line is refused;
+///  * a condition is an expression, so `if (x = 1)` is refused with the message pointing at `==`
+///    (`[ScriptDiagnostics.assignInCondition]`);
+///  * comparisons do not chain (`:95`), and a comparison is not an operand of another one.
+///
+/// Every refusal is a [ScriptDiagnostic]; no input reaches an exception. A line that fails is
+/// dropped and the file keeps parsing, so one mistake does not hide the rest.
+library;
+
+import 'script_ast.dart';
+import 'script_diagnostics.dart';
+import 'script_lexer.dart';
+
+/// The parser's output: the tree when the source is grammatical, and every diagnostic it raised.
+class ScriptParseTree {
+  const ScriptParseTree({required this.program, required this.diagnostics});
+
+  /// The tree, or null when the source raised an error.
+  final ScriptProgram? program;
+
+  final List<ScriptDiagnostic> diagnostics;
+}
+
+/// The `struct` names a source declares, so a line that begins with one is read as a declaration.
+///
+/// `Script Language.md:12` puts every declaration before the body, so one scan of the declaration
+/// lines is enough to know every type name the file uses.
+Set<String> scriptStructNames(List<ScriptSourceLine> lines) {
+  final names = <String>{};
+  for (final line in lines) {
+    final tokens = line.tokens;
+    if (line.depth != 0 || tokens.length < 2) continue;
+    if (tokens[0].isName('struct') && tokens[1].kind == ScriptTokenKind.identifier) {
+      names.add(tokens[1].text);
+    }
+  }
+  return names;
+}
+
+/// Parses [lines] with the declared [structNames] in scope.
+ScriptParseTree parseScriptLines({
+  required List<ScriptSourceLine> lines,
+  required Set<String> structNames,
+}) {
+  final parser = _ScriptParser(lines, structNames);
+  final program = parser.parse();
+  final hasError = parser.diagnostics.any(
+    (diagnostic) => diagnostic.severity == ScriptDiagnosticSeverity.error,
+  );
+  return ScriptParseTree(
+    program: hasError ? null : program,
+    diagnostics: List.unmodifiable(parser.diagnostics),
+  );
+}
+
+/// Thrown to abandon the line or header being parsed; the callers catch it and skip the line.
+class _Abort implements Exception {
+  const _Abort();
+}
+
+/// A cursor over one line's tokens. Every grammar function works on one line, because
+/// `Script Language.md:3` has no continuation.
+class _Line {
+  _Line(this.line);
+
+  final ScriptSourceLine line;
+  int _at = 0;
+
+  List<ScriptToken> get tokens => line.tokens;
+  bool get done => _at >= tokens.length;
+
+  ScriptToken? peek([int ahead = 0]) {
+    final index = _at + ahead;
+    return index < tokens.length ? tokens[index] : null;
+  }
+
+  ScriptToken? take() => done ? null : tokens[_at++];
+
+  bool at(String text) => !done && tokens[_at].text == text;
+
+  bool match(String text) {
+    if (!at(text)) return false;
+    _at++;
+    return true;
+  }
+
+  /// The text of every remaining token, for a diagnostic that quotes the tail of a line.
+  String get rest => tokens.skip(_at).map((token) => token.text).join(' ');
+}
+
+class _ScriptParser {
+  _ScriptParser(this._lines, this._structNames);
+
+  final List<ScriptSourceLine> _lines;
+  final Set<String> _structNames;
+  final List<ScriptDiagnostic> diagnostics = [];
+  int _at = 0;
+
+  // ---------------------------------------------------------------------------------------------
+  // Entry
+  // ---------------------------------------------------------------------------------------------
+
+  ScriptProgram parse() {
+    final declarations = <ScriptDeclaration>[];
+    final statements = <ScriptStatement>[];
+    var inBody = false;
+    while (_at < _lines.length) {
+      final line = _lines[_at];
+      if (line.depth > 0) {
+        _report(
+          ScriptDiagnostics.indent,
+          line.number,
+          line.tokens.first.column,
+          'this line is indented, but no block header opens here: one tab is one level '
+          '(Script Language.md:4)',
+        );
+        _at++;
+        continue;
+      }
+      final start = _at;
+      try {
+        final declaration = _parseDeclaration(line);
+        if (declaration != null) {
+          if (inBody && declaration is! ScriptVarDecl) {
+            _report(
+              ScriptDiagnostics.declarationOrder,
+              line.number,
+              line.tokens.first.column,
+              'a declaration comes before the body: `program = declaration* statement*` '
+              '(Script Language.md:12)',
+            );
+          }
+          // `variable` is the one production in both places (`Script Language.md:62`).
+          if (inBody && declaration is ScriptVarDecl) {
+            statements.add(declaration);
+          } else {
+            declarations.add(declaration);
+          }
+        } else {
+          final statement = _parseStatement(0);
+          statements.add(statement);
+          if (statement is! ScriptVarDecl) inBody = true;
+        }
+      } on _Abort {
+        _at = start + 1;
+        while (_at < _lines.length && _lines[_at].depth > 0) {
+          _at++;
+        }
+      }
+      if (_at == start) _at++;
+    }
+    return ScriptProgram(
+      declarations: List.unmodifiable(declarations),
+      statements: List.unmodifiable(statements),
+    );
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Declarations
+  // ---------------------------------------------------------------------------------------------
+
+  /// A declaration line, or null when the line is a statement. Advances [_at].
+  ScriptDeclaration? _parseDeclaration(ScriptSourceLine line) {
+    final cursor = _Line(line);
+    final first = line.tokens.first;
+    if (first.kind == ScriptTokenKind.identifier) {
+      switch (first.text) {
+        case 'input':
+        case 'output':
+        case 'sync':
+          return _binding(cursor);
+        case 'const':
+          return _constant(cursor);
+        case 'struct':
+          return _struct(cursor);
+      }
+      if (_isTypeStart(line)) {
+        final declaration = _variable(cursor);
+        _at++;
+        return declaration;
+      }
+    }
+    if (first.isSymbol('(') && _isFunctionHeader(line)) {
+      return _function(cursor);
+    }
+    return null;
+  }
+
+  /// `binding = ( "input" | "output" | "sync" ) type IDENT ":=" field eol`.
+  ScriptBindingDecl _binding(_Line cursor) {
+    final kindToken = cursor.take()!;
+    final kind = switch (kindToken.text) {
+      'input' => ScriptBindingKind.input,
+      'output' => ScriptBindingKind.output,
+      'sync' => ScriptBindingKind.sync,
+      _ => throw const _Abort(),
+    };
+    final type = _type(cursor);
+    final nameToken = _name(cursor, 'the binding\'s name');
+    if (!cursor.match(':=')) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        cursor.peek() ?? nameToken,
+        'a binding links its name to a field with `:=` (Script Language.md:15,77)',
+      );
+    }
+    final field = _field(cursor);
+    _finish(cursor);
+    _at++;
+    return ScriptBindingDecl(
+      kindToken.line,
+      kindToken.column,
+      kind: kind,
+      type: type,
+      name: nameToken.text,
+      field: field,
+    );
+  }
+
+  /// `field = IDENT "." IDENT`.
+  ScriptFieldRef _field(_Line cursor) {
+    final block = _name(cursor, 'the block\'s name');
+    _expectSymbol(cursor, '.', '`.` between the block and the field (Script Language.md:79)');
+    final field = _name(cursor, 'the field\'s name');
+    return ScriptFieldRef(block.line, block.column, block.text, field.text);
+  }
+
+  /// `constant = "const" type IDENT "=" constant-value eol`.
+  ScriptConstDecl _constant(_Line cursor) {
+    final constToken = cursor.take()!;
+    final type = _type(cursor);
+    final nameToken = _name(cursor, 'the constant\'s name');
+    _expectSymbol(cursor, '=', '`=` before the constant\'s value');
+    final value = _constantValue(cursor);
+    _finish(cursor);
+    _at++;
+    return ScriptConstDecl(
+      constToken.line,
+      constToken.column,
+      type: type,
+      name: nameToken.text,
+      value: value,
+    );
+  }
+
+  /// `constant-value = "-"? literal | bracketed`.
+  ScriptExpression _constantValue(_Line cursor) {
+    final token = cursor.peek();
+    if (token == null) {
+      _failAtLine(cursor, 'a constant needs a literal or a bracketed literal');
+    }
+    if (token.isSymbol('[')) return _bracket(cursor);
+    final negative = token.isSymbol('-');
+    if (negative) cursor.take();
+    final literal = cursor.peek();
+    if (literal == null ||
+        (literal.kind != ScriptTokenKind.decimal &&
+            literal.kind != ScriptTokenKind.hex)) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        literal ?? _lineEnd(cursor),
+        'a constant holds a literal or a bracketed literal (Script Language.md:18)',
+      );
+    }
+    cursor.take();
+    final literalValue = scriptNumberValue(literal);
+    return ScriptLiteral(
+      token.line,
+      token.column,
+      kind: literal.kind == ScriptTokenKind.hex
+          ? ScriptLiteralKind.hex
+          : ScriptLiteralKind.decimal,
+      source: negative ? '-${literal.text}' : literal.text,
+      number: negative ? -literalValue : literalValue,
+    );
+  }
+
+  /// `struct = "struct" IDENT ":" eol INDENT ( scalar-type IDENT eol )+ DEDENT`.
+  ScriptStructDecl _struct(_Line cursor) {
+    final structToken = cursor.take()!;
+    final nameToken = _name(cursor, 'the struct\'s name');
+    _expectColon(cursor);
+    _finish(cursor);
+    _at++;
+    final header = _lines[_at - 1];
+    final fields = <ScriptStructField>[];
+    const depth = 1;
+    while (_at < _lines.length && _lines[_at].depth == depth) {
+      final line = _lines[_at];
+      final start = _at;
+      try {
+        final fieldCursor = _Line(line);
+        final first = fieldCursor.peek()!;
+        if (first.kind == ScriptTokenKind.identifier &&
+            first.text != 'vector' &&
+            _structNames.contains(first.text)) {
+          _fail(
+            ScriptDiagnostics.structFieldType,
+            first,
+            'a struct\'s fields are scalar types, so no struct holds another '
+            '(Script Language.md:75)',
+          );
+        }
+        final type = _type(fieldCursor, scalarOnly: true);
+        final fieldName = _name(fieldCursor, 'the field\'s name');
+        _finish(fieldCursor);
+        fields.add(
+          ScriptStructField(
+            first.line,
+            first.column,
+            type: type,
+            name: fieldName.text,
+          ),
+        );
+        _at++;
+      } on _Abort {
+        _at = start + 1;
+      }
+    }
+    if (fields.isEmpty) {
+      _report(
+        ScriptDiagnostics.indent,
+        header.number,
+        header.tokens.last.column,
+        'a struct holds at least one `scalar-type IDENT` line one tab deeper '
+        '(Script Language.md:20)',
+      );
+    }
+    return ScriptStructDecl(
+      structToken.line,
+      structToken.column,
+      name: nameToken.text,
+      fields: List.unmodifiable(fields),
+    );
+  }
+
+  /// `function = "(" parameters? ")" "fn" IDENT "(" parameters? ")" ":" eol block`.
+  ScriptFunctionDecl _function(_Line cursor) {
+    final open = cursor.take()!;
+    final results = _parameters(cursor);
+    _expectSymbol(cursor, ')', '`)` after the results');
+    if (!cursor.match('fn')) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        cursor.peek() ?? open,
+        'a result list is followed by `fn` (Script Language.md:21,111)',
+      );
+    }
+    final nameToken = _name(cursor, 'the function\'s name');
+    _expectSymbol(cursor, '(', '`(` before the parameter list');
+    final parameters = _parameters(cursor);
+    _expectSymbol(cursor, ')', '`)` after the parameters');
+    _expectColon(cursor);
+    _finish(cursor);
+    _at++;
+    final body = _block(0, _lines[_at - 1]);
+    return ScriptFunctionDecl(
+      open.line,
+      open.column,
+      name: nameToken.text,
+      results: List.unmodifiable(results),
+      parameters: List.unmodifiable(parameters),
+      body: List.unmodifiable(body),
+    );
+  }
+
+  /// `parameters = parameter ( "," parameter )*`, an empty list when `)` comes next.
+  List<ScriptParam> _parameters(_Line cursor) {
+    final parameters = <ScriptParam>[];
+    if (cursor.at(')')) return parameters;
+    do {
+      final start = cursor.peek();
+      if (start == null) _failAtLine(cursor, 'the parameter list is not closed');
+      final type = _type(cursor);
+      final nameToken = _name(cursor, 'the parameter\'s name');
+      parameters.add(
+        ScriptParam(
+          start.line,
+          start.column,
+          type: type,
+          name: nameToken.text,
+        ),
+      );
+    } while (cursor.match(','));
+    return parameters;
+  }
+
+  /// `variable = type IDENT ( "=" expression )? eol`.
+  ScriptVarDecl _variable(_Line cursor) {
+    final start = cursor.peek()!;
+    final type = _type(cursor);
+    final nameToken = _name(cursor, 'the variable\'s name');
+    final initializer = cursor.match('=') ? _expression(cursor) : null;
+    _finish(cursor);
+    return ScriptVarDecl(
+      start.line,
+      start.column,
+      type: type,
+      name: nameToken.text,
+      initializer: initializer,
+    );
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Statements
+  // ---------------------------------------------------------------------------------------------
+
+  /// One statement at [depth]; every path advances [_at] past the lines it used.
+  ScriptStatement _parseStatement(int depth) {
+    final line = _lines[_at];
+    final first = line.tokens.first;
+    if (first.isName('if')) return _if(depth);
+    if (first.isName('while')) return _while(depth);
+    if (first.isName('for')) return _for(depth);
+    final statement = _simpleStatement(line);
+    _at++;
+    return statement;
+  }
+
+  ScriptStatement _simpleStatement(ScriptSourceLine line) {
+    final cursor = _Line(line);
+    final first = cursor.peek()!;
+    if (_isTypeStart(line)) return _variable(cursor);
+    if (first.kind == ScriptTokenKind.identifier) {
+      if (first.text == 'else') {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          first,
+          '`else` must follow an `if` block at its level (Script Language.md:39)',
+        );
+      }
+      if (first.text == 'break' && line.tokens.length == 1) {
+        return ScriptBreak(first.line, first.column);
+      }
+      if (first.text == 'yield' && line.tokens.length == 1) {
+        return ScriptYield(first.line, first.column);
+      }
+      if (first.text == 'end' && line.tokens.length == 1) {
+        return ScriptEnd(first.line, first.column);
+      }
+      if (first.text == 'return') return _return(cursor);
+      if (_looksLikeAssignment(line)) return _assignment(cursor);
+      if (_looksLikeCall(line)) {
+        final call = _call(cursor);
+        _finish(cursor);
+        return ScriptCallStmt(call.line, call.column, call);
+      }
+      final second = line.tokens.length > 1 ? line.tokens[1] : null;
+      if (second != null && second.kind == ScriptTokenKind.identifier) {
+        if (scriptReservedWords.contains(first.text)) {
+          _fail(
+            ScriptDiagnostics.unexpectedToken,
+            first,
+            '`${first.text}` opens a declaration, and a block holds statements; a `variable` is '
+            'the one declaration a block may hold (Script Language.md:29,62)',
+          );
+        }
+        _fail(
+          ScriptDiagnostics.unknownType,
+          first,
+          '`${first.text}` is not a type: the scalar types are number, index, bool, colour and '
+          'vector<n>, and a declared struct is the only other (Script Language.md:25-26)',
+        );
+      }
+    }
+    if (first.isSymbol('(')) return _resultAssignment(cursor);
+    _fail(
+      ScriptDiagnostics.unexpectedToken,
+      first,
+      'this line is not a statement the language has (Script Language.md:29-32)',
+    );
+  }
+
+  ScriptAssign _assignment(_Line cursor) {
+    final target = _lvalue(cursor);
+    _expectSymbol(cursor, '=', '`=` before the stored expression');
+    final value = _expression(cursor);
+    _finish(cursor);
+    return ScriptAssign(
+      target.line,
+      target.column,
+      target: target,
+      value: value,
+    );
+  }
+
+  ScriptResultAssign _resultAssignment(_Line cursor) {
+    final open = cursor.take()!;
+    final targets = <ScriptTarget>[_target(cursor)];
+    while (cursor.match(',')) {
+      targets.add(_target(cursor));
+    }
+    _expectSymbol(cursor, ')', '`)` after the result targets');
+    if (targets.length < 2) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        open,
+        'a results-assignment takes two or more targets: `(lo, hi) = ends(v)` '
+        '(Script Language.md:34,113)',
+      );
+    }
+    _expectSymbol(cursor, '=', '`=` after the result targets');
+    final call = _call(cursor);
+    _finish(cursor);
+    return ScriptResultAssign(
+      open.line,
+      open.column,
+      targets: List.unmodifiable(targets),
+      call: call,
+    );
+  }
+
+  ScriptReturn _return(_Line cursor) {
+    final token = cursor.take()!;
+    final values = <ScriptExpression>[];
+    if (!cursor.done) {
+      values.add(_expression(cursor));
+      while (cursor.match(',')) {
+        values.add(_expression(cursor));
+      }
+    }
+    _finish(cursor);
+    return ScriptReturn(token.line, token.column, List.unmodifiable(values));
+  }
+
+  /// `if "(" expression ")" ":" eol block else-part?`.
+  ScriptIf _if(int depth) {
+    final line = _lines[_at];
+    final cursor = _Line(line);
+    final ifToken = cursor.take()!;
+    final branches = <ScriptIfBranch>[
+      ScriptIfBranch(
+        ifToken.line,
+        ifToken.column,
+        condition: _condition(cursor),
+        body: const [],
+      ),
+    ];
+    _expectColon(cursor);
+    _finish(cursor);
+    _at++;
+    branches[0] = ScriptIfBranch(
+      ifToken.line,
+      ifToken.column,
+      condition: branches[0].condition,
+      body: _block(depth, line),
+    );
+    List<ScriptStatement>? elseBody;
+    while (_at < _lines.length &&
+        _lines[_at].depth == depth &&
+        _lines[_at].tokens.first.isName('else')) {
+      final elseLine = _lines[_at];
+      final elseCursor = _Line(elseLine);
+      final elseToken = elseCursor.take()!;
+      if (elseCursor.match('if')) {
+        final condition = _condition(elseCursor);
+        _expectColon(elseCursor);
+        _finish(elseCursor);
+        _at++;
+        branches.add(
+          ScriptIfBranch(
+            elseToken.line,
+            elseToken.column,
+            condition: condition,
+            body: _block(depth, elseLine),
+          ),
+        );
+        continue;
+      }
+      _expectColon(elseCursor);
+      _finish(elseCursor);
+      _at++;
+      elseBody = _block(depth, elseLine);
+      break;
+    }
+    return ScriptIf(
+      ifToken.line,
+      ifToken.column,
+      branches: List.unmodifiable(branches),
+      elseBody: elseBody == null ? null : List.unmodifiable(elseBody),
+    );
+  }
+
+  /// `while "(" expression ")" ":" eol block`.
+  ScriptWhile _while(int depth) {
+    final line = _lines[_at];
+    final cursor = _Line(line);
+    final token = cursor.take()!;
+    final condition = _condition(cursor);
+    _expectColon(cursor);
+    _finish(cursor);
+    _at++;
+    return ScriptWhile(
+      token.line,
+      token.column,
+      condition: condition,
+      body: List.unmodifiable(_block(depth, line)),
+    );
+  }
+
+  /// `for "(" ( for-index | for-selector ) ")" ":" eol block`.
+  ScriptStatement _for(int depth) {
+    final line = _lines[_at];
+    final cursor = _Line(line);
+    final token = cursor.take()!;
+    _expectSymbol(cursor, '(', '`(` after `for`');
+    final indexed =
+        (cursor.peek()?.isName('index') ?? false) &&
+        (cursor.peek(1)?.kind == ScriptTokenKind.identifier) &&
+        (cursor.peek(2)?.isSymbol('=') ?? false);
+    if (indexed) {
+      cursor.take();
+      final counter = _name(cursor, 'the counter\'s name');
+      _expectSymbol(cursor, '=', '`=` after the counter\'s name');
+      final start = _expression(cursor);
+      _expectSymbol(cursor, ',', '`,` after the counter\'s start');
+      final condition = _expression(cursor);
+      _expectSymbol(cursor, ',', '`,` after the loop\'s condition');
+      final stepTarget = _lvalue(cursor);
+      _expectSymbol(cursor, '=', '`=` before the step\'s value');
+      final stepValue = _expression(cursor);
+      _expectSymbol(cursor, ')', '`)` to close the loop header');
+      _expectColon(cursor);
+      _finish(cursor);
+      _at++;
+      return ScriptForIndex(
+        token.line,
+        token.column,
+        counter: counter.text,
+        counterLine: counter.line,
+        counterColumn: counter.column,
+        start: start,
+        condition: condition,
+        stepTarget: stepTarget,
+        stepValue: stepValue,
+        body: List.unmodifiable(_block(depth, line)),
+      );
+    }
+    final elementType = _type(cursor);
+    final element = _name(cursor, 'the element\'s name');
+    _expectSymbol(cursor, ',', '`,` after the element\'s name');
+    if (!cursor.match('index')) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        cursor.peek() ?? element,
+        'the selector form binds its position with `index` (Script Language.md:44,107)',
+      );
+    }
+    final indexName = _name(cursor, 'the position\'s name');
+    _expectSymbol(cursor, ',', '`,` after the position\'s name');
+    final source = _expression(cursor);
+    _expectSymbol(cursor, ')', '`)` to close the loop header');
+    _expectColon(cursor);
+    _finish(cursor);
+    _at++;
+    return ScriptForSelector(
+      token.line,
+      token.column,
+      elementType: elementType,
+      element: element.text,
+      index: indexName.text,
+      source: source,
+      body: List.unmodifiable(_block(depth, line)),
+    );
+  }
+
+  /// A block after a header: `INDENT statement+ DEDENT` (`Script Language.md:28`).
+  List<ScriptStatement> _block(int headerDepth, ScriptSourceLine header) {
+    final body = <ScriptStatement>[];
+    if (_at >= _lines.length || _lines[_at].depth <= headerDepth) {
+      _report(
+        ScriptDiagnostics.indent,
+        header.number,
+        header.tokens.last.column,
+        'a block header opens a block, so the next line is one tab deeper '
+        '(Script Language.md:4-5,28)',
+      );
+      return body;
+    }
+    final depth = headerDepth + 1;
+    while (_at < _lines.length) {
+      final line = _lines[_at];
+      if (line.depth < depth) break;
+      if (line.depth > depth) {
+        _report(
+          ScriptDiagnostics.indent,
+          line.number,
+          line.tokens.first.column,
+          'this line is more than one tab deeper than its block: one tab is one level '
+          '(Script Language.md:4)',
+        );
+        _at++;
+        continue;
+      }
+      final start = _at;
+      try {
+        body.add(_parseStatement(depth));
+      } on _Abort {
+        _at = start + 1;
+        while (_at < _lines.length && _lines[_at].depth > depth) {
+          _at++;
+        }
+      }
+      if (_at == start) _at++;
+    }
+    return body;
+  }
+
+  /// A condition: `"(" expression ")"`, with the store-instead-of-compare mistake named.
+  ScriptExpression _condition(_Line cursor) {
+    _expectSymbol(cursor, '(', '`(` before the condition (Script Language.md:5)');
+    final condition = _expression(cursor);
+    final token = cursor.peek();
+    if (token != null && token.isSymbol('=')) {
+      _fail(
+        ScriptDiagnostics.assignInCondition,
+        token,
+        'a condition is an expression and `=` is not one: write `==` for a comparison '
+        '(Script Language.md:38,85)',
+      );
+    }
+    _expectSymbol(cursor, ')', '`)` after the condition');
+    return condition;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Expressions (`Script Language.md:45-59`, tightest binding last in this file's order)
+  // ---------------------------------------------------------------------------------------------
+
+  ScriptExpression _expression(_Line cursor) => _or(cursor);
+
+  ScriptExpression _or(_Line cursor) {
+    var left = _and(cursor);
+    while (cursor.at('||')) {
+      final token = cursor.take()!;
+      left = ScriptBinary(
+        token.line,
+        token.column,
+        op: ScriptBinaryOp.or,
+        left: left,
+        right: _and(cursor),
+      );
+    }
+    return left;
+  }
+
+  ScriptExpression _and(_Line cursor) {
+    var left = _equality(cursor);
+    while (cursor.at('&&')) {
+      final token = cursor.take()!;
+      left = ScriptBinary(
+        token.line,
+        token.column,
+        op: ScriptBinaryOp.and,
+        left: left,
+        right: _equality(cursor),
+      );
+    }
+    return left;
+  }
+
+  ScriptExpression _equality(_Line cursor) {
+    final left = _relational(cursor);
+    final token = cursor.peek();
+    if (token == null || !(token.isSymbol('==') || token.isSymbol('!='))) {
+      return left;
+    }
+    cursor.take();
+    final right = _relational(cursor);
+    _refuseChain(left, right, token);
+    _refuseTrailingChain(cursor);
+    return ScriptBinary(
+      token.line,
+      token.column,
+      op: token.isSymbol('==') ? ScriptBinaryOp.equal : ScriptBinaryOp.notEqual,
+      left: left,
+      right: right,
+    );
+  }
+
+  ScriptExpression _relational(_Line cursor) {
+    final left = _additive(cursor);
+    final token = cursor.peek();
+    if (token == null ||
+        !(token.isSymbol('<') ||
+            token.isSymbol('<=') ||
+            token.isSymbol('>') ||
+            token.isSymbol('>='))) {
+      return left;
+    }
+    cursor.take();
+    final right = _additive(cursor);
+    _refuseChain(left, right, token);
+    _refuseTrailingChain(cursor);
+    final op = switch (token.text) {
+      '<' => ScriptBinaryOp.less,
+      '<=' => ScriptBinaryOp.lessEqual,
+      '>' => ScriptBinaryOp.greater,
+      _ => ScriptBinaryOp.greaterEqual,
+    };
+    return ScriptBinary(
+      token.line,
+      token.column,
+      op: op,
+      left: left,
+      right: right,
+    );
+  }
+
+  /// `Script Language.md:95`: "A comparison yields a `bool`, which no comparison takes as an
+  /// operand, so comparisons do not chain".
+  void _refuseChain(
+    ScriptExpression left,
+    ScriptExpression right,
+    ScriptToken operator,
+  ) {
+    final chained =
+        (left is ScriptBinary && left.isComparison) ||
+        (right is ScriptBinary && right.isComparison);
+    if (!chained) return;
+    _fail(
+      ScriptDiagnostics.chainedComparison,
+      operator,
+      'a comparison yields a `bool`, which no comparison takes as an operand, so '
+      'comparisons do not chain (Script Language.md:95)',
+    );
+  }
+
+  /// A second comparison operator left on the line, as `a < b < c` leaves after `b`.
+  void _refuseTrailingChain(_Line cursor) {
+    final token = cursor.peek();
+    if (token == null || !_isComparison(token)) return;
+    _fail(
+      ScriptDiagnostics.chainedComparison,
+      token,
+      'a comparison yields a `bool`, which no comparison takes as an operand, so '
+      'comparisons do not chain (Script Language.md:95)',
+    );
+  }
+
+  bool _isComparison(ScriptToken token) =>
+      token.isSymbol('<') ||
+      token.isSymbol('<=') ||
+      token.isSymbol('>') ||
+      token.isSymbol('>=') ||
+      token.isSymbol('==') ||
+      token.isSymbol('!=');
+
+  ScriptExpression _additive(_Line cursor) {
+    var left = _multiplicative(cursor);
+    while (cursor.at('+') || cursor.at('-')) {
+      final token = cursor.take()!;
+      left = ScriptBinary(
+        token.line,
+        token.column,
+        op: token.isSymbol('+')
+            ? ScriptBinaryOp.add
+            : ScriptBinaryOp.subtract,
+        left: left,
+        right: _multiplicative(cursor),
+      );
+    }
+    return left;
+  }
+
+  ScriptExpression _multiplicative(_Line cursor) {
+    var left = _unary(cursor);
+    while (cursor.at('*') || cursor.at('/')) {
+      final token = cursor.take()!;
+      left = ScriptBinary(
+        token.line,
+        token.column,
+        op: token.isSymbol('*')
+            ? ScriptBinaryOp.multiply
+            : ScriptBinaryOp.divide,
+        left: left,
+        right: _unary(cursor),
+      );
+    }
+    return left;
+  }
+
+  ScriptExpression _unary(_Line cursor) {
+    final token = cursor.peek();
+    if (token != null && (token.isSymbol('-') || token.isSymbol('!'))) {
+      cursor.take();
+      return ScriptUnary(
+        token.line,
+        token.column,
+        token.isSymbol('-') ? ScriptUnaryOp.negate : ScriptUnaryOp.not,
+        _unary(cursor),
+      );
+    }
+    return _postfix(cursor);
+  }
+
+  /// `postfix = primary ( "[" NUMBER "]" )*`.
+  ScriptExpression _postfix(_Line cursor) {
+    var expression = _primary(cursor);
+    while (true) {
+      final open = cursor.peek();
+      if (open == null || !open.isSymbol('[')) return expression;
+      cursor.take();
+      final index = cursor.peek();
+      if (index == null ||
+          (index.kind != ScriptTokenKind.decimal &&
+              index.kind != ScriptTokenKind.hex)) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          index ?? open,
+          'a subscript\'s index is a number written in the text, not a computed value '
+          '(Script Language.md:117)',
+        );
+      }
+      cursor.take();
+      _expectSymbol(cursor, ']', '`]` after the index');
+      expression = ScriptIndex(
+        open.line,
+        open.column,
+        target: expression,
+        index: scriptIntValue(index),
+        indexSource: index.text,
+      );
+    }
+  }
+
+  ScriptExpression _primary(_Line cursor) {
+    final token = cursor.peek();
+    if (token == null) {
+      _failAtLine(cursor, 'an expression is missing here');
+    }
+    if (token.kind == ScriptTokenKind.decimal ||
+        token.kind == ScriptTokenKind.hex) {
+      cursor.take();
+      final value = scriptNumberValue(token);
+      return ScriptLiteral(
+        token.line,
+        token.column,
+        kind: token.kind == ScriptTokenKind.hex
+            ? ScriptLiteralKind.hex
+            : ScriptLiteralKind.decimal,
+        source: token.text,
+        number: value,
+      );
+    }
+    if (token.kind == ScriptTokenKind.identifier) {
+      if (scriptBoolLiteralNames.contains(token.text)) {
+        cursor.take();
+        return ScriptLiteral(
+          token.line,
+          token.column,
+          kind: ScriptLiteralKind.boolean,
+          source: token.text,
+          boolean: token.text == 'true',
+        );
+      }
+      final name = _nameRef(cursor);
+      if (cursor.match('(')) {
+        final arguments = <ScriptExpression>[];
+        if (!cursor.match(')')) {
+          arguments.add(_expression(cursor));
+          while (cursor.match(',')) {
+            arguments.add(_expression(cursor));
+          }
+          _expectSymbol(cursor, ')', '`,` or `)` in the argument list');
+        }
+        return ScriptCall(
+          name.line,
+          name.column,
+          name,
+          List.unmodifiable(arguments),
+        );
+      }
+      return name;
+    }
+    if (token.isSymbol('(')) {
+      cursor.take();
+      final expression = _expression(cursor);
+      _expectSymbol(cursor, ')', '`)` to close the group');
+      return expression;
+    }
+    if (token.isSymbol('[')) return _bracket(cursor);
+    if (token.isSymbol('{')) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        token,
+        'the language has no `{...}` literal: a bracketed literal `[a, b, c]` fills a vector or a '
+        'struct in field order (Script Language.md:57-58,75)',
+      );
+    }
+    _fail(
+      ScriptDiagnostics.unexpectedToken,
+      token,
+      '`${token.text}` cannot start an expression (Script Language.md:54)',
+    );
+  }
+
+  /// `bracketed = "[" expression ( "," expression )* "]"`.
+  ScriptBracket _bracket(_Line cursor) {
+    final open = cursor.take()!;
+    final elements = <ScriptExpression>[_expression(cursor)];
+    while (cursor.match(',')) {
+      elements.add(_expression(cursor));
+    }
+    _expectSymbol(cursor, ']', '`,` or `]` in the bracketed literal');
+    return ScriptBracket(open.line, open.column, List.unmodifiable(elements));
+  }
+
+  /// `qualified = IDENT ( "." IDENT )?`.
+  ScriptNameRef _nameRef(_Line cursor) {
+    final name = _name(cursor, 'a name');
+    String? member;
+    if (cursor.match('.')) {
+      member = _name(cursor, 'the member\'s name').text;
+    }
+    return ScriptNameRef(name.line, name.column, name.text, member: member);
+  }
+
+  /// `call = qualified "(" expressions? ")"`.
+  ScriptCall _call(_Line cursor) {
+    final callee = _nameRef(cursor);
+    if (!cursor.match('(')) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        cursor.peek() ?? _lineEnd(cursor),
+        'a call needs `(` after its name (Script Language.md:55)',
+      );
+    }
+    final arguments = <ScriptExpression>[];
+    if (!cursor.match(')')) {
+      arguments.add(_expression(cursor));
+      while (cursor.match(',')) {
+        arguments.add(_expression(cursor));
+      }
+      _expectSymbol(cursor, ')', '`,` or `)` in the argument list');
+    }
+    return ScriptCall(
+      callee.line,
+      callee.column,
+      callee,
+      List.unmodifiable(arguments),
+    );
+  }
+
+  /// `target = lvalue | "-"`.
+  ScriptTarget _target(_Line cursor) {
+    final token = cursor.peek();
+    if (token != null && token.isSymbol('-')) {
+      cursor.take();
+      return ScriptDiscard(token.line, token.column);
+    }
+    return _lvalue(cursor);
+  }
+
+  /// `lvalue = qualified ( "[" NUMBER "]" )?`.
+  ScriptLvalue _lvalue(_Line cursor) {
+    final name = _nameRef(cursor);
+    int? index;
+    String? indexSource;
+    if (cursor.match('[')) {
+      final token = cursor.peek();
+      if (token == null ||
+          (token.kind != ScriptTokenKind.decimal &&
+              token.kind != ScriptTokenKind.hex)) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          token ?? _lineEnd(cursor),
+          'a subscript\'s index is a number written in the text (Script Language.md:117)',
+        );
+      }
+      cursor.take();
+      _expectSymbol(cursor, ']', '`]` after the index');
+      index = scriptIntValue(token);
+      indexSource = token.text;
+    }
+    return ScriptLvalue(
+      name.line,
+      name.column,
+      name: name,
+      index: index,
+      indexSource: indexSource,
+    );
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Types and tokens
+  // ---------------------------------------------------------------------------------------------
+
+  /// `type = scalar-type | IDENT` (`Script Language.md:25`).
+  ScriptType _type(_Line cursor, {bool scalarOnly = false}) {
+    final token = cursor.peek();
+    if (token == null || token.kind != ScriptTokenKind.identifier) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        token ?? _lineEnd(cursor),
+        'a type is missing here (Script Language.md:25-26)',
+      );
+    }
+    cursor.take();
+    if (token.text == 'vector') {
+      _expectSymbol(cursor, '<', '`<` after `vector`');
+      final length = cursor.peek();
+      if (length == null || length.kind != ScriptTokenKind.decimal) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          length ?? token,
+          '`vector` takes a decimal length: `vector<3>` (Script Language.md:26)',
+        );
+      }
+      cursor.take();
+      _expectSymbol(cursor, '>', '`>` after the vector\'s length');
+      return ScriptType.vector(scriptIntValue(length));
+    }
+    final type = scriptTypeNamed(token.text, _structNames);
+    if (type == null) {
+      _fail(
+        ScriptDiagnostics.unknownType,
+        token,
+        '`${token.text}` is not a type: the scalar types are number, index, bool, colour and '
+        'vector<n>, and a declared struct is the only other (Script Language.md:25-26)',
+      );
+    }
+    if (scalarOnly && !type.isScalar) {
+      _fail(
+        ScriptDiagnostics.structFieldType,
+        token,
+        'a struct\'s fields are scalar types, so no struct holds another '
+        '(Script Language.md:75)',
+      );
+    }
+    return type;
+  }
+
+  /// An identifier, or a refusal that quotes the token that stood there instead.
+  ScriptToken _name(_Line cursor, String what) {
+    final token = cursor.peek();
+    if (token == null || token.kind != ScriptTokenKind.identifier) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        token ?? _lineEnd(cursor),
+        'expected $what (Script Language.md:7)',
+      );
+    }
+    cursor.take();
+    return token;
+  }
+
+  void _expectSymbol(_Line cursor, String text, String why) {
+    final token = cursor.peek();
+    if (token == null) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        _lineEnd(cursor),
+        'the line ends before $why',
+      );
+    }
+    if (!token.isSymbol(text)) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        token,
+        'expected `$text`: $why, found `${token.text}`',
+      );
+    }
+    cursor.take();
+  }
+
+  void _expectColon(_Line cursor) {
+    final token = cursor.peek();
+    if (token == null || !token.isSymbol(':')) {
+      _fail(
+        ScriptDiagnostics.missingColon,
+        token ?? _lineEnd(cursor),
+        'a header ends in `:` (Script Language.md:5)',
+      );
+    }
+    cursor.take();
+  }
+
+  /// Refuses anything left on the line: `Script Language.md:3` has one statement to a line.
+  void _finish(_Line cursor) {
+    final token = cursor.peek();
+    if (token == null) return;
+    _fail(
+      ScriptDiagnostics.unexpectedToken,
+      token,
+      'one declaration or statement to a line, and the line\'s end ends it '
+      '(Script Language.md:3): `${token.text}` has no place here',
+    );
+  }
+
+  /// A token standing for the end of a line, so a refusal there has a place to point at.
+  ScriptToken _lineEnd(_Line cursor) {
+    final last = cursor.tokens.isEmpty ? null : cursor.tokens.last;
+    return ScriptToken(
+      kind: ScriptTokenKind.symbol,
+      text: 'end of line',
+      line: cursor.line.number,
+      column: last == null ? 1 : last.column + last.text.length,
+    );
+  }
+
+  Never _fail(String name, ScriptToken at, String message) {
+    _report(name, at.line, at.column, message);
+    throw const _Abort();
+  }
+
+  Never _failAtLine(_Line cursor, String message) {
+    final at = _lineEnd(cursor);
+    _fail(ScriptDiagnostics.unexpectedToken, at, message);
+  }
+
+  void _report(String name, int line, int column, String message) {
+    diagnostics.add(
+      ScriptDiagnostic(
+        name: name,
+        severity: ScriptDiagnosticSeverity.error,
+        line: line,
+        column: column,
+        message: message,
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Shape tests
+  // ---------------------------------------------------------------------------------------------
+
+  /// `Script Language.md:62`: "A line that begins with a type is a `variable` declaration,
+  /// wherever it sits."
+  bool _isTypeStart(ScriptSourceLine line) {
+    final tokens = line.tokens;
+    if (tokens.length < 2) return false;
+    final first = tokens[0];
+    if (first.kind != ScriptTokenKind.identifier) return false;
+    if (first.text == 'vector') return tokens[1].isSymbol('<');
+    if (scriptScalarTypeNames.contains(first.text) ||
+        _structNames.contains(first.text)) {
+      return tokens[1].kind == ScriptTokenKind.identifier;
+    }
+    return false;
+  }
+
+  /// `Script Language.md:62`: an assignment when the token after the name is `=`.
+  bool _looksLikeAssignment(ScriptSourceLine line) {
+    final tokens = line.tokens;
+    var at = 0;
+    if (at >= tokens.length || tokens[at].kind != ScriptTokenKind.identifier) {
+      return false;
+    }
+    at++;
+    if (at < tokens.length && tokens[at].isSymbol('.')) {
+      if (at + 1 >= tokens.length ||
+          tokens[at + 1].kind != ScriptTokenKind.identifier) {
+        return false;
+      }
+      at += 2;
+    }
+    if (at < tokens.length && tokens[at].isSymbol('[')) {
+      if (at + 2 >= tokens.length ||
+          tokens[at + 1].kind != ScriptTokenKind.decimal ||
+          !tokens[at + 2].isSymbol(']')) {
+        return false;
+      }
+      at += 3;
+    }
+    return at < tokens.length && tokens[at].isSymbol('=');
+  }
+
+  /// `Script Language.md:62`: a call when the token after the name is `(`.
+  bool _looksLikeCall(ScriptSourceLine line) {
+    final tokens = line.tokens;
+    var at = 1;
+    if (at < tokens.length && tokens[at].isSymbol('.')) at += 2;
+    return at < tokens.length && tokens[at].isSymbol('(');
+  }
+
+  /// Whether the line is `"(" parameters? ")" "fn" ...`, the only shape a function starts with.
+  bool _isFunctionHeader(ScriptSourceLine line) {
+    final tokens = line.tokens;
+    var depth = 0;
+    for (var at = 0; at < tokens.length; at++) {
+      final token = tokens[at];
+      if (token.isSymbol('(')) {
+        depth++;
+      } else if (token.isSymbol(')')) {
+        depth--;
+        if (depth == 0) {
+          return at + 1 < tokens.length && tokens[at + 1].isName('fn');
+        }
+      }
+    }
+    return false;
+  }
+}

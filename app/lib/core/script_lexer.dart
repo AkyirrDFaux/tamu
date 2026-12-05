@@ -1,0 +1,434 @@
+/// The script language's lexical pass (`Docs/Services/Script Language.md` "Lexical").
+///
+/// A script is one declaration or statement to a line, so the pass produces *lines* rather than a
+/// loose token stream: each [ScriptSourceLine] carries its 1-based source number, its indentation
+/// depth in tabs, and its tokens. Blank lines and comment-only lines are dropped, because
+/// `Script Language.md:6` gives a comment the rest of its line and `:4` makes a blank line free.
+///
+/// The refusals this pass owns are the two the document states in words:
+///  * `Script Language.md:4`: "A space in a line's leading run is refused";
+///  * `Script Language.md:7`: a decimal has no leading zero and "a point takes a digit on both
+///    sides", so `007`, `1.` and `.5` are not numbers.
+library;
+
+import 'script_ast.dart' show ScriptType;
+import 'script_diagnostics.dart';
+
+/// The two values `true` and `false` (`Script Language.md:7`).
+const Set<String> scriptBoolLiteralNames = {'true', 'false'};
+
+/// The scalar type names (`Script Language.md:26`), `vector<n>` excluded because it needs a length.
+const Set<String> scriptScalarTypeNames = {
+  'number',
+  'index',
+  'bool',
+  'colour',
+};
+
+/// Every type name that starts a `variable` line, `vector` included.
+const Set<String> scriptTypeNames = {...scriptScalarTypeNames, 'vector'};
+
+/// The words the grammar quotes as syntax rather than as names (`Script Language.md:15-37`).
+///
+/// A name the parser meets where one of these belongs is a refusal, not a declaration called `if`.
+const Set<String> scriptReservedWords = {
+  'input',
+  'output',
+  'sync',
+  'const',
+  'struct',
+  'fn',
+  'if',
+  'else',
+  'while',
+  'for',
+  'index',
+  'break',
+  'return',
+  'yield',
+  'end',
+};
+
+/// A token's kind. Punctuation and operators are one kind, because the grammar quotes their text.
+enum ScriptTokenKind { identifier, decimal, hex, symbol }
+
+/// One token with its place on the line.
+class ScriptToken {
+  const ScriptToken({
+    required this.kind,
+    required this.text,
+    required this.line,
+    required this.column,
+  });
+
+  final ScriptTokenKind kind;
+
+  /// The token exactly as written: `value`, `12`, `0xFF`, `:=`.
+  final String text;
+  final int line;
+  final int column;
+
+  /// Whether the token is the identifier [text].
+  bool isName(String text) =>
+      kind == ScriptTokenKind.identifier && this.text == text;
+
+  /// Whether the token is the symbol [text].
+  bool isSymbol(String text) =>
+      kind == ScriptTokenKind.symbol && this.text == text;
+
+  @override
+  String toString() => '$text@$line:$column';
+}
+
+/// One source line that holds a declaration or a statement.
+class ScriptSourceLine {
+  const ScriptSourceLine({
+    required this.number,
+    required this.depth,
+    required this.tokens,
+    required this.text,
+  });
+
+  /// The 1-based source line.
+  final int number;
+
+  /// The indentation, one per tab. `Script Language.md:4`: "One tab is one level".
+  final int depth;
+
+  final List<ScriptToken> tokens;
+
+  /// The line's text after its comment, trimmed of the leading run, for diagnostics.
+  final String text;
+}
+
+/// What the lexical pass produced.
+class ScriptLexResult {
+  const ScriptLexResult({required this.lines, required this.diagnostics});
+
+  final List<ScriptSourceLine> lines;
+  final List<ScriptDiagnostic> diagnostics;
+}
+
+/// Splits [text] into lines and tokens, reporting layout and number refusals as diagnostics.
+///
+/// A line whose leading run holds a space is refused and dropped: the rest of the file keeps
+/// parsing, so one bad line does not hide the others.
+ScriptLexResult lexScript(String text) {
+  final diagnostics = <ScriptDiagnostic>[];
+  final lines = <ScriptSourceLine>[];
+  final raw = text.split('\n');
+  for (var index = 0; index < raw.length; index++) {
+    final number = index + 1;
+    var content = raw[index];
+    if (content.endsWith('\r')) {
+      content = content.substring(0, content.length - 1);
+    }
+    if (content.trim().isEmpty) continue;
+    final leading = _leadingRun(content);
+    final afterRun = content.substring(leading.length);
+    // A comment-only line is free, whether or not its comment is indented.
+    if (afterRun.startsWith('//')) continue;
+    final space = _spaceInLeadingRun(leading);
+    if (space != null) {
+      diagnostics.add(
+        ScriptDiagnostic(
+          name: ScriptDiagnostics.spaceIndent,
+          severity: ScriptDiagnosticSeverity.error,
+          line: number,
+          column: space + 1,
+          message:
+              'a space in the leading run is refused: one tab is one level '
+              '(Script Language.md:4)',
+        ),
+      );
+      continue;
+    }
+    final tokens = <ScriptToken>[];
+    _tokenize(content, number, leading.length, tokens, diagnostics);
+    if (tokens.isEmpty) continue;
+    lines.add(
+      ScriptSourceLine(
+        number: number,
+        depth: leading.length,
+        tokens: List.unmodifiable(tokens),
+        text: afterRun.split('//').first.trimRight(),
+      ),
+    );
+  }
+  return ScriptLexResult(
+    lines: List.unmodifiable(lines),
+    diagnostics: List.unmodifiable(diagnostics),
+  );
+}
+
+/// The leading run of tabs and spaces, without the line's content.
+String _leadingRun(String line) {
+  var at = 0;
+  while (at < line.length && (line[at] == '\t' || line[at] == ' ')) {
+    at++;
+  }
+  return line.substring(0, at);
+}
+
+/// The offset of the first space in [run], or null when the run is tabs only.
+int? _spaceInLeadingRun(String run) {
+  final at = run.indexOf(' ');
+  return at < 0 ? null : at;
+}
+
+/// The two-character symbols, longest first so `:=` wins over `:` and `==` over `=`.
+const List<String> _longSymbols = [':=', '==', '!=', '<=', '>=', '&&', '||'];
+
+/// The one-character symbols the grammar quotes.
+const Set<String> _shortSymbols = {
+  '=',
+  '<',
+  '>',
+  '+',
+  '-',
+  '*',
+  '/',
+  '!',
+  '(',
+  ')',
+  '[',
+  ']',
+  ':',
+  ',',
+  '.',
+  '{',
+  '}',
+};
+
+/// Splits one line into tokens from [start], appending refusals to [diagnostics].
+void _tokenize(
+  String line,
+  int number,
+  int start,
+  List<ScriptToken> tokens,
+  List<ScriptDiagnostic> diagnostics,
+) {
+  var at = start;
+  while (at < line.length) {
+    final char = line[at];
+    if (char == ' ' || char == '\t') {
+      at++;
+      continue;
+    }
+    if (char == '/' && at + 1 < line.length && line[at + 1] == '/') {
+      return;
+    }
+    if (_isDigit(char)) {
+      at = _number(line, number, at, tokens, diagnostics);
+      continue;
+    }
+    if (char == '.' &&
+        at + 1 < line.length &&
+        _isDigit(line[at + 1])) {
+      // `Script Language.md:7`: "a point takes a digit on both sides", so `.5` is not a number.
+      diagnostics.add(
+        ScriptDiagnostic(
+          name: ScriptDiagnostics.malformedNumber,
+          severity: ScriptDiagnosticSeverity.error,
+          line: number,
+          column: at + 1,
+          message: 'a point takes a digit on both sides (Script Language.md:7)',
+        ),
+      );
+      at++;
+      while (at < line.length && _isDigit(line[at])) {
+        at++;
+      }
+      continue;
+    }
+    if (_isNameStart(char)) {
+      var end = at + 1;
+      while (end < line.length && _isNamePart(line[end])) {
+        end++;
+      }
+      tokens.add(
+        ScriptToken(
+          kind: ScriptTokenKind.identifier,
+          text: line.substring(at, end),
+          line: number,
+          column: at + 1,
+        ),
+      );
+      at = end;
+      continue;
+    }
+    final long = _longAt(line, at);
+    if (long != null) {
+      tokens.add(
+        ScriptToken(
+          kind: ScriptTokenKind.symbol,
+          text: long,
+          line: number,
+          column: at + 1,
+        ),
+      );
+      at += long.length;
+      continue;
+    }
+    if (_shortSymbols.contains(char)) {
+      // `++`, `--` and `+=` are not operators the language has, so each half is its own symbol and
+      // the parser refuses the line as unexpected tokens rather than this pass inventing one.
+      tokens.add(
+        ScriptToken(
+          kind: ScriptTokenKind.symbol,
+          text: char,
+          line: number,
+          column: at + 1,
+        ),
+      );
+      at++;
+      continue;
+    }
+    diagnostics.add(
+      ScriptDiagnostic(
+        name: ScriptDiagnostics.unexpectedCharacter,
+        severity: ScriptDiagnosticSeverity.error,
+        line: number,
+        column: at + 1,
+        message: '`$char` is not a character the language has',
+      ),
+    );
+    at++;
+  }
+}
+
+/// The two-character symbol at [at], when one starts there.
+String? _longAt(String line, int at) {
+  for (final symbol in _longSymbols) {
+    if (line.startsWith(symbol, at)) return symbol;
+  }
+  return null;
+}
+
+/// Reads one number literal at [at] and returns the offset past it.
+///
+/// A decimal is digits with an optional fraction; a hex literal is `0x` and hex digits. A leading
+/// zero, a point without a digit on either side, and a `0x` with no digits are all refused, and no
+/// token is added, so the parser reports the missing operand as well.
+int _number(
+  String line,
+  int number,
+  int at,
+  List<ScriptToken> tokens,
+  List<ScriptDiagnostic> diagnostics,
+) {
+  final start = at;
+  void refuse(String message) {
+    diagnostics.add(
+      ScriptDiagnostic(
+        name: ScriptDiagnostics.malformedNumber,
+        severity: ScriptDiagnosticSeverity.error,
+        line: number,
+        column: start + 1,
+        message: message,
+      ),
+    );
+  }
+
+  if (line[at] == '0' &&
+      at + 1 < line.length &&
+      (line[at + 1] == 'x' || line[at + 1] == 'X')) {
+    var end = at + 2;
+    while (end < line.length && _isHexDigit(line[end])) {
+      end++;
+    }
+    if (end == at + 2) {
+      refuse('`0x` needs a hex digit after it (Script Language.md:7)');
+      return end;
+    }
+    tokens.add(
+      ScriptToken(
+        kind: ScriptTokenKind.hex,
+        text: line.substring(at, end),
+        line: number,
+        column: at + 1,
+      ),
+    );
+    return end;
+  }
+  var end = at;
+  while (end < line.length && _isDigit(line[end])) {
+    end++;
+  }
+  if (end - at > 1 && line[at] == '0') {
+    refuse('a decimal has no leading zero (Script Language.md:7)');
+    return end;
+  }
+  if (end < line.length && line[end] == '.') {
+    final fraction = end + 1;
+    var stop = fraction;
+    while (stop < line.length && _isDigit(line[stop])) {
+      stop++;
+    }
+    if (stop == fraction) {
+      refuse('a point takes a digit on both sides (Script Language.md:7)');
+      return stop;
+    }
+    end = stop;
+  }
+  tokens.add(
+    ScriptToken(
+      kind: ScriptTokenKind.decimal,
+      text: line.substring(at, end),
+      line: number,
+      column: at + 1,
+    ),
+  );
+  return end;
+}
+
+bool _isDigit(String char) =>
+    char.codeUnitAt(0) >= 0x30 && char.codeUnitAt(0) <= 0x39;
+
+bool _isHexDigit(String char) {
+  final code = char.codeUnitAt(0);
+  return _isDigit(char) ||
+      (code >= 0x41 && code <= 0x46) ||
+      (code >= 0x61 && code <= 0x66);
+}
+
+bool _isNameStart(String char) {
+  final code = char.codeUnitAt(0);
+  return char == '_' ||
+      (code >= 0x41 && code <= 0x5A) ||
+      (code >= 0x61 && code <= 0x7A);
+}
+
+bool _isNamePart(String char) => _isNameStart(char) || _isDigit(char);
+
+/// The integer value of a decimal or hex token. A subscript's index and a `vector<n>` length are
+/// whole numbers, so this is the reader for them.
+int scriptIntValue(ScriptToken token) => token.kind == ScriptTokenKind.hex
+    ? int.parse(token.text.substring(2), radix: 16)
+    : int.parse(token.text);
+
+/// The value of a decimal or hex token, fraction included, so `1.5` stays a `number`.
+num scriptNumberValue(ScriptToken token) {
+  if (token.kind == ScriptTokenKind.hex) {
+    return int.parse(token.text.substring(2), radix: 16);
+  }
+  return token.text.contains('.')
+      ? double.parse(token.text)
+      : int.parse(token.text);
+}
+
+/// The type a written name spells, or null when the program declares no such type.
+ScriptType? scriptTypeNamed(String name, Set<String> structNames) {
+  switch (name) {
+    case 'number':
+      return const ScriptType.number();
+    case 'index':
+      return const ScriptType.index();
+    case 'bool':
+      return const ScriptType.bool();
+    case 'colour':
+      return const ScriptType.colour();
+  }
+  if (structNames.contains(name)) return ScriptType.named(name);
+  return null;
+}

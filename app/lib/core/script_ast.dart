@@ -1,0 +1,619 @@
+/// The script language's syntax tree, as `Docs/Services/Script Language.md` ("Grammar") states it.
+///
+/// One node per production: a declaration, a statement or an expression, each carrying the
+/// 1-based [ScriptNode.line] and [ScriptNode.column] of the token that opens it, so every
+/// diagnostic can name a place. The tree is the front end's whole output; the compile step lowers
+/// it, and the printer walks it back to text.
+///
+/// What the tree keeps so a printer can reproduce the text: the source spelling of every number
+/// literal ([ScriptLiteral.source]), a subscript's own spelling ([ScriptIndex.indexSource]), the
+/// declared type text ([ScriptType.text]), and the order of every list. What it does not keep:
+/// comments, blank lines, the spaces between tokens, and the shape of parentheses in an
+/// expression (`(a + b) * c` is the same tree as `a + b` grouped by precedence, so a printer
+/// re-derives the parentheses it needs). Those four are named in the handoff.
+library;
+
+/// A node of the tree, with the 1-based line and column of the token that opens it.
+abstract class ScriptNode {
+  const ScriptNode(this.line, this.column);
+
+  /// The 1-based source line the node starts on.
+  final int line;
+
+  /// The 1-based column of the node's first token.
+  final int column;
+}
+
+/// What a [ScriptType] names (`Script Language.md` "Grammar" `type`, `scalar-type`).
+///
+/// The `index` cell type is spelled `indexCell` because `Enum` already has an `index` member.
+enum ScriptTypeKind { number, indexCell, bool, colour, vector, named }
+
+/// A written type: one of the five scalar types, `vector<n>`, or the name of a declared struct.
+///
+/// `Script Language.md:75`: "A struct's fields are the five scalar types, so no struct holds
+/// another", so a [ScriptTypeKind.named] type is a body-level type only.
+class ScriptType {
+  const ScriptType._(this.kind, {this.vectorLength, this.name});
+
+  /// `number`.
+  const ScriptType.number() : this._(ScriptTypeKind.number);
+
+  /// `index`.
+  const ScriptType.index() : this._(ScriptTypeKind.indexCell);
+
+  /// `bool`.
+  const ScriptType.bool() : this._(ScriptTypeKind.bool);
+
+  /// `colour`.
+  const ScriptType.colour() : this._(ScriptTypeKind.colour);
+
+  /// `vector<n>`, n elements of `number`.
+  const ScriptType.vector(int length) : this._(ScriptTypeKind.vector, vectorLength: length);
+
+  /// The name of a declared `struct`.
+  const ScriptType.named(String name) : this._(ScriptTypeKind.named, name: name);
+
+  final ScriptTypeKind kind;
+
+  /// The element count of a `vector<n>`, and null for every other kind.
+  final int? vectorLength;
+
+  /// The struct's name for a [ScriptTypeKind.named] type, and null otherwise.
+  final String? name;
+
+  /// Whether the type is one of the five scalar types (so a `struct` field may hold it).
+  bool get isScalar =>
+      kind != ScriptTypeKind.vector && kind != ScriptTypeKind.named;
+
+  /// The type as the language writes it.
+  String get text => switch (kind) {
+    ScriptTypeKind.number => 'number',
+    ScriptTypeKind.indexCell => 'index',
+    ScriptTypeKind.bool => 'bool',
+    ScriptTypeKind.colour => 'colour',
+    ScriptTypeKind.vector => 'vector<$vectorLength>',
+    ScriptTypeKind.named => name!,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is ScriptType &&
+      other.kind == kind &&
+      other.vectorLength == vectorLength &&
+      other.name == name;
+
+  @override
+  int get hashCode => Object.hash(kind, vectorLength, name);
+
+  @override
+  String toString() => text;
+}
+
+/// A declaration: `binding`, `constant`, `variable`, `struct` or `function`
+/// (`Script Language.md:13`).
+abstract class ScriptDeclaration extends ScriptNode {
+  const ScriptDeclaration(super.line, super.column);
+}
+
+/// A statement: one of the fourteen productions `Script Language.md:29-32` lists.
+abstract class ScriptStatement extends ScriptNode {
+  const ScriptStatement(super.line, super.column);
+}
+
+/// A whole script: `declaration* statement*` (`Script Language.md:12`).
+class ScriptProgram extends ScriptNode {
+  const ScriptProgram({required this.declarations, required this.statements})
+    : super(1, 1);
+
+  final List<ScriptDeclaration> declarations;
+  final List<ScriptStatement> statements;
+
+  /// The struct declarations, in declaration order.
+  Iterable<ScriptStructDecl> get structs =>
+      declarations.whereType<ScriptStructDecl>();
+
+  /// The function declarations, in declaration order.
+  Iterable<ScriptFunctionDecl> get functions =>
+      declarations.whereType<ScriptFunctionDecl>();
+}
+
+/// How a binding mirrors a Register field (`Script Language.md:77`).
+enum ScriptBindingKind { input, output, sync }
+
+/// The `Block.Field` a binding names (`Script Language.md:79`: "the name after it is the field's,
+/// written `Block.Field`").
+class ScriptFieldRef extends ScriptNode {
+  const ScriptFieldRef(super.line, super.column, this.block, this.field);
+
+  /// The block's name, as in `Block`.
+  final String block;
+
+  /// The field's name, as in `Field`.
+  final String field;
+
+  /// `Block.Field`.
+  String get text => '$block.$field';
+}
+
+/// `input`/`output`/`sync` `type IDENT ":=" field` (`Script Language.md:15`).
+class ScriptBindingDecl extends ScriptDeclaration {
+  const ScriptBindingDecl(
+    super.line,
+    super.column, {
+    required this.kind,
+    required this.type,
+    required this.name,
+    required this.field,
+  });
+
+  final ScriptBindingKind kind;
+  final ScriptType type;
+  final String name;
+  final ScriptFieldRef field;
+}
+
+/// `const type IDENT "=" constant-value` (`Script Language.md:17`).
+class ScriptConstDecl extends ScriptDeclaration {
+  const ScriptConstDecl(
+    super.line,
+    super.column, {
+    required this.type,
+    required this.name,
+    required this.value,
+  });
+
+  final ScriptType type;
+  final String name;
+
+  /// A literal or a bracketed literal (`Script Language.md:18`).
+  final ScriptExpression value;
+}
+
+/// `type IDENT ( "=" expression )?` (`Script Language.md:19`).
+///
+/// `Script Language.md:62`: "`variable` is the one production in both `declaration` and
+/// `statement`, because a block declares a variable as the top level does" - so this node is both.
+class ScriptVarDecl extends ScriptNode
+    implements ScriptDeclaration, ScriptStatement {
+  const ScriptVarDecl(
+    super.line,
+    super.column, {
+    required this.type,
+    required this.name,
+    this.initializer,
+  });
+
+  final ScriptType type;
+  final String name;
+  final ScriptExpression? initializer;
+}
+
+/// One `scalar-type IDENT` line of a `struct` (`Script Language.md:20`).
+class ScriptStructField extends ScriptNode {
+  const ScriptStructField(
+    super.line,
+    super.column, {
+    required this.type,
+    required this.name,
+  });
+
+  final ScriptType type;
+  final String name;
+}
+
+/// `struct IDENT ":" INDENT ( scalar-type IDENT )+ DEDENT` (`Script Language.md:20`).
+class ScriptStructDecl extends ScriptDeclaration {
+  const ScriptStructDecl(
+    super.line,
+    super.column, {
+    required this.name,
+    required this.fields,
+  });
+
+  final String name;
+  final List<ScriptStructField> fields;
+}
+
+/// One `type IDENT` of a parameter or a result list (`Script Language.md:22-23`).
+class ScriptParam extends ScriptNode {
+  const ScriptParam(
+    super.line,
+    super.column, {
+    required this.type,
+    required this.name,
+  });
+
+  final ScriptType type;
+  final String name;
+}
+
+/// `"(" parameters? ")" "fn" IDENT "(" parameters? ")" ":" block` (`Script Language.md:21`).
+///
+/// The results come first, exactly as the line writes them.
+class ScriptFunctionDecl extends ScriptDeclaration {
+  const ScriptFunctionDecl(
+    super.line,
+    super.column, {
+    required this.name,
+    required this.results,
+    required this.parameters,
+    required this.body,
+  });
+
+  final String name;
+  final List<ScriptParam> results;
+  final List<ScriptParam> parameters;
+  final List<ScriptStatement> body;
+}
+
+/// One arm of an `if`/`else if` chain (`Script Language.md:38-39`).
+class ScriptIfBranch extends ScriptNode {
+  const ScriptIfBranch(
+    super.line,
+    super.column, {
+    required this.condition,
+    required this.body,
+  });
+
+  final ScriptExpression condition;
+  final List<ScriptStatement> body;
+}
+
+/// `if "(" expression ")" ":" block else-part?` (`Script Language.md:38`).
+class ScriptIf extends ScriptStatement {
+  const ScriptIf(
+    super.line,
+    super.column, {
+    required this.branches,
+    this.elseBody,
+  });
+
+  /// The `if` arm first, then every `else if` arm in source order.
+  final List<ScriptIfBranch> branches;
+
+  /// The `else:` arm, when the chain has one.
+  final List<ScriptStatement>? elseBody;
+}
+
+/// `while "(" expression ")" ":" block` (`Script Language.md:40`).
+class ScriptWhile extends ScriptStatement {
+  ScriptWhile(
+    super.line,
+    super.column, {
+    required this.condition,
+    required this.body,
+  });
+
+  final ScriptExpression condition;
+  final List<ScriptStatement> body;
+
+  /// What the loop analysis decided (`Script Language.md:119`); null until it ran.
+  ScriptLoopTermination? termination;
+}
+
+/// `for "(" for-index ")" ":" block`
+/// (`Script Language.md:42-43`): the three-part counted loop.
+class ScriptForIndex extends ScriptStatement {
+  ScriptForIndex(
+    super.line,
+    super.column, {
+    required this.counter,
+    required this.counterLine,
+    required this.counterColumn,
+    required this.start,
+    required this.condition,
+    required this.stepTarget,
+    required this.stepValue,
+    required this.body,
+  });
+
+  /// The counter name, which the header declares as an `index`.
+  final String counter;
+
+  /// Where the counter is declared, for a diagnostic that names it.
+  final int counterLine;
+  final int counterColumn;
+
+  final ScriptExpression start;
+  final ScriptExpression condition;
+  final ScriptLvalue stepTarget;
+  final ScriptExpression stepValue;
+  final List<ScriptStatement> body;
+
+  /// What the loop analysis decided (`Script Language.md:119`); null until it ran.
+  ScriptLoopTermination? termination;
+}
+
+/// `for "(" for-selector ")" ":" block`
+/// (`Script Language.md:42,44`): the element-and-position loop over a vector.
+class ScriptForSelector extends ScriptStatement {
+  ScriptForSelector(
+    super.line,
+    super.column, {
+    required this.elementType,
+    required this.element,
+    required this.index,
+    required this.source,
+    required this.body,
+  });
+
+  /// The element's declared type.
+  final ScriptType elementType;
+
+  /// The name each element binds to.
+  final String element;
+
+  /// The name each position binds to, counting from 0.
+  final String index;
+
+  /// The vector the loop walks.
+  final ScriptExpression source;
+  final List<ScriptStatement> body;
+
+  /// What the loop analysis decided (`Script Language.md:119`); null until it ran.
+  ScriptLoopTermination? termination;
+}
+
+/// `break eol` (`Script Language.md:31`).
+class ScriptBreak extends ScriptStatement {
+  const ScriptBreak(super.line, super.column);
+}
+
+/// `return expressions? eol` (`Script Language.md:31`).
+class ScriptReturn extends ScriptStatement {
+  const ScriptReturn(super.line, super.column, this.values);
+
+  /// The results, in declaration order; empty for a function that states none.
+  final List<ScriptExpression> values;
+}
+
+/// `yield eol` (`Script Language.md:32`).
+class ScriptYield extends ScriptStatement {
+  const ScriptYield(super.line, super.column);
+}
+
+/// `end eol` (`Script Language.md:32`).
+class ScriptEnd extends ScriptStatement {
+  const ScriptEnd(super.line, super.column);
+}
+
+/// `lvalue "=" expression eol` (`Script Language.md:33`).
+class ScriptAssign extends ScriptStatement {
+  const ScriptAssign(
+    super.line,
+    super.column, {
+    required this.target,
+    required this.value,
+  });
+
+  final ScriptLvalue target;
+  final ScriptExpression value;
+}
+
+/// `"(" target ( "," target )+ ")" "=" call eol` (`Script Language.md:34`).
+class ScriptResultAssign extends ScriptStatement {
+  const ScriptResultAssign(
+    super.line,
+    super.column, {
+    required this.targets,
+    required this.call,
+  });
+
+  /// One target per result, in declaration order (`Script Language.md:113`).
+  final List<ScriptTarget> targets;
+  final ScriptCall call;
+}
+
+/// `call eol` (`Script Language.md:37`).
+class ScriptCallStmt extends ScriptStatement {
+  const ScriptCallStmt(super.line, super.column, this.call);
+
+  final ScriptCall call;
+}
+
+/// A place a statement stores into: `lvalue` or the `-` that drops a result
+/// (`Script Language.md:35`).
+sealed class ScriptTarget extends ScriptNode {
+  const ScriptTarget(super.line, super.column);
+}
+
+/// `-` in a results-assignment: "`-` is no value" (`Script Language.md:113`).
+final class ScriptDiscard extends ScriptTarget {
+  const ScriptDiscard(super.line, super.column);
+}
+
+/// `qualified ( "[" NUMBER "]" )?` (`Script Language.md:36`).
+final class ScriptLvalue extends ScriptTarget {
+  const ScriptLvalue(
+    super.line,
+    super.column, {
+    required this.name,
+    this.index,
+    this.indexSource,
+  });
+
+  /// The name stored into, with its optional member (`s.field`).
+  final ScriptNameRef name;
+
+  /// The subscript's value, when the lvalue has one.
+  final int? index;
+
+  /// The subscript as written, kept for the printer.
+  final String? indexSource;
+}
+
+/// Every expression production (`Script Language.md:45-59`).
+abstract class ScriptExpression extends ScriptNode {
+  const ScriptExpression(super.line, super.column);
+}
+
+/// What a literal holds (`Script Language.md:59`): `NUMBER`, `HEX`, `true`, `false`.
+enum ScriptLiteralKind { decimal, hex, boolean }
+
+/// A literal, with its source spelling kept for the printer.
+class ScriptLiteral extends ScriptExpression {
+  const ScriptLiteral(
+    super.line,
+    super.column, {
+    required this.kind,
+    required this.source,
+    this.number,
+    this.boolean,
+  });
+
+  final ScriptLiteralKind kind;
+
+  /// The literal exactly as written: `12`, `0xFF`, `true`.
+  final String source;
+
+  /// The value of a [ScriptLiteralKind.decimal] or [ScriptLiteralKind.hex] literal.
+  final num? number;
+
+  /// The value of a [ScriptLiteralKind.boolean] literal.
+  final bool? boolean;
+}
+
+/// A bracketed literal: `"[" expression ( "," expression )* "]"` (`Script Language.md:58`).
+///
+/// `Script Language.md:75`: a bracketed literal fills a vector's elements or a struct's fields in
+/// order, so there is no named-field form.
+class ScriptBracket extends ScriptExpression {
+  const ScriptBracket(super.line, super.column, this.elements);
+
+  final List<ScriptExpression> elements;
+}
+
+/// `qualified`: `IDENT ( "." IDENT )?` (`Script Language.md:57`).
+class ScriptNameRef extends ScriptExpression {
+  const ScriptNameRef(super.line, super.column, this.name, {this.member});
+
+  final String name;
+
+  /// The member after the dot, or null for a bare name.
+  final String? member;
+
+  /// `name` or `name.member`, as the language writes it.
+  String get text => member == null ? name : '$name.$member';
+}
+
+/// `call`: `qualified "(" expressions? ")"` (`Script Language.md:55`).
+class ScriptCall extends ScriptExpression {
+  const ScriptCall(super.line, super.column, this.callee, this.arguments);
+
+  final ScriptNameRef callee;
+  final List<ScriptExpression> arguments;
+}
+
+/// `postfix`: one or more `"[" NUMBER "]"` (`Script Language.md:53`).
+///
+/// `Script Language.md:117`: "A subscript's index is a number written in the text rather than a
+/// computed value", so the index is a literal and never an expression.
+class ScriptIndex extends ScriptExpression {
+  const ScriptIndex(
+    super.line,
+    super.column, {
+    required this.target,
+    required this.index,
+    required this.indexSource,
+  });
+
+  final ScriptExpression target;
+  final int index;
+
+  /// The index as written, kept for the printer.
+  final String indexSource;
+}
+
+/// The two prefix operators (`Script Language.md:52`).
+enum ScriptUnaryOp { negate, not }
+
+/// `( "-" | "!" ) unary` (`Script Language.md:52`).
+class ScriptUnary extends ScriptExpression {
+  const ScriptUnary(super.line, super.column, this.op, this.operand);
+
+  final ScriptUnaryOp op;
+  final ScriptExpression operand;
+
+  /// The operator as the language writes it.
+  String get opText => switch (op) {
+    ScriptUnaryOp.negate => '-',
+    ScriptUnaryOp.not => '!',
+  };
+}
+
+/// The binary operators, in the order `Script Language.md:85-93` binds them.
+enum ScriptBinaryOp {
+  multiply,
+  divide,
+  add,
+  subtract,
+  less,
+  lessEqual,
+  greater,
+  greaterEqual,
+  equal,
+  notEqual,
+  and,
+  or,
+}
+
+/// A binary expression. `&&` and `||` stay as their own nodes, so a short-circuit chain is a tree
+/// rather than a flat list of operands (`Script Language.md:99`).
+class ScriptBinary extends ScriptExpression {
+  const ScriptBinary(
+    super.line,
+    super.column, {
+    required this.op,
+    required this.left,
+    required this.right,
+  });
+
+  final ScriptBinaryOp op;
+  final ScriptExpression left;
+  final ScriptExpression right;
+
+  /// The operator as the language writes it.
+  String get opText => switch (op) {
+    ScriptBinaryOp.multiply => '*',
+    ScriptBinaryOp.divide => '/',
+    ScriptBinaryOp.add => '+',
+    ScriptBinaryOp.subtract => '-',
+    ScriptBinaryOp.less => '<',
+    ScriptBinaryOp.lessEqual => '<=',
+    ScriptBinaryOp.greater => '>',
+    ScriptBinaryOp.greaterEqual => '>=',
+    ScriptBinaryOp.equal => '==',
+    ScriptBinaryOp.notEqual => '!=',
+    ScriptBinaryOp.and => '&&',
+    ScriptBinaryOp.or => '||',
+  };
+
+  /// Whether the operator is a comparison, which yields a `bool` and never chains
+  /// (`Script Language.md:95`).
+  bool get isComparison => switch (op) {
+    ScriptBinaryOp.less ||
+    ScriptBinaryOp.lessEqual ||
+    ScriptBinaryOp.greater ||
+    ScriptBinaryOp.greaterEqual ||
+    ScriptBinaryOp.equal ||
+    ScriptBinaryOp.notEqual => true,
+    _ => false,
+  };
+}
+
+/// What the loop analysis decided about one loop (`Script Language.md:119`).
+///
+/// The three outcomes are exactly the document's: a proven loop carries no diagnostic, an
+/// undecidable one warns and still compiles, and a loop proven never to end needs a pass-ender in
+/// its body or it is refused.
+enum ScriptLoopTermination {
+  /// The trip count is known: a `for` whose bound is a literal, or a selector's count.
+  proven,
+
+  /// The limit cannot be proven; the app warns and still writes the file.
+  undecidable,
+
+  /// The loop is proven never to end, so it must hold `yield`, `delay` or `end`.
+  neverEnds,
+}
