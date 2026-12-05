@@ -13,6 +13,7 @@ library;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/script_compiler.dart';
 import 'package:tamuapp/core/script_disassembler.dart';
+import 'package:tamuapp/core/script_draft.dart';
 import 'package:tamuapp/core/types.dart';
 
 import 'support/xmas_darkness.dart';
@@ -140,6 +141,46 @@ void main() {
     );
     expect(plain.report.instructionCount, greaterThan(0));
     expect(optimised.report.instructionCount, greaterThan(0));
+  });
+
+  group('peephole', () {
+    test('a value stored and then read back costs nothing when the cell is dead', () {
+      final (optimised, plain) = _measure(
+        'store then push',
+        'index a\nindex b\nindex c\na = b + 1\nc = a\n',
+      );
+      expect(optimised.report.instructionCount, lessThan(plain.report.instructionCount));
+      // The store into `a` and the push back of `a` are gone: the value the sum left on the
+      // stack is stored straight into `c`.
+      expect(_body(optimised).where((line) => line == 'Store cell 0'), isEmpty);
+    });
+
+    test('the same dead shape through an alias is not removed', () {
+      const fields = {
+        'Panel.Lamp': ScriptFieldBinding(
+          target: 0x01800000,
+          name: 'Lamp',
+          type: 0x06, // Number
+          size: 4,
+        ),
+      };
+      // Two stores of a literal to the SAME field, the first overwritten before anything reads
+      // it: a cell's dead store would be dropped, but a field write has an effect on the device
+      // (the field is written twice, and a trigger'd field would fire twice), so neither goes.
+      const text = 'lamp := @Panel.Lamp\nlamp = 1\nlamp = 2\n';
+      final plain = compileScriptText(text, fields: fields, optimize: false).compiled!;
+      final optimised = compileScriptText(text, fields: fields).compiled!;
+      expect(
+        _body(optimised).where((line) => line.startsWith('WriteField link')).length,
+        2,
+        reason: 'both field writes are effects',
+      );
+      expect(
+        optimised.report.instructionCount,
+        plain.report.instructionCount,
+        reason: 'an alias write is where the dead-store shape stops',
+      );
+    });
   });
 
   group('strength reduction', () {

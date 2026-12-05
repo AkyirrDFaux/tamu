@@ -39,8 +39,12 @@ abstract final class ScriptOptPass {
   /// An operation with an identity operand collapses to its operand.
   static const String strength = 'strength';
 
+  /// Local shapes of the emitted stream: a jump to a jump, a jump to the next instruction, a
+  /// branch over nothing, and a store whose value is pushed straight back and never read again.
+  static const String peephole = 'peephole';
+
   /// Every pass, in the order they run.
-  static const Set<String> all = {propagate, fold, strength, unreachable};
+  static const Set<String> all = {propagate, fold, strength, peephole, unreachable};
 }
 
 /// One row an optimisation can see: the instruction, the cells a field operation moves, where it
@@ -133,6 +137,9 @@ ScriptOptResult optimizeScriptStream(
     if (passes.contains(ScriptOptPass.fold)) changed = stream.fold(counts) || changed;
     if (passes.contains(ScriptOptPass.strength)) {
       changed = stream.strength(counts) || changed;
+    }
+    if (passes.contains(ScriptOptPass.peephole)) {
+      changed = stream.peephole(counts) || changed;
     }
     if (passes.contains(ScriptOptPass.unreachable)) {
       // Last, so it removes what the folds left behind rather than instructions a later fold
@@ -325,6 +332,83 @@ class _Stream {
     }
     return changed;
   }
+
+  /// The local shapes of the emitted stream, each proved on its own sequence.
+  ///
+  ///  * **A jump to a jump is retargeted.** `Jump L1` where L1 holds `Jump L2` becomes `Jump L2`,
+  ///    and so does an `If` (or `While`/`WaitUntil`) whose target holds one: the extra hop is a
+  ///    dispatch that cannot change the destination.
+  ///  * **A jump to the next instruction is deleted.** `Jump i+1` and falling through are the same
+  ///    execution, and the deletion is sound even when a branch lands on the jump, because the
+  ///    arrival now lands on the instruction the jump went to.
+  ///  * **A branch over nothing becomes a pop.** `If L` with L == i+1 pops its condition and
+  ///    carries on either way, which is exactly `Drop`.
+  ///  * **A store whose value is pushed back and never read again is removed with the push.** The
+  ///    pair `Store c; Push c` is the value staying on the stack where it already was, so long as
+  ///    cell c is named nowhere else in the stream: no other `Push`/`Store` of it, so nothing can
+  ///    observe that c was never written. This is the only shape in this set that can save
+  ///    instructions - and it is the one the instruction set makes possible, because `Store` pops
+  ///    (`1 -> 0`) and no keep-value store exists.
+  bool peephole(Map<String, int> counts) {
+    var changed = false;
+    final byOrigin = <int, ScriptOptRow>{for (final row in rows) row.origin: row};
+
+    // A jump to a jump: one hop fewer, same destination.
+    for (final row in rows) {
+      if (!_isBranch(row.mnemonic)) continue;
+      var target = row.instruction.parameter;
+      var hops = 0;
+      while (hops < 8) {
+        final at = byOrigin[target];
+        if (at == null || at.mnemonic != 'Jump' || at.isTarget) break;
+        target = at.instruction.parameter;
+        hops++;
+      }
+      if (target != row.instruction.parameter) {
+        row.instruction = ScriptSourceInstruction(row.instruction.opcode, target & 0xFFFF);
+        changed = true;
+      }
+    }
+
+    for (var i = 0; i + 1 < rows.length; i++) {
+      final next = rows[i + 1].origin;
+      final landsOnNext = rows[i].instruction.parameter == next;
+      if (!landsOnNext) continue;
+      if (rows[i].mnemonic == 'Jump') {
+        rows.removeAt(i);
+        counts[ScriptOptPass.peephole] = (counts[ScriptOptPass.peephole] ?? 0) + 1;
+        changed = true;
+        i--;
+        continue;
+      }
+      if (rows[i].mnemonic == 'If') {
+        rows[i].instruction = ScriptSourceInstruction.named('Drop');
+        changed = true;
+      }
+    }
+
+    // `Store c; Push c` with cell c named nowhere else.
+    final mentions = <int, int>{};
+    void name(int cell) => mentions[cell] = (mentions[cell] ?? 0) + 1;
+    for (final row in rows) {
+      if (row.mnemonic == 'Push' || row.mnemonic == 'Store') name(row.instruction.parameter);
+    }
+    for (var i = rows.length - 2; i >= 0; i--) {
+      if (rows[i].mnemonic != 'Store' || rows[i + 1].mnemonic != 'Push') continue;
+      if (rows[i].instruction.parameter != rows[i + 1].instruction.parameter) continue;
+      final cell = rows[i].instruction.parameter;
+      if (mentions[cell] != 2) continue;
+      if (rows[i].isTarget || rows[i + 1].isTarget) continue;
+      rows.removeRange(i, i + 2);
+      counts[ScriptOptPass.peephole] = (counts[ScriptOptPass.peephole] ?? 0) + 2;
+      changed = true;
+    }
+    return changed;
+  }
+
+  /// Whether [mnemonic] is a branch that reads its target and nothing else.
+  bool _isBranch(String mnemonic) =>
+      mnemonic == 'Jump' || mnemonic == 'If' || mnemonic == 'While' || mnemonic == 'WaitUntil';
 
   /// A push that cannot fault and yields one cell: what `x * 0` may drop with the multiply.
   bool _isPlainPush(ScriptOptRow row) {

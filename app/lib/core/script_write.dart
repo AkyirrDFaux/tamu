@@ -118,6 +118,7 @@ ScriptDocumentCompile compileScriptDocument(
   Map<String, ScriptFieldBinding> fields = const {},
   List<ScriptBlockKeys> blockKeys = const [],
   int properties = 0,
+  bool optimize = true,
 }) {
   ScriptTextCompile outcome;
   try {
@@ -126,6 +127,7 @@ ScriptDocumentCompile compileScriptDocument(
       fields: fields,
       blockKeys: blockKeys,
       properties: properties,
+      optimize: optimize,
     );
   } on ScriptCompileRefused catch (e) {
     return ScriptDocumentCompile(

@@ -245,6 +245,71 @@ void main() {
     });
   });
 
+  group('peephole', () {
+    test('a jump to a jump is retargeted', () {
+      // `Jump 3` lands on `Jump 0`: the hop is removed, and the loop it forms is what the
+      // reachability pass then keeps (0 and 1), so the retarget is what is left to see.
+      expect(
+        _optimised([
+          _i('PushImm', 1),
+          _i('Jump', 3),
+          _i('Halt'),
+          _i('Jump', 0),
+          _i('Halt'),
+        ]),
+        ['PushImm 1', 'Jump 0'],
+      );
+    });
+
+    test('a jump to the next instruction is deleted', () {
+      expect(
+        _optimised([_i('PushImm', 1), _i('Jump', 2), _i('Store', 0)]),
+        ['PushImm 1', 'Store 0'],
+      );
+    });
+
+    test('a branch over nothing becomes a pop', () {
+      expect(
+        _optimised([_i('Push', 3), _i('If', 2), _i('Store', 0)]),
+        ['Push 3', 'Drop 0', 'Store 0'],
+      );
+    });
+
+    test('Store c followed by Push c is removed when c is named nowhere else', () {
+      expect(
+        _optimised([
+          _i('PushImm', 1),
+          _i('Store', 0),
+          _i('Push', 0),
+          _i('Store', 2),
+          _i('Halt'),
+        ]),
+        ['PushImm 1', 'Store 2', 'Halt 0'],
+      );
+    });
+
+    test('a cell named anywhere else keeps its store', () {
+      expect(
+        _optimised([
+          _i('PushImm', 1),
+          _i('Store', 0),
+          _i('Push', 0),
+          _i('Push', 0),
+          _i('Add', 2),
+        ]),
+        ['PushImm 1', 'Store 0', 'Push 0', 'Push 0', 'Add 2'],
+      );
+    });
+
+    test('a store through an alias is a WriteField and is never removed', () {
+      // `WriteField` has an effect (it writes the device's field), so no pass here touches it.
+      expect(
+        _optimised([_i('PushImm', 1), _i('WriteField', 0x0101)], fieldCells: const [0, 1]),
+        ['PushImm 1', 'WriteField 257'],
+      );
+    });
+  });
+
   group('unreachable code', () {
     test('a statement after a Return is removed', () {
       expect(

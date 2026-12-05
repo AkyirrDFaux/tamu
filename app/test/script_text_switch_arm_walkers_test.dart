@@ -23,7 +23,9 @@ import 'package:tamuapp/core/script_compiler.dart' show scriptProgramWarnings;
 import 'package:tamuapp/core/script_frontend.dart' show parseScriptText;
 import 'package:tamuapp/core/script_write.dart';
 
-ScriptDocumentCompile compile(String text) => compileScriptDocument(text);
+ScriptDocumentCompile compile(String text) =>
+    // The unoptimised lowering: these cases pin the stream the LOWERING writes.
+    compileScriptDocument(text, optimize: false);
 
 /// The compile's `Mnemonic parameter` listing, for a test that proves the lowering.
 List<String> stream(ScriptDocumentCompile result) => [

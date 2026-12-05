@@ -17,7 +17,9 @@ import 'package:tamuapp/core/script_compiler.dart'
 import 'package:tamuapp/core/script_frontend.dart' show lexScript, parseScriptLines;
 import 'package:tamuapp/core/script_write.dart';
 
-ScriptDocumentCompile compile(String text) => compileScriptDocument(text);
+ScriptDocumentCompile compile(String text) =>
+    // The unoptimised lowering: these cases pin the stream the LOWERING writes.
+    compileScriptDocument(text, optimize: false);
 
 /// The compile's `Mnemonic parameter` listing, for a test that proves the lowering.
 List<String> stream(ScriptDocumentCompile compile) => [
@@ -122,11 +124,10 @@ void main() {
         'Push 2',
         'PushImm 0', // case 0
         'Equal 0',
-        'If 16', // no match: the default body
+        'If 17', // no match: the default body
         'Call 4', // one()
         'Return 0',
-        // The arm's trailing `Jump` past the switch is written after a `Return`, so no path
-        // reaches it: the reachability pass removes it and the `If` lands on the default.
+        'Jump 19', // the arm ends here; no fall-through
         'PushImm 0', // default: return 0
         'Return 0',
       ]);

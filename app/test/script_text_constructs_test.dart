@@ -49,7 +49,8 @@ final Map<String, ScriptFieldBinding> panel = {
 };
 
 ScriptDocumentCompile compile(String text) =>
-    compileScriptDocument(text, fields: panel);
+    // The unoptimised lowering: these cases pin what the LOWERING writes for each construct.
+    compileScriptDocument(text, fields: panel, optimize: false);
 
 /// The compile's instruction mnemonics, for a test that proves the lowering rather than its text.
 List<String> mnemonics(ScriptDocumentCompile compile) => [
@@ -267,7 +268,7 @@ void main() {
       expect(sha256Hex(fromPrinted.image!), sha256Hex(fromText.image!));
     });
 
-    // `Script Language.md:112`: "a struct argument fills the parameters a field at a time in field
+    // `Script Language.md:170`: "a struct argument fills the parameters a field at a time in field
     // order", and `arguments = expression ("," expression)*` with `primary` including
     // `struct-literal` (`:57-67`), so a literal in an argument position is legal text.
     test('a struct literal as an argument fills the parameter field by field', () {

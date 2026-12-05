@@ -649,6 +649,7 @@ void main() {
     });
 
     test('an authored backward Jump is a back edge and yields; a forward one does not', () {
+      // The LOWERING's Yield rule is what is pinned here, so the passes stay off.
       final loop = compileScript(
         _draft(
           variables: [_value('i', DataType.number)],
@@ -658,6 +659,7 @@ void main() {
             _halt(), // 2
           ],
         ),
+        optimize: false,
       );
       final body = loop.instructions;
       final jump = body.indexWhere((i) => i.label == 'Jump');
@@ -668,6 +670,7 @@ void main() {
 
       final forward = compileScript(
         _draft(lines: [_jump(2), _nop(), _halt()]),
+        optimize: false,
       );
       expect(forward.instructions.first.label, 'Jump');
       expect(
@@ -721,6 +724,7 @@ void main() {
           functions: [ScriptFunction(name: 'f', body: fBody)],
         ),
         functions: [ScriptCompileFunction(name: 'f', body: fBody)],
+        optimize: false,
       );
       final body = compiled.instructions;
       expect(body.first.label, 'Jump');

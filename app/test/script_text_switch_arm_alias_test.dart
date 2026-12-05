@@ -41,7 +41,9 @@ const Map<String, ScriptFieldBinding> panel = {
 };
 
 ScriptDocumentCompile compile(String text) =>
-    compileScriptDocument(text, fields: panel);
+    // The unoptimised lowering: these cases pin the stream the LOWERING writes, and the
+    // optimiser has its own tests (`script_optimizer_test.dart`).
+    compileScriptDocument(text, fields: panel, optimize: false);
 
 /// The compile's `Mnemonic parameter` listing, for a shape that must keep its image.
 List<String> stream(ScriptDocumentCompile result) => [

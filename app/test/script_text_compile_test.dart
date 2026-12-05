@@ -351,12 +351,12 @@ void main() {
           '\tindex j\n'
           '\tfor (index j = 0, j < 2, j = j + 1):\n'
           '\t\tbreak\n';
-      final stream = _stream(_compile(text).compiled!);
-      // Each unrolled body's `break` is one forward jump to the loop's exit. The inner loop is
-      // unrolled twice inside each of the four outer iterations, but the SECOND unrolled copy is
-      // written after the first copy's `break` - no path reaches it - so the reachability pass
-      // removes it and one jump per outer iteration is left.
-      expect(stream.where((line) => line.startsWith('Jump ')), hasLength(4));
+      // The LOWERING's shape: one `break` per unrolled body, the inner loop unrolled twice inside
+      // each of the four outer iterations. (With the optimiser on, the first `break` jumps out of
+      // the whole unrolled loop, so everything after it is dead and the program compiles to
+      // nothing - which is what `script_optimizer_test.dart` measures, not what this pins.)
+      final stream = _stream(compileScriptText(text, optimize: false).compiled!);
+      expect(stream.where((line) => line.startsWith('Jump ')), hasLength(8));
     });
   });
 
