@@ -1,6 +1,6 @@
 The source text of a script: what an author writes, what the picker edits and what the app compiles into a `SCR_XXX` body. Its syntax is C's and its semantics are Lua's, and it is a subset of both rather than a language of its own. [[Services/Script|Script]] owns the file format this text compiles to; this document owns the text.
 ### Provenance
-Syntax from C: a statement is one line, a block is the tab-indented run of lines under its header, an operator is the C operator at C's precedence, and a declaration begins with its type. Semantics from Lua: one number type with real division, so `3 / 2` is 1.5 and no value is an integer that would truncate it, and nothing is converted behind the author's back.
+Syntax from C: a statement is one line, a block is the tab-indented run of lines under its header, an operator is the C operator at C's precedence, and a declaration begins with its type or with `use`. Semantics from Lua: one number type with real division, so `3 / 2` is 1.5 and no value is an integer that would truncate it, and nothing is converted behind the author's back.
 
 What is here is what the instruction set compiles, so the table below is where a C or Lua reader's reflex is wrong.
 #### Departures
@@ -40,7 +40,7 @@ The grammar is the whole of what a parser accepts, and nothing outside it parses
 | Comment | `//` to the end of the line. |
 | `eol` | The line's end. A statement is one line, and every statement production ends here. |
 | `INDENT`, `DEDENT` | The lexer's own tokens at a change of level: `INDENT` where a line is one tab deeper than the line above it, `DEDENT` where the level falls back. |
-| Keywords | `input`, `output`, `const`, `function`, `number`, `index`, `bool`, `colour`, `vector`, `void`, `if`, `else`, `while`, `yield`, `wait`, `until`, `return`, `true`, `false`. |
+| Keywords | `input`, `output`, `const`, `use`, `as`, `function`, `number`, `index`, `bool`, `colour`, `vector`, `void`, `if`, `else`, `while`, `yield`, `wait`, `until`, `return`, `true`, `false`. |
 | Reserved names | `min`, `max`, `abs`, `limit`, `select`, `pow`, `time`, `delay`, `log`; these are the builtins and no declaration takes one. |
 #### Indentation
 A line's level is the number of tabs at its start. A space in that leading run makes a mixture, and a mixture is refused with its line number, because one level is one tab and a mixture counts two levels at once. The first line of a program is level 0.
@@ -52,7 +52,8 @@ The printer emits one tab per level and never a space, so the text it writes is 
 | Production | Rule |
 | ---------- | ---- |
 | `program` | `{ declaration } { statement }` |
-| `declaration` | `binding \| constant \| variable \| function` |
+| `declaration` | `use-declaration \| binding \| constant \| variable \| function` |
+| `use-declaration` | `"use" IDENT [ "." IDENT "as" IDENT ] eol` |
 | `binding` | `( "input" \| "output" ) type IDENT "=" IDENT eol` |
 | `constant` | `"const" type IDENT "=" constant-value eol` |
 | `constant-value` | `[ "-" ] literal \| vector-literal` |
@@ -64,7 +65,7 @@ The printer emits one tab per level and never a space, so the text it writes is 
 | `block` | `INDENT { statement } DEDENT` |
 | `statement` | `assignment \| call-statement \| if \| while \| yield \| wait \| return` |
 | `assignment` | `lvalue "=" expression eol` |
-| `lvalue` | `IDENT [ "[" INTEGER "]" ]` |
+| `lvalue` | `qualified [ "[" INTEGER "]" ]` |
 | `call-statement` | `call eol` |
 | `if` | `"if" "(" expression ")" eol block [ "else" ( if \| eol block ) ]` |
 | `while` | `"while" "(" expression ")" eol block` |
@@ -80,14 +81,14 @@ The printer emits one tab per level and never a space, so the text it writes is 
 | `multiplicative` | `unary { ( "*" \| "/" ) unary }` |
 | `unary` | `( "-" \| "!" ) unary \| postfix` |
 | `postfix` | `primary { "[" INTEGER "]" }` |
-| `primary` | `literal \| "(" expression ")" \| call \| vector-literal \| IDENT` |
+| `primary` | `literal \| "(" expression ")" \| call \| vector-literal \| qualified` |
 | `call` | `qualified "(" [ arguments ] ")"` |
 | `qualified` | `IDENT [ "." IDENT ]` |
 | `arguments` | `expression { "," expression }` |
 | `vector-literal` | `"{" expression { "," expression } "}"` |
 | `literal` | `INTEGER \| DECIMAL \| HEX \| "true" \| "false"` |
 
-A program is its declarations in order and then its body, which is the statements after them: the body runs as one block, from its first statement to its last. A statement is one line, and its `eol` is where it ends: two statements on one line do not parse, and the printer emits one per line. `else if (...)` on one line is an `else` whose block holds one `if`, the same tree as `else` alone with the `if` indented under it, and the printer writes the shorter form. A statement that begins with an `IDENT` is an assignment when the token after it, or after its subscript, is `=`; a call when that token is `(`; and a subscripted name followed by `(` is refused.
+A program is its declarations in order and then its body, which is the statements after them: the body runs as one block, from its first statement to its last. A statement is one line, and its `eol` is where it ends: two statements on one line do not parse, and the printer emits one per line. `else if (...)` on one line is an `else` whose block holds one `if`, the same tree as `else` alone with the `if` indented under it, and the printer writes the shorter form. A statement that begins with an `IDENT` is an assignment when the token after that name, its qualifier and its subscript taken as one, is `=`; a call when that token is `(`; and a subscripted name followed by `(` is refused.
 #### Precedence
 | Level | Operators | Binding | Operands | Result |
 | ----- | --------- | ------- | -------- | ------ |
@@ -141,11 +142,23 @@ Every `+`, `-`, `*` and `/` is Q16.16 arithmetic, and the result is rounded to t
 
 An `index` operand of `+`, `-`, `*` or `/` is converted to `number` first. A comparison takes two operands of one representation, and a mix of `index` and `number` is refused, because a millisecond count passes the Q16.16 range after about nine hours. There is no integer promotion and no implicit narrowing: an operation's result is Q16.16 whatever its operands were declared. Operands are evaluated left to right, and a value used twice is compiled twice.
 ### Bindings
-A binding is a declaration whose initialiser is a field name, written as its own line at the top level: `input number lux = LDR_LUX` and `output number bright = PANEL_BRIGHT`. The name on the right is a field of the device's [[Services/Register|Register]], not a variable; it is not in the program's scope, so no expression reads or assigns it, and the declaration's left name is what the body uses. An `output`'s left name, a variable and, inside its own body, a parameter are the three an assignment may target; an `input`'s left name and a `const`'s name are refused as an `lvalue` with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name, because an `input` cell holds the field's copy and the next dispatch overwrites whatever the script put there, and a `const` is a data word with no cell to store into.
+A binding is a declaration whose initialiser is a field name, written as its own line at the top level: `input number lux = LDR_LUX` and `output number bright = PANEL_BRIGHT`. The name on the right is a field of the device's [[Services/Register|Register]], not a variable; it is not in the program's scope, so no expression reads or assigns it, and the declaration's left name is what the body uses. An `output`'s left name, a variable and, inside its own body, a parameter are the three an assignment may target; an `input`'s left name, a `const`'s name and a constant are refused as an `lvalue` with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name, because an `input` cell holds the field's copy and the next dispatch overwrites whatever the script put there, a `const` is a data word with no cell to store into, and a constant is a read from the constant file's own space.
 
 The app resolves the field name against the device's own block metadata before the file is written. The binding record carries the field's `BlockInfo`, the cell range, the declared type and the range length, and the app's resolution is what fills them. Three failures stop the write: a field the device does not have is refused with `SCRIPT_COMPILE_NO_BINDING` and the declaration, a declared type or length that disagrees with the field with `SCRIPT_COMPILE_BINDING_TYPE`, and an `output` on a read-only field with `SCRIPT_COMPILE_READ_ONLY_BINDING`. Each names the declaration, and nothing is written. The device re-checks the same three at load with `SCRIPT_REFUSE_BINDING` and `SCRIPT_REFUSE_BINDING_TYPE` and the binding record's index, because the device it reaches can differ from the one the app compiled against.
 
 A read binding copies its field into the bound cells immediately before the script's dispatch, on every dispatch; a write binding copies the cells into the field immediately after it. Neither runs for a slot that does not execute, so a script in `Waiting`, `Paused` or `Finished` reads its inputs again only when it runs again, and a value written to an `output`'s name reaches the field at the end of that same dispatch.
+### Global Constants
+`const` is the document's own compile-time value, one data word the file carries; the other kind is the device's, a `CON_XXX` file that several scripts share, and a `use` line is how a script reaches it.
+
+A `use` line is a declaration at the top level, one for each file the script reads: `use eye` declares the constant file `eye`. Every entry the file holds is then read qualified, `w = eye.Width`, and the name before the dot is the file's own name rather than a variable: `eye` on its own is not in the program's scope, so no expression reads or assigns it. The parser resolves that name as the constant file's, and the compiler resolves the entry after the dot against the entries the file holds, so a read names a file and an entry. A `use` line is visible in the whole program, above its reads or below them.
+
+The second form binds one entry to a local name: `use eye.Width as width` is `Width` of `eye` read as `width`, and the rest of the script writes `width`. An alias is a name of its own, and neither an alias nor a file name is shadowed: a declaration, a parameter or a second alias that takes one is refused at compile with the name. Both forms may appear together, in either order, and each line adds one file or one entry.
+
+A constant is a typed value whose type and length are the constant file's `ValueInfo` for that entry: a `number`, an `index`, a `bool`, a `colour`, or a `vector<N>` of one of them, one cell for a scalar and `N` for a vector. The type is what a site reads, so a site of another type converts or is refused exactly as the Conversions table states. A constant is not a cell and not assignable: an assignment to a qualified entry or to an alias is refused as an `lvalue` with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name, and a call on one is refused the same way, because a constant file holds no function.
+
+Constants live in a space of their own behind the bytecode, the data words of the constant file the script names, which the loaded slot reads beside its own data section. A use is a read from that space rather than a copy into this file's data section: `PushConst` pushes one of those data words and `CopyFromConst` copies a run of them into cells. A `use`d constant therefore costs no data word and no cell of the script's own, and the numbers it reads are the file's rather than a copy the compile wrote into the file.
+
+The compiler writes that file's identity into the script's header: `ConstantFileId` names it and `ConstantHash` is the hash of the bytes the body was compiled against, so the entries the compile resolved are the entries the device holds. A name the constant file does not hold is refused at compile, naming the entry, and nothing is written. A device whose constant file is absent, or whose bytes hash to another value, refuses the script at load with `SCRIPT_REFUSE_CONSTANT` or `SCRIPT_REFUSE_CONSTANT_HASH` per [[Services/Script|Script]], rather than run it against numbers the compile never saw.
 ### Functions
 A local function is declared with its result type, or `void` for none, and is visible in the whole program including the bodies above it.
 
@@ -179,11 +192,11 @@ A loop's back edge ends the pass, and the compiler is what guarantees it: the bo
 ### The Picker and the Printer
 One abstract syntax tree, two renderings of it: the printed text and the picker's rows. Neither is authoritative: both are derived from the tree, and an edit in either produces a new tree.
 
-The tree has one node kind per production above. A program holds its declarations in order and then its body's statements; a declaration is a binding, a constant, a variable or a function; a block holds statements; a statement is an assignment, a call, an `if` with an optional `else` branch, a `while`, a `yield`, a `wait` or a `return`; and an expression is a literal, a name, a subscript, a call or one operator node over its operands. There is no node the grammar does not name and no production without a node.
+The tree has one node kind per production above. A program holds its declarations in order and then its body's statements; a declaration is a `use`, a binding, a `const`, a variable or a function; a block holds statements; a statement is an assignment, a call, an `if` with an optional `else` branch, a `while`, a `yield`, a `wait` or a `return`; and an expression is a literal, a name, a qualified name, a subscript, a call or one operator node over its operands. There is no node the grammar does not name and no production without a node.
 
 The contract is a round trip. For every tree the picker builds, `parse(print(ast))` equals `ast`, and for every text the grammar accepts, `print(parse(text))` equals `print(ast)`, so the text a reader sees is normalised. The printer emits one statement per line, one tab per level of nesting and never a space, no semicolon and no brace but a vector literal's, an `else` branch that holds one `if` as `else if` on the `else` line and every other `else` alone on its line with its block one tab under it, one blank line between two functions and none elsewhere, a parenthesis only around a child whose precedence is lower than its parent's and around the right operand of a left-associative operator at the same precedence, and a literal as written, normalised to no leading or trailing zeros.
 
-The picker shows one row per node, indented as the printer indents: a declaration row, a statement row, and an expression row holding its operator and its operands as slots, nested by precedence. Every slot is a name, a literal, a field or a type, and the choices it offers are the program's own declarations, the device's fields and the builtins. Editing a slot produces a new node, the text is re-printed from it, and no picker edit produces text the grammar refuses.
+The picker shows one row per node, indented as the printer indents: a declaration row, a statement row, and an expression row holding its operator and its operands as slots, nested by precedence. Every slot is a name, a literal, a field, a constant or a type, and the choices it offers are the program's own declarations, the device's fields, the constants the program's `use` lines name and the builtins. Editing a slot produces a new node, the text is re-printed from it, and no picker edit produces text the grammar refuses.
 ### Worked Examples
 Each example is a program, one statement per line, and its indentation is the nesting: one tab per level, exactly as the printer writes it. Between them they use every statement form, every declaration form and every operator in the grammar.
 #### The Darkness Switch
@@ -209,10 +222,12 @@ while (true)
 
 `bright = 100` above the loop turns the panel on before it. Each later write follows a reading that differs from the last written one and lies outside the 15 to 50 band, so a reading inside the band leaves the panel as it was; `prev` is the last reading that wrote. The loop's own last line is `delay(250)`, which is the `Delay` at its back edge: it ends the pass by parking the slot, so the loop carries no `yield` and the compiler emits none, and most of each pass is spent parked.
 #### A Dusk Job
-A one-shot script: it waits for dusk, calls a library function with the level it computed, and writes three bound outputs.
+A one-shot script: it reads two constants from the device's constant file, waits for dusk, calls a library function with the level it computed, and writes three bound outputs.
 
 ```
 // A one-shot dusk job: wait for dusk, then set the panel and the strip.
+use eye
+use eye.Width as width
 input number lux = LDR_LUX
 output number bright = PANEL_BRIGHT
 output colour glow = STRIP_COLOUR
@@ -220,7 +235,7 @@ output vector<3> tint = STRIP_TINT
 const number DUSK = 50
 const number BIAS = -10
 const vector<3> WARM = {1, 0.8, 0.6}
-number gain = 100
+number gain = width / eye.Height
 function number level(number x)
 	return limit(1 - x / DUSK, 0, 1)
 function number scaled(number x, number factor)
@@ -243,7 +258,7 @@ glow = 0xFF8040FF
 Panel.set(bright)
 ```
 
-`wait until (lux < DUSK)` parks the slot until the reading is below dusk. `bright = select(lux < DUSK, scaled(lux, gain) + BIAS, 0)` is the two-way choice the ternary would have been, and its value reaches `PANEL_BRIGHT` at the end of the dispatch; `tint = WARM` copies a constant vector into the bound `tint`, so its three cells are `STRIP_TINT`'s, and the three `tint[...]` assignments override one element each — the first takes a library entry's result as a value, and the second reads an element of the constant and negates it; and `Panel.set(bright)` is a `CallLib` into the `Panel` library whose result is discarded. `scaled` takes two parameters, the `else if` is the branch a C reader expects, and the bare `return` leaves the `void` body early.
+`wait until (lux < DUSK)` parks the slot until the reading is below dusk. `bright = select(lux < DUSK, scaled(lux, gain) + BIAS, 0)` is the two-way choice the ternary would have been, and its value reaches `PANEL_BRIGHT` at the end of the dispatch; `tint = WARM` copies a constant vector into the bound `tint`, so its three cells are `STRIP_TINT`'s, and the three `tint[...]` assignments override one element each — the first takes a library entry's result as a value, and the second reads an element of the constant and negates it; and `Panel.set(bright)` is a `CallLib` into the `Panel` library whose result is discarded. `scaled` takes two parameters, the `else if` is the branch a C reader expects, and the bare `return` leaves the `void` body early. `use eye` and `use eye.Width as width` are the two forms a constant is read by, and `number gain = width / eye.Height` reads the alias and the qualified entry in one expression; neither costs the file a data word, because both are reads from the constant file's own space.
 ### Not Stated by the Source
 Some of the format's words have no source form. Each is named here rather than given syntax nobody asked for. The conversion list is the sharpest case: the format names five conversion words, and a compile of this source writes one of them. `IntToNumber` is inserted where a value widens and is never written by an author; `NumberToInt`, `ToBool`, `ByteGet` and `BytePut` have no form in this language, so no program in it compiles to those four.
 
