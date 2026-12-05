@@ -122,6 +122,14 @@ const List<ScriptSnippet> scriptValidCorpus = [
         '\ttotal = total + i * n\n',
   ),
   ScriptSnippet(
+    'for, indexed: the document\'s bounded-loop example, whose bound reads `index n = 4`',
+    '// Sum the first n multiples of n.\n'
+        'index n = 4\n'
+        'number total = 0\n'
+        'for (index i = 0, i < n, i = i + 1):\n'
+        '\ttotal = total + i * n\n',
+  ),
+  ScriptSnippet(
     'for, selector: element and position over a vector',
     'vector<3> v = [1, 2, 3]\n'
         'number total = 0\n'
@@ -475,6 +483,15 @@ const List<ScriptRefusalCase> scriptWarningCorpus = [
         '\ttotal = total + i\n',
     diagnostic: ScriptDiagnostics.tripCount,
     line: 3,
+  ),
+  ScriptRefusalCase(
+    name: 'for: a bound whose name holds no literal the compile can read',
+    text:
+        'number total = 0\n'
+        'for (index i = 0, i < Board.Count, i = i + 1):\n'
+        '\ttotal = total + i\n',
+    diagnostic: ScriptDiagnostics.tripCount,
+    line: 2,
   ),
   ScriptRefusalCase(
     name: 'for, selector: a source whose count is unknown',

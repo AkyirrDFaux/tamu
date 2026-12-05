@@ -161,6 +161,64 @@ void main() {
     });
   });
 
+  group('a bound the compile can read', () {
+    // `Script Language.md:133`: "A `for` whose bound the compile can read, so it is proven and runs
+    // to completion in one pass." The document's own example binds that bound to `index n = 4`, so a
+    // name holding a literal the compile knows is a bound it can read.
+    test('the document\'s bounded-loop example proves its `for`', () {
+      final snippet = scriptValidCorpus.firstWhere(
+        (snippet) => snippet.name.contains('bounded-loop example'),
+      );
+      final program = parseValid(snippet);
+      final loop = program.statements.whereType<ScriptForIndex>().single;
+      expect(loop.condition, isA<ScriptBinary>());
+      expect((loop.condition as ScriptBinary).right, isA<ScriptNameRef>());
+      expect(loop.termination, ScriptLoopTermination.proven);
+    });
+
+    test('a `const` whose value is a literal is a bound the compile can read', () {
+      final result = parseScriptText(
+        'const index LIMIT = 4\n'
+        'number total = 0\n'
+        'for (index i = 0, i < LIMIT, i = i + 1):\n'
+        '\ttotal = total + i\n',
+      );
+      expect(result.diagnostics, isEmpty, reason: result.report);
+      final loop = result.program!.statements.whereType<ScriptForIndex>().single;
+      expect(loop.termination, ScriptLoopTermination.proven);
+    });
+
+    test('a name the program stores into is not a bound the compile can read', () {
+      final result = parseScriptText(
+        'index n = 4\n'
+        'number total = 0\n'
+        'n = 5\n'
+        'for (index i = 0, i < n, i = i + 1):\n'
+        '\ttotal = total + i\n',
+      );
+      expect(result.errors, isEmpty, reason: result.report);
+      final loop = result.program!.statements.whereType<ScriptForIndex>().single;
+      expect(loop.termination, ScriptLoopTermination.undecidable);
+      expect(
+        result.warnings.map((diagnostic) => diagnostic.name),
+        contains(ScriptDiagnostics.tripCount),
+      );
+    });
+
+    test('a member bound keeps warning: the compile cannot read `Board.Count`', () {
+      final entry = scriptWarningCorpus.firstWhere(
+        (case_) => case_.name.startsWith('for: a bound whose name holds no literal'),
+      );
+      final result = parseScriptText(entry.text);
+      final loop = result.program!.statements.whereType<ScriptForIndex>().single;
+      expect(loop.termination, ScriptLoopTermination.undecidable);
+      expect(
+        result.warnings.map((diagnostic) => diagnostic.name),
+        contains(ScriptDiagnostics.tripCount),
+      );
+    });
+  });
+
   group('the tree', () {
     test('a short-circuit chain stays a tree of its operands', () {
       final snippet = scriptValidCorpus.firstWhere(

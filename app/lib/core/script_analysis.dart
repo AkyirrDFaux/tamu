@@ -15,7 +15,7 @@
 /// | `SCRIPT_COMPILE_BREAK_OUTSIDE_LOOP` | `:109` "`break` leaves the innermost loop" |
 /// | `SCRIPT_COMPILE_RECURSION` | `:115` "A call cycle is refused with `SCRIPT_COMPILE_RECURSION`" |
 /// | `SCRIPT_COMPILE_NO_BACK_EDGE` | `:119` "A loop proven never to end, with no `yield`, `delay` or `end` in its body, is refused with `SCRIPT_COMPILE_NO_BACK_EDGE` and names the loop" |
-/// | `SCRIPT_COMPILE_TRIP_COUNT` | `:119` a loop whose limit cannot be proven warns and still compiles |
+/// | `SCRIPT_COMPILE_TRIP_COUNT` | `:119` a loop whose limit cannot be proven warns and still compiles; `:133` "A `for` whose bound the compile can read ... is proven", so a literal bound and a bound that reads a name holding a literal at compile time are both proven |
 /// | `SCRIPT_COMPILE_CONDITION_TYPE` | `:103` "A condition is a `bool`" |
 /// | `SCRIPT_COMPILE_STRUCT_FIELD_TYPE` | `:75` "A struct's fields are the five scalar types" |
 ///
@@ -116,13 +116,41 @@ class _Analyzer {
   final Map<String, ScriptFunctionDecl> _functions = {};
   final List<Map<String, ScriptType>> _scopes = [];
 
+  /// A name whose value is a literal the compile can read: a `const` whose value is a literal, or a
+  /// variable declared with a literal initializer and never stored into anywhere in the program
+  /// (`Script Language.md:133`: "A `for` whose bound the compile can read ... is proven").
+  ///
+  /// `:119`'s "a literal" is read as "known at compile time", because the document's own bounded
+  /// loop example (`:132-141`) binds its limit to `index n = 4` and calls that proven.
+  final Map<String, ScriptLiteral> _literalValues = {};
+
+  /// The literal entries each scope put in place, so `_pop` can restore what a shadowed name held.
+  ///
+  /// A store clears an entry in this map instead of restoring it at the pop: once a name is written,
+  /// no later loop may be proven from the value it held before the write.
+  final List<Map<String, ScriptLiteral?>> _literalScopes = [];
+
+  /// Every bare name a function body stores into, collected before any check runs.
+  ///
+  /// A function body may write a top-level name, and functions are walked in declaration order, so
+  /// folding on walk order alone would prove a loop from a value another body had already changed.
+  /// For a top-level name the whole program decides instead: any store from any body blocks the fold.
+  /// A block-level name is left to walk order, because no other body can see it.
+  final Set<String> _storedNames = {};
+
   int _loopDepth = 0;
 
   /// The result count of the function being walked, so `return` can be counted.
   int? _resultCount;
 
   ScriptAnalysis run() {
-    _scopes.add({});
+    // The store set first: a top-level bound is folded only when no body writes its name.
+    for (final function in _program.functions) {
+      for (final statement in function.body) {
+        _collectStores(statement);
+      }
+    }
+    _push();
     for (final declaration in _program.declarations) {
       switch (declaration) {
         case ScriptStructDecl struct:
@@ -134,7 +162,11 @@ class _Analyzer {
         case ScriptFunctionDecl function:
           _functions[function.name] = function;
         case ScriptVarDecl variable:
-          _declare(variable.name, variable.type);
+          _declare(
+            variable.name,
+            variable.type,
+            literal: _foldedLiteral(variable, topLevel: true),
+          );
       }
     }
     // The declarations' own checks, after every name is known so a struct type resolves.
@@ -152,7 +184,7 @@ class _Analyzer {
       }
     }
     for (final statement in _program.statements) {
-      _statement(statement);
+      _statement(statement, topLevel: true);
     }
     for (final function in _program.functions) {
       _function(function);
@@ -165,13 +197,39 @@ class _Analyzer {
   // Scopes and types
   // ---------------------------------------------------------------------------------------------
 
-  void _declare(String name, ScriptType type) {
-    if (_scopes.isEmpty) _scopes.add({});
+  void _declare(String name, ScriptType type, {ScriptLiteral? literal}) {
+    if (_scopes.isEmpty) _push();
     _scopes.last[name] = type;
+    _setLiteral(name, literal);
   }
 
-  void _push() => _scopes.add({});
-  void _pop() => _scopes.removeLast();
+  /// Records [literal] as [name]'s value, or clears the entry, keeping what the scope may restore.
+  void _setLiteral(String name, ScriptLiteral? literal) {
+    if (_literalScopes.isEmpty) _literalScopes.add({});
+    _literalScopes.last.putIfAbsent(name, () => _literalValues[name]);
+    if (literal == null) {
+      _literalValues.remove(name);
+    } else {
+      _literalValues[name] = literal;
+    }
+  }
+
+  void _push() {
+    _scopes.add({});
+    _literalScopes.add({});
+  }
+
+  void _pop() {
+    _scopes.removeLast();
+    for (final entry in _literalScopes.removeLast().entries) {
+      final held = entry.value;
+      if (held == null) {
+        _literalValues.remove(entry.key);
+      } else {
+        _literalValues[entry.key] = held;
+      }
+    }
+  }
 
   ScriptType? _lookup(String name) {
     for (final scope in _scopes.reversed) {
@@ -308,13 +366,18 @@ class _Analyzer {
   // Statements
   // ---------------------------------------------------------------------------------------------
 
-  void _statement(ScriptStatement statement) {
+  void _statement(ScriptStatement statement, {bool topLevel = false}) {
     switch (statement) {
       case ScriptVarDecl variable:
         _checkVariable(variable);
-        _declare(variable.name, variable.type);
+        _declare(
+          variable.name,
+          variable.type,
+          literal: _foldedLiteral(variable, topLevel: topLevel),
+        );
       case ScriptAssign assignment:
         _checkStore(assignment.target);
+        _invalidate(assignment.target);
         final targetType = _lvalueType(assignment.target);
         if (targetType != null) {
           _checkShape(
@@ -328,6 +391,9 @@ class _Analyzer {
       case ScriptResultAssign assignment:
         _checkResults(assignment);
         _expression(assignment.call);
+        for (final target in assignment.targets) {
+          if (target is ScriptLvalue) _invalidate(target);
+        }
       case ScriptCallStmt call:
         _expression(call.call);
       case ScriptIf branch:
@@ -664,11 +730,97 @@ class _Analyzer {
     final condition = loop.condition;
     if (condition is ScriptBinary &&
         condition.isComparison &&
-        condition.right is ScriptLiteral) {
+        _isReadableBound(condition.right)) {
       return ScriptLoopTermination.proven;
     }
     _warnUnproven(loop.line, loop.column, 'the `for` on line ${loop.line}');
     return ScriptLoopTermination.undecidable;
+  }
+
+  /// `Script Language.md:133`: "A `for` whose bound the compile can read ... is proven."
+  ///
+  /// A literal is readable, and so is a name the compile can read through: a `const` whose value is
+  /// a literal, or a variable whose declaration wrote a literal and whose value no store has changed
+  /// ([:119](`Script Language.md:119`) states the same rule as "bound is a literal"; the document's
+  /// own bounded-loop example at `:132-141` gives that `for` a bound read from `index n = 4` and
+  /// calls it proven, so "literal" here is the value, not the spelling).
+  bool _isReadableBound(ScriptExpression expression) {
+    switch (expression) {
+      case ScriptLiteral():
+        return true;
+      case ScriptNameRef name:
+        if (name.member != null) return false;
+        if (_literalValues.containsKey(name.name)) return true;
+        return _constants[name.name]?.value is ScriptLiteral;
+      default:
+        return false;
+    }
+  }
+
+  /// The literal a variable's own declaration writes, when a loop bound may read it.
+  ///
+  /// A top-level name is checked against every function body's stores, because a body may run after
+  /// the declaration and before the loop; a block-level name cannot be reached by another body, so
+  /// walk order decides through [_invalidate].
+  ScriptLiteral? _foldedLiteral(ScriptVarDecl variable, {required bool topLevel}) {
+    if (topLevel && _storedNames.contains(variable.name)) return null;
+    final initializer = variable.initializer;
+    return initializer is ScriptLiteral ? initializer : null;
+  }
+
+  /// Forgets a name's literal once a store writes it: no loop after the store reads the old value.
+  void _invalidate(ScriptLvalue target) {
+    if (target.name.member != null || target.index != null) return;
+    _literalValues.remove(target.name.name);
+  }
+
+  /// Collects the names [statement] stores into, for the top-level fold check.
+  void _collectStores(ScriptStatement statement) {
+    switch (statement) {
+      case ScriptAssign assignment:
+        _storeName(assignment.target);
+      case ScriptResultAssign assignment:
+        for (final target in assignment.targets) {
+          if (target is ScriptLvalue) _storeName(target);
+        }
+      case ScriptCallStmt():
+        break;
+      case ScriptIf branch:
+        for (final arm in branch.branches) {
+          for (final inner in arm.body) {
+            _collectStores(inner);
+          }
+        }
+        for (final inner in branch.elseBody ?? const <ScriptStatement>[]) {
+          _collectStores(inner);
+        }
+      case ScriptWhile loop:
+        for (final inner in loop.body) {
+          _collectStores(inner);
+        }
+      case ScriptForIndex loop:
+        _storeName(loop.stepTarget);
+        for (final inner in loop.body) {
+          _collectStores(inner);
+        }
+      case ScriptForSelector loop:
+        for (final inner in loop.body) {
+          _collectStores(inner);
+        }
+      case ScriptVarDecl():
+        // A declaration is not a store: a body's own local shares a name with nothing outside it.
+        break;
+      case ScriptReturn():
+      case ScriptYield():
+      case ScriptEnd():
+      case ScriptBreak():
+        break;
+    }
+  }
+
+  void _storeName(ScriptLvalue target) {
+    if (target.name.member != null || target.index != null) return;
+    _storedNames.add(target.name.name);
   }
 
   ScriptLoopTermination _selectorTermination(ScriptForSelector loop) {
