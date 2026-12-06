@@ -99,7 +99,7 @@ void main() {
 
     test('a label that IS a stored name is left exactly as it is', () {
       // A `.DN_` may state the name "Field 0" itself, and a stored name is a name whatever it
-      // reads. The map is the whole authority for that (`Script Language.md:83`).
+      // reads. The map is the whole authority for that (`Script Language.md:104`).
       final fields = {
         'Subscriptions.Field_0': _binding(name: 'Field_0'),
         '@$_subscriptions.0': _binding(name: 'Field_0'),

@@ -5,7 +5,7 @@
 /// lexical pass, the parser, the checks - and returns every diagnostic each of them raised.
 ///
 /// [ScriptParseResult.program] is non-null only when no pass raised an error, because
-/// `Script Language.md:117` and `:119` refuse rather than write. A warning never suppresses it: the
+/// `Script Language.md:184` and `:119` refuse rather than write. A warning never suppresses it: the
 /// app shows warnings and still writes the file.
 ///
 /// Nothing here throws for bad input: every refusal is a [ScriptDiagnostic] carrying a name, a line
@@ -53,7 +53,7 @@ class ScriptParseResult {
       .where((diagnostic) => diagnostic.severity == ScriptDiagnosticSeverity.error)
       .toList(growable: false);
 
-  /// The warnings: shown, and the file is still written (`Script Language.md:119`).
+  /// The warnings: shown, and the file is still written (`Script Language.md:186`).
   List<ScriptDiagnostic> get warnings => diagnostics
       .where((diagnostic) => diagnostic.severity == ScriptDiagnosticSeverity.warning)
       .toList(growable: false);
@@ -68,7 +68,7 @@ class ScriptParseResult {
 /// Parses and checks [text].
 ///
 /// [blockKeys] is the device's block metadata when the caller has read it; a struct binding is
-/// compared with it (`Script Language.md:81`), and a binding whose block is absent is left alone
+/// compared with it (`Script Language.md:102`), and a binding whose block is absent is left alone
 /// rather than guessed at.
 ScriptParseResult parseScriptText(
   String text, {

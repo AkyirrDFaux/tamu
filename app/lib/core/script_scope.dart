@@ -201,7 +201,7 @@ class ScriptSetupField {
     this.readOnly = false,
   });
 
-  /// The name as the language writes it (`Script Language.md:92`): `Sample`, `Lux_value`.
+  /// The name as the language writes it (`Script Language.md:100`): `Sample`, `Lux_value`.
   final String name;
 
   /// The type one access to the field holds, as the compile gives it
@@ -243,7 +243,7 @@ class ScriptSetupBlock {
 
 /// The setup a completion reads: the loaded device's block list.
 ///
-/// This is deliberately the device's list and not a table of known blocks: `Script Language.md:96`
+/// This is deliberately the device's list and not a table of known blocks: `Script Language.md:104`
 /// has the app resolve a field "against the device's block metadata", so a block the device does
 /// not carry must not be offered. An empty setup means "no block list" - the register sites then
 /// answer nothing and say why, rather than guessing.
@@ -584,7 +584,7 @@ void _declareForBindings(
 /// What a declared name holds, as the setup states it.
 ///
 /// A variable, a parameter and a loop binding carry their written type. An alias carries none
-/// (`Script Language.md:87`): it is the field, not a copy, so its type is the setup field's - and
+/// (`Script Language.md:92`): it is the field, not a copy, so its type is the setup field's - and
 /// null when the setup does not state that field, because a guessed type is a suggestion the
 /// compile could refuse.
 ScriptType? scriptTypeOfName(ScriptDeclaredName declared, ScriptSetup setup) {

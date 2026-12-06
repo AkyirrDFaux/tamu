@@ -18,7 +18,7 @@
 ///  * a dictionary entry's key - `@Left_Eye.Field_10.Size` and `@Left_Eye.Field_10.Left` are two
 ///    fields, because a script writes one entry of the dictionary, not the dictionary;
 ///  * the names are compared after the one fold (`foldScriptName`): a script writes `_` where the
-///    stored name holds a space (`Script Language.md:92`), and nothing is collapsed.
+///    stored name holds a space (`Script Language.md:100`), and nothing is collapsed.
 ///
 /// What is NOT a conflict: one script writing a field twice (its own business), a script that only
 /// reads a field (it writes nothing), and two references the text spells differently (a written
@@ -190,7 +190,7 @@ class ScriptWriteConflict {
   /// The warning, exactly as the tests assert and the pages show it.
   ///
   /// One sentence: the field, every script and its line, and the owner's rule - a warning only,
-  /// nothing refused. `Script Language.md:119` already makes a warning something the caller shows
+  /// nothing refused. `Script Language.md:186` already makes a warning something the caller shows
   /// while the file is still written; this is the same shape for a fact that spans scripts.
   String get text =>
       '${ScriptDiagnostics.writeConflict}: @${field.text} is written by '
@@ -301,7 +301,7 @@ ScriptWriter scriptWriterOf(ScriptWriterSource source) {
           : errors.first.text,
     );
   }
-  // The aliases: the names a store writes the field THROUGH (`Script Language.md:87`). A name
+  // The aliases: the names a store writes the field THROUGH (`Script Language.md:92`). A name
   // declared as anything else is a cell, so a store into it writes no field.
   final aliases = <String, ScriptFieldRef>{};
   for (final declaration in program.declarations) {
@@ -334,7 +334,7 @@ ScriptWriter scriptWriterOf(ScriptWriterSource source) {
   void walk(List<ScriptStatement> body) {
     for (final statement in body) {
       switch (statement) {
-        // `register "=" expression` (`Script Language.md:89`): a store with no alias, which
+        // `register "=" expression` (`Script Language.md:96`): a store with no alias, which
         // writes the field where the line stands.
         case ScriptFieldStore store:
           addRef(store.field, store.line, store.column);

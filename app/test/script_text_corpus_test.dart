@@ -112,7 +112,7 @@ const List<_Case> _cases = [
         'number n\n'
         'n = i\n',
     why: 'the case\'s second half stores a number into an index (NumberToInt), and a number at '
-        'an index site is refused (`Script Language.md:118`): only IntToNumber has a source form',
+        'an index site is refused (`Script Language.md:185`): only IntToNumber has a source form',
   ),
   _Case(
     'div_zero',
@@ -201,20 +201,20 @@ const List<_Case> _cases = [
   _Case(
     'call_lib_good',
     '',
-    why: '`Script Language.md:217` puts "a constant file and a function library '
+    why: '`Script Language.md:225` puts "a constant file and a function library '
         'outside the language for now", so `CallLib` and the library table whose slot and function '
         'index it carries have no source form',
   ),
   _Case(
     'call_lib_bad_slot',
     '',
-    why: 'the same library form (`Script Language.md:217`); this case is also a '
+    why: 'the same library form (`Script Language.md:225`); this case is also a '
         'deliberate load refusal (a slot past `LibraryCount`), which only the loader can raise',
   ),
   _Case(
     'call_lib_bad_index',
     '',
-    why: 'the same library form (`Script Language.md:217`); this case is also a '
+    why: 'the same library form (`Script Language.md:225`); this case is also a '
         'deliberate load refusal (a function index past the library\'s own `FunctionCount`)',
   ),
   _Case(

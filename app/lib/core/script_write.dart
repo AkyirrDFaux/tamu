@@ -87,7 +87,7 @@ class ScriptDocumentCompile {
   ];
 
   /// The warnings: the file is written and the caller shows these
-  /// (`Script Language.md:119`).
+  /// (`Script Language.md:186`).
   List<ScriptDiagnostic> get warnings => [
     for (final d in diagnostics)
       if (d.severity == ScriptDiagnosticSeverity.warning) d,
@@ -241,7 +241,7 @@ int? legacyLabelIndex(String written) {
 /// unknown: a label is not a name (`deviceRowName`), so when [fields] states NO name
 /// `Block.Field_N` the only address that component can mean is field N. A stored name that really
 /// reads `Field 0` IS in [fields], and it is then left exactly as written - the map is the whole
-/// authority for what the setup names (`Script Language.md:83`).
+/// authority for what the setup names (`Script Language.md:104`).
 ///
 /// The edit is made on the lexer's own token spans, so a label inside a comment or a string is
 /// never touched, and the rest of the line - spacing, comments, a keyed subscript - is preserved

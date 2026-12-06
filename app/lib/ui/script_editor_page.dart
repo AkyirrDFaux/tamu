@@ -406,7 +406,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       });
       if (openedText != null) _documentHistory.reset(openedText);
       if (draft != null) {
-        // The text compile resolves a field against the device's metadata (`Script Language.md:96`),
+        // The text compile resolves a field against the device's metadata (`Script Language.md:104`),
         // so it is read once per open: a field the device does not answer for stays out of the map
         // and the compile names it, instead of the write guessing a type or a size.
         await _scriptFields(draft);
@@ -915,7 +915,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   }
 
   /// The Register field metadata the text compile resolves a `@Block.Field` against, keyed by the
-  /// written reference (`@12.2`, `Script Language.md:89`).
+  /// written reference (`@12.2`, `Script Language.md:96`).
   ///
   /// The compile resolves a field against the DEVICE's metadata, never a guess (`:96`), so the
   /// editor reads it: the script's own declarations carry it already, and every other field the

@@ -882,7 +882,7 @@ List<BackupScriptLink> scriptLinksOf(ScriptDraft draft) => [
 ];
 
 /// `@Block.Field` by the metadata's own indices, the reference a converted document writes
-/// (`Script Language.md:89`, `script_document.dart`'s own `_fieldText`).
+/// (`Script Language.md:96`, `script_document.dart`'s own `_fieldText`).
 String fieldReference(int info) => '@${(info >> 22) & 0x3FF}.${(info >> 8) & 0xFF}';
 
 int _uiStyle(String style) {

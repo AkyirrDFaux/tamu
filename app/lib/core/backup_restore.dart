@@ -3216,7 +3216,7 @@ typedef ScriptFieldSite = ({
 /// The compile's `fields` map from [sites]: each written `Block.Field` and each numeric `@T.F`
 /// form, both pointing at the one binding the metadata states.
 ///
-/// `Script Language.md:83` makes the device's metadata the only authority a field reference may be
+/// `Script Language.md:104` makes the device's metadata the only authority a field reference may be
 /// resolved against, so every caller builds the map from a device read, never from a table of
 /// known blocks. One entry per field name: a multi-key field's keys are that field's cells, and the
 /// compile takes the lowest key for a name (`_resolveField`).

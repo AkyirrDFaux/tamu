@@ -41,7 +41,7 @@ class ScriptDiagnostic {
 }
 
 /// An error refuses the file; a warning is shown and the file is still written
-/// (`Script Language.md:119`: an undecidable loop "warns that its trip count cannot be proven, and
+/// (`Script Language.md:186`: an undecidable loop "warns that its trip count cannot be proven, and
 /// still compiles").
 enum ScriptDiagnosticSeverity { error, warning }
 
@@ -83,7 +83,7 @@ abstract final class ScriptDiagnostics {
   /// `number` cells. `unknown` is one cell, so it cannot size anything (card t_e3198576).
   static const unknownShape = 'SCRIPT_PARSE_UNKNOWN_SHAPE';
 
-  /// `Script Language.md:95`: "comparisons do not chain: `a < b < c` is refused."
+  /// `Script Language.md:116`: "comparisons do not chain: `a < b < c` is refused."
   static const chainedComparison = 'SCRIPT_PARSE_CHAINED_COMPARISON';
 
   /// A condition is an expression (`Script Language.md:38`), so `=` there is the `==` mistake.
@@ -92,14 +92,14 @@ abstract final class ScriptDiagnostics {
   /// `Script Language.md:12`: `program = declaration* statement*`.
   static const declarationOrder = 'SCRIPT_PARSE_DECLARATION_ORDER';
 
-  /// `Script Language.md:172-174`: "`_` is no name either ... a declaration of it, an argument, an
+  /// `Script Language.md:182`: "`_` is no name either ... a declaration of it, an argument, an
   /// initialiser and an operand each refuse it. `_` stands only in a result list."
   static const underscoreName = 'SCRIPT_PARSE_UNDERSCORE_NAME';
 
-  /// `Script Language.md:146`: "The selector is a scalar, and a compound is refused."
+  /// `Script Language.md:154`: "The selector is a scalar, and a compound is refused."
   static const switchSelector = 'SCRIPT_COMPILE_SWITCH_SELECTOR';
 
-  /// `Script Language.md:158`: "Two cases of one value are refused, because the second could never
+  /// `Script Language.md:166`: "Two cases of one value are refused, because the second could never
   /// run, and at most one `default` is written, for the same reason."
   static const caseDuplicate = 'SCRIPT_COMPILE_CASE_DUPLICATE';
 
@@ -109,23 +109,23 @@ abstract final class ScriptDiagnostics {
   /// `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration."
   static const vectorLength = 'SCRIPT_COMPILE_VECTOR_LENGTH';
 
-  /// `Script Language.md:81`: a struct "that matches in part is refused with
+  /// `Script Language.md:102`: a struct "that matches in part is refused with
   /// `SCRIPT_COMPILE_BINDING_TYPE` and the declaration`.
   ///
   /// The analysis no longer compares a declared struct with a block's keys, because an alias
-  /// carries no type to compare (`Script Language.md:87`); the compile raises the same name when
+  /// carries no type to compare (`Script Language.md:92`); the compile raises the same name when
   /// the metadata the caller gives it describes a field a script cannot hold as cells.
   static const bindingType = 'SCRIPT_COMPILE_BINDING_TYPE';
 
-  /// `Script Language.md:120`: a store into a constant's name "is refused with
+  /// `Script Language.md:187`: a store into a constant's name "is refused with
   /// `SCRIPT_COMPILE_READ_ONLY_NAME` and the name". Whether a store into a field may land is the
   /// field's own read-only flag, which the compile holds and refuses by the same name.
   static const readOnlyName = 'SCRIPT_COMPILE_READ_ONLY_NAME';
 
-  /// `Script Language.md:115`: "A call cycle is refused with `SCRIPT_COMPILE_RECURSION`".
+  /// `Script Language.md:178`: "A call cycle is refused with `SCRIPT_COMPILE_RECURSION`".
   static const recursion = 'SCRIPT_COMPILE_RECURSION';
 
-  /// `Script Language.md:119`: "A loop proven never to end, with no `yield`, `delay` or `end` in
+  /// `Script Language.md:186`: "A loop proven never to end, with no `yield`, `delay` or `end` in
   /// its body, is refused with `SCRIPT_COMPILE_NO_BACK_EDGE` and names the loop."
   static const noBackEdge = 'SCRIPT_COMPILE_NO_BACK_EDGE';
 
@@ -147,49 +147,49 @@ abstract final class ScriptDiagnostics {
 
   // --- checks the document states without naming a code ----------------------------------------
 
-  /// `Script Language.md:117`: "An index at or above the vector's n is an error, and nothing is
+  /// `Script Language.md:184`: "An index at or above the vector's n is an error, and nothing is
   /// written." The document names no code for it.
   static const indexRange = 'SCRIPT_COMPILE_INDEX_RANGE';
 
-  /// `Script Language.md:109`: "`break` leaves the innermost loop", so a `break` with no loop
+  /// `Script Language.md:152`: "`break` leaves the innermost loop", so a `break` with no loop
   /// around it is refused. The document names no code for it.
   static const breakOutsideLoop = 'SCRIPT_COMPILE_BREAK_OUTSIDE_LOOP';
 
-  /// `Script Language.md:111-113`: a call takes its signature's parameters and a results-assignment
+  /// `Script Language.md:174-176`: a call takes its signature's parameters and a results-assignment
   /// takes one target per result. The document names no code for it.
   static const callArity = 'SCRIPT_COMPILE_CALL_ARITY';
 
-  /// `Script Language.md:122`: "A builtin is a name the language predeclares, so a call to one
+  /// `Script Language.md:189`: "A builtin is a name the language predeclares, so a call to one
   /// needs no declaration" - every other call needs one. The app already names this
   /// `SCRIPT_COMPILE_NO_FUNCTION` (`script_compiler.dart`).
   static const noFunction = 'SCRIPT_COMPILE_NO_FUNCTION';
 
-  /// `Script Language.md:119`: an undecidable loop's warning. The document says the compile warns
+  /// `Script Language.md:186`: an undecidable loop's warning. The document says the compile warns
   /// "that its trip count cannot be proven" without naming a code.
   static const tripCount = 'SCRIPT_COMPILE_TRIP_COUNT';
 
-  /// `Script Language.md:116`: "`.*` and `./` multiply and divide element by element, on two
+  /// `Script Language.md:124`: "`.*` and `./` multiply and divide element by element, on two
   /// operands of one shape: two `vector<n>` of one n, or two `matrix<r, c>` of one r and one c."
   /// A pair that is not one shape is refused here rather than lowered to a different program.
   static const elementwiseShape = 'SCRIPT_COMPILE_ELEMENTWISE_SHAPE';
 
-  /// `Script Language.md:118`: "`*` and `/` between two compounds are refused, because the
+  /// `Script Language.md:126`: "`*` and `/` between two compounds are refused, because the
   /// product of two vectors is no vector."
   static const compoundProduct = 'SCRIPT_COMPILE_COMPOUND_PRODUCT';
 
-  /// `Script Language.md:126`: "`m[1, 0]` is one element of it, the row first and the column
+  /// `Script Language.md:134`: "`m[1, 0]` is one element of it, the row first and the column
   /// second." A second subscript on anything but a matrix is a shape refusal.
   static const subscriptShape = 'SCRIPT_COMPILE_SUBSCRIPT_SHAPE';
 
-  /// `Script Language.md:133`: "`a.dot(b)` is the dot product of two `vector<n>` of one n, and a
+  /// `Script Language.md:141`: "`a.dot(b)` is the dot product of two `vector<n>` of one n, and a
   /// pair of other lengths is refused."
   static const dotShape = 'SCRIPT_COMPILE_DOT_SHAPE';
 
-  /// `Script Language.md:136`: "A name that is no member is refused where it stands, because the
+  /// `Script Language.md:144`: "A name that is no member is refused where it stands, because the
   /// list above is the whole of them."
   static const noMember = 'SCRIPT_COMPILE_NO_MEMBER';
 
-  /// `Script Language.md:130-136`: a member acts on the kind of value it is written for - `size`,
+  /// `Script Language.md:139-144`: a member acts on the kind of value it is written for - `size`,
   /// `sum` and `dot` on a vector, `rows` and `cols` on a matrix, `floor`/`ceil`/`round` on a
   /// number - and a member written on another kind is refused.
   static const memberSubject = 'SCRIPT_COMPILE_MEMBER_SUBJECT';
@@ -198,11 +198,11 @@ abstract final class ScriptDiagnostics {
   /// must equal the field count. The document names a code only for the vector case.
   static const structFields = 'SCRIPT_COMPILE_STRUCT_FIELDS';
 
-  /// `Script Language.md:103`: "A condition is a `bool`". The document names no code for a
+  /// `Script Language.md:146`: "A condition is a `bool`". The document names no code for a
   /// condition of another type.
   static const conditionType = 'SCRIPT_COMPILE_CONDITION_TYPE';
 
-  /// `Script Language.md:113`: "`return a, b` leaves the results in declaration order, and a body
+  /// `Script Language.md:176`: "`return a, b` leaves the results in declaration order, and a body
   /// that states results carries every one of them on every path." The document names no code for
   /// a `return` whose count disagrees with the result list.
   static const returnCount = 'SCRIPT_COMPILE_RETURN_COUNT';

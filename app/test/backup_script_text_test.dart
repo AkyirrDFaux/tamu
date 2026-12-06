@@ -41,7 +41,7 @@ import 'package:tamuapp/core/types.dart';
 import 'support/restore_core.dart';
 import 'support/restore_script_fixtures.dart';
 
-/// The device metadata the compile resolves a `@Panel.Lux` against (`Script Language.md:96`):
+/// The device metadata the compile resolves a `@Panel.Lux` against (`Script Language.md:104`):
 /// two scalar fields, `@6.2` and `@6.4`.
 const Map<String, ScriptFieldBinding> panel = {
   'Panel.Lux': ScriptFieldBinding(
@@ -59,7 +59,7 @@ const Map<String, ScriptFieldBinding> panel = {
 };
 
 /// The document the round trip is about: an alias, a counter, a loop that stores a brightness into
-/// the field. Written by hand in the language (`Script Language.md:87-93`).
+/// the field. Written by hand in the language (`Script Language.md:92-104`).
 const String authoredText =
     'lux := @Panel.Lux\n'
     'number steps\n'

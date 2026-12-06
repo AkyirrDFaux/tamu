@@ -1,4 +1,4 @@
-/// The document's alias spelling, end to end: `Script Language.md:87-91` states `lux := @Block.Frame`,
+/// The document's alias spelling, end to end: `Script Language.md:92-96` states `lux := @Block.Frame`,
 /// an inline store `@Block.Field = value` and a field named by number `@12.2`, and this is the one
 /// text this app compiles from it.
 ///
@@ -121,7 +121,7 @@ void main() {
 
     test('the body carries one field access per name, and one link per field', () {
       final compiled = compileScriptText(aliasText, fields: panel).compiled!;
-      // An alias is the field's address, not a copy of it (`Script Language.md:87`):
+      // An alias is the field's address, not a copy of it (`Script Language.md:92`):
       // every use is an access against a link, and nothing refreshes a mirror.
       expect(compiled.source.bindings, isNotEmpty);
       expect(compiled.source.bindings.first.target, luxInfo);
@@ -158,7 +158,7 @@ void main() {
     });
 
     test('a store into a read-only field is refused, by name', () {
-      // Script Language.md:83: a store to a field that refuses one is refused with the name.
+      // Script Language.md:104: a store to a field that refuses one is refused with the name.
       expect(
         () => compileScriptText(
           'locked := @Panel.Locked\nlocked = 1\n',

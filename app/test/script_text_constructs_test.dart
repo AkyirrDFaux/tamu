@@ -224,7 +224,7 @@ void main() {
       final listing = stream(result);
       debugPrint('struct literal listing: ${listing.join(' | ')}');
       // `{y: 1, x: 0}` names y first and x second, and the record is still x then y: "the order
-      // carries no meaning" (`Script Language.md:122`).
+      // carries no meaning" (`Script Language.md:130`).
       expect(listing.sublist(0, 4), [
         'PushImm 0',
         'Store 0',
@@ -268,7 +268,7 @@ void main() {
       expect(sha256Hex(fromPrinted.image!), sha256Hex(fromText.image!));
     });
 
-    // `Script Language.md:170`: "a struct argument fills the parameters a field at a time in field
+    // `Script Language.md:178`: "a struct argument fills the parameters a field at a time in field
     // order", and `arguments = expression ("," expression)*` with `primary` including
     // `struct-literal` (`:57-67`), so a literal in an argument position is legal text.
     test('a struct literal as an argument fills the parameter field by field', () {
@@ -359,7 +359,7 @@ void main() {
         196608,
         262144,
       ]);
-      // Row 1, column 0 is cell 1 * 2 + 0 = 2 (`Script Language.md:126,128`).
+      // Row 1, column 0 is cell 1 * 2 + 0 = 2 (`Script Language.md:134,136`).
       expect(listing, contains('Push 2'));
       expect(listing.where((line) => line == 'PushImm 2'), hasLength(2),
           reason: 'rows() and cols() are the two folded 2s');

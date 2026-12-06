@@ -3,7 +3,7 @@ part of 'script_compiler.dart';
 /// A text compile's outcome: the front end's diagnostics, the warnings as a list, and the
 /// compiled image when the text is a whole program.
 ///
-/// `Docs/Services/Script Language.md:119` makes a warning something the caller SHOWS and still
+/// `Docs/Services/Script Language.md:186` makes a warning something the caller SHOWS and still
 /// writes the file, so [warnings] is a list on this result rather than a log line: the page that
 /// compiles a script renders one notice per entry, and a test asserts the list.
 class ScriptTextCompile {
@@ -34,7 +34,7 @@ class ScriptTextCompile {
 /// Parses [text] as `Docs/Services/Script Language.md` states it and compiles it to a `SCR` image.
 ///
 /// A lexical, grammatical or checked error leaves [ScriptTextCompile.compiled] null and every
-/// error in [ScriptTextCompile.diagnostics]. A warning (`Script Language.md:119`: an undecidable
+/// error in [ScriptTextCompile.diagnostics]. A warning (`Script Language.md:186`: an undecidable
 /// loop's trip count) never suppresses the image and travels in [ScriptTextCompile.warnings].
 ///
 /// [fields] resolves each `Block.Field` a binding names to the device field it mirrors: the
@@ -43,7 +43,7 @@ class ScriptTextCompile {
 /// with [ScriptCompileFault.unresolvedBinding], never bound to a guessed word.
 ///
 /// [blockKeys] is the device's block metadata, for the struct-binding check the front end runs
-/// (`Script Language.md:81`).
+/// (`Script Language.md:102`).
 ///
 /// [properties] is the header's Properties word (`Script.md:261-268`): load on boot, run on load,
 /// function library and the load-on-boot slot.
@@ -98,7 +98,7 @@ ScriptCompiled compileScriptProgram(
   ).run();
 }
 
-/// Every loop warning the analysis wrote on [program], as a list (`Script Language.md:119`).
+/// Every loop warning the analysis wrote on [program], as a list (`Script Language.md:186`).
 ///
 /// `parseScriptText` already carries the same warnings in its diagnostics; this is for a caller
 /// that holds a tree the analysis has run on and wants the warnings alone.
@@ -133,7 +133,7 @@ List<ScriptDiagnostic> scriptProgramWarnings(ScriptProgram program) {
             walk(arm.body);
           }
           if (branch.elseBody != null) walk(branch.elseBody!);
-        // An arm's body is statements (`Script Language.md:158-160`), so a loop written inside
+        // An arm's body is statements (`Script Language.md:166-168`), so a loop written inside
         // one runs like a loop in a block and warns like one. The selector is an expression and
         // holds no loop, so it has nothing to walk here.
         case ScriptSwitch selection:
@@ -161,7 +161,7 @@ ScriptDiagnostic _tripWarning(int line, int column, String loop) =>
       column: column,
       message:
           '$loop cannot have its trip count proven, so it is a warning and the file is still '
-          'written (Script Language.md:119)',
+          'written (Script Language.md:186)',
     );
 
 /// Packs a colour written as `0xAARRGGBB` into the one cell the language gives a `colour`
@@ -202,7 +202,7 @@ class _ProgramSlot {
   final bool readOnly;
 
   /// The field an alias slot stands for, so every access can read the field at the line it runs
-  /// and write it back where the line stores (`Script Language.md:87`). Null for every other
+  /// and write it back where the line stores (`Script Language.md:92`). Null for every other
   /// declaration.
   final _AliasCells? alias;
 
@@ -495,7 +495,7 @@ class _ProgramFrontEnd {
   final List<ScriptDescriptionEntry> declaredDefaults = [];
 
   /// The compile-time view of each alias's field, derived from the metadata: an alias states no
-  /// type (`Script Language.md:87`).
+  /// type (`Script Language.md:92`).
   final Map<ScriptAliasDecl, ScriptType> aliasTypes = {};
 
   /// Each alias's field: the link that addresses it and the cells it spans.
@@ -512,13 +512,13 @@ class _ProgramFrontEnd {
   final List<int> data = [];
 
   /// The alias names the body stores into, collected once before the body is laid out, so a store
-  /// into a read-only field is refused by name (`Script Language.md:83`).
+  /// into a read-only field is refused by name (`Script Language.md:104`).
   final Set<String> writtenAliases = {};
 
   /// Names whose value is a literal the compile can read: a `const` whose value is a literal, or a
   /// top-level variable declared with a literal initializer that no body stores into.
   ///
-  /// `Script Language.md:119` proves "a `for` whose bound is a literal", and `:133`'s own example
+  /// `Script Language.md:186` proves "a `for` whose bound is a literal", and `:133`'s own example
   /// binds its limit to `index n = 4`; the analysis (`script_analysis.dart`) reads "a literal" as
   /// "known at compile time" the same way, so the lowering folds the same names. It only decides
   /// whether the loop is unrolled; the warning verdict belongs to the analysis.
@@ -614,10 +614,10 @@ class _ProgramFrontEnd {
 
   /// Collects every alias name the body stores into.
   ///
-  /// An alias states no direction (`Script Language.md:87`), so the only thing the compile needs
+  /// An alias states no direction (`Script Language.md:92`), so the only thing the compile needs
   /// before laying the body out is whether a name is written at all: a store into a read-only
   /// field has to be refused by name rather than written to fail at load
-  /// (`Script Language.md:83`). A store into a member or an element of the name (`s[0] = 1`) is a
+  /// (`Script Language.md:104`). A store into a member or an element of the name (`s[0] = 1`) is a
   /// store into the field.
   void _scanStoredAliases() {
     void target(ScriptTarget t) {
@@ -646,7 +646,7 @@ class _ProgramFrontEnd {
             body(loop.body);
           case ScriptForSelector loop:
             body(loop.body);
-          // An arm's body is a statement list (`Script Language.md:158-160`), so a store written
+          // An arm's body is a statement list (`Script Language.md:166-168`), so a store written
           // inside one is a store: the field it names is written whichever arm runs. Nothing else
           // in a `switch` can hold one - the selector is an expression and an arm's value is a
           // literal (`:43`).
@@ -836,7 +836,7 @@ class _ProgramFrontEnd {
           planBlock(loop.body, plan);
         case ScriptSwitch selection:
           // The selector is evaluated once and stored, so a call in it runs once even though
-          // every case compares it (`Script Language.md:160`: one comparison per case).
+          // every case compares it (`Script Language.md:168`: one comparison per case).
           plan.allocate(selection, 1);
           for (final arm in selection.cases) {
             planBlock(arm.body, plan);
@@ -851,9 +851,9 @@ class _ProgramFrontEnd {
   /// the binding records the body's own use of the name needs.
   ///
   /// The field is resolved against the metadata the compile was given and never guessed
-  /// (`Script Language.md:83`): a field the device does not have is
+  /// (`Script Language.md:104`): a field the device does not have is
   /// [ScriptCompileFault.unresolvedBinding] and the declaration. The type comes from that metadata
-  /// too, because an alias states none (`Script Language.md:87`).
+  /// too, because an alias states none (`Script Language.md:92`).
   void _planAlias(ScriptAliasDecl alias) {
     final field = _resolveField(
       alias.field,
@@ -894,7 +894,7 @@ class _ProgramFrontEnd {
         ScriptCompileFault.readOnlyBinding,
         alias.line,
         'the alias "${alias.name}" is stored into, and ${alias.field.atText} is read-only: the '
-        'write cannot succeed (Script Language.md:83)',
+        'write cannot succeed (Script Language.md:104)',
       );
     }
     _recordAlias(
@@ -962,7 +962,7 @@ class _ProgramFrontEnd {
   /// Adds an alias record for [field], unless one already names it.
   ///
   /// A field the text aliases AND stores into inline is one field, so it carries the one record
-  /// that has a name; the inline store alone leaves the name empty (`Script Language.md:89`).
+  /// that has a name; the inline store alone leaves the name empty (`Script Language.md:96`).
   void _recordAlias({
     required ScriptFieldBinding field,
     required String name,
@@ -984,7 +984,7 @@ class _ProgramFrontEnd {
 
   /// The compile-time view of an alias's field, from the field's own metadata.
   ///
-  /// `Script Language.md:87`: an alias carries no type, because it is the field. A field of one
+  /// `Script Language.md:92`: an alias carries no type, because it is the field. A field of one
   /// cell is that cell's type; a field of several is that many `number` cells, addressed by
   /// subscript. A field a script cannot hold as cells - `Text`, a name, a dictionary marker - is
   /// refused rather than viewed as something it is not.
@@ -1058,7 +1058,7 @@ class _ProgramFrontEnd {
   /// name.
   ///
   /// The store carries no cell and no binding record: it writes the field where the line stands
-  /// (`Script Language.md:89`), so the body holds the one access and the alias record says what
+  /// (`Script Language.md:96`), so the body holds the one access and the alias record says what
   /// field that access named.
   void _planFieldStore(ScriptFieldStore store) {
     final field = _resolveField(
@@ -1098,7 +1098,7 @@ class _ProgramFrontEnd {
         ScriptCompileFault.readOnlyBinding,
         store.line,
         'this store writes ${store.field.atText}, which is read-only: the write cannot succeed '
-        '(Script Language.md:83)',
+        '(Script Language.md:104)',
       );
     }
     storeLinks[store] = linkFor(field);
@@ -1154,7 +1154,7 @@ class _ProgramFrontEnd {
         '$what, ${ref.writtenAt}, names '
         '${named == null ? 'field ${ref.fieldIndex}' : 'the field "$named"'} of '
         '${viewed.describe}, and that block holds ${viewed.fieldListText()} '
-        '(Script Language.md:83): $why',
+        '(Script Language.md:104): $why',
       );
     }
     final rows = block.rows[field]!;
@@ -1211,7 +1211,7 @@ class _ProgramFrontEnd {
           line,
           '$what, ${ref.writtenAt}, names the block "$name", and the device metadata '
           'the compile was given has no block of that name: it states ${_blockListText()} '
-          '(Script Language.md:83)',
+          '(Script Language.md:104)',
         );
       }
       return matches;
@@ -1226,7 +1226,7 @@ class _ProgramFrontEnd {
           line,
           '$what, ${ref.writtenAt}, names the block type "$typeName", and the '
           'device metadata states no static block of that type: it states ${_typeListText()} '
-          '(Script Language.md:83)',
+          '(Script Language.md:104)',
         );
       }
       final instance = ref.instance;
@@ -1239,7 +1239,7 @@ class _ProgramFrontEnd {
           ScriptCompileFault.unresolvedBinding,
           line,
           '$what, ${ref.writtenAt}, names instance $instance of the block type '
-          '"$typeName", and that type has instance(s) $instances (Script Language.md:83)',
+          '"$typeName", and that type has instance(s) $instances (Script Language.md:104)',
         );
       }
       return exact;
@@ -1260,7 +1260,7 @@ class _ProgramFrontEnd {
           ScriptCompileFault.unresolvedBinding,
           line,
           '$what, ${ref.writtenAt}, names block type $type instance $instance, and '
-          '$text (Script Language.md:83)',
+          '$text (Script Language.md:104)',
         );
       }
       return [block];
@@ -1273,7 +1273,7 @@ class _ProgramFrontEnd {
         ScriptCompileFault.unresolvedBinding,
         line,
         '$what, ${ref.writtenAt}, names block type $type, and the device metadata '
-        'the compile was given states ${_typeListText()} (Script Language.md:83)',
+        'the compile was given states ${_typeListText()} (Script Language.md:104)',
       );
     }
     return ofType;
@@ -1553,7 +1553,7 @@ class _ProgramFrontEnd {
     ];
   }
 
-  /// A `matrix<r, c>` literal's rows, row-major (`Script Language.md:86,128`).
+  /// A `matrix<r, c>` literal's rows, row-major (`Script Language.md:90,136`).
   List<int> _matrixWords(ScriptType type, ScriptBracket value, int line) {
     final rows = type.matrixRows ?? 0;
     final columns = type.matrixColumns ?? 0;
@@ -1561,7 +1561,7 @@ class _ProgramFrontEnd {
       malformed(
         line,
         'the literal writes ${value.elements.length} row(s) and ${type.text} holds $rows '
-        '(Script Language.md:86,128)',
+        '(Script Language.md:90,136)',
       );
     }
     final words = <int>[];
@@ -1569,14 +1569,14 @@ class _ProgramFrontEnd {
       if (row is! ScriptBracket) {
         malformed(
           row.line,
-          'a ${type.text} literal is bracketed rows, [[1, 2], [3, 4]] (Script Language.md:128)',
+          'a ${type.text} literal is bracketed rows, [[1, 2], [3, 4]] (Script Language.md:136)',
         );
       }
       if (row.elements.length != columns) {
         malformed(
           row.line,
           'this row writes ${row.elements.length} element(s) and ${type.text} holds $columns '
-          'column(s) (Script Language.md:86,128)',
+          'column(s) (Script Language.md:90,136)',
         );
       }
       for (final element in row.elements) {
@@ -1659,7 +1659,7 @@ class _ProgramFrontEnd {
           _scanCalls(loop.source, into);
           _collectCalls(loop.body, into);
         // `switch (sel):` evaluates its selector once and lowers every arm in written order
-        // (`Script Language.md:145-160`), and an arm's body is statements, so the selector and
+        // (`Script Language.md:153-168`), and an arm's body is statements, so the selector and
         // each `case`/`default` body can name a function. An arm's value is a literal (`:43,158`),
         // never an expression, so there is no third site to scan.
         case ScriptSwitch selection:
@@ -1804,7 +1804,7 @@ int _unknownWord(num number, String written, int line) {
 /// The opcode each arithmetic or comparison operator of the language names.
 ///
 /// `&&` and `||` are absent on purpose: they compile to branches, never to an `And`/`Or` word
-/// (`Script Language.md:99`).
+/// (`Script Language.md:120`).
 const Map<ScriptBinaryOp, String> _astMnemonic = {
   ScriptBinaryOp.add: 'Add',
   ScriptBinaryOp.subtract: 'Subtract',
@@ -1848,7 +1848,7 @@ class _ProgramEmitter {
   final _ProgramFrontEnd front;
 
   /// The exit labels of the loops open at the current statement, innermost last: `break` jumps to
-  /// the innermost one (`Script Language.md:109`).
+  /// the innermost one (`Script Language.md:152`).
   final List<_Label> _breaks = [];
 
   /// The results the body being emitted states, for `return`'s conversions.
@@ -1995,7 +1995,7 @@ class _ProgramEmitter {
     return const ScriptType.number();
   }
 
-  /// The cell offset a written subscript names (`Script Language.md:117,126,176`).
+  /// The cell offset a written subscript names (`Script Language.md:184,134`).
   ///
   /// A `matrix<r, c>` takes its row first and its column second and lays its cells out row-major,
   /// so `m[1, 0]` is cell `1 * c + 0`; a vector (or a struct's fields, positionally) takes one
@@ -2013,7 +2013,7 @@ class _ProgramEmitter {
         _refuse(
           line,
           'a second subscript names a matrix column, and "${slot.name}" is ${type.text} '
-          '(Script Language.md:126)',
+          '(Script Language.md:134)',
         );
       }
       final rows = type.matrixRows ?? 0;
@@ -2022,7 +2022,7 @@ class _ProgramEmitter {
         _refuse(
           line,
           'the element [$first, $second] is outside "${slot.name}", a ${type.text}: an index at '
-          'or above r or c is an error, and nothing is written (Script Language.md:117,126)',
+          'or above r or c is an error, and nothing is written (Script Language.md:184,134)',
         );
       }
       return first * columns + second;
@@ -2031,7 +2031,7 @@ class _ProgramEmitter {
       _refuse(
         line,
         '"${slot.name}" is ${type.text}, and its element takes a row and a column: `m[1, 0]` '
-        '(Script Language.md:126)',
+        '(Script Language.md:134)',
       );
     }
     final at = first!;
@@ -2039,7 +2039,7 @@ class _ProgramEmitter {
       _refuse(
         line,
         'the subscript $at is outside "${slot.name}", which holds ${slot.cells} element(s) '
-        '(Script Language.md:117)',
+        '(Script Language.md:184)',
       );
     }
     return at;
@@ -2148,13 +2148,13 @@ class _ProgramEmitter {
     }
   }
 
-  /// `@Block.Field = value` (`Script Language.md:89`): one `WriteField` where the line stands.
+  /// `@Block.Field = value` (`Script Language.md:96`): one `WriteField` where the line stands.
   ///
   /// The store names no local: the access itself carries the link - the field's
   /// `BlockInfo`, the byte offset and the byte length - and its count moves the
   /// whole range in one instruction, which is why a field of several cells takes
   /// a bracketed literal of exactly that many elements and a write cannot
-  /// interleave with another (`Script Language.md:89`).
+  /// interleave with another (`Script Language.md:104`).
   void _fieldStore(ScriptFieldStore store, _Ctx ctx) {
     final link = front.storeLinks[store];
     final cells = front.storeCells[store];
@@ -2257,7 +2257,7 @@ class _ProgramEmitter {
     end.at = compiler._code.length;
   }
 
-  /// `switch (sel):` (`Script Language.md:145-160`).
+  /// `switch (sel):` (`Script Language.md:153-168`).
   ///
   /// The compile lowers it to "one comparison per case and a branch, in the order the cases are
   /// written, with the `default` body last and skipped when a case matched" (`:160`). The selector
@@ -2298,7 +2298,7 @@ class _ProgramEmitter {
   void _while(ScriptWhile statement, _Ctx ctx) {
     final condition = statement.condition;
     if (condition is ScriptLiteral && condition.boolean == false) {
-      return; // `while (false)` never runs: proven (`Script Language.md:119`)
+      return; // `while (false)` never runs: proven (`Script Language.md:186`)
     }
     final header = _label()..at = compiler._code.length;
     final exit = _label();
@@ -2331,7 +2331,7 @@ class _ProgramEmitter {
     final count = _tripCount(statement, body);
     if (count != null) {
       // The bound is a literal: the trip count is known, so the loop runs to completion in one
-      // pass (`Script Language.md:119`) and no back edge exists to yield at (`Script.md:219`).
+      // pass (`Script Language.md:186`) and no back edge exists to yield at (`Script.md:219`).
       final end = _label();
       _breaks.add(end);
       for (var step = 0; step < count; step++) {
@@ -2380,7 +2380,7 @@ class _ProgramEmitter {
     final body = _Ctx(ctx.frame, scope);
     final end = _label();
     _breaks.add(end);
-    // A subscript is written text, not a computed value (`Script Language.md:117`), so the
+    // A subscript is written text, not a computed value (`Script Language.md:184`), so the
     // selector is unrolled: each pass reads one element at a constant cell and binds its
     // position as the same constant. That is also why its trip count is proven (`:119`).
     for (var at = 0; at < source.cells; at++) {
@@ -2558,7 +2558,7 @@ class _ProgramEmitter {
           if (_writesName(loop.body, name)) return true;
         case ScriptForSelector loop:
           if (_writesName(loop.body, name)) return true;
-        // A `switch` arm's body is statements (`Script Language.md:158-160`), so a store written
+        // A `switch` arm's body is statements (`Script Language.md:166-168`), so a store written
         // inside one is a store this loop's own passes can run: the trip count is not proven. The
         // selector is an expression and holds no store.
         case ScriptSwitch selection:
@@ -2575,7 +2575,7 @@ class _ProgramEmitter {
   // -- conditions -----------------------------------------------------------------------------
 
   /// A condition compiles to branches and leaves exactly one 0-or-1 cell on the stack for the
-  /// `If`/`While` that consumes it: no cell holds the intermediate result (`Script Language.md:99`).
+  /// `If`/`While` that consumes it: no cell holds the intermediate result (`Script Language.md:120`).
   void _condition(ScriptExpression expression, _Ctx ctx) {
     if (expression is ScriptBinary) {
       switch (expression.op) {
@@ -2610,7 +2610,7 @@ class _ProgramEmitter {
   }
 
   /// `a && b`: `b` runs only when `a` is non-zero
-  /// (`Script Language.md:99`: "`a && b` does not run `b` when `a` is false").
+  /// (`Script Language.md:120`: "`a && b` does not run `b` when `a` is false").
   void _and(ScriptExpression left, ScriptExpression right, _Ctx ctx) {
     _condition(left, ctx);
     final skip = _label();
@@ -2778,7 +2778,7 @@ class _ProgramEmitter {
       case ScriptStructLiteral():
         _refuse(
           expression.line,
-          'a struct literal is a whole struct value, not one cell (Script Language.md:121-124)',
+          'a struct literal is a whole struct value, not one cell (Script Language.md:130-132)',
         );
     }
   }
@@ -2818,7 +2818,7 @@ class _ProgramEmitter {
               : value.toInt(),
         );
       default:
-        // Every `number` is Q16.16 (`Script Language.md:73,97`).
+        // Every `number` is Q16.16 (`Script Language.md:73,86`).
         _pushLiteral((value * 65536).round());
     }
   }
@@ -3100,7 +3100,7 @@ class _ProgramEmitter {
     if (target is! ScriptLvalue) {
       _refuse(
         target.line,
-        '`-` is only a position in a results-assignment (`Script Language.md:113`)',
+        '`-` is only a position in a results-assignment (`Script Language.md:180`)',
       );
     }
     return _lvalue(target, ctx);
@@ -3131,7 +3131,7 @@ class _ProgramEmitter {
       _refuse(
         value.line,
         '"${destination.name}" is read-only: an input\'s cells are the body\'s to read, and a '
-        'constant has no writable cell (Script Language.md:79,120)',
+        'constant has no writable cell (Script Language.md:79,187)',
       );
     }
     if (destination.cells > 1) {
@@ -3287,7 +3287,7 @@ class _ProgramEmitter {
     _emit('CopyFromConst', literalParameter: words.length);
   }
 
-  /// A `matrix<r, c>` literal's words, row-major (`Script Language.md:86,128`).
+  /// A `matrix<r, c>` literal's words, row-major (`Script Language.md:90,136`).
   ///
   /// "the elements are laid out row by row: row 0's cells come first, then row 1's" (`:128`), and
   /// a row count or a column count other than r and c is the same refusal the vector count is
@@ -3303,7 +3303,7 @@ class _ProgramEmitter {
       _refuse(
         value.line,
         'the literal writes ${value.elements.length} row(s) and "${destination.name}" is '
-        '${type.text}, which holds $rows (Script Language.md:86,128)',
+        '${type.text}, which holds $rows (Script Language.md:90,136)',
       );
     }
     final words = <int>[];
@@ -3311,14 +3311,14 @@ class _ProgramEmitter {
       if (row is! ScriptBracket) {
         _refuse(
           row.line,
-          'a ${type.text} literal is bracketed rows, [[1, 2], [3, 4]] (Script Language.md:128)',
+          'a ${type.text} literal is bracketed rows, [[1, 2], [3, 4]] (Script Language.md:136)',
         );
       }
       if (row.elements.length != columns) {
         _refuse(
           row.line,
           'this row writes ${row.elements.length} element(s) and ${type.text} holds $columns '
-          'column(s) (Script Language.md:86,128)',
+          'column(s) (Script Language.md:90,136)',
         );
       }
       for (final element in row.elements) {
@@ -3329,7 +3329,7 @@ class _ProgramEmitter {
   }
 
   /// `{x: 0, y: 1}` into a struct's cells, in the struct's declaration order
-  /// (`Script Language.md:121-124`).
+  /// (`Script Language.md:130-132`).
   ///
   /// "The order carries no meaning, so the same record is written in any order and the literal is
   /// not a positional list" (`:122`), so each entry is resolved by name and a field the struct does
@@ -3349,7 +3349,7 @@ class _ProgramEmitter {
       _refuse(
         value.line,
         'braces fill a struct literal, and "${destination.name}" is '
-        '${destination.type.text} (Script Language.md:121-124)',
+        '${destination.type.text} (Script Language.md:130-132)',
       );
     }
     final ordered = _orderedFields(struct, value);
@@ -3375,7 +3375,7 @@ class _ProgramEmitter {
   }
 
   /// The literal's entries in the struct's declaration order, one per field
-  /// (`Script Language.md:121-124`).
+  /// (`Script Language.md:130-132`).
   ///
   /// "The order carries no meaning, so the same record is written in any order and the literal is
   /// not a positional list" (`:122`), so each entry is resolved by name and a field the struct does
@@ -3398,7 +3398,7 @@ class _ProgramEmitter {
         _refuse(
           value.line,
           '"${struct.name}" states ${struct.fields.length} field(s) and this literal leaves out '
-          '"${field.name}" (Script Language.md:122,124)',
+          '"${field.name}" (Script Language.md:130,132)',
         );
       }
       ordered.add(init);
@@ -3406,7 +3406,7 @@ class _ProgramEmitter {
     if (byName.isNotEmpty) {
       _refuse(
         value.line,
-        '"${struct.name}" has no field "${byName.keys.first}" (Script Language.md:124)',
+        '"${struct.name}" has no field "${byName.keys.first}" (Script Language.md:132)',
       );
     }
     return ordered;
@@ -3471,7 +3471,7 @@ class _ProgramEmitter {
         return;
       }
       // `*` and `/` between two compounds are refused, because "the product of two vectors is no
-      // vector" (`Script Language.md:118`); `.*`/`./` are the operators that mean element by
+      // vector" (`Script Language.md:126`); `.*`/`./` are the operators that mean element by
       // element.
       if (expression.op == ScriptBinaryOp.multiply ||
           expression.op == ScriptBinaryOp.divide) {
@@ -3479,7 +3479,7 @@ class _ProgramEmitter {
           expression.line,
           '`${expression.opText}` between "${leftSlot.name}" and "${rightSlot.name}" is refused, '
           'because the product of two compounds is no compound: `.*` and `./` are the '
-          'element-by-element pair (Script Language.md:118)',
+          'element-by-element pair (Script Language.md:126)',
         );
       }
       if (leftSlot.cells != cells ||
@@ -3489,7 +3489,7 @@ class _ProgramEmitter {
           expression.line,
           '`${expression.opText}` acts on two operands of one shape and "${destination.name}" is '
           '${destination.type.text}; "${leftSlot.name}" is ${leftSlot.type.text} and '
-          '"${rightSlot.name}" is ${rightSlot.type.text} (Script Language.md:116)',
+          '"${rightSlot.name}" is ${rightSlot.type.text} (Script Language.md:124)',
         );
       }
       if (destination.type.kind == ScriptTypeKind.matrix) {
@@ -3511,10 +3511,10 @@ class _ProgramEmitter {
         expression.line,
         '`${expression.opText}` acts on two operands of one shape - two `vector<n>` of one n, or '
         'two `matrix<r, c>` of one r and one c - and the other operand is a scalar '
-        '(Script Language.md:116)',
+        '(Script Language.md:124)',
       );
     }
-    // One container and one scalar: the scalar applies to every element (`Script Language.md:110`).
+    // One container and one scalar: the scalar applies to every element (`Script Language.md:118`).
     final logic =
         expression.op == ScriptBinaryOp.and || expression.op == ScriptBinaryOp.or;
     final DataType wanted = logic ? DataType.bool_ : DataType.number;
@@ -3684,7 +3684,7 @@ class _ProgramEmitter {
 
   // -- calls ----------------------------------------------------------------------------------
 
-  /// The members `Script Language.md:130-136` states, and no others: "a name that is no member is
+  /// The members `Script Language.md:139-144` states, and no others: "a name that is no member is
   /// refused where it stands, because the list above is the whole of them."
   static const Set<String> _members = {
     'size',
@@ -3700,7 +3700,7 @@ class _ProgramEmitter {
   /// A member call's value, on the instruction set that exists.
   ///
   /// `size`, `rows` and `cols` fold to a literal because a shape is a compile-time constant
-  /// (`Script Language.md:131`); `sum` is one n-ary `Add` over the elements (`:132`); `dot` is a
+  /// (`Script Language.md:139`); `sum` is one n-ary `Add` over the elements (`:132`); `dot` is a
   /// multiply-and-accumulate over the elements (`:133`); and `floor`/`ceil`/`round` are the whole
   /// numbers below, above and nearest, computed exactly from `Modulo`/`Add`/`Subtract`/`Negate`
   /// because Q16.16's fractional word is its own remainder (`:134`).
@@ -3711,7 +3711,7 @@ class _ProgramEmitter {
       _refuse(
         call.line,
         '"$member" is no member: size, sum, dot, rows, cols, floor, ceil and round are the whole '
-        'of them (Script Language.md:130-136)',
+        'of them (Script Language.md:139-144)',
       );
     }
     final subject = ctx.scope.lookup(callee.name);
@@ -3719,7 +3719,7 @@ class _ProgramEmitter {
       _refuse(
         call.line,
         '"${callee.name}" is not declared, and a member call takes the value to its left as its '
-        'subject (Script Language.md:136)',
+        'subject (Script Language.md:144)',
       );
     }
     final expected = member == 'dot' ? 1 : 0;
@@ -3764,7 +3764,7 @@ class _ProgramEmitter {
           _refuse(
             argument.line,
             '"${other.name}" is ${other.type.text} and "dot" takes a vector of the subject\'s own '
-            'n, ${subject.type.text} (Script Language.md:133)',
+            'n, ${subject.type.text} (Script Language.md:141)',
           );
         }
         for (var at = 0; at < subject.cells; at++) {
@@ -3801,11 +3801,11 @@ class _ProgramEmitter {
     _refuse(
       line,
       'this member acts on $what, and "${subject.name}" is ${subject.type.text} '
-      '(Script Language.md:130-136)',
+      '(Script Language.md:139-144)',
     );
   }
 
-  /// `floor`, `ceil` and `round` of a scalar cell (`Script Language.md:134`).
+  /// `floor`, `ceil` and `round` of a scalar cell (`Script Language.md:142`).
   ///
   /// A Q16.16 word is a whole number of 1/65536, so its fractional part is `x Modulo 2^16`,
   /// shifted into `[0, 2^16)` and subtracted: `floor(x) = x - frac`. `ceil(x) = -floor(-x)` and
@@ -3852,7 +3852,7 @@ class _ProgramEmitter {
       if (span == null || span < 0 || span > 0xFFFF) {
         _refuse(
           call.line,
-          '`delay` takes a written span of 0 to 65,535 ms (Script Language.md:129)',
+          '`delay` takes a written span of 0 to 65,535 ms (Script Language.md:196)',
         );
       }
       _emit('Delay', literalParameter: span);
@@ -3868,7 +3868,7 @@ class _ProgramEmitter {
     if (function == null) {
       _refuse(
         call.line,
-        '"$name" is neither a declared function nor a builtin (Script Language.md:122)',
+        '"$name" is neither a declared function nor a builtin (Script Language.md:189)',
       );
     }
     final out = _call(call, ctx);
@@ -3889,7 +3889,7 @@ class _ProgramEmitter {
     final declaration = front.bodies[function]!;
     // The targets are resolved BEFORE the call: a store into an alias reads the field into its
     // cells first, and that access uses the stack, so it has to stand where the stack is empty
-    // (Script Language.md:87).
+    // (Script Language.md:92).
     final destinations = <_ProgramSlot?>[
       for (final target in statement.targets)
         target is ScriptDiscard ? null : _target(target, ctx),
@@ -4011,7 +4011,7 @@ class _ProgramEmitter {
   }
 
   /// `{x: 1, y: 2}` as a call's argument: the literal's cells reach the callee in the struct's
-  /// declaration order, exactly as a declaration fills them (`Script Language.md:170`: "a struct
+  /// declaration order, exactly as a declaration fills them (`Script Language.md:178`: "a struct
   /// argument fills the parameters a field at a time in field order").
   ///
   /// The parameter names the struct, so the literal needs no destination slot of its own: each
@@ -4030,7 +4030,7 @@ class _ProgramEmitter {
       _refuse(
         value.line,
         'braces fill a struct literal, and this argument\'s parameter is '
-        '${parameter.text} (Script Language.md:121-124)',
+        '${parameter.text} (Script Language.md:130-132)',
       );
     }
     final ordered = _orderedFields(struct, value);
@@ -4100,7 +4100,7 @@ class _ProgramEmitter {
     if (function == null) {
       _refuse(
         call.line,
-        '"$name" is neither a declared function nor a builtin (Script Language.md:122)',
+        '"$name" is neither a declared function nor a builtin (Script Language.md:189)',
       );
     }
     final out = _call(call, ctx);
@@ -4278,7 +4278,7 @@ class _ProgramEmitter {
         return ScriptType.vector(bracket.elements.length);
       case ScriptStructLiteral():
         // A struct literal takes its type from the declaration it fills; the compile reads the
-        // destination's cells, not an inferred one (`Script Language.md:121-124`).
+        // destination's cells, not an inferred one (`Script Language.md:130-132`).
         return const ScriptType.number();
     }
     return const ScriptType.number();

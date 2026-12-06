@@ -464,7 +464,7 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 2,
   ),
   ScriptRefusalCase(
-    // `i++` is a statement (`Script Language.md:161-164`) and is no expression, so a line that
+    // `i++` is a statement (`Script Language.md:170`) and is no expression, so a line that
     // spells it inside one is refused where it stands.
     name: 'statement: `i++` inside an expression',
     text: 'index i = 0\nindex j = 0\nj = i++\n',
@@ -472,7 +472,7 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 3,
   ),
   ScriptRefusalCase(
-    // `Script Language.md:121-124`: a field the struct has that the literal leaves out is refused
+    // `Script Language.md:130-132`: a field the struct has that the literal leaves out is refused
     // with `SCRIPT_COMPILE_STRUCT_FIELDS` and the declaration.
     name: 'expression: a struct literal that leaves a field out',
     text: 'struct Sample:\n\tnumber x\n\tnumber y\n\nSample s = {x: 1}\n',
@@ -480,7 +480,7 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 5,
   ),
   ScriptRefusalCase(
-    // `switch` is a statement (`Script Language.md:42,145`); its block holds `case` and `default`
+    // `switch` is a statement (`Script Language.md:42,153`); its block holds `case` and `default`
     // lines only, so a statement standing there is refused where it stands.
     name: 'statement: a `switch` body line that is no case',
     text: 'number n = 0\nswitch (n):\n\tn = 1\n',
@@ -488,7 +488,7 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 3,
   ),
   ScriptRefusalCase(
-    // `Script Language.md:116`: `.*` acts on two operands of one shape, so a pair that is not one
+    // `Script Language.md:124`: `.*` acts on two operands of one shape, so a pair that is not one
     // shape is refused by name rather than lowered to a different program.
     name: 'operator: `.*` on two vectors of different lengths',
     text: 'vector<3> a = [1, 2, 3]\nvector<2> b = [1, 2]\nvector<3> c = a .* b\n',
@@ -496,7 +496,7 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
     line: 3,
   ),
   ScriptRefusalCase(
-    // `Script Language.md:126,59`: a subscript takes one number, and a second one names a matrix
+    // `Script Language.md:134,59`: a subscript takes one number, and a second one names a matrix
     // column; on a vector that pair is a shape refusal, not a second element form.
     name: 'subscript: a row and a column on a vector',
     text: 'vector<3> v = [1, 2, 3]\nnumber n = v[0, 1]\n',
@@ -506,7 +506,7 @@ const List<ScriptRefusalCase> scriptRefusalCorpus = [
 ];
 
 /// The warning corpus: a loop whose trip count cannot be proven still compiles
-/// (`Script Language.md:119`).
+/// (`Script Language.md:186`).
 const List<ScriptRefusalCase> scriptWarningCorpus = [
   ScriptRefusalCase(
     name: 'while: a condition that is not a literal',

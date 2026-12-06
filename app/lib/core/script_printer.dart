@@ -8,7 +8,7 @@
 /// What the text keeps, and what it does not:
 ///  * a bracketed literal prints `[a, b, c]`, a matrix literal prints its bracketed rows,
 ///    `[[1, 2, 3], [4, 5, 6]]`, and a struct literal prints its named entries, `{x: 0, y: 1}`
-///    (`Script Language.md:58,66-67,128`);
+///    (`Script Language.md:58,66-67,136`);
 ///  * a number prints in the shortest form that re-reads as the same Q16.16 word
 ///    (`Script Language.md:66,73`): `1.50` prints `1.5`, and a hex literal prints in decimal
 ///    because decimal is always the shorter of the two (`0xFF` prints `255`). The tree's
@@ -71,7 +71,7 @@ class ScriptPrintRefusal implements Exception {
 String printScript(ScriptProgram program) =>
     _ScriptPrinter().printProgram(program);
 
-// The expression levels, loosest first, exactly as `Script Language.md:85-93` binds them.
+// The expression levels, loosest first, exactly as `Script Language.md:106-114` binds them.
 const int _precOr = 1;
 const int _precAnd = 2;
 const int _precEquality = 3;

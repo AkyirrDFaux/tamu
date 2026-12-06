@@ -462,7 +462,7 @@ void main() {
       const text = 'g := @Panel.Gain\nnumber x\ng = 1\nx = g\n';
       final compiled = compileScriptText(text, fields: fields).compiled!;
       // The body carries one access per use of the name, and ONE link: an alias
-      // is the field's address, not a copy of it (Script Language.md:87).
+      // is the field's address, not a copy of it (Script Language.md:92).
       expect(compiled.source.bindings, hasLength(1));
       expect(compiled.source.bindings.single.target, 0x01820600);
       expect(compiled.source.bindings.single.length, 4);

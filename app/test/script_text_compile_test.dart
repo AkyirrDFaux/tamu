@@ -395,7 +395,7 @@ void main() {
     test('a read of the name is one ReadField against its link', () {
       const text = 'v := @Block.Field\nnumber n\nn = v\n';
       final compiled = compileScriptText(text, fields: fields).compiled!;
-      // An alias is the field's address (Script Language.md:87), so the file
+      // An alias is the field's address (Script Language.md:92), so the file
       // carries one link and a live access that indexes it.
       expect(compiled.source.bindings, hasLength(1));
       expect(compiled.source.bindings.single.target, 0x0102);

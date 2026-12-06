@@ -1,7 +1,7 @@
 /// The one naming rule: an underscore in a written name is a space in the stored name.
 ///
 /// `Docs/Services/Register.md:29` states the rule where names are made and
-/// `Docs/Services/Script Language.md:92` states it for `@Block.Field`. This file asserts the three
+/// `Docs/Services/Script Language.md:100` states it for `@Block.Field`. This file asserts the three
 /// situations the card names, through the one function in `lib/core/name_fold.dart`:
 ///
 ///  * a stored `Lux value` is reached by a written `Lux_value`;

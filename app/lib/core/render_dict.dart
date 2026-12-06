@@ -116,7 +116,7 @@ List<String>? renderDictKeyNames(int type) => switch (type) {
 ///
 /// `name` is the script's own spelling, so it is folded with [foldScriptName] first: every `_`
 /// stands for the space the stored name holds (`Colour_1` is `Colour 1`), exactly as `Block.Field`
-/// is compared (`Script Language.md:92`). The lookup is on the NAMES the dictionary declares - the
+/// is compared (`Script Language.md:100`). The lookup is on the NAMES the dictionary declares - the
 /// index is an implementation detail of the dict, the name is the contract - so a key that moves
 /// keeps its name.
 int? renderDictKeyIndexOf(int type, String name) {

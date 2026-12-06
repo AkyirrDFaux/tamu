@@ -1,11 +1,11 @@
 /// A store written inside a `switch` arm is a store, and a call written in one is a call.
 ///
-/// `Script Language.md:158-160` makes a `case`/`default` body a statement list, so a walk that
+/// `Script Language.md:166-168` makes a `case`/`default` body a statement list, so a walk that
 /// steps into an `if`/`while`/`for` body has to step into an arm's body too. Two walkers were still
 /// missing that case after fd918b3:
 ///
 /// - `_ProgramFrontEnd._scanStoredAliases` decides which alias names the body stores into, and the
-///   compile refuses a store into a read-only field by NAME (`Script Language.md:83`). An arm was
+///   compile refuses a store into a read-only field by NAME (`Script Language.md:104`). An arm was
 ///   invisible to it, so `v := @Panel.Locked` + `switch (mode): case 0: v = 1` compiled to a
 ///   `WriteField` against a read-only field instead of refusing - the defect this file pins.
 /// - `_Analyzer._callsInStatement` is the analysis's own call list, feeding the recursion walk
@@ -54,7 +54,7 @@ List<String> stream(ScriptDocumentCompile result) => [
 /// The refusal the alias scan raises for a store into the read-only field, as the compile states it.
 const String readOnlyRefusal =
     'SCRIPT_COMPILE_READ_ONLY_BINDING (line 1): the alias "v" is stored into, and '
-    '@Panel.Locked is read-only: the write cannot succeed (Script Language.md:83)';
+    '@Panel.Locked is read-only: the write cannot succeed (Script Language.md:104)';
 
 void main() {
   group('a read-only alias stored inside a switch arm', () {

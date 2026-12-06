@@ -28,7 +28,7 @@ import 'package:tamuapp/core/types.dart';
 
 import 'support/sha256.dart';
 
-/// The device metadata the compile resolves a `@Block.Field` against (`Script Language.md:96`):
+/// The device metadata the compile resolves a `@Block.Field` against (`Script Language.md:104`):
 /// one scalar field. `@6.2` is this entry.
 const Map<String, ScriptFieldBinding> panel = {
   'Panel.Lux': ScriptFieldBinding(

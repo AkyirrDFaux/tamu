@@ -28,7 +28,7 @@ import 'script_diagnostics.dart';
 
 /// One field the device's block reports, with the type its cells hold.
 ///
-/// `Script Language.md:81`: "A struct binds when its fields match the block's keys exactly, in
+/// `Script Language.md:102`: "A struct binds when its fields match the block's keys exactly, in
 /// count, type and order".
 class ScriptBlockField {
   const ScriptBlockField(this.name, this.type);
@@ -66,7 +66,7 @@ class ScriptAnalysis {
       .toList(growable: false);
 }
 
-/// A callable's shape, as `Script Language.md:111-113` and the builtin table state it.
+/// A callable's shape, as `Script Language.md:174-176` and the builtin table state it.
 class _Signature {
   const _Signature({
     required this.parameters,
@@ -83,7 +83,7 @@ class _Signature {
   final int? minimumArguments;
 }
 
-/// `Script Language.md:123-130`, the names the language predeclares.
+/// `Script Language.md:189-197`, the names the language predeclares.
 const Map<String, _Signature> _builtins = {
   'min': _Signature(parameters: 0, results: 1, minimumArguments: 2),
   'max': _Signature(parameters: 0, results: 1, minimumArguments: 2),
@@ -123,7 +123,7 @@ class _Analyzer {
 
   /// A name whose value is a literal the compile can read: a `const` whose value is a literal, or a
   /// variable declared with a literal initializer and never stored into anywhere in the program
-  /// (`Script Language.md:133`: "A `for` whose bound the compile can read ... is proven").
+  /// (`Script Language.md:200`: "A `for` whose bound the compile can read ... is proven").
   ///
   /// `:119`'s "a literal" is read as "known at compile time", because the document's own bounded
   /// loop example (`:132-141`) binds its limit to `index n = 4` and calls that proven.
@@ -247,7 +247,7 @@ class _Analyzer {
 
   /// The compile-time view of an alias's field, when the caller's block metadata states it.
   ///
-  /// An alias carries no type (`Script Language.md:87`): what a cell holds is the field's own
+  /// An alias carries no type (`Script Language.md:92`): what a cell holds is the field's own
   /// business, and the app reads it from the Register. With the device's keys in hand the view is
   /// their count and type - one key is a scalar, several are that many number cells - and without
   /// them it is unknown, so no check may refuse on it.
@@ -294,7 +294,7 @@ class _Analyzer {
   }
 
   /// The type of [expression], or null where the front end cannot tell and therefore must not
-  /// refuse (`Script Language.md:117` is about a shape, not an inferred type).
+  /// refuse (`Script Language.md:184` is about a shape, not an inferred type).
   ScriptType? _typeOf(ScriptExpression expression) {
     switch (expression) {
       case ScriptLiteral literal:
@@ -305,7 +305,7 @@ class _Analyzer {
         return null;
       case ScriptStructLiteral():
         // A struct literal takes its type from the declaration it fills
-        // (`Script Language.md:121-124`), so the literal itself names none.
+        // (`Script Language.md:130-132`), so the literal itself names none.
         return null;
       case ScriptNameRef name:
         final base = _lookup(name.name);
@@ -382,7 +382,7 @@ class _Analyzer {
     return null;
   }
 
-  /// The type a member call yields (`Script Language.md:129-136`).
+  /// The type a member call yields (`Script Language.md:137-144`).
   ///
   /// `v.size()`, `m.rows()` and `m.cols()` are compile-time counts, `v.sum()`, `a.dot(b)` and the
   /// three rounding members are numbers.
@@ -543,7 +543,7 @@ class _Analyzer {
             broken.line,
             broken.column,
             '`break` leaves the innermost loop, and this `break` is outside one '
-            '(Script Language.md:109)',
+            '(Script Language.md:152)',
           );
         }
       case ScriptSwitch selection:
@@ -557,7 +557,7 @@ class _Analyzer {
             returned.column,
             'this `return` carries ${returned.values.length} value(s), but the function states '
             '$expected result(s): a body carries every result on every path '
-            '(Script Language.md:113)',
+            '(Script Language.md:176)',
           );
         }
         for (final value in returned.values) {
@@ -569,7 +569,7 @@ class _Analyzer {
     }
   }
 
-  /// `Script Language.md:120`: a constant is read-only. An alias is the field itself, so whether a
+  /// `Script Language.md:187`: a constant is read-only. An alias is the field itself, so whether a
   /// store into it may land is the field's own flag, which only the compile - holding the device's
   /// metadata - can refuse (`SCRIPT_COMPILE_READ_ONLY_NAME`).
   void _checkStore(ScriptLvalue target) {
@@ -580,7 +580,7 @@ class _Analyzer {
         target.line,
         target.column,
         '`$name` is a constant, so a store to it is refused with '
-        '`SCRIPT_COMPILE_READ_ONLY_NAME` (Script Language.md:120)',
+        '`SCRIPT_COMPILE_READ_ONLY_NAME` (Script Language.md:187)',
       );
       return;
     }
@@ -593,7 +593,7 @@ class _Analyzer {
           target.line,
           target.column,
           'a second subscript names a matrix column, and `$name` is '
-          '${declared == null ? 'no matrix' : '`${declared.text}`'} (Script Language.md:126)',
+          '${declared == null ? 'no matrix' : '`${declared.text}`'} (Script Language.md:134)',
         );
         return;
       }
@@ -604,7 +604,7 @@ class _Analyzer {
           ScriptDiagnostics.indexRange,
           target.line,
           target.column,
-          'the row $index is outside `${declared.text}` (Script Language.md:117,126)',
+          'the row $index is outside `${declared.text}` (Script Language.md:184,134)',
         );
       }
       if (target.secondIndex! < 0 || target.secondIndex! >= columns) {
@@ -613,7 +613,7 @@ class _Analyzer {
           target.line,
           target.column,
           'the column ${target.secondIndexSource} is outside `${declared.text}` '
-          '(Script Language.md:117,126)',
+          '(Script Language.md:184,134)',
         );
       }
       return;
@@ -624,7 +624,7 @@ class _Analyzer {
         ScriptDiagnostics.subscriptShape,
         target.line,
         target.column,
-        '`${declared.text}` takes a row and a column, `m[1, 0] = 3` (Script Language.md:126), and '
+        '`${declared.text}` takes a row and a column, `m[1, 0] = 3` (Script Language.md:134), and '
         'this store names one index',
       );
       return;
@@ -637,7 +637,7 @@ class _Analyzer {
           target.line,
           target.column,
           'the subscript $index is outside `vector<$length>`: an index at or above n is an error, '
-          'and nothing is written (Script Language.md:117)',
+          'and nothing is written (Script Language.md:184)',
         );
       }
     }
@@ -662,7 +662,7 @@ class _Analyzer {
       ? const ScriptType.number()
       : null;
 
-  /// `Script Language.md:111-113`: a results-assignment takes one target per result.
+  /// `Script Language.md:174-176`: a results-assignment takes one target per result.
   void _checkResults(ScriptResultAssign assignment) {
     final signature = _signatureOf(assignment.call.callee);
     if (signature == null) return;
@@ -673,12 +673,12 @@ class _Analyzer {
         assignment.column,
         '`${assignment.call.callee.text}` states ${signature.results} result(s), but this takes '
         '${assignment.targets.length}: a `-` in a position drops a result while keeping the count '
-        '(Script Language.md:113)',
+        '(Script Language.md:180)',
       );
     }
   }
 
-  /// `switch` (`Script Language.md:145-160`): the selector is a scalar, no case value is written
+  /// `switch` (`Script Language.md:153-168`): the selector is a scalar, no case value is written
   /// twice, at most one `default` is written, and every arm's body is walked in its own scope. A
   /// case's body ends at the next case, so nothing falls through.
   void _switch(ScriptSwitch selection) {
@@ -690,7 +690,7 @@ class _Analyzer {
         selection.line,
         selection.column,
         'the selector is `${selector.text}`, and a `switch` takes a scalar: a case compares one '
-        'value (Script Language.md:146)',
+        'value (Script Language.md:154)',
       );
     }
     final seen = <String>{};
@@ -704,7 +704,7 @@ class _Analyzer {
             arm.line,
             arm.column,
             'a second `default` could never run: at most one is written '
-            '(Script Language.md:158)',
+            '(Script Language.md:166)',
           );
         }
         sawDefault = true;
@@ -721,7 +721,7 @@ class _Analyzer {
             arm.line,
             arm.column,
             'this case value is written twice, so the second could never run '
-            '(Script Language.md:158)',
+            '(Script Language.md:166)',
           );
         }
       }
@@ -748,7 +748,7 @@ class _Analyzer {
         ScriptDiagnostics.conditionType,
         condition.line,
         condition.column,
-        'a condition is a `bool`, and this one is `${type.text}` (Script Language.md:103)',
+        'a condition is a `bool`, and this one is `${type.text}` (Script Language.md:146)',
       );
     }
   }
@@ -787,7 +787,7 @@ class _Analyzer {
               index.line,
               index.column,
               '`${type.text}` takes one subscript, and this one names a row and '
-              'a column: a matrix is `matrix<r, c>` (Script Language.md:59,126)',
+              'a column: a matrix is `matrix<r, c>` (Script Language.md:59,134)',
             );
             break;
           }
@@ -798,7 +798,7 @@ class _Analyzer {
               index.line,
               index.column,
               'the subscript ${index.indexSource} is outside `vector<$length>`: an index at or '
-              'above n is an error, and nothing is written (Script Language.md:117)',
+              'above n is an error, and nothing is written (Script Language.md:184)',
             );
           }
         } else if (type != null && type.kind == ScriptTypeKind.matrix) {
@@ -807,7 +807,7 @@ class _Analyzer {
               ScriptDiagnostics.subscriptShape,
               index.line,
               index.column,
-              '`${type.text}` takes a row and a column, `m[1, 0]` (Script Language.md:126), and '
+              '`${type.text}` takes a row and a column, `m[1, 0]` (Script Language.md:134), and '
               'this subscript names one index',
             );
             break;
@@ -819,7 +819,7 @@ class _Analyzer {
               ScriptDiagnostics.indexRange,
               index.line,
               index.column,
-              'the row ${index.indexSource} is outside `${type.text}` (Script Language.md:117,126)',
+              'the row ${index.indexSource} is outside `${type.text}` (Script Language.md:184,134)',
             );
           }
           if (index.secondIndex! < 0 || index.secondIndex! >= columns) {
@@ -828,7 +828,7 @@ class _Analyzer {
               index.line,
               index.column,
               'the column ${index.secondIndexSource} is outside `${type.text}` '
-              '(Script Language.md:117,126)',
+              '(Script Language.md:184,134)',
             );
           }
         }
@@ -856,7 +856,7 @@ class _Analyzer {
         right.matrixColumns == columns;
   }
 
-  /// `Script Language.md:115-120`: `.*`/`./` are element by element on two operands of one shape,
+  /// `Script Language.md:124-128`: `.*`/`./` are element by element on two operands of one shape,
   /// and `*`/`/` between two compounds are refused because the product of two vectors is no vector.
   void _checkElementwise(ScriptBinary binary) {
     final left = _typeOf(binary.left);
@@ -896,7 +896,7 @@ class _Analyzer {
           binary.column,
           '`${binary.opText}` between `${left.text}` and `${right.text}` is refused, because the '
           'product of two vectors is no vector; `.*` and `./` are the element-by-element pair '
-          '(Script Language.md:118)',
+          '(Script Language.md:126)',
         );
       }
       return;
@@ -910,7 +910,7 @@ class _Analyzer {
         binary.column,
         '`${binary.opText}` acts on two operands of one shape - two `vector<n>` of one n, or two '
         '`matrix<r, c>` of one r and one c - and this pair is `${left.text}` and `${right.text}` '
-        '(Script Language.md:116)',
+        '(Script Language.md:124)',
       );
     }
   }
@@ -1034,7 +1034,7 @@ class _Analyzer {
         callee.line,
         callee.column,
         '`${callee.name}` is neither a declared function nor a builtin: a builtin needs no '
-        'declaration, so every other call needs one (Script Language.md:122)',
+        'declaration, so every other call needs one (Script Language.md:189)',
       );
       return;
     }
@@ -1051,10 +1051,10 @@ class _Analyzer {
         callee.line,
         callee.column,
         '`${callee.text}` takes $expects argument(s), and this call passes '
-        '${call.arguments.length} (Script Language.md:111-130)',
+        '${call.arguments.length} (Script Language.md:174-194)',
       );
     }
-    // `Script Language.md:112`: "a struct argument fills the parameters a field at a time in field
+    // `Script Language.md:178`: "a struct argument fills the parameters a field at a time in field
     // order", so a literal in an argument position is read against the parameter it fills, exactly
     // as a declaration's initializer is (`:121-124`). A literal that names a field the struct does
     // not have, or leaves one out, is refused here rather than reaching the lowering.
@@ -1077,7 +1077,7 @@ class _Analyzer {
     }
   }
 
-  /// `Script Language.md:129-136`: every builtin that acts on a value hangs off the value it acts
+  /// `Script Language.md:137-144`: every builtin that acts on a value hangs off the value it acts
   /// on, and "a name that is no member is refused where it stands, because the list above is the
   /// whole of them".
   void _checkMemberCall(ScriptCall call) {
@@ -1089,7 +1089,7 @@ class _Analyzer {
         callee.line,
         callee.column,
         '`${callee.name}` is not declared, and a member call takes the value to its left as its '
-        'subject (Script Language.md:136)',
+        'subject (Script Language.md:144)',
       );
       return;
     }
@@ -1100,7 +1100,7 @@ class _Analyzer {
         callee.line,
         callee.column,
         '`$member` is no member: `size`, `sum`, `dot`, `rows`, `cols`, `floor`, `ceil` and '
-        '`round` are the whole of them (Script Language.md:130-136)',
+        '`round` are the whole of them (Script Language.md:139-144)',
       );
       return;
     }
@@ -1111,7 +1111,7 @@ class _Analyzer {
         callee.line,
         callee.column,
         '`${callee.text}` takes $arity argument(s), and this call passes '
-        '${call.arguments.length} (Script Language.md:130-136)',
+        '${call.arguments.length} (Script Language.md:139-144)',
       );
     }
     final required = switch (member) {
@@ -1133,7 +1133,7 @@ class _Analyzer {
         callee.line,
         callee.column,
         '`$member` acts on $what, and `${callee.name}` is `${subject.text}` '
-        '(Script Language.md:130-136)',
+        '(Script Language.md:139-144)',
       );
       return;
     }
@@ -1148,7 +1148,7 @@ class _Analyzer {
             argument.line,
             argument.column,
             '`dot` takes a `vector<n>` of the subject\'s own n, and this pair is '
-            '`${subject.text}` and `${argumentType.text}` (Script Language.md:133)',
+            '`${subject.text}` and `${argumentType.text}` (Script Language.md:141)',
           );
         }
       }
@@ -1213,7 +1213,7 @@ class _Analyzer {
           line,
           column,
           'braces fill a struct\'s fields by name, and `${declared.text}` is no struct '
-          '(Script Language.md:121-124)',
+          '(Script Language.md:130-132)',
         );
         return;
       }
@@ -1227,7 +1227,7 @@ class _Analyzer {
             field.line,
             field.column,
             '`${declared.text}` has no field `${field.name}`, so the literal names one the struct '
-            'does not have (Script Language.md:124)',
+            'does not have (Script Language.md:132)',
           );
         }
         if (!written.add(field.name)) {
@@ -1236,7 +1236,7 @@ class _Analyzer {
             field.line,
             field.column,
             'the literal names `${field.name}` twice, and every field of the struct is named once '
-            '(Script Language.md:122)',
+            '(Script Language.md:130)',
           );
         }
       }
@@ -1248,7 +1248,7 @@ class _Analyzer {
             column,
             '`${declared.text}` states ${struct.fields.length} field(s) and this literal leaves '
             'out `${field.name}`: every field of the struct is named in it '
-            '(Script Language.md:122,124)',
+            '(Script Language.md:130,132)',
           );
         }
       }
@@ -1276,7 +1276,7 @@ class _Analyzer {
             line,
             column,
             '`${declared.text}` holds $rows row(s), and this literal writes '
-            '${value.elements.length} (Script Language.md:86,128)',
+            '${value.elements.length} (Script Language.md:90,136)',
           );
           return;
         }
@@ -1287,7 +1287,7 @@ class _Analyzer {
               row.line,
               row.column,
               'a `${declared.text}` literal is bracketed rows, `[[1, 2, 3], [4, 5, 6]]`, and this '
-              'row is no bracketed list (Script Language.md:128)',
+              'row is no bracketed list (Script Language.md:136)',
             );
             continue;
           }
@@ -1297,7 +1297,7 @@ class _Analyzer {
               row.line,
               row.column,
               '`${declared.text}` holds $columns column(s) per row, and this row writes '
-              '${row.elements.length} (Script Language.md:86,128)',
+              '${row.elements.length} (Script Language.md:90,136)',
             );
           }
         }
@@ -1371,7 +1371,7 @@ class _Analyzer {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Loops (`Script Language.md:119`)
+  // Loops (`Script Language.md:186`)
   // ---------------------------------------------------------------------------------------------
 
   ScriptLoopTermination _whileTermination(ScriptWhile loop) {
@@ -1382,7 +1382,7 @@ class _Analyzer {
           loop.line,
           loop.column,
           'the `while (true)` on line ${loop.line} is proven never to end, and its body holds no '
-          '`yield`, `delay` or `end`, so no pass can end (Script Language.md:119)',
+          '`yield`, `delay` or `end`, so no pass can end (Script Language.md:186)',
         );
       }
       return ScriptLoopTermination.neverEnds;
@@ -1400,7 +1400,7 @@ class _Analyzer {
           loop.line,
           loop.column,
           'the `for` on line ${loop.line} is proven never to end, and its body holds no `yield`, '
-          '`delay` or `end`, so no pass can end (Script Language.md:119)',
+          '`delay` or `end`, so no pass can end (Script Language.md:186)',
         );
       }
       return ScriptLoopTermination.neverEnds;
@@ -1415,11 +1415,11 @@ class _Analyzer {
     return ScriptLoopTermination.undecidable;
   }
 
-  /// `Script Language.md:133`: "A `for` whose bound the compile can read ... is proven."
+  /// `Script Language.md:200`: "A `for` whose bound the compile can read ... is proven."
   ///
   /// A literal is readable, and so is a name the compile can read through: a `const` whose value is
   /// a literal, or a variable whose declaration wrote a literal and whose value no store has changed
-  /// ([:119](`Script Language.md:119`) states the same rule as "bound is a literal"; the document's
+  /// ([:119](`Script Language.md:186`) states the same rule as "bound is a literal"; the document's
   /// own bounded-loop example at `:132-141` gives that `for` a bound read from `index n = 4` and
   /// calls it proven, so "literal" here is the value, not the spelling).
   ///
@@ -1437,7 +1437,7 @@ class _Analyzer {
         // `const`. A name a scope holds is that scope's value, so a `const` of the same name is
         // shadowed and the compile may not read through to its literal - only the declaration's
         // own literal is readable. The document does not define shadowing, so this is the
-        // conservative reading of `Script Language.md:133`.
+        // conservative reading of `Script Language.md:200`.
         if (_holdsName(name.name) || _aliases.containsKey(name.name)) return false;
         return _constants[name.name]?.value is ScriptLiteral;
       default:
@@ -1532,7 +1532,7 @@ class _Analyzer {
     return ScriptLoopTermination.undecidable;
   }
 
-  /// `Script Language.md:119`: "A loop whose limit comes from a binding warns that its trip count
+  /// `Script Language.md:186`: "A loop whose limit comes from a binding warns that its trip count
   /// cannot be proven, and still compiles."
   void _warnUnproven(int line, int column, String loop) {
     _diagnostics.add(
@@ -1544,7 +1544,7 @@ class _Analyzer {
         message:
             '$loop cannot have its trip count proven, so it is a warning and the file is still '
             'written; where its body holds no `yield`, `delay` or `end` it may hold the pass to '
-            'the instruction budget (Script Language.md:119)',
+            'the instruction budget (Script Language.md:186)',
       ),
     );
   }
@@ -1556,7 +1556,7 @@ class _Analyzer {
       expression is ScriptLiteral && expression.boolean == false;
 
   /// Whether [body] can end a pass: a `yield`, an `end`, or a call to the `delay` builtin
-  /// (`Script Language.md:109,129`).
+  /// (`Script Language.md:152,196`).
   bool _hasPassEnder(List<ScriptStatement> body) {
     for (final statement in body) {
       switch (statement) {
@@ -1591,7 +1591,7 @@ class _Analyzer {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Recursion (`Script Language.md:115`)
+  // Recursion (`Script Language.md:178`)
   // ---------------------------------------------------------------------------------------------
 
   void _checkRecursion() {
@@ -1621,7 +1621,7 @@ class _Analyzer {
           first.line,
           first.column,
           'the call cycle ${cycle.join(' -> ')} is refused: a frame is never live twice '
-          '(Script Language.md:115)',
+          '(Script Language.md:178)',
         );
       }
       return;
@@ -1685,7 +1685,7 @@ class _Analyzer {
         }
       // The selector is evaluated once and lowered before the arms, so a call written in it is an
       // edge; an arm's body is statements, so a call written there is one too
-      // (`Script Language.md:145-160`). An arm's value is a literal (`:43`), never an expression.
+      // (`Script Language.md:153-168`). An arm's value is a literal (`:43`), never an expression.
       case ScriptSwitch selection:
         _callsInExpression(selection.selector, calls);
         for (final arm in selection.cases) {

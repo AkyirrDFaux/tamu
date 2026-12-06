@@ -21,7 +21,7 @@ import 'package:tamuapp/core/script_write.dart';
 import 'package:tamuapp/core/script_write_conflicts.dart';
 import 'package:tamuapp/ui/script_widgets.dart';
 
-/// The device metadata the compile resolves a field against (`Script Language.md:96`).
+/// The device metadata the compile resolves a field against (`Script Language.md:104`).
 ///
 /// The writer map itself never reads this - it compares the names the texts write - but the
 /// "nothing is prevented" case compiles the conflicting pair, and a compile needs the device's

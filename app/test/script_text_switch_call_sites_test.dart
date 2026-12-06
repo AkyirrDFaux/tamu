@@ -6,7 +6,7 @@
 /// so every statement that can hold a call has to be walked there: a callee the walk misses is laid
 /// out nowhere and `_Compiler._resolve` reads `_laidOut` out of range, which reaches the caller as a
 /// `RangeError` rather than an image or a named refusal. A `switch` is
-/// `switch "(" expression ")" ":" case+` (`Script Language.md:42,146`) whose arms hold statements
+/// `switch "(" expression ")" ":" case+` (`Script Language.md:42,154`) whose arms hold statements
 /// (`:158-160`), so the selector and every `case`/`default` body are call sites. A `case` line
 /// carries a literal, never an expression (`:43,158`), so there is no third site.
 library;

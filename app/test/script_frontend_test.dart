@@ -161,7 +161,7 @@ void main() {
   });
 
   group('a bound the compile can read', () {
-    // `Script Language.md:133`: "A `for` whose bound the compile can read, so it is proven and runs
+    // `Script Language.md:200`: "A `for` whose bound the compile can read, so it is proven and runs
     // to completion in one pass." The document's own example binds that bound to `index n = 4`, so a
     // name holding a literal the compile knows is a bound it can read.
     test('the document\'s bounded-loop example proves its `for`', () {
@@ -190,7 +190,7 @@ void main() {
     // A `const` is not the only holder of a name: `_lookup` is scope-first, so a name a scope
     // holds is that scope's value. The document does not define shadowing, so the conservative
     // rule applies - the compile may read only the declaration's own literal, never through a
-    // shadowing name to the const of the same name (`Script Language.md:133`).
+    // shadowing name to the const of the same name (`Script Language.md:200`).
     test('a parameter that shadows a `const` is not a bound the compile can read', () {
       final result = parseScriptText(
         'const index LIMIT = 4\n'

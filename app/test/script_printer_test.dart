@@ -107,7 +107,7 @@ String shape(Object? node) {
 }
 
 /// The document's own two examples, which must print back byte for byte
-/// (`Docs/Services/Script Language.md:132-156`).
+/// (`Docs/Services/Script Language.md:198-225`).
 const String _docLoopExample =
     'index n = 4\n'
     'number total = 0\n'
@@ -132,7 +132,7 @@ ScriptProgram parseValid(String text) {
 }
 
 /// A source that parses to a tree, warnings allowed: an undecidable loop warns and still compiles
-/// (`Script Language.md:119`).
+/// (`Script Language.md:186`).
 ScriptProgram parseClean(String text) {
   final result = parseScriptText(text);
   expect(result.errors, isEmpty, reason: result.report);
@@ -186,7 +186,7 @@ void main() {
               reason: 'the leading run is tabs only: "$line"',
             );
             expect(line, isNot(contains(';')), reason: 'no semicolon: "$line"');
-            // A brace appears only in a struct literal (`Script Language.md:124`); everywhere
+            // A brace appears only in a struct literal (`Script Language.md:132`); everywhere
             // else a block is indentation.
             if (line.contains('{') || line.contains('}')) {
               expect(
@@ -202,7 +202,7 @@ void main() {
 
     test('the document\'s loop example prints byte for byte', () {
       // The example's bound is `index n = 4`, which the analysis does not read as a literal, so it
-      // warns about the trip count and still compiles (`Script Language.md:119`).
+      // warns about the trip count and still compiles (`Script Language.md:186`).
       expect(printScript(parseClean(_docLoopExample)), _docLoopExample);
     });
 

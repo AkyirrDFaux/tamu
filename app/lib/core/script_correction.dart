@@ -24,20 +24,20 @@ import 'script_scope.dart';
 /// The stable names a correction reports, in the front end's vocabulary.
 abstract final class ScriptCorrectionNames {
   /// `name = @Block.Field`: the line stores into a name nothing declares and its right side is a
-  /// block field, so the operator is the one that links (`Script Language.md:87-89`).
+  /// block field, so the operator is the one that links (`Script Language.md:92-96`).
   static const linkNotStore = 'SCRIPT_CORRECT_LINK_NOT_STORE';
 
   /// `name := value`: `:=` links a name to a field, and this right side is a value.
   static const storeNotLink = 'SCRIPT_CORRECT_STORE_NOT_LINK';
 
-  /// A word form of a logical operator; the language writes symbols (`Script Language.md:110`).
+  /// A word form of a logical operator; the language writes symbols (`Script Language.md:120`).
   static const wordOperator = 'SCRIPT_CORRECT_WORD_OPERATOR';
 
   /// A `number` written where an index is required: `.floor()` states the whole number below
-  /// (`Script Language.md:134,177`).
+  /// (`Script Language.md:142,185`).
   static const indexWhole = 'SCRIPT_CORRECT_INDEX_WHOLE';
 
-  /// A subscript at or above the value's own bound (`Script Language.md:117,176`).
+  /// A subscript at or above the value's own bound (`Script Language.md:184`).
   static const indexRange = 'SCRIPT_CORRECT_INDEX_RANGE';
 
   /// A name the script does not declare, one keystroke away from one it does (`:12`).
@@ -214,7 +214,7 @@ List<ScriptCorrection> scriptCorrections(
       if (!tokens[i + 2].isSymbol('=')) continue;
       final value = tokens[i + 3];
       if (value.kind == ScriptTokenKind.decimal && value.text.contains('.')) {
-        // A member call hangs off a name (`Script Language.md:136`: a member takes the value to
+        // A member call hangs off a name (`Script Language.md:144`: a member takes the value to
         // its left), and a literal is not one - so the literal's own whole part is the legal
         // rewrite, and `.floor()` is named as the member that gives it for a computed value.
         final whole = value.text.split('.').first;
@@ -325,7 +325,7 @@ List<ScriptCorrection> scriptCorrections(
 
 /// Offers the refused index of a vector or a matrix, with the bound in the sentence.
 ///
-/// A fraction is not an index and no rewrite may narrow one (`Script Language.md:177`), so the
+/// A fraction is not an index and no rewrite may narrow one (`Script Language.md:185`), so the
 /// literal's own whole part is offered as [ScriptCorrectionNames.indexWhole] - a member call hangs
 /// off a name, never a literal (`:136`), which is why `.floor()` is only named for a computed
 /// value. A literal whose whole part is at or above the bound, and one too large for `int` to hold

@@ -85,7 +85,7 @@ class ScriptType {
   /// `vector<n>`, n elements of `number`.
   const ScriptType.vector(int length) : this._(ScriptTypeKind.vector, vectorLength: length);
 
-  /// `matrix<r, c>`, r rows of c `number` cells, row-major (`Script Language.md:81,125-128`).
+  /// `matrix<r, c>`, r rows of c `number` cells, row-major (`Script Language.md:83,134-136`).
   const ScriptType.matrix(int rows, int columns)
     : this._(
         ScriptTypeKind.matrix,
@@ -181,7 +181,7 @@ class ScriptProgram extends ScriptNode {
       declarations.whereType<ScriptFunctionDecl>();
 }
 
-/// The field a statement or an alias names (`Script Language.md:89`).
+/// The field a statement or an alias names (`Script Language.md:96`).
 ///
 /// One node, three routes to one address, mixable per component (owner, 2026-12-06):
 ///  * a **name** - `@LeftEye.Pupil.Size`: a dynamic block by its own name, then the field's and
@@ -313,7 +313,7 @@ class ScriptFieldRef extends ScriptNode {
   /// `Block.Field` as the text names it, key excluded. This is the field's lookup text.
   String get text => '$blockText.$fieldText';
 
-  /// `@Block.Field`, the form the language writes (`Script Language.md:89`).
+  /// `@Block.Field`, the form the language writes (`Script Language.md:96`).
   String get atText => '@$text';
 
   /// The reference as the text wrote it, key included.
@@ -337,12 +337,12 @@ class ScriptFieldRef extends ScriptNode {
   );
 }
 
-/// `IDENT ":=" register` (`Script Language.md:87`): a name linked to a field of the device's
+/// `IDENT ":=" register` (`Script Language.md:92`): a name linked to a field of the device's
 /// Register.
 ///
 /// An alias carries no type and no direction, because it is the field and not a copy of it: a read
 /// of the name reads the field, a store into it writes the field, and a field the body does both
-/// to is one alias (`Script Language.md:87`).
+/// to is one alias (`Script Language.md:92`).
 class ScriptAliasDecl extends ScriptDeclaration {
   const ScriptAliasDecl(
     super.line,
@@ -365,7 +365,7 @@ class ScriptAliasDecl extends ScriptDeclaration {
   final ScriptExpression? defaultValue;
 }
 
-/// `register "=" expression` (`Script Language.md:89`): a store with no alias at all, which
+/// `register "=" expression` (`Script Language.md:96`): a store with no alias at all, which
 /// writes the field where the line stands.
 class ScriptFieldStore extends ScriptStatement {
   const ScriptFieldStore(
@@ -502,7 +502,7 @@ class ScriptIf extends ScriptStatement {
   final List<ScriptStatement>? elseBody;
 }
 
-/// One arm of a `switch` (`Script Language.md:43,146`): `case <literal>:` or `default:`.
+/// One arm of a `switch` (`Script Language.md:43,154`): `case <literal>:` or `default:`.
 class ScriptCase extends ScriptNode {
   const ScriptCase(
     super.line,
@@ -521,7 +521,7 @@ class ScriptCase extends ScriptNode {
   bool get isDefault => value == null;
 }
 
-/// `switch "(" expression ")" ":" case+` (`Script Language.md:42,146`).
+/// `switch "(" expression ")" ":" case+` (`Script Language.md:42,154`).
 class ScriptSwitch extends ScriptStatement {
   const ScriptSwitch(
     super.line,
@@ -549,7 +549,7 @@ class ScriptWhile extends ScriptStatement {
   final ScriptExpression condition;
   final List<ScriptStatement> body;
 
-  /// What the loop analysis decided (`Script Language.md:119`); null until it ran.
+  /// What the loop analysis decided (`Script Language.md:186`); null until it ran.
   ScriptLoopTermination? termination;
 }
 
@@ -582,7 +582,7 @@ class ScriptForIndex extends ScriptStatement {
   final ScriptExpression stepValue;
   final List<ScriptStatement> body;
 
-  /// What the loop analysis decided (`Script Language.md:119`); null until it ran.
+  /// What the loop analysis decided (`Script Language.md:186`); null until it ran.
   ScriptLoopTermination? termination;
 }
 
@@ -612,7 +612,7 @@ class ScriptForSelector extends ScriptStatement {
   final ScriptExpression source;
   final List<ScriptStatement> body;
 
-  /// What the loop analysis decided (`Script Language.md:119`); null until it ran.
+  /// What the loop analysis decided (`Script Language.md:186`); null until it ran.
   ScriptLoopTermination? termination;
 }
 
@@ -661,7 +661,7 @@ class ScriptResultAssign extends ScriptStatement {
     required this.call,
   });
 
-  /// One target per result, in declaration order (`Script Language.md:113`).
+  /// One target per result, in declaration order (`Script Language.md:176`).
   final List<ScriptTarget> targets;
   final ScriptCall call;
 }
@@ -679,7 +679,7 @@ sealed class ScriptTarget extends ScriptNode {
   const ScriptTarget(super.line, super.column);
 }
 
-/// `-` in a results-assignment: "`-` is no value" (`Script Language.md:113`).
+/// `-` in a results-assignment: "`-` is no value" (`Script Language.md:180`).
 final class ScriptDiscard extends ScriptTarget {
   const ScriptDiscard(super.line, super.column);
 }
@@ -771,7 +771,7 @@ class ScriptFieldInit extends ScriptNode {
   final ScriptExpression value;
 }
 
-/// `struct-literal = "{" field-init ( "," field-init )* "}"` (`Script Language.md:66,121-124`).
+/// `struct-literal = "{" field-init ( "," field-init )* "}"` (`Script Language.md:66,130-132`).
 ///
 /// The literal fills a struct's fields by name and "the order carries no meaning" (`:122`), so the
 /// entries are kept in the order they were written and the lowering lays them out in the struct's
@@ -806,7 +806,7 @@ class ScriptCall extends ScriptExpression {
 
 /// `postfix`: one or more `"[" NUMBER ("," NUMBER)? "]"` (`Script Language.md:53,59`).
 ///
-/// `Script Language.md:117`: "A subscript's index is a number written in the text rather than a
+/// `Script Language.md:184`: "A subscript's index is a number written in the text rather than a
 /// computed value", so the index is a literal and never an expression. A matrix takes its row
 /// first and its column second (`:126`); a second index on a vector is a shape refusal, never a
 /// second form of element access.
@@ -854,7 +854,7 @@ class ScriptUnary extends ScriptExpression {
   };
 }
 
-/// The binary operators, in the order `Script Language.md:85-93` binds them.
+/// The binary operators, in the order `Script Language.md:106-114` binds them.
 enum ScriptBinaryOp {
   multiply,
 
@@ -881,7 +881,7 @@ enum ScriptBinaryOp {
 }
 
 /// A binary expression. `&&` and `||` stay as their own nodes, so a short-circuit chain is a tree
-/// rather than a flat list of operands (`Script Language.md:99`).
+/// rather than a flat list of operands (`Script Language.md:120`).
 class ScriptBinary extends ScriptExpression {
   const ScriptBinary(
     super.line,
@@ -915,7 +915,7 @@ class ScriptBinary extends ScriptExpression {
   };
 
   /// Whether the operator is a comparison, which yields a `bool` and never chains
-  /// (`Script Language.md:95`).
+  /// (`Script Language.md:116`).
   bool get isComparison => switch (op) {
     ScriptBinaryOp.less ||
     ScriptBinaryOp.lessEqual ||
@@ -926,14 +926,14 @@ class ScriptBinary extends ScriptExpression {
     _ => false,
   };
 
-  /// Whether the operator is `.*` or `./`, the element-wise pair (`Script Language.md:115-120`).
+  /// Whether the operator is `.*` or `./`, the element-wise pair (`Script Language.md:124-128`).
   bool get isElementwise => switch (op) {
     ScriptBinaryOp.multiplyElementwise || ScriptBinaryOp.divideElementwise => true,
     _ => false,
   };
 }
 
-/// What the loop analysis decided about one loop (`Script Language.md:119`).
+/// What the loop analysis decided about one loop (`Script Language.md:186`).
 ///
 /// The three outcomes are exactly the document's: a proven loop carries no diagnostic, an
 /// undecidable one warns and still compiles, and a loop proven never to end needs a pass-ender in

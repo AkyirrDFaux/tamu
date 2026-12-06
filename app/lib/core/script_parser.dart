@@ -195,7 +195,7 @@ class _ScriptParser {
     return null;
   }
 
-  /// `alias = IDENT ":=" register ( "=" expression )?` (`Script Language.md:87`).
+  /// `alias = IDENT ":=" register ( "=" expression )?` (`Script Language.md:92`).
   ///
   /// The optional `= value` is the declared input's default (card t_7724fe14): a declaration is
   /// the register field it names, and the default is the value that field starts at. It travels in
@@ -206,7 +206,7 @@ class _ScriptParser {
     _expectSymbol(
       cursor,
       ':=',
-      '`:=` between the alias\'s name and the field it names (Script Language.md:87)',
+      '`:=` between the alias\'s name and the field it names (Script Language.md:92)',
     );
     final field = _field(cursor);
     final defaultValue = cursor.match('=') ? _expression(cursor) : null;
@@ -245,7 +245,7 @@ class _ScriptParser {
         ScriptDiagnostics.unexpectedToken,
         at ?? _lineEnd(cursor),
         'a field is written `@Block.Field`, `@Type[0].Field` or `@type.instance.field.key` '
-        '(Script Language.md:89)',
+        '(Script Language.md:96)',
       );
     }
     cursor.take();
@@ -255,7 +255,7 @@ class _ScriptParser {
         ScriptDiagnostics.unexpectedToken,
         _lineEnd(cursor),
         '`@` names a field: `@Block.Field`, `@Type[0].Field` or `@type.instance.field.key` '
-        '(Script Language.md:89)',
+        '(Script Language.md:96)',
       );
     }
     if (first.kind == ScriptTokenKind.identifier) {
@@ -264,7 +264,7 @@ class _ScriptParser {
       _expectSymbol(
         cursor,
         '.',
-        '`.` between the block and the field (Script Language.md:89)',
+        '`.` between the block and the field (Script Language.md:96)',
       );
       final written = _fieldAndKey(cursor);
       // `Type[instance]` names a STATIC block by its type; a block's own name carries no instance
@@ -321,7 +321,7 @@ class _ScriptParser {
       ScriptDiagnostics.unexpectedToken,
       first,
       'a field is written `@Block.Field`, `@Type[0].Field` or `@type.instance.field.key` '
-      '(Script Language.md:89)',
+      '(Script Language.md:96)',
     );
   }
 
@@ -338,14 +338,14 @@ class _ScriptParser {
         ScriptDiagnostics.unexpectedToken,
         token ?? _lineEnd(cursor),
         'a static block is written `Type[instance]`, and the instance is a whole number '
-        '(Script Language.md:89)',
+        '(Script Language.md:96)',
       );
     }
     cursor.take();
     _expectSymbol(
       cursor,
       ']',
-      '`]` after the block instance (Script Language.md:89)',
+      '`]` after the block instance (Script Language.md:96)',
     );
     return value;
   }
@@ -369,7 +369,7 @@ class _ScriptParser {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         _lineEnd(cursor),
-        '`.` is followed by the field\'s name or index (Script Language.md:89)',
+        '`.` is followed by the field\'s name or index (Script Language.md:96)',
       );
     }
     if (token.kind == ScriptTokenKind.identifier) {
@@ -422,7 +422,7 @@ class _ScriptParser {
     _fail(
       ScriptDiagnostics.unexpectedToken,
       token,
-      'a field is a name or a whole number (Script Language.md:89)',
+      'a field is a name or a whole number (Script Language.md:96)',
     );
   }
 
@@ -467,7 +467,7 @@ class _ScriptParser {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         _lineEnd(cursor),
-        '`.` after a field is followed by the key\'s name or index (Script Language.md:89)',
+        '`.` after a field is followed by the key\'s name or index (Script Language.md:96)',
       );
     }
     if (component.kind == ScriptTokenKind.identifier) {
@@ -497,7 +497,7 @@ class _ScriptParser {
         _fail(
           ScriptDiagnostics.unexpectedToken,
           after,
-          'the key is the last component of a field reference (Script Language.md:89)',
+          'the key is the last component of a field reference (Script Language.md:96)',
         );
       }
       return (
@@ -510,7 +510,7 @@ class _ScriptParser {
     _fail(
       ScriptDiagnostics.unexpectedToken,
       component,
-      'a key is a name or a whole number (Script Language.md:89)',
+      'a key is a name or a whole number (Script Language.md:96)',
     );
   }
 
@@ -548,7 +548,7 @@ class _ScriptParser {
     return out.toString();
   }
 
-  /// `field-store = register "=" expression` (`Script Language.md:89`): a store with no alias.
+  /// `field-store = register "=" expression` (`Script Language.md:96`): a store with no alias.
   ScriptFieldStore _fieldStore(_Line cursor) {
     final field = _field(cursor);
     _expectSymbol(cursor, '=', '`=` before the stored expression');
@@ -680,7 +680,7 @@ class _ScriptParser {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         cursor.peek() ?? open,
-        'a result list is followed by `fn` (Script Language.md:21,111)',
+        'a result list is followed by `fn` (Script Language.md:21,174)',
       );
     }
     final nameToken = _name(cursor, 'the function\'s name');
@@ -787,7 +787,7 @@ class _ScriptParser {
           ScriptDiagnostics.declarationOrder,
           first,
           '`${first.text} :=` is an alias, a declaration, and a declaration comes before the '
-          'body: `program = declaration* statement*` (Script Language.md:12,87)',
+          'body: `program = declaration* statement*` (Script Language.md:12,92)',
         );
       }
       if (_looksLikeAssignment(line)) return _assignment(cursor);
@@ -822,7 +822,7 @@ class _ScriptParser {
     );
   }
 
-  /// `increment = IDENT ( "++" | "--" )` (`Script Language.md:36,161-164`).
+  /// `increment = IDENT ( "++" | "--" )` (`Script Language.md:36,170`).
   ///
   /// It is no expression - `x = i++` and `f(i++)` are refused - so it reads as the store it is:
   /// `i = i + 1` or `i = i - 1`, over the name's own place. The add is integer, because the name
@@ -877,7 +877,7 @@ class _ScriptParser {
         ScriptDiagnostics.unexpectedToken,
         open,
         'a results-assignment takes two or more targets: `(lo, hi) = ends(v)` '
-        '(Script Language.md:34,113)',
+        '(Script Language.md:34,176)',
       );
     }
     _expectSymbol(cursor, '=', '`=` after the result targets');
@@ -962,7 +962,7 @@ class _ScriptParser {
     );
   }
 
-  /// `switch "(" expression ")" ":" case+` (`Script Language.md:42,146`).
+  /// `switch "(" expression ")" ":" case+` (`Script Language.md:42,154`).
   ///
   /// A `case` line carries a literal - negative included - and a `default` line carries none
   /// (`:43,158`): no expression stands in a `case` line, so it is read here rather than as one.
@@ -1048,7 +1048,7 @@ class _ScriptParser {
         ScriptDiagnostics.unexpectedToken,
         token ?? _lineEnd(cursor),
         'a case is a literal the compile reads, negative included: no expression stands in a '
-        '`case` line (Script Language.md:158)',
+        '`case` line (Script Language.md:166)',
       );
     }
     if (isBool) {
@@ -1066,7 +1066,7 @@ class _ScriptParser {
         ScriptDiagnostics.unexpectedToken,
         token ?? _lineEnd(cursor),
         'a case is a literal the compile reads: no expression stands in a `case` line '
-        '(Script Language.md:158)',
+        '(Script Language.md:166)',
       );
     }
     cursor.take();
@@ -1144,7 +1144,7 @@ class _ScriptParser {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         cursor.peek() ?? element,
-        'the selector form binds its position with `index` (Script Language.md:44,107)',
+        'the selector form binds its position with `index` (Script Language.md:44,150)',
       );
     }
     final indexName = _name(cursor, 'the position\'s name');
@@ -1217,7 +1217,7 @@ class _ScriptParser {
         ScriptDiagnostics.assignInCondition,
         token,
         'a condition is an expression and `=` is not one: write `==` for a comparison '
-        '(Script Language.md:38,85)',
+        '(Script Language.md:38,106)',
       );
     }
     _expectSymbol(cursor, ')', '`)` after the condition');
@@ -1308,7 +1308,7 @@ class _ScriptParser {
     );
   }
 
-  /// `Script Language.md:95`: "A comparison yields a `bool`, which no comparison takes as an
+  /// `Script Language.md:116`: "A comparison yields a `bool`, which no comparison takes as an
   /// operand, so comparisons do not chain".
   void _refuseChain(
     ScriptExpression left,
@@ -1323,7 +1323,7 @@ class _ScriptParser {
       ScriptDiagnostics.chainedComparison,
       operator,
       'a comparison yields a `bool`, which no comparison takes as an operand, so '
-      'comparisons do not chain (Script Language.md:95)',
+      'comparisons do not chain (Script Language.md:116)',
     );
   }
 
@@ -1335,7 +1335,7 @@ class _ScriptParser {
       ScriptDiagnostics.chainedComparison,
       token,
       'a comparison yields a `bool`, which no comparison takes as an operand, so '
-      'comparisons do not chain (Script Language.md:95)',
+      'comparisons do not chain (Script Language.md:116)',
     );
   }
 
@@ -1373,7 +1373,7 @@ class _ScriptParser {
         cursor.at('./')) {
       final token = cursor.take()!;
       // `.*` and `./` are element-wise on two operands of one shape
-      // (`Script Language.md:115-120`); the difference from `*`/`/` is the operator, so the tree
+      // (`Script Language.md:124-128`); the difference from `*`/`/` is the operator, so the tree
       // keeps it and the lowering refuses `*`/`/` between two compounds rather than reading them
       // as a product.
       final op = switch (token.text) {
@@ -1455,7 +1455,7 @@ class _ScriptParser {
         ScriptDiagnostics.unexpectedToken,
         index ?? _lineEnd(cursor),
         'a subscript\'s index is a number written in the text, not a computed value '
-        '(Script Language.md:117)',
+        '(Script Language.md:184)',
       );
     }
     cursor.take();
@@ -1465,7 +1465,7 @@ class _ScriptParser {
         ScriptDiagnostics.unexpectedToken,
         index,
         'a subscript\'s index is a whole number written in the text, and `${index.text}` is not '
-        'one (Script Language.md:117)',
+        'one (Script Language.md:184)',
       );
     }
     int? second;
@@ -1479,7 +1479,7 @@ class _ScriptParser {
           ScriptDiagnostics.unexpectedToken,
           column ?? _lineEnd(cursor),
           'a matrix subscript takes its row first and its column second, each a number '
-          'written in the text (Script Language.md:126)',
+          'written in the text (Script Language.md:134)',
         );
       }
       cursor.take();
@@ -1489,7 +1489,7 @@ class _ScriptParser {
           ScriptDiagnostics.unexpectedToken,
           column,
           'a matrix subscript takes its row first and its column second, each a whole number '
-          'written in the text, and `${column.text}` is not one (Script Language.md:126)',
+          'written in the text, and `${column.text}` is not one (Script Language.md:134)',
         );
       }
       secondSource = column.text;
@@ -1563,7 +1563,7 @@ class _ScriptParser {
   }
 
   /// `struct-literal = "{" field-init ( "," field-init )* "}"` with
-  /// `field-init = IDENT ":" expression` (`Script Language.md:66-67,121-124`).
+  /// `field-init = IDENT ":" expression` (`Script Language.md:66-67,130-132`).
   ///
   /// Braces appear only in a struct literal (`:124`), so this is the one place a `{` is read.
   ScriptStructLiteral _structLiteral(_Line cursor) {
@@ -1744,7 +1744,7 @@ class _ScriptParser {
           ScriptDiagnostics.unexpectedToken,
           rows ?? token,
           '`matrix` takes a row count and a column count: `matrix<2, 3>` '
-          '(Script Language.md:26,125-128)',
+          '(Script Language.md:26,134-136)',
         );
       }
       cursor.take();
@@ -1754,7 +1754,7 @@ class _ScriptParser {
           ScriptDiagnostics.unexpectedToken,
           rows,
           '`matrix<r, c>` takes a whole-number row count, and `${rows.text}` is not one '
-          '(Script Language.md:26,125-128)',
+          '(Script Language.md:26,134-136)',
         );
       }
       _expectSymbol(
@@ -1777,7 +1777,7 @@ class _ScriptParser {
           ScriptDiagnostics.unexpectedToken,
           columns ?? token,
           '`matrix<r, c>` takes a decimal column count after the row count '
-          '(Script Language.md:26,125-128)',
+          '(Script Language.md:26,134-136)',
         );
       }
       cursor.take();
@@ -1787,7 +1787,7 @@ class _ScriptParser {
           ScriptDiagnostics.unexpectedToken,
           columns,
           '`matrix<r, c>` takes a whole-number column count, and `${columns.text}` is not one '
-          '(Script Language.md:26,125-128)',
+          '(Script Language.md:26,134-136)',
         );
       }
       _expectSymbol(cursor, '>', '`>` after the columns of a matrix');
@@ -1798,7 +1798,7 @@ class _ScriptParser {
           ScriptDiagnostics.unexpectedToken,
           rows,
           'a matrix is `matrix<r, c>` of r rows and c columns, and neither is zero '
-          '(Script Language.md:125)',
+          '(Script Language.md:134)',
         );
       }
       return ScriptType.matrix(r, c);
@@ -1840,7 +1840,7 @@ class _ScriptParser {
         token,
         '`_` is one result position and no value: it stands only in a result list, so a '
         'declaration, an argument, an initialiser and an operand each refuse it '
-        '(Script Language.md:172-174)',
+        '(Script Language.md:182)',
       );
     }
     cursor.take();
@@ -1977,7 +1977,7 @@ class _ScriptParser {
           tokens[at + 2].isSymbol(',') &&
           tokens[at + 3].kind == ScriptTokenKind.decimal &&
           tokens[at + 4].isSymbol(']')) {
-        // `m[1, 0] = 3` (`Script Language.md:40,126`).
+        // `m[1, 0] = 3` (`Script Language.md:40,134`).
         at += 5;
       } else {
         return false;

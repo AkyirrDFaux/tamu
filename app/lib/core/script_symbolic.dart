@@ -802,7 +802,7 @@ ScriptSymbolicResult symbolicSetLiteral(
 /// Rewrites a `@Block.Field` reference's name: `lux := @Display.Frame` becomes
 /// `lux := @Display.Level` and the rest of the document is untouched.
 ///
-/// The language writes the reference as `@Block.Field` or `@12.2` (`Script Language.md:89`);
+/// The language writes the reference as `@Block.Field` or `@12.2` (`Script Language.md:96`);
 /// [fieldText] is the part after the `@`. A name that does not read back as the same reference is
 /// refused with the reason.
 ScriptSymbolicResult symbolicSetField(
@@ -819,7 +819,7 @@ ScriptSymbolicResult symbolicSetField(
   final written = fieldText.trim();
   if (written.isEmpty) {
     return const ScriptSymbolicResult.refused(
-      'A field is written `Block.Field` or `12.2` (Script Language.md:89), so an empty name '
+      'A field is written `Block.Field` or `12.2` (Script Language.md:96), so an empty name '
       'cannot be written.',
     );
   }

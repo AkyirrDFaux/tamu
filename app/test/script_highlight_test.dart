@@ -189,7 +189,7 @@ void main() {
 
   group('a fault shows its own span and the compiler\'s name', () {
     // One fault, one name: a call to a name nothing declares. The front end is not guessing -
-    // `SCRIPT_COMPILE_NO_FUNCTION` is the code `Script Language.md:122` gets in the app.
+    // `SCRIPT_COMPILE_NO_FUNCTION` is the code `Script Language.md:189` gets in the app.
     const document = 'number a = 1\na = nope(a)\n';
 
     test('a compile refusal', () {

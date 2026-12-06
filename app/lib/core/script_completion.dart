@@ -89,18 +89,18 @@ abstract final class ScriptCompletionNotes {
   static const inLiteral = 'SCRIPT_COMPLETE_IN_LITERAL';
 
   /// `use` names a library, and a constant file and a function library are outside the language
-  /// (`Script Language.md:217`).
+  /// (`Script Language.md:225`).
   static const noLibrary = 'SCRIPT_COMPLETE_NO_LIBRARY';
 
   /// The setup carries no block list, so nothing about `@Block.Field` can be offered without
-  /// inventing a field the device does not have (`Script Language.md:96`).
+  /// inventing a field the device does not have (`Script Language.md:104`).
   static const noSetup = 'SCRIPT_COMPLETE_NO_SETUP';
 
   /// The subject's type is not known, so no member or operator is legal to suggest
-  /// (`Script Language.md:129-136`).
+  /// (`Script Language.md:137-144`).
   static const unknownSubject = 'SCRIPT_COMPLETE_UNKNOWN_SUBJECT';
 
-  /// The subject's type has no member at all (`Script Language.md:129-136`).
+  /// The subject's type has no member at all (`Script Language.md:137-144`).
   static const noMember = 'SCRIPT_COMPLETE_NO_MEMBER';
 }
 
@@ -317,7 +317,7 @@ ScriptCompletionResult scriptCompletionAt(
 // The sites
 // -------------------------------------------------------------------------------------------------
 
-/// `@`, `@Block`, or `@Block.` - a register reference's own name form (`Script Language.md:89`).
+/// `@`, `@Block`, or `@Block.` - a register reference's own name form (`Script Language.md:96`).
 ///
 /// Returns the block name when the caret is past a `.`, and null otherwise, so the caller knows
 /// whether it is completing a block or a field.
@@ -399,7 +399,7 @@ ScriptCompletionResult _registerCompletion(
   );
 }
 
-/// `name := ` - the field the alias links (`Script Language.md:87`), filtered to the struct the
+/// `name := ` - the field the alias links (`Script Language.md:92`), filtered to the struct the
 /// name declares (`:79`: a struct over a field "names one key for one field ... in count, type and
 /// order").
 ScriptCompletionResult _aliasCompletion(
@@ -475,7 +475,7 @@ List<ScriptType>? _structFieldsOf(ScriptLexResult lexed, String name) {
   return null;
 }
 
-/// The members `value.` may write (`Script Language.md:129-136`), from the subject's type.
+/// The members `value.` may write (`Script Language.md:137-144`), from the subject's type.
 ScriptCompletionResult _memberCompletion(
   List<ScriptToken> before,
   ScriptLexResult lexed,
@@ -516,7 +516,7 @@ ScriptCompletionResult _memberCompletion(
   );
 }
 
-/// The member list for [type], in the order `Script Language.md:130-136` states it.
+/// The member list for [type], in the order `Script Language.md:139-144` states it.
 ///
 /// A struct-typed value's members are its own fields, read from the declaration the compile
 /// resolves, so a field the struct does not have is never offered.
@@ -548,7 +548,7 @@ String _memberDetail(ScriptType type, String label) {
   return '$subject · field';
 }
 
-/// The indices a subscript may write: `0`..`n-1`, and never `n` (`Script Language.md:117`).
+/// The indices a subscript may write: `0`..`n-1`, and never `n` (`Script Language.md:184`).
 ScriptCompletionResult _subscriptCompletion(
   List<ScriptToken> before,
   ScriptLexResult lexed,
@@ -620,7 +620,7 @@ ScriptCompletionResult _typeCompletion(
 }
 
 /// The values a condition may name: the visible ones whose type is `bool`
-/// (`Script Language.md:103`).
+/// (`Script Language.md:146`).
 ScriptCompletionResult _conditionCompletion(
   ScriptLexResult lexed,
   int lineNumber,
@@ -645,7 +645,7 @@ ScriptCompletionResult _conditionCompletion(
   );
 }
 
-/// The operators the left operand's type takes (`Script Language.md:85-114`).
+/// The operators the left operand's type takes (`Script Language.md:106-116`).
 ScriptCompletionResult _operatorCompletion(
   List<ScriptToken> before,
   ScriptLexResult lexed,
@@ -684,7 +684,7 @@ ScriptCompletionResult _operatorCompletion(
 
 /// The binary operators that take [left]: `&&`/`||` take two `bool`s, a comparison takes two
 /// scalars of one representation, `.*`/`./` take two compounds of one shape, and `*`/`/` refuse
-/// two compounds (`Script Language.md:110-118`).
+/// two compounds (`Script Language.md:118-126`).
 List<String> _operatorsOf(ScriptType left) {
   switch (left.kind) {
     case ScriptTypeKind.bool:
@@ -745,7 +745,7 @@ ScriptCompletionResult _valueCompletion(
 // -------------------------------------------------------------------------------------------------
 
 /// Whether the caret is in a block header's condition: the innermost open `(` before it belongs to
-/// `if`, `while`, `else if`, or the second part of a `for` header (`Script Language.md:38-44,103`).
+/// `if`, `while`, `else if`, or the second part of a `for` header (`Script Language.md:38-44,146`).
 bool _isConditionSite(List<ScriptToken> before) {
   var depth = 0;
   for (var i = before.length - 1; i >= 0; i--) {
@@ -897,7 +897,7 @@ ScriptType? _typeOf(
   return null;
 }
 
-/// The type a member call yields (`Script Language.md:129-136`).
+/// The type a member call yields (`Script Language.md:137-144`).
 ScriptType? _memberType(String member) => switch (member) {
   'size' || 'rows' || 'cols' => const ScriptType.index(),
   'sum' || 'dot' || 'floor' || 'ceil' || 'round' => const ScriptType.number(),

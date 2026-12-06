@@ -162,7 +162,7 @@ List<ScriptHighlightSpan> scriptHighlightSpans(String text) {
         kind: _kindOf(token, next: next, inRegister: inRegister),
       ),
     );
-    // `@` opens a register reference (`Script Language.md:89`) and the names and dots after it are
+    // `@` opens a register reference (`Script Language.md:96`) and the names and dots after it are
     // the field's; anything else ends it.
     if (token.isSymbol('@')) {
       inRegister = true;

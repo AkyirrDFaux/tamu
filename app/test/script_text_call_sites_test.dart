@@ -42,7 +42,7 @@ const String head = 'struct pair:\n'
 void main() {
   group('a call inside a struct literal field value', () {
     // The declaration initializer: the field's value is an expression, and the lowering stores it
-    // one field at a time in the struct's declaration order (`Script Language.md:121-124`).
+    // one field at a time in the struct's declaration order (`Script Language.md:130-132`).
     test('a declaration initializer lowers, and `one` is laid out', () {
       final result = compile('${head}pair k = {x: one(), y: 2}\n');
       expect(result.ok, isTrue, reason: result.refusalText);
@@ -89,7 +89,7 @@ void main() {
       expect(bodies(result), ['one@6', 'take@8']);
     });
 
-    // The order the literal is written in carries no meaning (`Script Language.md:122`): the
+    // The order the literal is written in carries no meaning (`Script Language.md:130`): the
     // fields reach the cells in the struct's declaration order, so `x` is stored before `y`'s
     // call runs, though the text writes `y` first.
     test('the fields lower in declaration order, not written order', () {
@@ -138,7 +138,7 @@ void main() {
       expect(result.errors.single.column, 17);
     });
 
-    // `Script Language.md:117`: "A subscript's index is a number written in the text rather than
+    // `Script Language.md:184`: "A subscript's index is a number written in the text rather than
     // a computed value", so `v[one()]` is refused where it is written.
     test('a call as a subscript\'s index is a parse refusal', () {
       final result = compile('${head}vector<2> v = [1, 2]\nnumber n = v[one()]\n');

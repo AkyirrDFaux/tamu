@@ -1083,7 +1083,7 @@ class _Compiler {
 
   /// The alias records the description block carries: one per field the script's declarations bind.
   ///
-  /// `Script Language.md:87`: an alias is a name linked to a field, and nothing in the body says
+  /// `Script Language.md:92`: an alias is a name linked to a field, and nothing in the body says
   /// what the script called that field. The draft records the field's own name on each bound input
   /// and output, so the record carries the name as stored; the block's name is not in the draft at
   /// all, and it is decoration - the `BlockInfo` is the id (`script_description.dart:30`).

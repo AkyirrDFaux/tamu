@@ -1,6 +1,6 @@
 /// What the three statement walkers beside `_collectCalls` see inside a `switch` arm.
 ///
-/// `Script Language.md:158-160` makes a `case`/`default` body a statement list, so a walk that
+/// `Script Language.md:166-168` makes a `case`/`default` body a statement list, so a walk that
 /// steps into an `if`/`while`/`for` body has to step into an arm's body too. The walkers here
 /// decide things other than the call graph:
 ///

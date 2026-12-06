@@ -172,7 +172,7 @@ class _DraftPrinter {
         line: 0,
         message:
             'the draft declares ${draft.functions.length} function(s), and the language states a '
-            'signature with them - its results and parameters (`Script Language.md:166`) - which '
+            'signature with them - its results and parameters (`Script Language.md:174`) - which '
             'the draft does not carry: a body without one cannot be written, and writing the lines '
             'without it would run a different program',
       );
@@ -216,7 +216,7 @@ class _DraftPrinter {
           line: 0,
           message:
               'the $label "${v.name}" binds no Register field: the language states an input or '
-              'output as its `name := @Block.Field` alias (Script Language.md:87), so there is '
+              'output as its `name := @Block.Field` alias (Script Language.md:92), so there is '
               'nothing to write for this declaration',
         );
       }
@@ -318,7 +318,7 @@ class _DraftPrinter {
           line: at,
           message:
               'the language reads a field through the alias it is declared as (`lux := '
-              '@Block.Field`, Script Language.md:87-88), so a line that copies a field into a '
+              '@Block.Field`, Script Language.md:92), so a line that copies a field into a '
               'variable has no statement: writing it as an alias would make every read live',
         );
       case (catService, 2): // Register write
@@ -383,9 +383,9 @@ class _DraftPrinter {
     );
   }
 
-  /// `@Block.Field` by the metadata's own indices (`Script Language.md:89`).
+  /// `@Block.Field` by the metadata's own indices (`Script Language.md:96`).
   /// A field reference as the language writes one: `@12.2`, and the key when the binding names
-  /// one - `@12.2[5]`. A key is part of the address (`Script Language.md:91`), so a conversion
+  /// one - `@12.2[5]`. A key is part of the address (`Script Language.md:96`), so a conversion
   /// that dropped it would print a document that reads key 0 instead of the row it means.
   String _fieldText(int info) {
     final base = '@${(info >> 22) & 0x3FF}.${(info >> 8) & 0xFF}';
@@ -425,7 +425,7 @@ class _DraftPrinter {
   /// The draft's `Set` line is one instruction whether its operands are scalars or containers
   /// (`script_instructions.dart`, `Set`: "scalar/vector/matrix, element-wise with scalar
   /// broadcast"), so the printer needs the operand's declared type to write the element-wise
-  /// operator (`Script Language.md:115-120`) rather than a product the language refuses.
+  /// operator (`Script Language.md:124-128`) rather than a product the language refuses.
   bool _symbolCompound(ScriptSymbol symbol) {
     switch (symbol.type) {
       case symInput:
@@ -549,7 +549,7 @@ class _DraftPrinter {
             message:
                 'the draft holds a ${bytes.length}-byte matrix value with no row and column '
                 'count, and a matrix literal is bracketed rows of the declared shape '
-                '(Script Language.md:128)',
+                '(Script Language.md:136)',
           );
         }
         final (rows, columns) = shape;
@@ -597,7 +597,7 @@ class _DraftPrinter {
             line: 0,
             message:
                 'the draft declares a $sizeBytes-byte matrix, and a matrix states its rows and '
-                'columns (Script Language.md:125-128): a cell count alone does not say the shape, '
+                'columns (Script Language.md:134-136): a cell count alone does not say the shape, '
                 'so the declaration cannot be written as text',
           );
         }
@@ -749,7 +749,7 @@ class _ExpressionNode {
   /// The node as the language writes it.
   ///
   /// Every operation is parenthesised: the draft's stream is left to right and the language binds
-  /// `*` above `+` (`Script Language.md:85-93`), so the grouping is stated rather than left to the
+  /// `*` above `+` (`Script Language.md:106-114`), so the grouping is stated rather than left to the
   /// reader. `(a + b) * c` and `a + (b * c)` both survive the round trip that way.
   String print() {
     final text = this.text;
@@ -823,7 +823,7 @@ class _ExpressionNode {
       line: 0,
       message:
           'a prefix math function has no spelling in the language; a value builtin is a member call '
-          '(Script Language.md:129-136)',
+          '(Script Language.md:137-144)',
     ),
     _ => throw ScriptDocumentRefusal(
       name: ScriptDocumentFaults.noOperator,

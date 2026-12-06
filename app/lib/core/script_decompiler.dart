@@ -373,7 +373,7 @@ ScriptDecompile decompileScriptBody(
     return refused(
       ScriptDecompileRefusal.unsupported,
       'the body is a function library: it carries an entry table instead of a body, and the '
-      'language states no library (Script Language.md:217)',
+      'language states no library (Script Language.md:225)',
     );
   }
 
@@ -1447,7 +1447,7 @@ class _Synthesis {
       if (word != null) out[cell] = word;
     }
     // A comparison with a value of known type fixes the other side: `==` and the orderings take
-    // two operands of one representation (`Script Language.md:114`).
+    // two operands of one representation (`Script Language.md:122`).
     const comparisons = {
       'Equal',
       'NotEqual',
@@ -1653,7 +1653,7 @@ class _Synthesis {
   }
 
   /// The exact decimal a Q16.16 data word states: `word / 65536`, written out so the parser reads
-  /// back the same 32-bit cell (`Script Language.md:84`).
+  /// back the same 32-bit cell (`Script Language.md:86`).
   String _q16(int word) {
     final signed = word.toSigned(32);
     final negative = signed < 0;
@@ -1929,7 +1929,7 @@ class _Synthesis {
         return null;
       case 'Halt':
         // The program simply ends: a block is indentation, so a trailing `end` states nothing the
-        // body does not already say (`Script Language.md:3-5,144`).
+        // body does not already say (`Script Language.md:3-5,152`).
         if (readable && index == disassembly.instructions.length - 1) return null;
         _line('end');
         return null;
