@@ -2783,6 +2783,66 @@ Future<bool> _answersAStatusRead(RegisterClient client, Duration window) async {
 bool _isFunctionLibrary(RestoreItem item) =>
     item.script!.properties.contains('Function library');
 
+/// A state the device reports for a slot that holds a script and is doing its job.
+///
+/// [ScriptState.waiting] is not a fault. A script that depends on its input - a switch reading a
+/// light sensor - parks there between passes, and a check that called that "not running" reported
+/// a clean upload as three failed writes (card t_e48f60d7, the xmas rebuild).
+bool _scriptStateIsLive(int? state) =>
+    state == ScriptState.running || state == ScriptState.waiting;
+
+/// True when a state means the slot's load did not produce a runnable script.
+bool _scriptStateIsFault(int? state, bool hasError) =>
+    hasError ||
+    state == ScriptState.error ||
+    state == ScriptState.loadFailed ||
+    state == ScriptState.reservedNotReady;
+
+/// What the device says about one slot, read AFTER a command whose reply was not an ack.
+///
+/// A reply forwarded through the core can arrive without its flags while the device acted on the
+/// command (xmas, 2026-12-05: the unload and both loads answered without an ack, and the slots were
+/// loaded afterwards). So the slot's own record is the evidence, not the missing flag: [answered]
+/// is false when the slot map itself did not come back, and then nothing is known about the slot.
+typedef SlotObservation = ({
+  bool answered,
+  int? holds,
+  int? state,
+  bool faulted,
+});
+
+Future<SlotObservation> _observeSlot(ScriptClient client, int slot) async {
+  final map = await client.readLoadedSlotMap();
+  if (map == null) {
+    return (answered: false, holds: null, state: null, faulted: false);
+  }
+  final report = await client.readState(slot);
+  return (
+    answered: true,
+    holds: map[slot],
+    state: report?.state,
+    faulted: _scriptStateIsFault(report?.state, report?.hasError ?? false),
+  );
+}
+
+/// A state a slot report names as a fault, for a sentence: `Load failed (7)`. Null when the device
+/// did not answer its report record at all.
+String? _slotStateText(int? state) =>
+    state == null ? null : '${ScriptState.label(state)} ($state)';
+
+/// One script the bring-up phase settled: what it is, why it failed (null when the slot holds it
+/// and it is doing its job), and what the device reported about the slot.
+///
+/// [state] is the slot's own report when the load's reply was not an ack and the slot had to be
+/// read back; null when the device acked the load (nothing needed proving) or would not say.
+typedef ScriptBringUp = ({
+  RestoreItem item,
+  String? reason,
+  RequestFault? fault,
+  int? state,
+  bool verified,
+});
+
 /// Brings up the scripts a restore wrote and reports each one's outcome.
 ///
 /// A restored script is only a stored file: the device runs what it loads, not what it holds. The
@@ -2809,13 +2869,19 @@ bool _isFunctionLibrary(RestoreItem item) =>
 ///
 /// A failed load or start also carries the [RequestFault] behind it (the FAIL flag the device set,
 /// or the lost reply), because "script 4 would not load" is a symptom and the code is the cause.
-Future<List<({RestoreItem item, String? reason, RequestFault? fault})>>
-_bringUpScripts(List<RestoreItem> items) async {
+///
+/// A reply is not the evidence that a load landed. The nets this app drives forward the script
+/// service through the core, and a forwarded reply can arrive without its flags while the device
+/// acted on the command - the xmas upload's unload and both loads did. So when a command does not
+/// answer an ack, the slot map and the slot's report record are read and decide: a slot that holds
+/// the file and reports Running(1) or Waiting(3) is loaded, and Waiting is reported as waiting, not
+/// as an error (card t_e48f60d7).
+Future<List<ScriptBringUp>> _bringUpScripts(List<RestoreItem> items) async {
   final byDevice = <int, List<RestoreItem>>{};
   for (final item in items) {
     byDevice.putIfAbsent(item.targetDevice!.id, () => []).add(item);
   }
-  final results = <({RestoreItem item, String? reason, RequestFault? fault})>[];
+  final results = <ScriptBringUp>[];
   for (final group in byDevice.entries) {
     final client = ScriptClient(deviceId: group.key);
     // Libraries first, so a user script loaded afterwards links against the file as it now
@@ -2829,7 +2895,13 @@ _bringUpScripts(List<RestoreItem> items) async {
       // A script whose slot is unknown was written but cannot be loaded; there is no slot to load
       // it into, which is not a failure of the restore.
       if (slot < 0) {
-        results.add((item: item, reason: null, fault: null));
+        results.add((
+          item: item,
+          reason: null,
+          fault: null,
+          state: null,
+          verified: false,
+        ));
         continue;
       }
       final loaded = await client.loadedSlotMap();
@@ -2840,7 +2912,13 @@ _bringUpScripts(List<RestoreItem> items) async {
         for (final entry in loaded.entries) {
           if (entry.value == slot) await client.unload(entry.key);
         }
-        results.add((item: item, reason: null, fault: null));
+        results.add((
+          item: item,
+          reason: null,
+          fault: null,
+          state: null,
+          verified: false,
+        ));
         continue;
       }
       // Unload and reload so the script links against the library as it now stands. A script the
@@ -2853,7 +2931,13 @@ _bringUpScripts(List<RestoreItem> items) async {
       // it does not, the running script is exactly what the archive asks for - a restore must not
       // stop an animation nothing in it changed.
       if (loaded[slot] == slot) {
-        results.add((item: item, reason: null, fault: null));
+        results.add((
+          item: item,
+          reason: null,
+          fault: null,
+          state: null,
+          verified: false,
+        ));
         continue;
       }
       // The slot is held by a DIFFERENT file - an earlier setup's script the sweep has not
@@ -2862,26 +2946,76 @@ _bringUpScripts(List<RestoreItem> items) async {
         await client.unload(slot);
       }
       client.trace.clear();
+      var start = item.script!.properties.contains('Run on load');
+      int? seen;
+      var verified = false;
       if (!await client.load(slot, slot)) {
-        results.add((
-          item: item,
-          reason: 'script $slot would not load',
-          fault: client.trace.fault,
-        ));
-        continue;
-      }
-      if (item.script!.properties.contains('Run on load')) {
-        client.trace.clear();
-        if (!await client.setAction(slot, ScriptAction.start)) {
+        // The reply is not proof that the load did not land: a forwarded reply can arrive without
+        // its flags. Ask the slot what it holds and what it is doing, and let that decide.
+        final now = await _observeSlot(client, slot);
+        if (!now.answered) {
           results.add((
             item: item,
-            reason: 'script $slot loaded but the device would not start it',
+            reason:
+                'script $slot would not load, and the device did not answer its '
+                'slot map to say what the slot holds',
             fault: client.trace.fault,
+            state: null,
+            verified: false,
           ));
           continue;
         }
+        if (now.holds != slot || now.faulted) {
+          final state = _slotStateText(now.state);
+          results.add((
+            item: item,
+            reason: now.holds == slot
+                ? 'script $slot would not load: the slot holds '
+                      '${scriptFileName(slot)} and reports '
+                      '${state ?? 'a record that could not be read'}'
+                : 'script $slot would not load, and the slot holds '
+                      '${now.holds == null ? 'nothing' : scriptFileName(now.holds!)}',
+            fault: client.trace.fault,
+            state: now.state,
+            verified: true,
+          ));
+          continue;
+        }
+        seen = now.state;
+        verified = true;
+        // A slot that is already doing its job - Running, or Waiting on its input - holds this
+        // run's file and needs no start; starting it would only send it back to its first
+        // instruction.
+        if (_scriptStateIsLive(seen)) start = false;
       }
-      results.add((item: item, reason: null, fault: null));
+      if (start) {
+        client.trace.clear();
+        if (!await client.setAction(slot, ScriptAction.start)) {
+          final now = await _observeSlot(client, slot);
+          if (!(now.answered && now.holds == slot && _scriptStateIsLive(now.state))) {
+            final state = _slotStateText(now.state);
+            results.add((
+              item: item,
+              reason:
+                  'script $slot loaded but the device would not start it'
+                  '${state == null ? '' : ', and the slot reports $state'}',
+              fault: client.trace.fault,
+              state: now.state,
+              verified: now.answered,
+            ));
+            continue;
+          }
+          seen = now.state;
+          verified = true;
+        }
+      }
+      results.add((
+        item: item,
+        reason: null,
+        fault: null,
+        state: seen,
+        verified: verified,
+      ));
     }
   }
   return results;
@@ -3644,6 +3778,41 @@ bool sameSubscription(
       (live.deadzone - archived.deadzone).abs() < 1e-6;
 }
 
+/// One script the bring-up phase settled in a loaded slot: which script, where, and what the
+/// device said its slot is doing.
+///
+/// The line is the record the upload prints so a slot parked on its input reads as `Waiting`
+/// instead of disappearing behind a count (card t_e48f60d7). [state] is null when the device acked
+/// the load (nothing needed reading back) or would not answer its report record; [verified] says a
+/// read-back - not the command's reply - is what proved the slot holds the script.
+class ScriptBringUpReport {
+  final int deviceId;
+  final String deviceName;
+  final int slot;
+  final String scriptName;
+  final int? state;
+  final bool verified;
+
+  const ScriptBringUpReport({
+    required this.deviceId,
+    required this.deviceName,
+    required this.slot,
+    required this.scriptName,
+    this.state,
+    this.verified = false,
+  });
+
+  /// `slot 0 (SCR_000 "Darkness switch"): loaded, state=3 Waiting (read back: the load's reply was
+  /// not an ack)` - loaded first, so a waiting slot never reads as a failure.
+  String get line {
+    final where = 'slot $slot (${scriptFileName(slot)} "$scriptName")';
+    final what = state == null
+        ? 'loaded'
+        : 'loaded, state=$state ${ScriptState.label(state!)}';
+    return verified ? '$where: $what (read back: the load\'s reply was not an ack)' : '$where: $what';
+  }
+}
+
 /// One target's loaded script slots as a restore leaves them, when the question is not "which
 /// slots are stale" (that is [ScriptSlotPrune]) but "what does the device RUN now".
 ///
@@ -3930,60 +4099,101 @@ reloadChangedScripts(RestorePlan plan, ScriptChanges changes) async {
       // here, immediately before the operation whose failure is reported.
       client.trace.clear();
       if (!await client.unload(slot)) {
-        refused[slot] = fileId;
-        failures.add(
-          RestoreFailure.device(
-            target,
-            kindWord: 'script slot',
-            subject: '$slot (${scriptFileName(fileId)})',
-            fault: client.trace.fault,
-            meaning:
-                'reloading failed: the device refused the unload, so it still '
-                'runs the image it held ($reason)',
-          ),
-        );
-        continue;
+        // A reply that is not an ack does not prove the unload did not land: a forwarded reply can
+        // arrive without its flags while the device acted on the command. The slot map decides -
+        // an empty slot HAS been unloaded - so read it before calling this a refusal.
+        final after = await client.readLoadedSlotMap();
+        if (after == null || after.containsKey(slot)) {
+          refused[slot] = fileId;
+          failures.add(
+            RestoreFailure.device(
+              target,
+              kindWord: 'script slot',
+              subject: '$slot (${scriptFileName(fileId)})',
+              fault: client.trace.fault,
+              meaning: after == null
+                  ? 'reloading failed: the device refused the unload, and then did '
+                        'not answer its slot map, so whether the old image still '
+                        'runs cannot be told ($reason)'
+                  : state == ScriptState.loadFailed
+                  ? 'reloading failed: the device kept the slot\'s load-failed '
+                        'reservation (${ScriptState.label(state!)} ($state)), and a '
+                        'load into an occupied slot is refused, so the slot was '
+                        'not reloaded ($reason)'
+                  : 'reloading failed: the device refused the unload, so it still '
+                        'runs the image it held ($reason)',
+            ),
+          );
+          continue;
+        }
       }
       client.trace.clear();
+      var startedByTheLoad = false;
       if (!await client.load(fileId, slot)) {
-        refused[slot] = fileId;
-        failures.add(
-          RestoreFailure.device(
-            target,
-            kindWord: 'script slot',
-            subject: '$slot (${scriptFileName(fileId)})',
-            fault: client.trace.fault,
-            meaning:
-                'reloading failed: the file would not load again, so the slot '
-                'is now empty ($reason)',
-          ),
-        );
-        continue;
+        // The same rule for the load: the slot record is the evidence, not the missing ack.
+        final now = await _observeSlot(client, slot);
+        if (!now.answered || now.holds != fileId || now.faulted) {
+          refused[slot] = fileId;
+          final reported = _slotStateText(now.state);
+          failures.add(
+            RestoreFailure.device(
+              target,
+              kindWord: 'script slot',
+              subject: '$slot (${scriptFileName(fileId)})',
+              fault: client.trace.fault,
+              meaning: !now.answered
+                  ? 'reloading failed: the file would not load again, and the '
+                        'device did not answer its slot map to say what the slot '
+                        'holds ($reason)'
+                  : now.holds == fileId
+                  ? 'reloading failed: the file would not load again - the slot '
+                        'holds ${scriptFileName(fileId)} and reports '
+                        '${reported ?? 'a record that could not be read'} ($reason)'
+                  : 'reloading failed: the file would not load again, and the slot '
+                        'holds ${now.holds == null ? 'nothing' : scriptFileName(now.holds!)} '
+                        '($reason)',
+            ),
+          );
+          continue;
+        }
+        startedByTheLoad = _scriptStateIsLive(now.state);
       }
       // A fresh load starts at the first instruction, so a script that was running has to be
       // started again, and a faulted one is started to clear the error - that is what reloading it
       // is FOR. The archive's `Run on load` is the bring-up's own rule and is honoured either way.
-      // Anything else (paused, stopped, finished) is not disturbed further.
+      // Anything else (paused, stopped, finished) is not disturbed further. A load the device
+      // already took to Running/Waiting (read back above) needs no start of its own.
       final wasActive =
           state == ScriptState.running || state == ScriptState.waiting;
-      final start = wasActive || faulted || runOnLoad.contains(fileId);
+      final start =
+          (wasActive || faulted || runOnLoad.contains(fileId)) && !startedByTheLoad;
       var outcome = start ? 'started again' : 'left stopped';
+      if (startedByTheLoad) outcome = 'the load itself put it back to work';
       if (start) {
         client.trace.clear();
       }
       if (start && !await client.setAction(slot, ScriptAction.start)) {
-        outcome = 'reloaded, but the device refused to start it';
-        failures.add(
-          RestoreFailure.device(
-            target,
-            kindWord: 'script slot',
-            subject: '$slot (${scriptFileName(fileId)})',
-            fault: client.trace.fault,
-            meaning:
-                'the slot was reloaded but would not start, so the script is '
-                'not running',
-          ),
-        );
+        final now = await _observeSlot(client, slot);
+        final running = now.answered && now.holds == fileId &&
+            _scriptStateIsLive(now.state);
+        if (!running) {
+          outcome = 'reloaded, but the device refused to start it';
+          final reported = _slotStateText(now.state);
+          failures.add(
+            RestoreFailure.device(
+              target,
+              kindWord: 'script slot',
+              subject: '$slot (${scriptFileName(fileId)})',
+              fault: client.trace.fault,
+              meaning:
+                  'the slot was reloaded but would not start, so the script is '
+                  'not running${reported == null ? '' : ' (the slot reports $reported)'}',
+            ),
+          );
+        } else {
+          outcome = 'the start was not acknowledged, and the slot reports '
+              '${ScriptState.label(now.state!)}';
+        }
       }
       reloaded[slot] = (fileId: fileId, why: '$reason; $outcome');
     }
@@ -5678,9 +5888,26 @@ Future<RestoreReport> applyRestorePlan(
   // running script the archive did not touch is left alone.
   final reloadedScripts = await reloadChangedScripts(plan, changes);
   reasons.addAll(reloadedScripts.failures);
+  final broughtUp = <ScriptBringUpReport>[];
   for (final brought in await _bringUpScripts(scriptItems)) {
     if (brought.reason == null) {
       written++;
+      final target = brought.item.targetDevice;
+      final slot = brought.item.script!.slot;
+      if (target != null && slot >= 0) {
+        // What the device says the slot does, so the report can show a parked slot as Waiting
+        // rather than let a count imply it never loaded.
+        broughtUp.add(
+          ScriptBringUpReport(
+            deviceId: target.id,
+            deviceName: target.name,
+            slot: slot,
+            scriptName: brought.item.script!.functionName,
+            state: brought.state,
+            verified: brought.verified,
+          ),
+        );
+      }
     } else {
       failItem(
         brought.item,
@@ -5688,7 +5915,8 @@ Future<RestoreReport> applyRestorePlan(
         '${brought.reason}',
         fault: brought.fault,
         clientReason: brought.fault == null
-            ? 'the load was accepted but the script is not running'
+            ? 'the load was not acknowledged, and the slot does not hold the '
+                  'script in a state that runs it'
             : null,
       );
     }
@@ -5717,6 +5945,7 @@ Future<RestoreReport> applyRestorePlan(
     scriptSlots: swept.prunes,
     scriptFiles: sweptFiles.prunes,
     scriptReload: reloadedScripts.reports,
+    scriptBringUp: broughtUp,
     hexWarnings: [...plan.hexWarnings, ...runWarnings],
     dynamicNameNotes: dynamicNameNotes(plan),
   );

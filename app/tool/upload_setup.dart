@@ -275,6 +275,15 @@ Future<int> runUpload(List<String> args, {RigOpener? openRig}) async {
       '${reload.skipped ? ' SKIPPED: ${reload.reason}' : ''}',
     );
   }
+  // The bring-up's own lines: which slot holds which script and what the device says it is doing.
+  // A slot parked on its input reads `loaded, state=3 Waiting`, so a waiting script is never left
+  // to look like a failed write (card t_e48f60d7).
+  for (final brought in result.scriptBringUp) {
+    stdout.writeln(
+      '  BRING-UP ${idToString(brought.deviceId)} "${brought.deviceName}": '
+      '${brought.line}',
+    );
+  }
   for (final failure in result.failures) {
     stdout.writeln('  FAILED-ITEM $failure');
   }

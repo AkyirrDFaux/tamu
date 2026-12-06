@@ -390,6 +390,11 @@ class RestoreReport {
   final List<ScriptFilePrune> scriptFiles;
   final List<ScriptReloadReport> scriptReload;
 
+  /// The scripts the bring-up phase loaded, one line each: which slot, which script, and the state
+  /// the device reported when the load's reply was not an ack. A script parked on its input is
+  /// `Waiting`, so a successful upload cannot read as a failed one (card t_e48f60d7).
+  final List<ScriptBringUpReport> scriptBringUp;
+
   /// The values the run read with a hex digit left over (`HexTruncation`, `hex_bytes.dart`).
   ///
   /// The import is LENIENT by design (Akyirr's ruling 2026-11-12): an archive whose serial or
@@ -418,6 +423,7 @@ class RestoreReport {
     this.scriptSlots = const [],
     this.scriptFiles = const [],
     this.scriptReload = const [],
+    this.scriptBringUp = const [],
     this.hexWarnings = const [],
     this.dynamicNameNotes = const [],
   });
