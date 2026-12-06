@@ -33,7 +33,7 @@ enum ScriptTypeKind { number, indexCell, bool, colour, vector, matrix, named, ui
 /// A written type: one of the five scalar types, `vector<n>`, `matrix<r, c>`, or the name of a
 /// declared struct.
 ///
-/// `Script Language.md:75`: "A struct's fields are the five scalar types, so no struct holds
+/// `Script Language.md:90`: "A struct's fields are the five scalar types, so no struct holds
 /// another", so a [ScriptTypeKind.named] type is a body-level type only.
 class ScriptType {
   const ScriptType._(
@@ -159,7 +159,7 @@ abstract class ScriptDeclaration extends ScriptNode {
   const ScriptDeclaration(super.line, super.column);
 }
 
-/// A statement: one of the fourteen productions `Script Language.md:29-32` lists.
+/// A statement: one of the fourteen productions `Script Language.md:30-33` lists.
 abstract class ScriptStatement extends ScriptNode {
   const ScriptStatement(super.line, super.column);
 }
@@ -379,7 +379,7 @@ class ScriptFieldStore extends ScriptStatement {
   final ScriptExpression value;
 }
 
-/// `const type IDENT "=" constant-value` (`Script Language.md:17`).
+/// `const type IDENT "=" constant-value` (`Script Language.md:16`).
 class ScriptConstDecl extends ScriptDeclaration {
   const ScriptConstDecl(
     super.line,
@@ -392,13 +392,13 @@ class ScriptConstDecl extends ScriptDeclaration {
   final ScriptType type;
   final String name;
 
-  /// A literal or a bracketed literal (`Script Language.md:18`).
+  /// A literal or a bracketed literal (`Script Language.md:17`).
   final ScriptExpression value;
 }
 
-/// `type IDENT ( "=" expression )?` (`Script Language.md:19`).
+/// `type IDENT ( "=" expression )?` (`Script Language.md:18`).
 ///
-/// `Script Language.md:62`: "`variable` is the one production in both `declaration` and
+/// `Script Language.md:72`: "`variable` is the one production in both `declaration` and
 /// `statement`, because a block declares a variable as the top level does" - so this node is both.
 class ScriptVarDecl extends ScriptNode
     implements ScriptDeclaration, ScriptStatement {
@@ -415,7 +415,7 @@ class ScriptVarDecl extends ScriptNode
   final ScriptExpression? initializer;
 }
 
-/// One `scalar-type IDENT` line of a `struct` (`Script Language.md:20`).
+/// One `scalar-type IDENT` line of a `struct` (`Script Language.md:19`).
 class ScriptStructField extends ScriptNode {
   const ScriptStructField(
     super.line,
@@ -428,7 +428,7 @@ class ScriptStructField extends ScriptNode {
   final String name;
 }
 
-/// `struct IDENT ":" INDENT ( scalar-type IDENT )+ DEDENT` (`Script Language.md:20`).
+/// `struct IDENT ":" INDENT ( scalar-type IDENT )+ DEDENT` (`Script Language.md:19`).
 class ScriptStructDecl extends ScriptDeclaration {
   const ScriptStructDecl(
     super.line,
@@ -441,7 +441,7 @@ class ScriptStructDecl extends ScriptDeclaration {
   final List<ScriptStructField> fields;
 }
 
-/// One `type IDENT` of a parameter or a result list (`Script Language.md:22-23`).
+/// One `type IDENT` of a parameter or a result list (`Script Language.md:21-22`).
 class ScriptParam extends ScriptNode {
   const ScriptParam(
     super.line,
@@ -454,7 +454,7 @@ class ScriptParam extends ScriptNode {
   final String name;
 }
 
-/// `"(" parameters? ")" "fn" IDENT "(" parameters? ")" ":" block` (`Script Language.md:21`).
+/// `"(" parameters? ")" "fn" IDENT "(" parameters? ")" ":" block` (`Script Language.md:20`).
 ///
 /// The results come first, exactly as the line writes them.
 class ScriptFunctionDecl extends ScriptDeclaration {
@@ -473,7 +473,7 @@ class ScriptFunctionDecl extends ScriptDeclaration {
   final List<ScriptStatement> body;
 }
 
-/// One arm of an `if`/`else if` chain (`Script Language.md:38-39`).
+/// One arm of an `if`/`else if` chain (`Script Language.md:44-45`).
 class ScriptIfBranch extends ScriptNode {
   const ScriptIfBranch(
     super.line,
@@ -486,7 +486,7 @@ class ScriptIfBranch extends ScriptNode {
   final List<ScriptStatement> body;
 }
 
-/// `if "(" expression ")" ":" block else-part?` (`Script Language.md:38`).
+/// `if "(" expression ")" ":" block else-part?` (`Script Language.md:44`).
 class ScriptIf extends ScriptStatement {
   const ScriptIf(
     super.line,
@@ -514,7 +514,7 @@ class ScriptCase extends ScriptNode {
   /// The case's value as the text states it, or null for `default`.
   final ScriptExpression? value;
 
-  /// The arm's statements; a case's body ends at the next case, so nothing falls through (`:160`).
+  /// The arm's statements; a case's body ends at the next case, so nothing falls through (`:168`).
   final List<ScriptStatement> body;
 
   /// Whether this is the `default` arm.
@@ -530,14 +530,14 @@ class ScriptSwitch extends ScriptStatement {
     required this.cases,
   });
 
-  /// The selector is a scalar; a compound is refused (`:146`).
+  /// The selector is a scalar; a compound is refused (`:154`).
   final ScriptExpression selector;
 
-  /// The arms in source order; at most one is `default` (`:158`).
+  /// The arms in source order; at most one is `default` (`:166`).
   final List<ScriptCase> cases;
 }
 
-/// `while "(" expression ")" ":" block` (`Script Language.md:40`).
+/// `while "(" expression ")" ":" block` (`Script Language.md:46`).
 class ScriptWhile extends ScriptStatement {
   ScriptWhile(
     super.line,
@@ -587,7 +587,7 @@ class ScriptForIndex extends ScriptStatement {
 }
 
 /// `for "(" for-selector ")" ":" block`
-/// (`Script Language.md:42,44`): the element-and-position loop over a vector.
+/// (`Script Language.md:47,49`): the element-and-position loop over a vector.
 class ScriptForSelector extends ScriptStatement {
   ScriptForSelector(
     super.line,
@@ -616,12 +616,12 @@ class ScriptForSelector extends ScriptStatement {
   ScriptLoopTermination? termination;
 }
 
-/// `break eol` (`Script Language.md:31`).
+/// `break eol` (`Script Language.md:32`).
 class ScriptBreak extends ScriptStatement {
   const ScriptBreak(super.line, super.column);
 }
 
-/// `return expressions? eol` (`Script Language.md:31`).
+/// `return expressions? eol` (`Script Language.md:32`).
 class ScriptReturn extends ScriptStatement {
   const ScriptReturn(super.line, super.column, this.values);
 
@@ -629,17 +629,17 @@ class ScriptReturn extends ScriptStatement {
   final List<ScriptExpression> values;
 }
 
-/// `yield eol` (`Script Language.md:32`).
+/// `yield eol` (`Script Language.md:33`).
 class ScriptYield extends ScriptStatement {
   const ScriptYield(super.line, super.column);
 }
 
-/// `end eol` (`Script Language.md:32`).
+/// `end eol` (`Script Language.md:33`).
 class ScriptEnd extends ScriptStatement {
   const ScriptEnd(super.line, super.column);
 }
 
-/// `lvalue "=" expression eol` (`Script Language.md:33`).
+/// `lvalue "=" expression eol` (`Script Language.md:34`).
 class ScriptAssign extends ScriptStatement {
   const ScriptAssign(
     super.line,
@@ -652,7 +652,7 @@ class ScriptAssign extends ScriptStatement {
   final ScriptExpression value;
 }
 
-/// `"(" target ( "," target )+ ")" "=" call eol` (`Script Language.md:34`).
+/// `"(" target ( "," target )+ ")" "=" call eol` (`Script Language.md:37`).
 class ScriptResultAssign extends ScriptStatement {
   const ScriptResultAssign(
     super.line,
@@ -666,7 +666,7 @@ class ScriptResultAssign extends ScriptStatement {
   final ScriptCall call;
 }
 
-/// `call eol` (`Script Language.md:37`).
+/// `call eol` (`Script Language.md:41`).
 class ScriptCallStmt extends ScriptStatement {
   const ScriptCallStmt(super.line, super.column, this.call);
 
@@ -674,7 +674,7 @@ class ScriptCallStmt extends ScriptStatement {
 }
 
 /// A place a statement stores into: `lvalue` or the `-` that drops a result
-/// (`Script Language.md:35`).
+/// (`Script Language.md:38`).
 sealed class ScriptTarget extends ScriptNode {
   const ScriptTarget(super.line, super.column);
 }
@@ -684,7 +684,7 @@ final class ScriptDiscard extends ScriptTarget {
   const ScriptDiscard(super.line, super.column);
 }
 
-/// `qualified ( "[" NUMBER ("," NUMBER)? "]" )?` (`Script Language.md:36,59`).
+/// `qualified ( "[" NUMBER ("," NUMBER)? "]" )?` (`Script Language.md:39,69`).
 final class ScriptLvalue extends ScriptTarget {
   const ScriptLvalue(
     super.line,
@@ -715,12 +715,12 @@ final class ScriptLvalue extends ScriptTarget {
   bool get isMatrixElement => secondIndex != null;
 }
 
-/// Every expression production (`Script Language.md:45-59`).
+/// Every expression production (`Script Language.md:51-69`).
 abstract class ScriptExpression extends ScriptNode {
   const ScriptExpression(super.line, super.column);
 }
 
-/// What a literal holds (`Script Language.md:59`): `NUMBER`, `HEX`, `true`, `false`.
+/// What a literal holds (`Script Language.md:69`): `NUMBER`, `HEX`, `true`, `false`.
 enum ScriptLiteralKind { decimal, hex, boolean }
 
 /// A literal, with its source spelling kept for the printer.
@@ -746,9 +746,9 @@ class ScriptLiteral extends ScriptExpression {
   final bool? boolean;
 }
 
-/// A bracketed literal: `"[" expression ( "," expression )* "]"` (`Script Language.md:58`).
+/// A bracketed literal: `"[" expression ( "," expression )* "]"` (`Script Language.md:68`).
 ///
-/// `Script Language.md:75`: a bracketed literal fills a vector's elements or a struct's fields in
+/// `Script Language.md:90`: a bracketed literal fills a vector's elements or a struct's fields in
 /// order, so there is no named-field form.
 class ScriptBracket extends ScriptExpression {
   const ScriptBracket(super.line, super.column, this.elements);
@@ -773,17 +773,17 @@ class ScriptFieldInit extends ScriptNode {
 
 /// `struct-literal = "{" field-init ( "," field-init )* "}"` (`Script Language.md:66,130-132`).
 ///
-/// The literal fills a struct's fields by name and "the order carries no meaning" (`:122`), so the
+/// The literal fills a struct's fields by name and "the order carries no meaning" (`:130`), so the
 /// entries are kept in the order they were written and the lowering lays them out in the struct's
 /// declaration order. Braces appear only here: "a block is indentation and never a brace, and a
-/// brace anywhere else is refused" (`:124`).
+/// brace anywhere else is refused" (`:132`).
 class ScriptStructLiteral extends ScriptExpression {
   const ScriptStructLiteral(super.line, super.column, this.fields);
 
   final List<ScriptFieldInit> fields;
 }
 
-/// `qualified`: `IDENT ( "." IDENT )?` (`Script Language.md:57`).
+/// `qualified`: `IDENT ( "." IDENT )?` (`Script Language.md:65`).
 class ScriptNameRef extends ScriptExpression {
   const ScriptNameRef(super.line, super.column, this.name, {this.member});
 
@@ -796,7 +796,7 @@ class ScriptNameRef extends ScriptExpression {
   String get text => member == null ? name : '$name.$member';
 }
 
-/// `call`: `qualified "(" expressions? ")"` (`Script Language.md:55`).
+/// `call`: `qualified "(" expressions? ")"` (`Script Language.md:62`).
 class ScriptCall extends ScriptExpression {
   const ScriptCall(super.line, super.column, this.callee, this.arguments);
 
@@ -804,11 +804,11 @@ class ScriptCall extends ScriptExpression {
   final List<ScriptExpression> arguments;
 }
 
-/// `postfix`: one or more `"[" NUMBER ("," NUMBER)? "]"` (`Script Language.md:53,59`).
+/// `postfix`: one or more `"[" NUMBER ("," NUMBER)? "]"` (`Script Language.md:59,69`).
 ///
 /// `Script Language.md:184`: "A subscript's index is a number written in the text rather than a
 /// computed value", so the index is a literal and never an expression. A matrix takes its row
-/// first and its column second (`:126`); a second index on a vector is a shape refusal, never a
+/// first and its column second (`:134`); a second index on a vector is a shape refusal, never a
 /// second form of element access.
 class ScriptIndex extends ScriptExpression {
   const ScriptIndex(
@@ -837,10 +837,10 @@ class ScriptIndex extends ScriptExpression {
   bool get isMatrixElement => secondIndex != null;
 }
 
-/// The two prefix operators (`Script Language.md:52`).
+/// The two prefix operators (`Script Language.md:58`).
 enum ScriptUnaryOp { negate, not }
 
-/// `( "-" | "!" ) unary` (`Script Language.md:52`).
+/// `( "-" | "!" ) unary` (`Script Language.md:58`).
 class ScriptUnary extends ScriptExpression {
   const ScriptUnary(super.line, super.column, this.op, this.operand);
 
@@ -858,11 +858,11 @@ class ScriptUnary extends ScriptExpression {
 enum ScriptBinaryOp {
   multiply,
 
-  /// `.*` multiplies element by element on two operands of one shape (`:115-120`).
+  /// `.*` multiplies element by element on two operands of one shape (`:123-128`).
   multiplyElementwise,
   divide,
 
-  /// `./` divides element by element on two operands of one shape (`:115-120`).
+  /// `./` divides element by element on two operands of one shape (`:123-128`).
   divideElementwise,
 
   /// `%` is the remainder of two cells, truncated toward zero - the VM's own `Modulo`

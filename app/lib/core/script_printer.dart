@@ -8,15 +8,15 @@
 /// What the text keeps, and what it does not:
 ///  * a bracketed literal prints `[a, b, c]`, a matrix literal prints its bracketed rows,
 ///    `[[1, 2, 3], [4, 5, 6]]`, and a struct literal prints its named entries, `{x: 0, y: 1}`
-///    (`Script Language.md:58,66-67,136`);
+///    (`Script Language.md:68,66-67,136`);
 ///  * a number prints in the shortest form that re-reads as the same Q16.16 word
-///    (`Script Language.md:66,73`): `1.50` prints `1.5`, and a hex literal prints in decimal
+///    (`Script Language.md:66,86`): `1.50` prints `1.5`, and a hex literal prints in decimal
 ///    because decimal is always the shorter of the two (`0xFF` prints `255`). The tree's
 ///    `ScriptLiteral.source` and `ScriptLiteralKind.hex` are a spelling, and the printer states
 ///    the value instead;
 ///  * a number that is not a whole number of 1/65536 has no exact Q16.16 form, so the printer
 ///    refuses it with a [ScriptPrintRefusal] rather than rounding it silently. The lexical pass
-///    accepts such a literal, and `Script Language.md:73` has a literal round to the nearest
+///    accepts such a literal, and `Script Language.md:86` has a literal round to the nearest
 ///    1/65536; that rounding is the compile step's, so a value like `0.1` cannot be printed;
 ///  * a comment, the blank lines between statements, the spaces between tokens and the shape of a
 ///    redundant pair of parentheses are not in the tree, so the printer cannot reproduce them.
@@ -30,7 +30,7 @@ import 'script_ast.dart';
 
 /// The one refusal the printer owns: a written number the printer cannot state as a Q16.16 word.
 ///
-/// `Script Language.md:73` has a literal round to the nearest 1/65536, so the lexical pass accepts
+/// `Script Language.md:86` has a literal round to the nearest 1/65536, so the lexical pass accepts
 /// `0.1`; this layer refuses to print it, because printing it back would mean choosing a rounding
 /// the tree does not record.
 const String scriptPrintInexactNumber = 'SCRIPT_PRINT_INEXACT_NUMBER';
@@ -168,7 +168,7 @@ class _ScriptPrinter {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Statements (`Script Language.md:29-32`)
+  // Statements (`Script Language.md:30-33`)
   // ---------------------------------------------------------------------------------------------
 
   void _statement(ScriptStatement statement, int depth) {
@@ -282,7 +282,7 @@ class _ScriptPrinter {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Expressions (`Script Language.md:45-59`)
+  // Expressions (`Script Language.md:51-69`)
   // ---------------------------------------------------------------------------------------------
 
   /// [expression]'s text, parenthesised when the place it sits in binds tighter than it does.
@@ -398,7 +398,7 @@ class _ScriptPrinter {
         column: literal.column,
         message:
             '`${literal.source}` is not a whole number of 1/65536, so it has no exact 16.16 '
-            'form: the printer refuses it rather than rounding it (Script Language.md:66,73)',
+            'form: the printer refuses it rather than rounding it (Script Language.md:66,86)',
       );
     }
     if (!word.isValidInt) {
@@ -461,7 +461,7 @@ class _ScriptPrinter {
 /// The one implementation of the format, shared by this printer and the document layer
 /// (`script_document.dart`, which writes a draft's constant and predefine words as text): a value
 /// that is a whole number of 1/65536 always has a finite decimal, and the shortest of them is what
-/// re-reads as the same word (`Script Language.md:66,73`).
+/// re-reads as the same word (`Script Language.md:66,86`).
 String scriptQ16Text(int raw) {
   final sign = raw < 0 ? '-' : '';
   final magnitude = raw.abs();

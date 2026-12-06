@@ -917,7 +917,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
   /// The Register field metadata the text compile resolves a `@Block.Field` against, keyed by the
   /// written reference (`@12.2`, `Script Language.md:96`).
   ///
-  /// The compile resolves a field against the DEVICE's metadata, never a guess (`:96`), so the
+  /// The compile resolves a field against the DEVICE's metadata, never a guess (`:104`), so the
   /// editor reads it: the script's own declarations carry it already, and every other field the
   /// body names is looked up in the device's static layout, one targeted read each when the
   /// layout does not cover it (a field of a non-zero instance).

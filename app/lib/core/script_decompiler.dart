@@ -1413,7 +1413,7 @@ class _Synthesis {
     if (untyped.isNotEmpty) {
       notes.add(
         'the stream does not fix the type of ${untyped.join(', ')}, and the language does not '
-        'accept `unknown` yet (Script Language.md:25, card t_e3198576), so the declaration states '
+        'accept `unknown` yet (Script Language.md:24, card t_e3198576), so the declaration states '
         '`number` - the cells are raw either way, so the bytes are the same',
       );
     }

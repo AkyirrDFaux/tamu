@@ -8,10 +8,10 @@
 /// named refusal. A struct literal's field value is `field-init = IDENT ":" expression`
 /// (`Script Language.md:66`), so `{x: one(), y: 2}` is legal text and its callee is a call site.
 ///
-/// `Script Language.md:57-59` bounds the other sites: a member call's subject is `IDENT "." IDENT`
+/// `Script Language.md:63-65` bounds the other sites: a member call's subject is `IDENT "." IDENT`
 /// and a subscript's index is "a number written in the text rather than a computed value"
-/// (`:117`), so a call in either place is refused by the parser, and a bracketed literal holds
-/// literals (`:75`), which the lowering refuses by name.
+/// (`:184`), so a call in either place is refused by the parser, and a bracketed literal holds
+/// literals (`:90`), which the lowering refuses by name.
 library;
 
 import 'package:flutter_test/flutter_test.dart';
@@ -128,7 +128,7 @@ void main() {
   });
 
   group('the other places a call can sit outside a statement expression', () {
-    // `member-call = IDENT "." IDENT` (`Script Language.md:57`): a call's result is not a name,
+    // `member-call = IDENT "." IDENT` (`Script Language.md:63`): a call's result is not a name,
     // so `one().floor()` is not legal text.
     test('a call as a member call\'s subject is a parse refusal', () {
       final result = compile('${head}number n = one().floor()\n');
@@ -149,7 +149,7 @@ void main() {
       expect(result.errors.single.message, contains('written in the text'));
     });
 
-    // `Script Language.md:75`: a bracketed literal fills a vector's elements, and the lowering
+    // `Script Language.md:90`: a bracketed literal fills a vector's elements, and the lowering
     // reads each element as a literal - so a call there is a named refusal, not a crash.
     test('a call as a bracketed literal\'s element refuses with its name and line', () {
       final result = compile('${head}vector<2> v = [one(), 2]\n');

@@ -12,20 +12,20 @@
 ///
 ///  * a declaration keeps its role - a constant is `const`, a variable is a typed name, and an
 ///    input or output bound to a Register field is the `name := @Block.Field` alias the language
-///    has for it (`:87`); an unbound input or output has no textual form, because the language
+///    has for it (`:92`); an unbound input or output has no textual form, because the language
 ///    binds a name to a field or declares a variable, and nothing else;
-///  * a field the body names is written by number (`@12.2`, `:89`), which the compile resolves
+///  * a field the body names is written by number (`@12.2`, `:96`), which the compile resolves
 ///    against the device metadata exactly as it resolves a name - so this layer never invents a
 ///    block or field name the device did not report;
 ///  * the draft's operand stream is left to right (`script_instructions.dart`, `expressionOps`)
-///    while the language binds `*` above `+` (`:85-93`), so every operation is parenthesised and the
+///    while the language binds `*` above `+` (`:106-114`), so every operation is parenthesised and the
 ///    grouping is stated rather than left to the reader;
 ///  * an operator the language has no spelling for (`%`, `^`, xor, the prefix math functions) is
 ///    refused by name, never written as something else: the device would run a different program;
 ///  * an instruction with no statement form (`wait until`, `start`/`stop`/`pause`/`resume`,
 ///    `error`, `report info`, `nop`, an authored `jump`, a raw `call`) is refused by name;
 ///  * a function body is refused: the draft's function table keeps a name and a body, and the
-///    language's `fn` states its results and parameters (`:166`), which the draft does not hold.
+///    language's `fn` states its results and parameters (`:174`), which the draft does not hold.
 ///
 /// Every refusal is a [ScriptDocumentRefusal] carrying the app's stable name and the line it came
 /// from, so the editor shows the kind and the place instead of "invalid script".
@@ -181,7 +181,7 @@ class _DraftPrinter {
       final c = draft.constants[i];
       if (c.type == DataType.blockInfo) {
         // A field address is not a constant the language has: the text names the field where it
-        // is used (`:89-90`).
+        // is used (`:96`).
         continue;
       }
       _lines.add(
@@ -201,7 +201,7 @@ class _DraftPrinter {
     }
   }
 
-  /// An input or output, as the alias the language binds a name to a field with (`:87`).
+  /// An input or output, as the alias the language binds a name to a field with (`:92`).
   void _printAliases(
     List<ScriptDraftValue> values,
     ScriptValueCategory category,
@@ -278,7 +278,7 @@ class _DraftPrinter {
           line: at,
           message:
               'the `${def.label}` instruction has no statement in the language '
-              '(Script Language.md:29-33), so writing it as anything else would run a different '
+              '(Script Language.md:30-34), so writing it as anything else would run a different '
               'program',
         );
     }
@@ -330,7 +330,7 @@ class _DraftPrinter {
           line: at,
           message:
               'the `${def.label}` instruction has no statement in the language '
-              '(Script Language.md:29-33), so writing it as anything else would run a different '
+              '(Script Language.md:30-34), so writing it as anything else would run a different '
               'program',
         );
     }
@@ -343,13 +343,13 @@ class _DraftPrinter {
         line: at,
         message:
             'the line stores into ${line.destinations.length} destinations and the language states '
-            'one target per assignment (Script Language.md:34)',
+            'one target per assignment (Script Language.md:37)',
       );
     }
     return _symbolText(line.destinations.single, at);
   }
 
-  /// The field a `Register read`/`Register write` line names, written by number (`:89`).
+  /// The field a `Register read`/`Register write` line names, written by number (`:96`).
   String _fieldOfLine(ScriptLine line, int at) {
     if (line.operands.isEmpty) {
       throw ScriptDocumentRefusal(
@@ -467,7 +467,7 @@ class _DraftPrinter {
       case symPredefine:
         switch (symbol.subtype) {
           case preNumber:
-            // A predefine Number is a Q8.8 literal; the text states Q16.16 (`:73`).
+            // A predefine Number is a Q8.8 literal; the text states Q16.16 (`:86`).
             return scriptQ16Text(_signExtend16(symbol.value) * 256);
           case preIndex:
             return '${_signExtend16(symbol.value)}';
@@ -479,7 +479,7 @@ class _DraftPrinter {
               line: at,
               message:
                   'an operator stands where the language states a value '
-                  '(Script Language.md:51-62)',
+                  '(Script Language.md:51-69)',
             );
           default:
             throw ScriptDocumentRefusal(
@@ -487,7 +487,7 @@ class _DraftPrinter {
               line: at,
               message:
                   'a ${ScriptSymbol.predefineName(symbol.subtype)} predefine has no literal in the '
-                  'language (Script Language.md:59)',
+                  'language (Script Language.md:69)',
             );
         }
     }
@@ -565,7 +565,7 @@ class _DraftPrinter {
           name: ScriptDocumentFaults.noText,
           line: 0,
           message:
-              'a ${type.name} value has no literal in the language (Script Language.md:59), so this '
+              'a ${type.name} value has no literal in the language (Script Language.md:69), so this '
               'declaration cannot be written as text',
         );
     }
@@ -809,7 +809,7 @@ class _ExpressionNode {
     8 => throw const ScriptDocumentRefusal(
       name: ScriptDocumentFaults.noOperator,
       line: 0,
-      message: 'the xor operator has no spelling in the language (Script Language.md:51-62)',
+      message: 'the xor operator has no spelling in the language (Script Language.md:51-69)',
     ),
     9 => '!',
     12 => '==',
@@ -828,7 +828,7 @@ class _ExpressionNode {
     _ => throw ScriptDocumentRefusal(
       name: ScriptDocumentFaults.noOperator,
       line: 0,
-      message: 'the operator $op has no spelling in the language (Script Language.md:51-62)',
+      message: 'the operator $op has no spelling in the language (Script Language.md:51-69)',
     ),
   };
 }

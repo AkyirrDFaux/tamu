@@ -3,11 +3,11 @@
 /// Card `t_c140e402`. The parser refuses an unknown type in two places - the statement-start
 /// branch (`script_parser.dart` `_statement`: a line that opens with two names, so it looks like a
 /// declaration, and the first one is not a type) and the declaration-side `_type` - and both cite
-/// the same production, `Script Language.md:25-26`. The statement-start sentence used to list FOUR
+/// the same production, `Script Language.md:24-25`. The statement-start sentence used to list FOUR
 /// of the six scalar types (`number, index, bool, colour and vector<n>`), so two refusals citing
 /// one production disagreed.
 ///
-/// The list below is the language's own order (`Script Language.md:25`) and `scriptScalarTypeNames`
+/// The list below is the language's own order (`Script Language.md:24`) and `scriptScalarTypeNames`
 /// is the lexer's set of the same names; a seventh scalar type must move both, and this test says
 /// so.
 library;
@@ -61,7 +61,7 @@ void main() {
     expect(refusal.line, 3);
     expect(refusal.column, 2);
     expect(refusal.message, contains(scalarTypeList));
-    expect(refusal.message, endsWith('(Script Language.md:25-26)'));
+    expect(refusal.message, endsWith('(Script Language.md:24-25)'));
   });
 
   test('a top-level `foo bar` prints the same sentence', () {
@@ -78,6 +78,6 @@ void main() {
     // ignore: avoid_print
     print('--- declaration side: ${refusal.text}');
     expect(refusal.message, contains(scalarTypeList));
-    expect(refusal.message, endsWith('(Script Language.md:25-26)'));
+    expect(refusal.message, endsWith('(Script Language.md:24-25)'));
   });
 }

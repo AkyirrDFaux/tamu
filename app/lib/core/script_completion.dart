@@ -7,16 +7,16 @@
 ///
 /// | site | the document | what is offered |
 /// | --- | --- | --- |
-/// | [ScriptCompletionSite.library] | `:217` "A constant file and a function library are outside the language for now" | nothing, and the note says so |
-/// | [ScriptCompletionSite.registerBlock] | `:89` a field is written `@Block.Field` | the setup's block names |
-/// | [ScriptCompletionSite.registerField] | `:89` the same sentence | the named block's fields |
-/// | [ScriptCompletionSite.aliasField] | `:87` `name := @Block.Field` | the setup's fields, filtered to the struct the name declares (`:79`) |
-/// | [ScriptCompletionSite.type] | `:17-23` a declaration states a type | the five scalar names and the declared structs |
+/// | [ScriptCompletionSite.library] | `:225` "A constant file and a function library are outside the language for now" | nothing, and the note says so |
+/// | [ScriptCompletionSite.registerBlock] | `:96` a field is written `@Block.Field` | the setup's block names |
+/// | [ScriptCompletionSite.registerField] | `:96` the same sentence | the named block's fields |
+/// | [ScriptCompletionSite.aliasField] | `:92` `name := @Block.Field` | the setup's fields, filtered to the struct the name declares (`:102`) |
+/// | [ScriptCompletionSite.type] | `:16-22` a declaration states a type | the five scalar names and the declared structs |
 /// | [ScriptCompletionSite.value] | `:12` names declared above the caret | the visible values, then `true`/`false` |
-/// | [ScriptCompletionSite.condition] | `:103` "A condition is a `bool`" | the visible values whose type is `bool` |
-/// | [ScriptCompletionSite.member] | `:129-136` the member list | the members the subject's type has |
-/// | [ScriptCompletionSite.operator] | `:85-93` the binding order | the operators the left operand's type accepts |
-/// | [ScriptCompletionSite.subscript] | `:117,126` an index at or above n is an error | `0`..`n-1`, never n |
+/// | [ScriptCompletionSite.condition] | `:146` "A condition is a `bool`" | the visible values whose type is `bool` |
+/// | [ScriptCompletionSite.member] | `:137-144` the member list | the members the subject's type has |
+/// | [ScriptCompletionSite.operator] | `:106-114` the binding order | the operators the left operand's type accepts |
+/// | [ScriptCompletionSite.subscript] | `:184,134` an index at or above n is an error | `0`..`n-1`, never n |
 ///
 /// Three rules the card states and this file enforces:
 ///
@@ -400,7 +400,7 @@ ScriptCompletionResult _registerCompletion(
 }
 
 /// `name := ` - the field the alias links (`Script Language.md:92`), filtered to the struct the
-/// name declares (`:79`: a struct over a field "names one key for one field ... in count, type and
+/// name declares (`:102`: a struct over a field "names one key for one field ... in count, type and
 /// order").
 ScriptCompletionResult _aliasCompletion(
   List<ScriptToken> before,
@@ -586,7 +586,7 @@ ScriptCompletionResult _subscriptCompletion(
   );
 }
 
-/// The types a declaration may state (`Script Language.md:17-23`).
+/// The types a declaration may state (`Script Language.md:16-22`).
 ScriptCompletionResult _typeCompletion(
   ScriptLexResult lexed,
   {required int start,
@@ -745,7 +745,7 @@ ScriptCompletionResult _valueCompletion(
 // -------------------------------------------------------------------------------------------------
 
 /// Whether the caret is in a block header's condition: the innermost open `(` before it belongs to
-/// `if`, `while`, `else if`, or the second part of a `for` header (`Script Language.md:38-44,146`).
+/// `if`, `while`, `else if`, or the second part of a `for` header (`Script Language.md:44-49,146`).
 bool _isConditionSite(List<ScriptToken> before) {
   var depth = 0;
   for (var i = before.length - 1; i >= 0; i--) {

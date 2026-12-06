@@ -5,7 +5,7 @@
 /// lexical pass, the parser, the checks - and returns every diagnostic each of them raised.
 ///
 /// [ScriptParseResult.program] is non-null only when no pass raised an error, because
-/// `Script Language.md:184` and `:119` refuse rather than write. A warning never suppresses it: the
+/// `Script Language.md:184` and `:186` refuse rather than write. A warning never suppresses it: the
 /// app shows warnings and still writes the file.
 ///
 /// Nothing here throws for bad input: every refusal is a [ScriptDiagnostic] carrying a name, a line

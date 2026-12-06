@@ -4,20 +4,20 @@
 ///
 /// | diagnostic | the document |
 /// | --- | --- |
-/// | `SCRIPT_COMPILE_READ_ONLY_NAME` | `:79` an `input`'s cells are the body's to read, "a store into one is refused with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name"; `:120` the same for a constant's name |
-/// | `SCRIPT_COMPILE_VECTOR_LENGTH` | `:75` "a count that disagrees with the vector's n is refused with `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration" |
-/// | `SCRIPT_COMPILE_STRUCT_FIELDS` | `:75` a bracketed literal "fills ... a struct's fields in order" |
-/// | `SCRIPT_COMPILE_INDEX_RANGE` | `:117` "An index at or above the vector's n is an error, and nothing is written" |
-/// | `SCRIPT_COMPILE_BINDING_TYPE` | `:81` "A struct that matches in part is refused with `SCRIPT_COMPILE_BINDING_TYPE` and the declaration" |
-/// | `SCRIPT_COMPILE_CALL_ARITY` | `:111-113` a signature's parameters and results are what a call and a results-assignment take |
-/// | `SCRIPT_COMPILE_NO_FUNCTION` | `:122` a builtin needs no declaration, so every other call needs one |
-/// | `SCRIPT_COMPILE_RETURN_COUNT` | `:113` "a body that states results carries every one of them on every path" |
-/// | `SCRIPT_COMPILE_BREAK_OUTSIDE_LOOP` | `:109` "`break` leaves the innermost loop" |
-/// | `SCRIPT_COMPILE_RECURSION` | `:115` "A call cycle is refused with `SCRIPT_COMPILE_RECURSION`" |
-/// | `SCRIPT_COMPILE_NO_BACK_EDGE` | `:119` "A loop proven never to end, with no `yield`, `delay` or `end` in its body, is refused with `SCRIPT_COMPILE_NO_BACK_EDGE` and names the loop" |
-/// | `SCRIPT_COMPILE_TRIP_COUNT` | `:119` a loop whose limit cannot be proven warns and still compiles; `:133` "A `for` whose bound the compile can read ... is proven", so a literal bound and a bound that reads a name holding a literal at compile time are both proven |
-/// | `SCRIPT_COMPILE_CONDITION_TYPE` | `:103` "A condition is a `bool`" |
-/// | `SCRIPT_COMPILE_STRUCT_FIELD_TYPE` | `:75` "A struct's fields are the five scalar types" |
+/// | `SCRIPT_COMPILE_READ_ONLY_NAME` | `:104` an `input`'s cells are the body's to read, "a store into one is refused with `SCRIPT_COMPILE_READ_ONLY_NAME` and the name"; `:187` the same for a constant's name |
+/// | `SCRIPT_COMPILE_VECTOR_LENGTH` | `:90` "a count that disagrees with the vector's n is refused with `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration" |
+/// | `SCRIPT_COMPILE_STRUCT_FIELDS` | `:90` a bracketed literal "fills ... a struct's fields in order" |
+/// | `SCRIPT_COMPILE_INDEX_RANGE` | `:184` "An index at or above the vector's n is an error, and nothing is written" |
+/// | `SCRIPT_COMPILE_BINDING_TYPE` | `:102` "A struct that matches in part is refused with `SCRIPT_COMPILE_BINDING_TYPE` and the declaration" |
+/// | `SCRIPT_COMPILE_CALL_ARITY` | `:174-176` a signature's parameters and results are what a call and a results-assignment take |
+/// | `SCRIPT_COMPILE_NO_FUNCTION` | `:189` a builtin needs no declaration, so every other call needs one |
+/// | `SCRIPT_COMPILE_RETURN_COUNT` | `:176` "a body that states results carries every one of them on every path" |
+/// | `SCRIPT_COMPILE_BREAK_OUTSIDE_LOOP` | `:152` "`break` leaves the innermost loop" |
+/// | `SCRIPT_COMPILE_RECURSION` | `:178` "A call cycle is refused with `SCRIPT_COMPILE_RECURSION`" |
+/// | `SCRIPT_COMPILE_NO_BACK_EDGE` | `:186` "A loop proven never to end, with no `yield`, `delay` or `end` in its body, is refused with `SCRIPT_COMPILE_NO_BACK_EDGE` and names the loop" |
+/// | `SCRIPT_COMPILE_TRIP_COUNT` | `:186` a loop whose limit cannot be proven warns and still compiles; `:200` "A `for` whose bound the compile can read ... is proven", so a literal bound and a bound that reads a name holding a literal at compile time are both proven |
+/// | `SCRIPT_COMPILE_CONDITION_TYPE` | `:146` "A condition is a `bool`" |
+/// | `SCRIPT_COMPILE_STRUCT_FIELD_TYPE` | `:90` "A struct's fields are the five scalar types" |
 ///
 /// The analysis writes the loop verdict onto the loop node ([ScriptLoopTermination]) as well as into
 /// the diagnostic list, because the app shows a warning without refusing the file.
@@ -125,8 +125,8 @@ class _Analyzer {
   /// variable declared with a literal initializer and never stored into anywhere in the program
   /// (`Script Language.md:200`: "A `for` whose bound the compile can read ... is proven").
   ///
-  /// `:119`'s "a literal" is read as "known at compile time", because the document's own bounded
-  /// loop example (`:132-141`) binds its limit to `index n = 4` and calls that proven.
+  /// `:186`'s "a literal" is read as "known at compile time", because the document's own bounded
+  /// loop example (`:199-208`) binds its limit to `index n = 4` and calls that proven.
   final Map<String, ScriptLiteral> _literalValues = {};
 
   /// The literal entries each scope put in place, so `_pop` can restore what a shadowed name held.
@@ -787,7 +787,7 @@ class _Analyzer {
               index.line,
               index.column,
               '`${type.text}` takes one subscript, and this one names a row and '
-              'a column: a matrix is `matrix<r, c>` (Script Language.md:59,134)',
+              'a column: a matrix is `matrix<r, c>` (Script Language.md:26,134)',
             );
             break;
           }
@@ -1056,7 +1056,7 @@ class _Analyzer {
     }
     // `Script Language.md:178`: "a struct argument fills the parameters a field at a time in field
     // order", so a literal in an argument position is read against the parameter it fills, exactly
-    // as a declaration's initializer is (`:121-124`). A literal that names a field the struct does
+    // as a declaration's initializer is (`:129-132`). A literal that names a field the struct does
     // not have, or leaves one out, is refused here rather than reaching the lowering.
     final declaration = _functions[callee.name];
     if (declaration == null) return;
@@ -1175,7 +1175,7 @@ class _Analyzer {
     );
   }
 
-  /// `Script Language.md:75`: a bracketed literal fills a vector's elements or a struct's fields,
+  /// `Script Language.md:90`: a bracketed literal fills a vector's elements or a struct's fields,
   /// and its count must agree with the declaration.
   void _checkShape(
     ScriptType declared,
@@ -1264,7 +1264,7 @@ class _Analyzer {
             line,
             column,
             '`${declared.text}` holds $length element(s), and this literal writes '
-            '${value.elements.length} (Script Language.md:75)',
+            '${value.elements.length} (Script Language.md:90)',
           );
         }
       case ScriptTypeKind.matrix:
@@ -1311,7 +1311,7 @@ class _Analyzer {
             column,
             '`${declared.text}` holds ${struct.fields.length} field(s) and this literal writes '
             '${value.elements.length}: a bracketed literal fills the fields in order '
-            '(Script Language.md:75)',
+            '(Script Language.md:90)',
           );
         }
       case ScriptTypeKind.number:
@@ -1420,7 +1420,7 @@ class _Analyzer {
   /// A literal is readable, and so is a name the compile can read through: a `const` whose value is
   /// a literal, or a variable whose declaration wrote a literal and whose value no store has changed
   /// ([:119](`Script Language.md:186`) states the same rule as "bound is a literal"; the document's
-  /// own bounded-loop example at `:132-141` gives that `for` a bound read from `index n = 4` and
+  /// own bounded-loop example at `:199-208` gives that `for` a bound read from `index n = 4` and
   /// calls it proven, so "literal" here is the value, not the spelling).
   ///
   /// A name resolves the way [`_lookup`] resolves it - scope first, then a binding, then a `const` -

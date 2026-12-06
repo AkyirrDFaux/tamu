@@ -1,9 +1,9 @@
 /// A fractional or oversized literal at a whole-number position, through the one door every write
 /// uses - `compileScriptDocument` (`lib/core/script_write.dart`).
 ///
-/// `Script Language.md:184` and `:176`: "A subscript's index is a number written in the text rather
+/// `Script Language.md:184` and `:185`: "A subscript's index is a number written in the text rather
 /// than a computed value, because a vector element and a matrix element are compile-time cells",
-/// and a `vector<n>` length / `matrix<r, c>` shape is a cell count (`:26`, `:125-128`). Both
+/// and a `vector<n>` length / `matrix<r, c>` shape is a cell count (`:26`, `:133-136`). Both
 /// positions hold a whole number an `int` can carry, and the lexer's `decimal` kind spells two
 /// shapes that are not one: a fraction (`1.5`) and a literal past `int`
 /// (`99999999999999999999`). `scriptIntValue` runs `int.parse` on the token's text, so each of the

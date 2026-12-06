@@ -5,13 +5,13 @@
 /// rather than approximated:
 ///  * `program = declaration* statement*`, so a `const`, a binding, a struct or a function after the
 ///    body's first statement is refused ([ScriptDiagnostics.declarationOrder]); a `variable` is the
-///    one production that may sit either side (`Script Language.md:12,62`);
+///    one production that may sit either side (`Script Language.md:12,72`);
 ///  * a block is the run of lines exactly one tab deeper than its header (`:4`), and a header ends
 ///    in `:` (`:5`);
 ///  * `block = INDENT statement+ DEDENT`, so a header with no deeper line is refused;
 ///  * a condition is an expression, so `if (x = 1)` is refused with the message pointing at `==`
 ///    (`[ScriptDiagnostics.assignInCondition]`);
-///  * comparisons do not chain (`:95`), and a comparison is not an operand of another one.
+///  * comparisons do not chain (`:116`), and a comparison is not an operand of another one.
 ///
 /// Every refusal is a [ScriptDiagnostic]; no input reaches an exception. A line that fails is
 /// dropped and the file keeps parsing, so one mistake does not hide the rest.
@@ -140,7 +140,7 @@ class _ScriptParser {
               '(Script Language.md:12)',
             );
           }
-          // `variable` is the one production in both places (`Script Language.md:62`).
+          // `variable` is the one production in both places (`Script Language.md:72`).
           if (inBody && declaration is ScriptVarDecl) {
             statements.add(declaration);
           } else {
@@ -180,7 +180,7 @@ class _ScriptParser {
         case 'struct':
           return _struct(cursor);
       }
-      // `Script Language.md:62`: "A line that begins with a name is an alias when the token after
+      // `Script Language.md:72`: "A line that begins with a name is an alias when the token after
       // the name is `:=`".
       if (_looksLikeAlias(line)) return _alias(cursor);
       if (_isTypeStart(line)) {
@@ -596,7 +596,7 @@ class _ScriptParser {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         literal ?? _lineEnd(cursor),
-        'a constant holds a literal or a bracketed literal (Script Language.md:18)',
+        'a constant holds a literal or a bracketed literal (Script Language.md:17)',
       );
     }
     cursor.take();
@@ -635,7 +635,7 @@ class _ScriptParser {
             ScriptDiagnostics.structFieldType,
             first,
             'a struct\'s fields are scalar types, so no struct holds another '
-            '(Script Language.md:75)',
+            '(Script Language.md:90)',
           );
         }
         final type = _type(fieldCursor, scalarOnly: true);
@@ -660,7 +660,7 @@ class _ScriptParser {
         header.number,
         header.tokens.last.column,
         'a struct holds at least one `scalar-type IDENT` line one tab deeper '
-        '(Script Language.md:20)',
+        '(Script Language.md:19)',
       );
     }
     return ScriptStructDecl(
@@ -680,7 +680,7 @@ class _ScriptParser {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         cursor.peek() ?? open,
-        'a result list is followed by `fn` (Script Language.md:21,174)',
+        'a result list is followed by `fn` (Script Language.md:20,174)',
       );
     }
     final nameToken = _name(cursor, 'the function\'s name');
@@ -765,7 +765,7 @@ class _ScriptParser {
         _fail(
           ScriptDiagnostics.unexpectedToken,
           first,
-          '`else` must follow an `if` block at its level (Script Language.md:39)',
+          '`else` must follow an `if` block at its level (Script Language.md:45)',
         );
       }
       if (first.text == 'break' && line.tokens.length == 1) {
@@ -803,14 +803,14 @@ class _ScriptParser {
             ScriptDiagnostics.unexpectedToken,
             first,
             '`${first.text}` opens a declaration, and a block holds statements; a `variable` is '
-            'the one declaration a block may hold (Script Language.md:29,62)',
+            'the one declaration a block may hold (Script Language.md:30,72)',
           );
         }
         _fail(
           ScriptDiagnostics.unknownType,
           first,
           '`${first.text}` is not a type: the scalar types are number, index, bool, colour, uint32, '
-          'unknown and vector<n>, and a declared struct is the only other (Script Language.md:25-26)',
+          'unknown and vector<n>, and a declared struct is the only other (Script Language.md:24-25)',
         );
       }
     }
@@ -818,7 +818,7 @@ class _ScriptParser {
     _fail(
       ScriptDiagnostics.unexpectedToken,
       first,
-      'this line is not a statement the language has (Script Language.md:29-32)',
+      'this line is not a statement the language has (Script Language.md:30-33)',
     );
   }
 
@@ -877,7 +877,7 @@ class _ScriptParser {
         ScriptDiagnostics.unexpectedToken,
         open,
         'a results-assignment takes two or more targets: `(lo, hi) = ends(v)` '
-        '(Script Language.md:34,176)',
+        '(Script Language.md:37,176)',
       );
     }
     _expectSymbol(cursor, '=', '`=` after the result targets');
@@ -965,7 +965,7 @@ class _ScriptParser {
   /// `switch "(" expression ")" ":" case+` (`Script Language.md:42,154`).
   ///
   /// A `case` line carries a literal - negative included - and a `default` line carries none
-  /// (`:43,158`): no expression stands in a `case` line, so it is read here rather than as one.
+  /// (`:43,166`): no expression stands in a `case` line, so it is read here rather than as one.
   ScriptSwitch _switch(int depth) {
     final line = _lines[_at];
     final cursor = _Line(line);
@@ -1144,7 +1144,7 @@ class _ScriptParser {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         cursor.peek() ?? element,
-        'the selector form binds its position with `index` (Script Language.md:44,150)',
+        'the selector form binds its position with `index` (Script Language.md:49,150)',
       );
     }
     final indexName = _name(cursor, 'the position\'s name');
@@ -1165,7 +1165,7 @@ class _ScriptParser {
     );
   }
 
-  /// A block after a header: `INDENT statement+ DEDENT` (`Script Language.md:28`).
+  /// A block after a header: `INDENT statement+ DEDENT` (`Script Language.md:29`).
   List<ScriptStatement> _block(int headerDepth, ScriptSourceLine header) {
     final body = <ScriptStatement>[];
     if (_at >= _lines.length || _lines[_at].depth <= headerDepth) {
@@ -1174,7 +1174,7 @@ class _ScriptParser {
         header.number,
         header.tokens.last.column,
         'a block header opens a block, so the next line is one tab deeper '
-        '(Script Language.md:4-5,28)',
+        '(Script Language.md:4-5,29)',
       );
       return body;
     }
@@ -1217,7 +1217,7 @@ class _ScriptParser {
         ScriptDiagnostics.assignInCondition,
         token,
         'a condition is an expression and `=` is not one: write `==` for a comparison '
-        '(Script Language.md:38,106)',
+        '(Script Language.md:44,106)',
       );
     }
     _expectSymbol(cursor, ')', '`)` after the condition');
@@ -1225,7 +1225,7 @@ class _ScriptParser {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Expressions (`Script Language.md:45-59`, tightest binding last in this file's order)
+  // Expressions (`Script Language.md:51-69`, tightest binding last in this file's order)
   // ---------------------------------------------------------------------------------------------
 
   ScriptExpression _expression(_Line cursor) => _or(cursor);
@@ -1408,7 +1408,7 @@ class _ScriptParser {
     return _postfix(cursor);
   }
 
-  /// `postfix = primary ( "[" NUMBER ("," NUMBER)? "]" )*` (`Script Language.md:53,59`).
+  /// `postfix = primary ( "[" NUMBER ("," NUMBER)? "]" )*` (`Script Language.md:59,69`).
   ScriptExpression _postfix(_Line cursor) {
     var expression = _primary(cursor);
     while (true) {
@@ -1440,10 +1440,10 @@ class _ScriptParser {
       ? int.tryParse(token.text.substring(2), radix: 16)
       : scriptWholeIntValue(token);
 
-  /// `subscript = "[" NUMBER ("," NUMBER)? "]"` (`Script Language.md:40,59`).
+  /// `subscript = "[" NUMBER ("," NUMBER)? "]"` (`Script Language.md:40,69`).
   ///
   /// Both indices are written whole numbers, because "a vector element and a matrix element are
-  /// compile-time cells" (`:176`); the matrix's row comes first and its column second (`:126`).
+  /// compile-time cells" (`:184`); the matrix's row comes first and its column second (`:134`).
   /// A fraction (`v[1.5]`) and a literal past `int` are refused with the same kind as a computed
   /// index, quoting the literal, because neither is a number the text writes.
   (int, String, int?, String?) _subscript(_Line cursor) {
@@ -1558,14 +1558,14 @@ class _ScriptParser {
     _fail(
       ScriptDiagnostics.unexpectedToken,
       token,
-      '`${token.text}` cannot start an expression (Script Language.md:54)',
+      '`${token.text}` cannot start an expression (Script Language.md:60)',
     );
   }
 
   /// `struct-literal = "{" field-init ( "," field-init )* "}"` with
   /// `field-init = IDENT ":" expression` (`Script Language.md:66-67,130-132`).
   ///
-  /// Braces appear only in a struct literal (`:124`), so this is the one place a `{` is read.
+  /// Braces appear only in a struct literal (`:132`), so this is the one place a `{` is read.
   ScriptStructLiteral _structLiteral(_Line cursor) {
     final open = cursor.take()!;
     final fields = <ScriptFieldInit>[];
@@ -1620,7 +1620,7 @@ class _ScriptParser {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         cursor.peek() ?? _lineEnd(cursor),
-        'a call needs `(` after its name (Script Language.md:55)',
+        'a call needs `(` after its name (Script Language.md:62)',
       );
     }
     final arguments = <ScriptExpression>[];
@@ -1639,7 +1639,7 @@ class _ScriptParser {
     );
   }
 
-  /// `target = lvalue | "_"` (`Script Language.md:37-38`): `_` is one result position and no value.
+  /// `target = lvalue | "_"` (`Script Language.md:38-39`): `_` is one result position and no value.
   ///
   /// `-` was this app's spelling before the document settled on `_`; it is kept as the same
   /// discard, so a text written against the earlier document still reads.
@@ -1656,7 +1656,7 @@ class _ScriptParser {
     return _lvalue(cursor);
   }
 
-  /// `lvalue = qualified ( "[" NUMBER ("," NUMBER)? "]" )?` (`Script Language.md:36,59`).
+  /// `lvalue = qualified ( "[" NUMBER ("," NUMBER)? "]" )?` (`Script Language.md:39,69`).
   ScriptLvalue _lvalue(_Line cursor) {
     final name = _nameRef(cursor);
     int? index;
@@ -1685,14 +1685,14 @@ class _ScriptParser {
   // Types and tokens
   // ---------------------------------------------------------------------------------------------
 
-  /// `type = scalar-type | IDENT` (`Script Language.md:25`).
+  /// `type = scalar-type | IDENT` (`Script Language.md:24`).
   ScriptType _type(_Line cursor, {bool scalarOnly = false}) {
     final token = cursor.peek();
     if (token == null || token.kind != ScriptTokenKind.identifier) {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         token ?? _lineEnd(cursor),
-        'a type is missing here (Script Language.md:25-26)',
+        'a type is missing here (Script Language.md:24-25)',
       );
     }
     cursor.take();
@@ -1711,7 +1711,7 @@ class _ScriptParser {
         _fail(
           ScriptDiagnostics.unexpectedToken,
           length ?? token,
-          '`vector` takes a decimal length: `vector<3>` (Script Language.md:26)',
+          '`vector` takes a decimal length: `vector<3>` (Script Language.md:25)',
         );
       }
       cursor.take();
@@ -1721,7 +1721,7 @@ class _ScriptParser {
           ScriptDiagnostics.unexpectedToken,
           length,
           '`vector<n>` takes a whole-number length, and `${length.text}` is not one '
-          '(Script Language.md:26)',
+          '(Script Language.md:25)',
         );
       }
       _expectSymbol(cursor, '>', '`>` after the vector\'s length');
@@ -1810,7 +1810,7 @@ class _ScriptParser {
         token,
         '`${token.text}` is not a type: the scalar types are number, index, bool, colour, uint32, '
         'unknown and vector<n>, matrix<r, c> is the grid, and a declared struct is the only other '
-        '(Script Language.md:25-26)',
+        '(Script Language.md:24-25)',
       );
     }
     if (scalarOnly && !type.isScalar) {
@@ -1818,7 +1818,7 @@ class _ScriptParser {
         ScriptDiagnostics.structFieldType,
         token,
         'a struct\'s fields are scalar types, so no struct holds another '
-        '(Script Language.md:75)',
+        '(Script Language.md:90)',
       );
     }
     return type;
@@ -1927,7 +1927,7 @@ class _ScriptParser {
   // Shape tests
   // ---------------------------------------------------------------------------------------------
 
-  /// `Script Language.md:62`: "A line that begins with a type is a `variable` declaration,
+  /// `Script Language.md:72`: "A line that begins with a type is a `variable` declaration,
   /// wherever it sits."
   bool _isTypeStart(ScriptSourceLine line) {
     final tokens = line.tokens;
@@ -1943,7 +1943,7 @@ class _ScriptParser {
     return false;
   }
 
-  /// `Script Language.md:62`: "A line that begins with a name is an alias when the token after the
+  /// `Script Language.md:72`: "A line that begins with a name is an alias when the token after the
   /// name is `:=`".
   bool _looksLikeAlias(ScriptSourceLine line) {
     final tokens = line.tokens;
@@ -1952,7 +1952,7 @@ class _ScriptParser {
         tokens[1].isSymbol(':=');
   }
 
-  /// `Script Language.md:62`: an assignment when the token after the name is `=`.
+  /// `Script Language.md:72`: an assignment when the token after the name is `=`.
   bool _looksLikeAssignment(ScriptSourceLine line) {
     final tokens = line.tokens;
     var at = 0;
@@ -1986,7 +1986,7 @@ class _ScriptParser {
     return at < tokens.length && tokens[at].isSymbol('=');
   }
 
-  /// `Script Language.md:62`: a call when the token after the name is `(`.
+  /// `Script Language.md:72`: a call when the token after the name is `(`.
   bool _looksLikeCall(ScriptSourceLine line) {
     final tokens = line.tokens;
     var at = 1;

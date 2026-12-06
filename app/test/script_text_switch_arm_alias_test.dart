@@ -9,7 +9,7 @@
 ///   invisible to it, so `v := @Panel.Locked` + `switch (mode): case 0: v = 1` compiled to a
 ///   `WriteField` against a read-only field instead of refusing - the defect this file pins.
 /// - `_Analyzer._callsInStatement` is the analysis's own call list, feeding the recursion walk
-///   (`:115`). A call written only in an arm was invisible to it, so `parseScriptText` reported no
+///   (`:178`). A call written only in an arm was invisible to it, so `parseScriptText` reported no
 ///   cycle while the compile's own graph (`_collectCalls`, 817a741) refused the same text: the
 ///   editor's Check passed text the write then refused, and with a vaguer sentence.
 ///
@@ -59,7 +59,7 @@ const String readOnlyRefusal =
 void main() {
   group('a read-only alias stored inside a switch arm', () {
     // The store names a cell the firmware owns, so the write cannot succeed at any line - an arm
-    // is not a different place (`:83`, `:158-160`).
+    // is not a different place (`:104`, `:158-160`).
     test('is refused with the same line and sentence as the same store in main', () {
       final inMain = compile('v := @Panel.Locked\nv = 1\n');
       final inCase = compile(
@@ -212,7 +212,7 @@ void main() {
   });
 
   group('the analysis\'s own call list', () {
-    // `:115`: a frame is never live twice. The compile's graph already refused this
+    // `:178`: a frame is never live twice. The compile's graph already refused this
     // (`_collectCalls`, 817a741); the analysis has to name the same cycle, on the same line, or the
     // editor's Check and the write disagree about the same text.
     test('an arm-only call is an edge: the cycle is named like the main-line one', () {

@@ -17,7 +17,7 @@ import 'script_diagnostics.dart';
 /// The two values `true` and `false` (`Script Language.md:7`).
 const Set<String> scriptBoolLiteralNames = {'true', 'false'};
 
-/// The scalar type names (`Script Language.md:26`), `vector<n>` excluded because it needs a length.
+/// The scalar type names (`Script Language.md:25`), `vector<n>` excluded because it needs a length.
 ///
 /// `unknown` is one of them: it is a type a declaration may state, not a decompiler internal
 /// (card t_e3198576).
@@ -33,7 +33,7 @@ const Set<String> scriptScalarTypeNames = {
 /// Every type name that starts a `variable` line, `vector` included.
 const Set<String> scriptTypeNames = {...scriptScalarTypeNames, 'vector'};
 
-/// The words the grammar quotes as syntax rather than as names (`Script Language.md:15-37`).
+/// The words the grammar quotes as syntax rather than as names (`Script Language.md:15-41`).
 ///
 /// A name the parser meets where one of these belongs is a refusal, not a declaration called `if`.
 /// `input`, `output` and `sync` are NOT here: the language has no binding keyword, and an alias is

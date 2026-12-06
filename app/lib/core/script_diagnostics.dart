@@ -3,9 +3,9 @@
 ///
 /// The names are the app's, as `Docs/Services/Script.md` states for the error model ("the
 /// human-readable names are the app's"), and the ones the document quotes are used verbatim:
-/// `SCRIPT_COMPILE_VECTOR_LENGTH` (`:75`), `SCRIPT_COMPILE_BINDING_TYPE` (`:81`),
-/// `SCRIPT_COMPILE_READ_ONLY_NAME` (`:120`), `SCRIPT_COMPILE_RECURSION` (`:115`) and
-/// `SCRIPT_COMPILE_NO_BACK_EDGE` (`:119`). The `SCRIPT_PARSE_*` names are this front end's own,
+/// `SCRIPT_COMPILE_VECTOR_LENGTH` (`:90`), `SCRIPT_COMPILE_BINDING_TYPE` (`:102`),
+/// `SCRIPT_COMPILE_READ_ONLY_NAME` (`:187`), `SCRIPT_COMPILE_RECURSION` (`:178`) and
+/// `SCRIPT_COMPILE_NO_BACK_EDGE` (`:186`). The `SCRIPT_PARSE_*` names are this front end's own,
 /// for the lexical and grammatical refusals the document states in words without naming a code.
 library;
 
@@ -71,10 +71,10 @@ abstract final class ScriptDiagnostics {
   /// sides".
   static const malformedNumber = 'SCRIPT_PARSE_MALFORMED_NUMBER';
 
-  /// A `type` the program does not declare (`Script Language.md:25`).
+  /// A `type` the program does not declare (`Script Language.md:24`).
   static const unknownType = 'SCRIPT_PARSE_UNKNOWN_TYPE';
 
-  /// `Script Language.md:75`: "A struct's fields are the five scalar types, so no struct holds
+  /// `Script Language.md:90`: "A struct's fields are the five scalar types, so no struct holds
   /// another."
   static const structFieldType = 'SCRIPT_PARSE_STRUCT_FIELD_TYPE';
 
@@ -86,7 +86,7 @@ abstract final class ScriptDiagnostics {
   /// `Script Language.md:116`: "comparisons do not chain: `a < b < c` is refused."
   static const chainedComparison = 'SCRIPT_PARSE_CHAINED_COMPARISON';
 
-  /// A condition is an expression (`Script Language.md:38`), so `=` there is the `==` mistake.
+  /// A condition is an expression (`Script Language.md:44`), so `=` there is the `==` mistake.
   static const assignInCondition = 'SCRIPT_PARSE_ASSIGN_IN_CONDITION';
 
   /// `Script Language.md:12`: `program = declaration* statement*`.
@@ -105,7 +105,7 @@ abstract final class ScriptDiagnostics {
 
   // --- checks the document names ---------------------------------------------------------------
 
-  /// `Script Language.md:75`: "a count that disagrees with the vector's n is refused with
+  /// `Script Language.md:90`: "a count that disagrees with the vector's n is refused with
   /// `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration."
   static const vectorLength = 'SCRIPT_COMPILE_VECTOR_LENGTH';
 
@@ -194,7 +194,7 @@ abstract final class ScriptDiagnostics {
   /// number - and a member written on another kind is refused.
   static const memberSubject = 'SCRIPT_COMPILE_MEMBER_SUBJECT';
 
-  /// `Script Language.md:75`: a bracketed literal fills a struct's fields in order, so its count
+  /// `Script Language.md:90`: a bracketed literal fills a struct's fields in order, so its count
   /// must equal the field count. The document names a code only for the vector case.
   static const structFields = 'SCRIPT_COMPILE_STRUCT_FIELDS';
 

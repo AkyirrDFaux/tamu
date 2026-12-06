@@ -14,7 +14,7 @@
 /// - `scriptProgramWarnings` re-walks a tree the analysis already ran on; a loop inside an arm is a
 ///   loop, so it warns there like a loop in a block.
 ///
-/// `case` values are literals (`:43,158`) and the selector is an expression, so neither carries a
+/// `case` values are literals (`:43,166`) and the selector is an expression, so neither carries a
 /// store: only the bodies are walked for a write.
 library;
 
@@ -87,7 +87,7 @@ void main() {
       expect(stream(result).where((line) => line == 'Yield 0'), hasLength(1));
     });
 
-    // A `default` arm is a body like a `case`'s (`:158`), so the same proof sees its write.
+    // A `default` arm is a body like a `case`'s (`:168`), so the same proof sees its write.
     test('is a real loop when the write is in a `default` arm', () {
       final result = compile(
         'number t = 0\n'

@@ -46,7 +46,7 @@ enum ScriptNameRole {
 
 /// One name the text declares, with the lines it is visible on.
 ///
-/// [firstVisibleLine] is the line *after* the declaration (`Script Language.md:62`: a variable is
+/// [firstVisibleLine] is the line *after* the declaration (`Script Language.md:72`: a variable is
 /// declared by its line, so its own initialiser cannot read it), and [scopeEnd] is the last line
 /// of the block the declaration lives in, or [ScriptDeclaredName.noEnd] at the top level. A block
 /// header's own bindings (`for` counters, `fn` parameters) start at the line after the header and
@@ -115,7 +115,7 @@ class ScriptDeclaredName {
 /// The written type starting at [at], or null when the tokens do not spell one.
 ///
 /// A written type is `number`, `index`, `bool`, `colour`, `vector<n>`, `matrix<r, c>` or a struct
-/// the program declares (`Script Language.md:25-26,75`). [next] is the first token after it.
+/// the program declares (`Script Language.md:24-25,90`). [next] is the first token after it.
 ({ScriptType type, int next})? scriptTypeAt(
   List<ScriptToken> tokens,
   int at, {
@@ -140,7 +140,7 @@ class ScriptDeclaredName {
     case 'vector':
       if (at + 3 >= tokens.length) return null;
       if (!tokens[at + 1].isSymbol('<')) return null;
-      // A length is a whole decimal (`Script Language.md:26`). A fraction, and a literal too
+      // A length is a whole decimal (`Script Language.md:25`). A fraction, and a literal too
       // large for `int`, are no length the language has, so the answer here is "nothing", not an
       // exception ([scriptIntValue] would throw, and the type site is asked on every caret move
       // in the editor).
@@ -313,7 +313,7 @@ ScriptSetup scriptSetupFromDevice({
 /// Every name [lexed] declares, in source order, with the scope each lives in.
 ///
 /// The pass reads the lines the parser reads. A declaration is recognised by the shape
-/// `Script Language.md` gives it (`:17-23`): `name := @Block.Field`, `const type name = ...`,
+/// `Script Language.md` gives it (`:16-22`): `name := @Block.Field`, `const type name = ...`,
 /// `type name ...`, `struct name:`, `(...) fn name(...):`, and a `for` header's own bindings.
 List<ScriptDeclaredName> scriptDeclarations(ScriptLexResult lexed) {
   final lines = lexed.lines;

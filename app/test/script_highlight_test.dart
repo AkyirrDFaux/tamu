@@ -206,7 +206,7 @@ void main() {
     });
 
     test('a parse refusal', () {
-      // `=` where a condition belongs is the language's stated mistake (`:38`, `:85`).
+      // `=` where a condition belongs is the language's stated mistake (`:44`, `:106`).
       const faulty = 'number a = 1\nif (a = 1):\nend\n';
       final compile = compileScriptDocument(faulty);
       final placed = scriptDiagnosticSpans(faulty, compile.diagnostics);

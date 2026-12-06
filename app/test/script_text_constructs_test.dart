@@ -321,7 +321,7 @@ void main() {
       expect(other.errors.map((error) => error.line).toSet(), {6});
     });
 
-    // `Script Language.md:18`: `constant-value = "-"? literal | bracketed`, which holds no struct
+    // `Script Language.md:17`: `constant-value = "-"? literal | bracketed`, which holds no struct
     // literal, so a constant of braces never reaches the compiler: the parser refuses it first.
     test('a constant struct literal is refused by the grammar, not lowered', () {
       const bad = 'struct pair:\n'

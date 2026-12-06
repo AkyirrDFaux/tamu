@@ -13,10 +13,10 @@
 ///  * [ScriptHighlightKind.keyword] - a word the grammar quotes as syntax (`const`, `if`, `while`,
 ///    `end`, ...) and the two bool literals (`:7`);
 ///  * [ScriptHighlightKind.typeName] - a type the language spells (`number`, `index`, `bool`,
-///    `colour`, `vector`, `matrix`; `:26`);
+///    `colour`, `vector`, `matrix`; `:24-26`);
 ///  * [ScriptHighlightKind.name] - any other identifier: a declared name, a call, a struct field;
-///  * [ScriptHighlightKind.alias] - a block field: the name a `:=` links to a field (`:87`) and the
-///    name inside a `@Block.Field` reference (`:89`);
+///  * [ScriptHighlightKind.alias] - a block field: the name a `:=` links to a field (`:92`) and the
+///    name inside a `@Block.Field` reference (`:96`);
 ///  * [ScriptHighlightKind.integer], [ScriptHighlightKind.decimal], [ScriptHighlightKind.hex] - the
 ///    three number literals (`:7`);
 ///  * [ScriptHighlightKind.operator] - a symbol that acts (`+`, `*`, `.*`, `&&`, `=`, `:=`, ...);

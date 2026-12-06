@@ -9,11 +9,11 @@
 ///
 /// | rule | `Script Language.md` | correction |
 /// | --- | --- | --- |
-/// | `=` where `:=` belongs | `:88` "`:=` links a name to a field of the device's Register"; `:89` a store needs no alias | `SCRIPT_CORRECT_LINK_NOT_STORE` |
-/// | `:=` where `=` belongs | `:88` an alias carries no type, because it is the field and not a copy | `SCRIPT_CORRECT_STORE_NOT_LINK` |
-/// | `and`/`or`/`not` | `:110` "`&&`, `||` and `!` are symbols" | `SCRIPT_CORRECT_WORD_OPERATOR` |
-/// | a number where an index is required | `:177` "nothing narrows a Q16.16 value"; `:134` `.floor()` is the whole number below | `SCRIPT_CORRECT_INDEX_WHOLE` |
-/// | an out-of-range literal index | `:176` "An index at or above the vector's n ... is an error, and nothing is written" | `SCRIPT_CORRECT_INDEX_RANGE` (no replacement: the bound is the message) |
+/// | `=` where `:=` belongs | `:92` "`:=` links a name to a field of the device's Register"; `:96` a store needs no alias | `SCRIPT_CORRECT_LINK_NOT_STORE` |
+/// | `:=` where `=` belongs | `:92` an alias carries no type, because it is the field and not a copy | `SCRIPT_CORRECT_STORE_NOT_LINK` |
+/// | `and`/`or`/`not` | `:120` "`&&`, `||` and `!` are symbols" | `SCRIPT_CORRECT_WORD_OPERATOR` |
+/// | a number where an index is required | `:185` "nothing narrows a Q16.16 value"; `:142` `.floor()` is the whole number below | `SCRIPT_CORRECT_INDEX_WHOLE` |
+/// | an out-of-range literal index | `:184` "An index at or above the vector's n ... is an error, and nothing is written" | `SCRIPT_CORRECT_INDEX_RANGE` (no replacement: the bound is the message) |
 /// | a name one keystroke from a declared one | `:12` names are declared above the caret | `SCRIPT_CORRECT_NEAR_NAME` (suggest, never replace) |
 library;
 
@@ -327,7 +327,7 @@ List<ScriptCorrection> scriptCorrections(
 ///
 /// A fraction is not an index and no rewrite may narrow one (`Script Language.md:185`), so the
 /// literal's own whole part is offered as [ScriptCorrectionNames.indexWhole] - a member call hangs
-/// off a name, never a literal (`:136`), which is why `.floor()` is only named for a computed
+/// off a name, never a literal (`:63`), which is why `.floor()` is only named for a computed
 /// value. A literal whose whole part is at or above the bound, and one too large for `int` to hold
 /// at all, is [ScriptCorrectionNames.indexRange] with no replacement: an index out of range is
 /// refused by name, never narrowed. The whole part is read through [scriptWholeIntValue], which is

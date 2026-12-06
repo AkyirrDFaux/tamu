@@ -8,7 +8,7 @@
 /// `RangeError` rather than an image or a named refusal. A `switch` is
 /// `switch "(" expression ")" ":" case+` (`Script Language.md:42,154`) whose arms hold statements
 /// (`:158-160`), so the selector and every `case`/`default` body are call sites. A `case` line
-/// carries a literal, never an expression (`:43,158`), so there is no third site.
+/// carries a literal, never an expression (`:43,166`), so there is no third site.
 library;
 
 import 'package:flutter_test/flutter_test.dart';
@@ -38,7 +38,7 @@ const String one = '(number r) fn one():\n\treturn 1\n';
 
 void main() {
   group('a call inside a switch', () {
-    // The arm body is the statement list between `case 0:` and the next case (`:158`), so it is
+    // The arm body is the statement list between `case 0:` and the next case (`:168`), so it is
     // walked exactly like a block's: `one` is an edge and its body follows main at instruction 12,
     // which is what `Call 12` names.
     test('a case body in the main program lowers, and `one` is laid out', () {
@@ -61,7 +61,7 @@ void main() {
         'If 11', // no match: skip the arm
         'Call 12', // one()
         'Store 2', // q
-        'Jump 11', // the arm ends here; no fall-through (`:160`)
+        'Jump 11', // the arm ends here; no fall-through (`:168`)
         'Halt 0',
         'PushConst 0', // one's body: 1 in Q16.16 is pooled
         'Return 0',
@@ -71,7 +71,7 @@ void main() {
     });
 
     // `default` carries no value, so it has nothing to compare and its body runs after the cases
-    // (`:158-160`) - the selector is still evaluated and stored once.
+    // (`:166-168`) - the selector is still evaluated and stored once.
     test('a default body in the main program lowers', () {
       final result = compile(
         '$one'
@@ -134,7 +134,7 @@ void main() {
       expect(bodies(result), ['one@5', 'f@7']);
     });
 
-    // The selector is evaluated once and stored, however many cases compare it (`:160`): one
+    // The selector is evaluated once and stored, however many cases compare it (`:168`): one
     // `Call 12` at the top of main, then a `Push` of the stored cell per case.
     test('a call in the selector lowers, and runs once', () {
       final result = compile(

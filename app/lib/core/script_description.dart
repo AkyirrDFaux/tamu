@@ -226,7 +226,7 @@ class ScriptDescriptionEntry {
   final int length;
 
   /// For an [ScriptDescriptionKind.alias], the field's name as the device stores it: the written
-  /// name with every `_` folded to a space (`Script Language.md:79`). Empty for the other kinds.
+  /// name with every `_` folded to a space (`Script Language.md:100`). Empty for the other kinds.
   final String fieldName;
 
   /// For an [ScriptDescriptionKind.alias], the block's name as stored - decoration, because the

@@ -272,7 +272,7 @@ void main() {
         result.refusal,
         'The edit leaves a document that does not parse, so it is refused: '
         'SCRIPT_PARSE_INDENT (8:5): a block header opens a block, so the next line is one tab '
-        'deeper (Script Language.md:4-5,28)',
+        'deeper (Script Language.md:4-5,29)',
       );
     });
 

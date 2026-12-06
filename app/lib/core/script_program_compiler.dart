@@ -265,7 +265,7 @@ class _FramePlan {
   }
 }
 
-/// A block's names. A block declares its own variables (`Script Language.md:62`), so each block
+/// A block's names. A block declares its own variables (`Script Language.md:72`), so each block
 /// opened while emitting gets a child scope and a shadowed name keeps its own cells.
 class _Scope {
   _Scope(this.parent);
@@ -518,7 +518,7 @@ class _ProgramFrontEnd {
   /// Names whose value is a literal the compile can read: a `const` whose value is a literal, or a
   /// top-level variable declared with a literal initializer that no body stores into.
   ///
-  /// `Script Language.md:186` proves "a `for` whose bound is a literal", and `:133`'s own example
+  /// `Script Language.md:186` proves "a `for` whose bound is a literal", and `:200`'s own example
   /// binds its limit to `index n = 4`; the analysis (`script_analysis.dart`) reads "a literal" as
   /// "known at compile time" the same way, so the lowering folds the same names. It only decides
   /// whether the loop is unrolled; the warning verdict belongs to the analysis.
@@ -1011,7 +1011,7 @@ class _ProgramFrontEnd {
         alias.line,
         'the alias "${alias.name}" names ${alias.field.atText}, a ${dataType.word} field: a '
         'script holds number, index, bool and colour cells, so this one has no view to compile '
-        'against (Script Language.md:25-26)',
+        'against (Script Language.md:24-25)',
       );
     }
     final cells = _cellsOfField(
@@ -1090,7 +1090,7 @@ class _ProgramFrontEnd {
         store.line,
         'the store names ${store.field.atText}, a ${dataType.word} field: a script holds number, '
         'index, bool and colour cells, so this one cannot be written from a script '
-        '(Script Language.md:25-26)',
+        '(Script Language.md:24-25)',
       );
     }
     if (field.readOnly) {
@@ -1519,7 +1519,7 @@ class _ProgramFrontEnd {
   }
 
   /// A constant's data words. `constant-value = "-"? literal | bracketed`
-  /// (`Script Language.md:17`) admits no struct literal, and the parser's `_constantValue` is the
+  /// (`Script Language.md:16`) admits no struct literal, and the parser's `_constantValue` is the
   /// only producer of a constant's value, so a bracketed literal is the only compound reaching
   /// here - `{x: 1, y: 2}` is refused as `SCRIPT_PARSE_UNEXPECTED_TOKEN` before the compile.
   List<int> _constantWords(ScriptType type, ScriptExpression value, int line) {
@@ -1660,7 +1660,7 @@ class _ProgramFrontEnd {
           _collectCalls(loop.body, into);
         // `switch (sel):` evaluates its selector once and lowers every arm in written order
         // (`Script Language.md:153-168`), and an arm's body is statements, so the selector and
-        // each `case`/`default` body can name a function. An arm's value is a literal (`:43,158`),
+        // each `case`/`default` body can name a function. An arm's value is a literal (`:43,166`),
         // never an expression, so there is no third site to scan.
         case ScriptSwitch selection:
           _scanCalls(selection.selector, into);
@@ -2260,7 +2260,7 @@ class _ProgramEmitter {
   /// `switch (sel):` (`Script Language.md:153-168`).
   ///
   /// The compile lowers it to "one comparison per case and a branch, in the order the cases are
-  /// written, with the `default` body last and skipped when a case matched" (`:160`). The selector
+  /// written, with the `default` body last and skipped when a case matched" (`:168`). The selector
   /// is stored in one cell first, so it is evaluated once however many cases compare it.
   void _switch(ScriptSwitch statement, _Ctx ctx) {
     final plan = ctx.frame == null ? front.mainPlan : front.plans[ctx.frame!];
@@ -2382,7 +2382,7 @@ class _ProgramEmitter {
     _breaks.add(end);
     // A subscript is written text, not a computed value (`Script Language.md:184`), so the
     // selector is unrolled: each pass reads one element at a constant cell and binds its
-    // position as the same constant. That is also why its trip count is proven (`:119`).
+    // position as the same constant. That is also why its trip count is proven (`:186`).
     for (var at = 0; at < source.cells; at++) {
       _load(source, at);
       _coerce(
@@ -2818,7 +2818,7 @@ class _ProgramEmitter {
               : value.toInt(),
         );
       default:
-        // Every `number` is Q16.16 (`Script Language.md:73,86`).
+        // Every `number` is Q16.16 (`Script Language.md:86`).
         _pushLiteral((value * 65536).round());
     }
   }
@@ -3289,9 +3289,9 @@ class _ProgramEmitter {
 
   /// A `matrix<r, c>` literal's words, row-major (`Script Language.md:90,136`).
   ///
-  /// "the elements are laid out row by row: row 0's cells come first, then row 1's" (`:128`), and
+  /// "the elements are laid out row by row: row 0's cells come first, then row 1's" (`:136`), and
   /// a row count or a column count other than r and c is the same refusal the vector count is
-  /// (`:86`).
+  /// (`:90`).
   List<int> _matrixLiteralWords(
     _ProgramSlot destination,
     ScriptBracket value,
@@ -3332,7 +3332,7 @@ class _ProgramEmitter {
   /// (`Script Language.md:130-132`).
   ///
   /// "The order carries no meaning, so the same record is written in any order and the literal is
-  /// not a positional list" (`:122`), so each entry is resolved by name and a field the struct does
+  /// not a positional list" (`:130`), so each entry is resolved by name and a field the struct does
   /// not have, one it leaves out, and one named twice are each refused. Each entry is an
   /// expression, so the cells are stored one at a time in field order; a field takes its cells in
   /// one `WriteField` because the field has no cell range.
@@ -3378,7 +3378,7 @@ class _ProgramEmitter {
   /// (`Script Language.md:130-132`).
   ///
   /// "The order carries no meaning, so the same record is written in any order and the literal is
-  /// not a positional list" (`:122`), so each entry is resolved by name and a field the struct does
+  /// not a positional list" (`:130`), so each entry is resolved by name and a field the struct does
   /// not have, one it leaves out, and one named twice are each refused. The declaration path and
   /// the argument path share this resolution, so both read a literal the same way.
   List<ScriptFieldInit> _orderedFields(
@@ -3700,10 +3700,10 @@ class _ProgramEmitter {
   /// A member call's value, on the instruction set that exists.
   ///
   /// `size`, `rows` and `cols` fold to a literal because a shape is a compile-time constant
-  /// (`Script Language.md:139`); `sum` is one n-ary `Add` over the elements (`:132`); `dot` is a
-  /// multiply-and-accumulate over the elements (`:133`); and `floor`/`ceil`/`round` are the whole
+  /// (`Script Language.md:139`); `sum` is one n-ary `Add` over the elements (`:140`); `dot` is a
+  /// multiply-and-accumulate over the elements (`:141`); and `floor`/`ceil`/`round` are the whole
   /// numbers below, above and nearest, computed exactly from `Modulo`/`Add`/`Subtract`/`Negate`
-  /// because Q16.16's fractional word is its own remainder (`:134`).
+  /// because Q16.16's fractional word is its own remainder (`:142`).
   void _memberValue(ScriptCall call, _Ctx ctx, {DataType? want}) {
     final callee = call.callee;
     final member = callee.member!;
