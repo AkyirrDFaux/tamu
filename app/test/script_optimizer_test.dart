@@ -463,6 +463,59 @@ void main() {
       ).instructions,
     );
 
+    test('a PushConst the pass cannot resolve is left alone, not made a zero-arg node', () {
+      // Without `data` there is no word to read, so `_leafKey` cannot name the push. It is still a
+      // LEAF: modelling it as a node with no operands is what threw `Bad state: No element` at
+      // `args.first`. The stream must come back untouched instead.
+      final code = [
+        _i('PushConst', 0),
+        _i('PushImm', 1),
+        _i('Add', 2),
+        _i('Store', 0),
+        _i('Halt'),
+      ];
+      expect(_listing(optimizeScriptStream(code, passes: cse).instructions), [
+        'PushConst 0',
+        'PushImm 1',
+        'Add 2',
+        'Store 0',
+        'Halt 0',
+      ]);
+      // The same call WITH the data section resolves the push: one expression, no reuse, so the
+      // listing is what it is today - unchanged.
+      expect(only(code, data: [3]), [
+        'PushConst 0',
+        'PushImm 1',
+        'Add 2',
+        'Store 0',
+        'Halt 0',
+      ]);
+      // And the pass is not disabled: a second identical expression still reads the cell the
+      // first one stored.
+      expect(
+        only([
+          _i('PushConst', 0),
+          _i('PushImm', 1),
+          _i('Add', 2),
+          _i('Store', 1),
+          _i('PushConst', 0),
+          _i('PushImm', 1),
+          _i('Add', 2),
+          _i('Store', 2),
+          _i('Halt'),
+        ], data: [3]),
+        [
+          'PushConst 0',
+          'PushImm 1',
+          'Add 2',
+          'Store 1',
+          'Push 1',
+          'Store 2',
+          'Halt 0',
+        ],
+      );
+    });
+
     test('a pure expression computed twice reads the cell the first one stored', () {
       final data = <int>[3];
       expect(

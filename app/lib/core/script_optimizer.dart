@@ -445,7 +445,15 @@ class _Stream {
         continue;
       }
       final effect = _nodeEffect(row.mnemonic, row.instruction.parameter);
-      if (effect == null || effect.$2 != 1 || stack.length < effect.$1) {
+      // A node joins its operands, so it needs at least one. Every zero-pop, one-push instruction
+      // is a leaf push, and a leaf is handled above by its key: reaching here with `$1 == 0` means
+      // `_leafKey` was null, i.e. a `PushConst` the data section cannot resolve (no `data` was
+      // passed). That push is not a zero-operand node - modelling it as one would take
+      // `args.first` on an empty list - so the block ends, as it does for an unresolvable row.
+      if (effect == null ||
+          effect.$2 != 1 ||
+          effect.$1 == 0 ||
+          stack.length < effect.$1) {
         stack.clear();
         table.clear();
         i++;
