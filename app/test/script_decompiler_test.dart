@@ -38,6 +38,8 @@ void main() {
       expect(result.reportedSha256, sha256Hex(xmas000));
       expect(result.reproducedBy, ScriptDecompileDoor.lowering);
       final text = result.text!;
+      // ignore: avoid_print
+      print('--- SCR_000 text:\n$text');
       // The body's description states the block's and the field's names ("Subscriptions",
       // "Field 0"), and a STATED name is a name: a dynamic block's names live in its `.DN_` file
       // (firmware card t_4d44fe39), so the text writes `@Subscriptions.Field_0` - the very
