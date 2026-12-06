@@ -77,11 +77,19 @@ die() { echo "error: $*" >&2; exit 1; }
 
 # Directories a packaged image was extracted into; removed on exit, whatever the outcome.
 _cleanup_dirs=()
-cleanup_temp() {
-    local d
-    for d in "${_cleanup_dirs[@]:-}"; do [ -n "$d" ] && rm -rf "$d"; done
+cleanup_temp() { # <exit status to preserve>
+    # An EXIT trap's status becomes the script's, so return the status we were handed -
+    # never the status of the last cleanup command (bash 5.3: `${arr[@]:-}` on an empty
+    # array yields one empty word, so a bare loop ended on `[ -n "" ]`, status 1).
+    local status="$1" d
+    if [ "${#_cleanup_dirs[@]}" -gt 0 ]; then
+        for d in "${_cleanup_dirs[@]}"; do
+            [ -n "$d" ] && rm -rf "$d"
+        done
+    fi
+    return "$status"
 }
-trap cleanup_temp EXIT
+trap 'cleanup_temp $?' EXIT
 
 usage() {
     cat <<'EOF'
