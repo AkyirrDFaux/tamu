@@ -328,6 +328,7 @@ bool _itemIsALine(ScriptCompileFault fault) => switch (fault) {
   ScriptCompileFault.readOnlyBinding ||
   ScriptCompileFault.missingKey ||
   ScriptCompileFault.keyOnSingleValue ||
+  ScriptCompileFault.keyAsSubscript ||
   ScriptCompileFault.missingKeyName ||
   ScriptCompileFault.nameOnNonDictionary ||
   ScriptCompileFault.missingConstant ||
