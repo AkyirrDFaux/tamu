@@ -23,6 +23,7 @@ import 'script_document.dart';
 import 'script_draft.dart';
 import 'script_emitter.dart' show ScriptEmitRefused;
 import 'script_instructions.dart';
+import 'script_lexer.dart';
 import 'types.dart';
 
 /// One successful write: the compiled body that went out, and whether the device took it.
@@ -47,10 +48,17 @@ class ScriptDocumentCompile {
     this.compiled,
     this.diagnostics = const [],
     this.refusal,
+    this.notes = const [],
   });
 
   /// The text that was compiled, exactly as it was read.
   final String text;
+
+  /// Notes about how the text was READ rather than about the program - one sentence each, for a
+  /// caller that has the archive's own text in front of it. The restore's archive door puts the
+  /// re-spelling of an old label address here (`respellLegacyLabelAddresses`); a compile the app
+  /// reads as typed leaves it empty.
+  final List<String> notes;
 
   /// The compiled body, or null when something refused the text.
   final ScriptCompiled? compiled;
@@ -148,6 +156,151 @@ ScriptDocumentCompile compileScriptDocument(
     text: text,
     compiled: outcome.compiled,
     diagnostics: outcome.diagnostics,
+  );
+}
+
+/// `compileScriptDocument` for an ARCHIVE's text, with the one compatibility an old archive needs.
+///
+/// A setup archive keeps the script's text as it was written, and a text captured before the one
+/// address form (`4b1b8fa`) addresses an unnamed row by the LABEL the app printed for it:
+/// `lux := @Subscriptions.Field_0`. The language now reads an address component that starts with a
+/// digit as an INDEX and refuses a label ("a field the register does not hold is not an
+/// address"), so a restore of that healthy archive reported
+/// `Cannot compile: SCRIPT_COMPILE_NO_BINDING (line 13)` for field 0 - a row the device holds
+/// (xmas, 2026-12-06).
+///
+/// The text is re-spelled ONLY where it has to be ([respellLegacyLabelAddresses]): a label the
+/// setup states as a stored name stays a name, and the re-spelled text is compiled from scratch.
+/// If the number does not resolve either, the ORIGINAL refusal stands - with the attempt noted -
+/// so nothing is claimed about an address this had to guess.
+///
+/// [ScriptDocumentCompile.text] is the text that compiled (the archive's own when nothing was
+/// re-spelled) and [ScriptDocumentCompile.notes] says, in one sentence per address, what was read
+/// instead and why.
+ScriptDocumentCompile compileArchivedDocument(
+  String text, {
+  Map<String, ScriptFieldBinding> fields = const {},
+  List<ScriptBlockKeys> blockKeys = const [],
+  int properties = 0,
+}) {
+  final first = compileScriptDocument(
+    text,
+    fields: fields,
+    blockKeys: blockKeys,
+    properties: properties,
+  );
+  if (first.ok) return first;
+  final respelled = respellLegacyLabelAddresses(text, fields);
+  if (respelled.respelled.isEmpty) return first;
+  final second = compileScriptDocument(
+    respelled.text,
+    fields: fields,
+    blockKeys: blockKeys,
+    properties: properties,
+  );
+  if (!second.ok) {
+    return ScriptDocumentCompile(
+      text: text,
+      diagnostics: first.diagnostics,
+      refusal: first.refusal,
+      notes: [
+        for (final note in respelled.respelled)
+          '$note - and the re-spelled text was refused too: ${second.refusalText}',
+      ],
+    );
+  }
+  return ScriptDocumentCompile(
+    text: respelled.text,
+    compiled: second.compiled,
+    diagnostics: second.diagnostics,
+    notes: respelled.respelled,
+  );
+}
+
+/// The row index an address component written as a LABEL names: `Field_7` -> 7, `Key_3` -> 3.
+///
+/// Only the two labels a walk prints (`backup.dart` `visitedFieldLabel`/`keyName`) and only in
+/// their canonical spelling: `Field_07` is not one this app wrote, so it is not read as 7.
+int? legacyLabelIndex(String written) {
+  for (final prefix in const ['Field_', 'Key_']) {
+    if (!written.startsWith(prefix)) continue;
+    final digits = written.substring(prefix.length);
+    if (digits.isEmpty || digits.length > 1 && digits.startsWith('0')) return null;
+    for (final unit in digits.codeUnits) {
+      if (unit < 0x30 || unit > 0x39) return null;
+    }
+    return int.tryParse(digits);
+  }
+  return null;
+}
+
+/// [text] with every address it writes as a row LABEL re-spelled to that row's number, and one
+/// sentence per re-spelling naming the line and why.
+///
+/// The substitution is decidable, which is why it is made at all rather than reported as an
+/// unknown: a label is not a name (`deviceRowName`), so when [fields] states NO name
+/// `Block.Field_N` the only address that component can mean is field N. A stored name that really
+/// reads `Field 0` IS in [fields], and it is then left exactly as written - the map is the whole
+/// authority for what the setup names (`Script Language.md:83`).
+///
+/// The edit is made on the lexer's own token spans, so a label inside a comment or a string is
+/// never touched, and the rest of the line - spacing, comments, a keyed subscript - is preserved
+/// byte for byte.
+({String text, List<String> respelled}) respellLegacyLabelAddresses(
+  String text,
+  Map<String, ScriptFieldBinding> fields,
+) {
+  final raw = text.split('\n');
+  final lexed = lexScript(text);
+  final edits =
+      <({int line, int start, int end, String replacement, String note})>[];
+  for (final line in lexed.lines) {
+    final tokens = line.tokens;
+    for (var i = 0; i + 3 < tokens.length; i++) {
+      if (!tokens[i].isSymbol('@')) continue;
+      final block = tokens[i + 1];
+      final field = tokens[i + 3];
+      if (block.kind != ScriptTokenKind.identifier) continue;
+      if (!tokens[i + 2].isSymbol('.')) continue;
+      if (field.kind != ScriptTokenKind.identifier) continue;
+      final index = legacyLabelIndex(field.text);
+      if (index == null) continue;
+      if (fields.containsKey('${block.text}.${field.text}')) continue;
+      final start = field.column - 1;
+      if (start < 0 || start + field.text.length > line.text.length) continue;
+      if (line.text.substring(start, start + field.text.length) != field.text) {
+        continue;
+      }
+      edits.add((
+        line: line.number,
+        start: start,
+        end: start + field.text.length,
+        replacement: '$index',
+        note:
+            'line ${line.number}: "@${block.text}.${field.text}" is the LABEL of '
+            '${block.text} field $index, and the setup states no such name there '
+            '(a name is what the device names, a label is what a view prints), so '
+            'the archive\'s text was read as "@${block.text}.$index"',
+      ));
+    }
+  }
+  if (edits.isEmpty) return (text: text, respelled: const <String>[]);
+  final byLine = <int, List<({int line, int start, int end, String replacement, String note})>>{};
+  for (final edit in edits) {
+    (byLine[edit.line] ??= []).add(edit);
+  }
+  for (final entry in byLine.entries) {
+    var content = raw[entry.key - 1];
+    final ordered = [...entry.value]
+      ..sort((a, b) => b.start.compareTo(a.start));
+    for (final edit in ordered) {
+      content = content.replaceRange(edit.start, edit.end, edit.replacement);
+    }
+    raw[entry.key - 1] = content;
+  }
+  return (
+    text: raw.join('\n'),
+    respelled: [for (final edit in edits) edit.note],
   );
 }
 

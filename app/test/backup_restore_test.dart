@@ -206,6 +206,74 @@ void main() {
     expect(plan.selectedCount, 1);
   });
 
+  test('a banked dynamic block is matched by its GLOBAL index, not its local one', () {
+    // The archive states a dynamic block's LOCAL instance (bank 0 of type 0x3F1 is instance 0); the
+    // live walk reports the GLOBAL index (64). Comparing the two raw numbers matched only bank 0 and
+    // then fell through to the NAME - which a dynamic block no longer stores - so a bank-1 block
+    // resolved to the lowest instance of its bank and wrote one block's rows into another's.
+    const bankOne = dynamicTypeBase + 1;
+    final device = BackupDevice(
+      type: 'Tamu v2.0A',
+      typeId: 1,
+      id: 1,
+      name: 'Tamu',
+      blocks: [
+        BackupBlock(
+          type: 'Dynamic',
+          typeIndex: bankOne,
+          instance: 7,
+          name: 'Later',
+          isDynamic: true,
+          entries: [_entry('Field 0', 0, 'Number', 42.0)],
+        ),
+      ],
+    );
+    final live = LiveDevice(
+      id: 1,
+      name: 'Tamu',
+      capabilities: Capability.core,
+      blocks: [
+        // The bank's FIRST block, at global index 64, and the archive's at 64 + 7 = 71.
+        LiveBlock(
+          type: bankOne,
+          instance: 64,
+          name: '',
+          isDynamic: true,
+          entries: const [],
+        ),
+        LiveBlock(
+          type: bankOne,
+          instance: 71,
+          name: '',
+          isDynamic: true,
+          entries: [_live('Field 0', 0, DataType.number)],
+        ),
+      ],
+    );
+    final block = device.blocks.first;
+    final item = RestoreItem(
+      kind: RestoreKind.entry,
+      device: device,
+      block: block,
+      entry: block.entries.first,
+    );
+    final plan = RestorePlan(
+      devices: [device],
+      liveDevices: [live],
+      items: [item],
+      deviceTargets: {1: live},
+      blockTargets: const {},
+    );
+    plan.resolve();
+
+    expect(
+      item.targetBlock!.instance,
+      71,
+      reason: 'the archive\'s local instance 7 in bank 1 is global index 71',
+    );
+    expect(item.issue, isNull);
+  });
+
   test('read-only entries are captured but not restorable', () {
     final device = BackupDevice(
       type: 'Tamu v2.0A',

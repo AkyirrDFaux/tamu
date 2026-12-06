@@ -194,8 +194,9 @@ Future<int> runUpload(List<String> args, {RigOpener? openRig}) async {
       for (final difference in differences) {
         stdout.writeln('  difference: ${difference.line}');
       }
-      final note = runtimeDifferenceNote(differences);
-      if (note != null) stdout.writeln('  $note');
+      for (final note in readBackNotes(differences)) {
+        stdout.writeln('  $note');
+      }
     }
     await channel?.close();
     stdout.writeln(
@@ -297,18 +298,20 @@ Future<int> runUpload(List<String> args, {RigOpener? openRig}) async {
   for (final mismatch in mismatches) {
     stdout.writeln('  MISMATCH ${mismatch.line}');
   }
-  final note = runtimeDifferenceNote(mismatches);
-  if (note != null) stdout.writeln('  $note');
+  for (final note in readBackNotes(mismatches)) {
+    stdout.writeln('  $note');
+  }
   // Only a difference the restore should have settled fails the run. The provider half of a
-  // subscription is not one of those: no archive carries it and no restore writes it.
-  final failedReadBack = mismatches.where((m) => m.kind.fails).toList();
+  // subscription is not one of those: no archive carries it and no restore writes it. Neither is
+  // a dynamic block's NAME, which is the app's own .DN_ file.
+  final failedReadBack = mismatches.where((m) => m.fails).toList();
   if (result.failed > 0 || failedReadBack.isNotEmpty) {
     stderr.writeln(
       '\nERROR: ${result.failed} failed write(s), '
       '${failedReadBack.length} read-back mismatch(es)'
       '${failedReadBack.length == mismatches.length ? '' : ' '
-                '(${mismatches.length - failedReadBack.length} runtime provider '
-                'difference(s) are named above and did not fail the run)'}.',
+                '(${mismatches.length - failedReadBack.length} difference(s) that are not '
+                'writes this restore makes are named above and did not fail the run)'}.',
     );
     for (final mismatch in failedReadBack) {
       stderr.writeln('  MISMATCH ${mismatch.line}');
@@ -318,10 +321,11 @@ Future<int> runUpload(List<String> args, {RigOpener? openRig}) async {
   if (mismatches.isEmpty) {
     stdout.writeln('\nOK: the setup is on the rig and the read-back agrees.');
   } else {
+    final classes = <String>{for (final m in mismatches) m.kind.label}.join('; ');
     stdout.writeln(
       '\nOK: the setup is on the rig; every row this restore writes read back. '
-      'The ${mismatches.length} remaining difference(s) are runtime provider state '
-      '(see the NOTE above).',
+      'The ${mismatches.length} remaining difference(s) are not writes this restore '
+      'makes ($classes): see the NOTE(s) above.',
     );
   }
   return 0;
@@ -487,6 +491,12 @@ List<String> _reportPlan(
       );
     }
   }
+  // How a script's archive TEXT was read, when a compile had to re-spell an address the old
+  // address form wrote as a row's LABEL (`compileArchivedDocument`). A note, not a failure: the
+  // row is placed and written, and the line says which address the text was read as.
+  for (final note in plan.scriptTextNotes) {
+    stdout.writeln('    SCRIPT-TEXT $note');
+  }
   return refusals;
 }
 
@@ -530,6 +540,12 @@ enum ReadBackClass {
   /// read-back that could not look must never read as agreement.
   unreadable('unreadable'),
 
+  /// A block's NAME, which is the app's own `.DN_<hex2>` file: the register holds no dynamic name
+  /// any more (firmware card t_4d44fe39), so a name that differs says nothing about whether the
+  /// restore landed the block at all - the block is found by its ADDRESS. Reported, explained
+  /// once, never a failed write.
+  naming('the app\'s name file, not a register write'),
+
   /// A difference no restore writes: the PROVIDER half of a subscription is RAM-only on the node
   /// ("active until cancelled; the information is not persistent on this side",
   /// `Docs/Services/Subscriptions.md` "Provider"). It is installed by the REQUESTER from its own
@@ -542,7 +558,7 @@ enum ReadBackClass {
   const ReadBackClass(this.label);
 
   /// True when the line means this restore did not land.
-  bool get fails => this != ReadBackClass.runtime;
+  bool get fails => this == ReadBackClass.notApplied || this == ReadBackClass.unreadable;
 }
 
 /// One line of a read-back: device, table, key, expected, actual, and the class above.
@@ -651,7 +667,12 @@ Future<List<ReadBackMismatch>> _readBack(RestorePlan plan, String label) async {
   stdout.writeln('\n$label');
   for (final target in targets.values) {
     final device = _deviceLabel(target);
-    final reg = RegisterClient(deviceId: target.id);
+    // A SNAPSHOT read, not a poll: a lost reply here reads as "the device holds no dynamic block",
+    // which is a failed write the run never failed (see `snapshotReadAttempts`).
+    final reg = RegisterClient(
+      deviceId: target.id,
+      readAttempts: RegisterClient.snapshotReadAttempts,
+    );
     final storage = StorageClient(deviceId: target.id);
     final scripts = ScriptClient(deviceId: target.id);
     final subs = SubscriptionClient(deviceId: target.id);
@@ -761,21 +782,75 @@ List<ReadBackMismatch> readBackMismatches(
 
     // The archive's own dynamic blocks must exist on the target, or the setup's scenario has
     // nothing to run in.
-    final liveNames = {for (final b in snapshot.blocks ?? const <DynBlock>[]) b.name};
+    //
+    // A block is matched by its ADDRESS, never by its name. The register holds no dynamic name any
+    // more - the name is the app's `.DN_<hex2>` file, which no restore writes as part of a block's
+    // create (firmware card t_4d44fe39) - so a check that compared a live block's NAME compared an
+    // empty slot and reported a block this same run had just created as "not applied" (xmas,
+    // 2026-12-06: two `MISMATCH ... does not name it` lines and `1 failed` on a correct setup).
+    // What a restore writes is the block and its rows; the name is a separate fact about the app's
+    // own file, so a name that differs is reported as such and never fails the run.
+    final liveBlocks = snapshot.blocks;
     for (final source in plan.devices) {
       if (plan.deviceTargets[source.id]?.id != target.id) continue;
-      for (final block in source.blocks.where(
-        (b) => isDynamicType(b.typeIndex),
-      )) {
-        if (liveNames.contains(block.name)) continue;
+      final archived = [
+        for (final b in source.blocks)
+          if (isDynamicType(b.typeIndex)) b,
+      ];
+      if (archived.isEmpty) continue;
+      if (liveBlocks == null) {
+        // A dynamic block list that did not answer is not a block that is missing: one line saying
+        // so, not one `not applied` per block the run never got to look for.
         mismatches.add(
           ReadBackMismatch(
             device: device,
-            where: 'dynamic/${block.name}',
-            key: 'block',
+            where: 'dynamic/*',
+            key: _count(archived.length, 'block'),
+            expected: archived
+                .map((b) => '"${b.name}" at ${_dynamicAddress(b)}')
+                .join(', '),
+            actual:
+                'the dynamic block list did not answer (3 sends), so whether they '
+                'are there cannot be told',
+            kind: ReadBackClass.unreadable,
+          ),
+        );
+        continue;
+      }
+      final byIndex = {for (final b in liveBlocks) b.index: b};
+      for (final block in archived) {
+        final index = _archiveDynamicIndex(block);
+        final found = byIndex[index];
+        // The META's own type word, not `DynBlock.blockType`: that enum does not know the banked
+        // 0x3F0-0x3F3 range (it answers `undefined`), so it cannot tell one bank from another.
+        if (found == null || found.meta.type != block.typeIndex) {
+          mismatches.add(
+            ReadBackMismatch(
+              device: device,
+              where: 'dynamic/${block.name}',
+              key: 'block ${_dynamicAddress(block)}',
+              expected: 'the archive\'s block "${block.name}"',
+              actual: found == null
+                  ? 'the device holds no dynamic block at ${_dynamicAddress(block)}'
+                  : 'the device holds ${blockTypeLabel(found.meta.type)} there, '
+                        'not ${blockTypeLabel(block.typeIndex)}',
+              kind: ReadBackClass.notApplied,
+            ),
+          );
+          continue;
+        }
+        if (found.name == block.name) continue;
+        mismatches.add(
+          ReadBackMismatch(
+            device: device,
+            where: 'dynamic/${_dynamicAddress(block)}',
+            key: 'block name',
             expected: 'the archive\'s block "${block.name}"',
-            actual: 'the device\'s dynamic block list does not name it',
-            kind: ReadBackClass.notApplied,
+            actual: found.name.isEmpty
+                ? 'the block is there (its rows are what a restore writes) and its '
+                      '.DN_ file names it nothing'
+                : 'the block is there and its .DN_ file names it "${found.name}"',
+            kind: ReadBackClass.naming,
           ),
         );
       }
@@ -929,21 +1004,55 @@ List<ReadBackMismatch> readBackMismatches(
 /// the requester makes after it returns, so the line is about responsibility (this is not a write
 /// the restore failed to make), not about the subscription working.
 ///
-/// Returns null when there is nothing to say: no differences, or a difference that is not this
-/// class - those are named on their own lines and must not be excused by a note.
+/// Returns null when there is nothing to say: no such difference, or a difference that FAILED - a
+/// failing line is named on its own and must not be excused by a note.
 String? runtimeDifferenceNote(List<ReadBackMismatch> mismatches) {
-  if (mismatches.isEmpty) return null;
-  if (mismatches.any((m) => m.kind != ReadBackClass.runtime)) return null;
-  return 'NOTE: all ${mismatches.length} difference(s) are the PROVIDER half of a '
-      'subscription. That table is RAM-only on the node ("active until cancelled; the '
-      'information is not persistent on this side", Docs/Services/Subscriptions.md "Provider"): '
-      'no archive carries it and no restore writes it - the requester (the core) installs it from '
-      'its own requester rows on its own tick (CID 0x01 Change, 120 s lease the node drops by '
-      'itself - Issues.md E46/E47). So this is not a failed write, and it is not a claim that the '
-      'subscription is already delivering either: a read-back cannot see the installs the '
-      'requester makes after it. The requester table - the half a restore DOES write - read back '
-      'row for row.';
+  if (mismatches.any((m) => m.fails)) return null;
+  final runtime = mismatches
+      .where((m) => m.kind == ReadBackClass.runtime)
+      .toList();
+  if (runtime.isEmpty) return null;
+  return 'NOTE: ${runtime.length} of the ${mismatches.length} difference(s) are the PROVIDER '
+      'half of a subscription. That table is RAM-only on the node ("active until cancelled; '
+      'the information is not persistent on this side", Docs/Services/Subscriptions.md '
+      '"Provider"): no archive carries it and no restore writes it - the requester (the core) '
+      'installs it from its own requester rows on its own tick (CID 0x01 Change, 120 s lease '
+      'the node drops by itself - Issues.md E46/E47). So this is not a failed write, and it is '
+      'not a claim that the subscription is already delivering either: a read-back cannot see '
+      'the installs the requester makes after it. The requester table - the half a restore DOES '
+      'write - read back row for row.';
 }
+
+/// Why a block's NAME reading differently is not a failed write, in one sentence.
+///
+/// A dynamic block's name left the register (firmware card t_4d44fe39): it is the app's own
+/// `.DN_<hex2>` file, written beside the table a Save All produces. A restore writes the block and
+/// its rows - that is what the read-back compares by address - and the name is a fact about the
+/// app's file, so a name that differs (or that the file does not state yet) must not be counted as
+/// a block this run failed to land.
+///
+/// Returns null when there is nothing to say, or when a failing difference is present.
+String? namingDifferenceNote(List<ReadBackMismatch> mismatches) {
+  if (mismatches.any((m) => m.fails)) return null;
+  final naming = mismatches
+      .where((m) => m.kind == ReadBackClass.naming)
+      .toList();
+  if (naming.isEmpty) return null;
+  return 'NOTE: ${naming.length} of the ${mismatches.length} difference(s) are a dynamic '
+      "block's NAME. The name is not in the register any more - it is the app's "
+      '.DN_<hex2> file, written beside the table Save All produces (firmware card t_4d44fe39) '
+      '- so the read-back finds a block by its ADDRESS, and what it reports here is what that '
+      'file says. The block and its rows are what a restore writes, and they read back.';
+}
+
+/// One NOTE per class of difference that is NOT a failed write, in a fixed order.
+///
+/// A difference that failed the run contributes none: it is named on its own line and by the
+/// failing count, and an explanation printed beside it would read as an excuse.
+List<String> readBackNotes(List<ReadBackMismatch> mismatches) => [
+  ?runtimeDifferenceNote(mismatches),
+  ?namingDifferenceNote(mismatches),
+];
 
 /// Reads a subscription table, re-sending a read that did not answer.
 ///
@@ -1000,6 +1109,18 @@ String _registerLabel(int reg) =>
     'field ${(reg >> 8) & 0xFF}[${reg & 0xFF}]';
 
 String _count(int n, String noun) => '$n $noun${n == 1 ? '' : 's'}';
+
+/// An archive block's GLOBAL dynamic index, which is how the live walk and the device address one
+/// (`readBlocks`: "the dynamic bank's `inst` is the global index").
+///
+/// The archive states the LOCAL instance (`prepareDynamicBlocks` builds the global from it), so
+/// this is the one place a read-back turns the archive's number into the device's.
+int _archiveDynamicIndex(BackupBlock block) =>
+    ((block.typeIndex - dynamicTypeBase) << 6) | block.instance;
+
+/// A dynamic block as a line names it: `Dynamic[2]`, its global index.
+String _dynamicAddress(BackupBlock block) =>
+    '${blockTypeLabel(block.typeIndex)}[${_archiveDynamicIndex(block)}]';
 
 
 /// The problems that make [bytes] not a setup archive (empty = it is one).

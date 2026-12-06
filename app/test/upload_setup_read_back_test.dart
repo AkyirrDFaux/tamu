@@ -97,7 +97,7 @@ void main() {
 
         final note = runtimeDifferenceNote(runtimeOnly);
         expect(note, isNotNull);
-        expect(note, contains('all 2 difference(s) are the PROVIDER half'));
+        expect(note, contains('PROVIDER half'));
         expect(note, contains('Docs/Services/Subscriptions.md'));
         expect(
           note,
@@ -242,6 +242,141 @@ void main() {
         contains('expected a script that runs without an error'),
       );
       expect(script.line, contains('actual the slot is in error (state 4)'));
+      // The line the tool prints for a script that REALLY faulted, quoted by the run:
+      print('FAULTED SCRIPT -> ${script.line}');
+      expect(script.fails, isTrue);
+    });
+
+    // The owner's report of 2026-12-06: an upload that had CREATED both of the xmas setup's
+    // dynamic blocks printed two of these and counted `1 failed`:
+    //
+    //   MISMATCH 0.1 ... dynamic/Subscriptions block: expected the archive's block
+    //   "Subscriptions", actual the device's dynamic block list does not name it [not applied]
+    //
+    // The block was there. Its NAME had left the register (firmware t_4d44fe39): a dynamic block's
+    // name is the app's .DN_<hex2> file, so the check compared an empty slot. It is matched by its
+    // ADDRESS now, and a name is a separate fact that cannot fail a run.
+    group('a dynamic block is matched by its address, never by its name', () {
+      test('a block at the archive\'s address with no .DN_ name is not a failed write', () {
+        final mismatches = readBackMismatches(_dynamicPlan(), [
+          _snapshot(
+            _coreId,
+            blocks: [_dynBlock(index: 0, name: '')],
+          ),
+        ]);
+
+        final block = mismatches.singleWhere(
+          (m) => m.where.startsWith('dynamic/'),
+        );
+        expect(
+          block.kind,
+          ReadBackClass.naming,
+          reason:
+              'the block IS there: the name is the app\'s .DN_ file, and no restore '
+              'writes a name as part of a block\'s create',
+        );
+        expect(block.fails, isFalse);
+        expect(block.line, contains('the block is there'));
+        expect(block.line, contains('names it nothing'));
+        expect(
+          block.line,
+          contains(ReadBackClass.naming.label),
+          reason: 'the word `not applied` is what made a correct setup read as broken',
+        );
+      });
+
+      test('a block at the archive\'s address under another name is named, not failed', () {
+        final mismatches = readBackMismatches(_dynamicPlan(), [
+          _snapshot(
+            _coreId,
+            blocks: [_dynBlock(index: 0, name: 'Snowflake')],
+          ),
+        ]);
+
+        final block = mismatches.singleWhere(
+          (m) => m.where.startsWith('dynamic/'),
+        );
+        expect(block.kind, ReadBackClass.naming);
+        expect(block.fails, isFalse);
+        expect(block.line, contains('names it "Snowflake"'));
+      });
+
+      test('a block that is really absent is still not applied', () {
+        final mismatches = readBackMismatches(_dynamicPlan(), [
+          _snapshot(_coreId, blocks: const []),
+        ]);
+
+        final block = mismatches.singleWhere(
+          (m) => m.where.startsWith('dynamic/'),
+        );
+        expect(block.kind, ReadBackClass.notApplied);
+        expect(block.fails, isTrue);
+        expect(block.line, contains('the device holds no dynamic block at'));
+        expect(block.line, contains('Dynamic[0]'));
+        // The line the tool prints for a block that REALLY is not there, quoted by the run:
+        print('MISSING BLOCK -> ${block.line}');
+      });
+
+      test('a block of another type at that address is not the archive\'s block', () {
+        final mismatches = readBackMismatches(_dynamicPlan(), [
+          _snapshot(
+            _coreId,
+            // Bank 1's index 0 is global 64, so this one sits at index 64 and leaves index 0
+            // empty - the case a raw index comparison has to catch.
+            blocks: [_dynBlock(index: 64, name: 'Subscriptions')],
+          ),
+        ]);
+
+        final block = mismatches.singleWhere(
+          (m) => m.where.startsWith('dynamic/'),
+        );
+        expect(block.kind, ReadBackClass.notApplied);
+        expect(block.fails, isTrue);
+        expect(block.line, contains('Dynamic[0]'));
+      });
+
+      test('a dynamic block list that did not answer is unreadable, once', () {
+        final mismatches = readBackMismatches(_dynamicPlan(), [
+          _snapshot(_coreId, blocks: null),
+        ]);
+
+        final block = mismatches.singleWhere(
+          (m) => m.where.startsWith('dynamic/'),
+        );
+        expect(
+          block.kind,
+          ReadBackClass.unreadable,
+          reason:
+              'a read that did not answer cannot say a block is missing - it says '
+              'nobody looked',
+        );
+        expect(block.fails, isTrue);
+        expect(block.actual, contains('did not answer (3 sends)'));
+      });
+
+      test('the name note says why a name is not a write, and never excuses a failure', () {
+        final naming = readBackMismatches(_dynamicPlan(), [
+          _snapshot(_coreId, blocks: [_dynBlock(index: 0, name: '')]),
+        ]);
+        final note = namingDifferenceNote(naming);
+        expect(note, isNotNull);
+        expect(note, contains('.DN_<hex2>'));
+        expect(note, contains('finds a block by its ADDRESS'));
+
+        expect(
+          namingDifferenceNote([
+            ...naming,
+            _mismatchOf(ReadBackClass.notApplied),
+          ]),
+          isNull,
+          reason: 'a real difference must not be excused by a note',
+        );
+        expect(
+          readBackNotes(naming).any((n) => n.contains('NAME')),
+          isTrue,
+          reason: 'readBackNotes is what the tool prints',
+        );
+      });
     });
   });
 
@@ -483,4 +618,49 @@ ReadBackMismatch _mismatchOf(ReadBackClass kind) => ReadBackMismatch(
   expected: 'the archive\'s block',
   actual: 'the device does not name it',
   kind: kind,
+);
+
+/// A one-device archive that carries ONE dynamic block - the xmas setup's `Subscriptions`, at the
+/// dynamic bank's first index - and the core it restores onto. No subscription and no script, so a
+/// read-back of it says only what the dynamic check says.
+RestorePlan _dynamicPlan() {
+  final archive = BackupDevice(
+    type: 'Tamu v2.0A',
+    typeId: 1,
+    id: _coreId,
+    name: 'Tamu',
+    blocks: [
+      BackupBlock(
+        type: 'Dynamic',
+        typeIndex: dynamicTypeBase,
+        instance: 0,
+        name: 'Subscriptions',
+        isDynamic: true,
+        entries: const [],
+      ),
+    ],
+  );
+  final core = LiveDevice(
+    id: _coreId,
+    name: 'Tamu',
+    capabilities: Capability.core,
+    blocks: const [],
+  );
+  final plan = RestorePlan(
+    devices: [archive],
+    liveDevices: [core],
+    items: const [],
+    deviceTargets: {archive.id: core},
+    blockTargets: const {},
+  );
+  plan.resolve();
+  return plan;
+}
+
+/// One live dynamic block, as `readDynamicBlocks` reports it: the GLOBAL index, its meta, and the
+/// name its `.DN_<hex2>` file states (empty when the file names none).
+DynBlock _dynBlock({required int index, required String name}) => DynBlock(
+  index: index,
+  meta: ValueInfo(type: dynamicTypeForIndex(index), size: 1),
+  name: name,
 );

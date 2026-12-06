@@ -323,6 +323,22 @@ void main() {
     expect(result.labels, ['Frequency', 'Duty']);
   });
 
+  test('a Uint32 row is offered as uint32, not as a one-cell vector', () {
+    // The reader that turns the device's layout into the editor's setup predates `uint32` as a
+    // script type: it fell through to the `vector<n>` default, so the field PWM's `Duty` row (a
+    // `Uint32`) was offered as `vector<1>` - a type the field does not have, and one the compile
+    // refuses a comparison against (`_aliasTypeView` reads it as `uint32`).
+    final setup = scriptSetupFromDevice(
+      blocks: const [(type: 0x04, name: 'PWM output')],
+      layout: const {
+        0x04: [(field: 1, size: 4, type: 0x0E)],
+      },
+    );
+    final duty = setup.field('PWM_output', 'Duty')!;
+    expect(duty.type.kind, ScriptTypeKind.uint32);
+    expect(duty.type.text, 'uint32');
+  });
+
   test(
     'every row that completes a program compiles at the compiler\'s own gate',
     () {

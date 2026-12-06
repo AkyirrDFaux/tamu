@@ -139,7 +139,12 @@ class LiveDevice {
     }
     final sameType = blocks.where((b) => b.type == source.typeIndex).toList();
     if (sameType.isEmpty) return null;
-    return sameType.where((b) => b.instance == source.instance).firstOrNull ??
+    // The archive states a banked block's LOCAL instance; the live walk reports its GLOBAL index
+    // (`readBlocks`: "the dynamic bank's `inst` is the global index too"). Comparing the two raw
+    // numbers matches only bank 0 and then fell through to the name - which a dynamic block no
+    // longer stores - so a bank-1 block resolved to the lowest instance of its bank.
+    final global = globalIndexFor(source.typeIndex, source.instance);
+    return sameType.where((b) => b.instance == global).firstOrNull ??
         sameType
             .where((b) => b.name.toLowerCase() == source.name.toLowerCase())
             .firstOrNull ??
@@ -149,9 +154,13 @@ class LiveDevice {
   /// Resolves a semantic subscription address to a live BlockInfo, or null.
   int? resolveRef(BackupBlockRef ref) {
     // Match the type AND the instance: a bank of blocks shares one type (the DAS's resistive
-    // channels, the eyes), so matching the type alone always resolves to the first instance.
+    // channels, the eyes), so matching the type alone always resolves to the first instance. A
+    // banked block's instance is the archive's LOCAL number and the live walk's GLOBAL index
+    // ([findBlock]), so it goes through `globalIndexFor` too - otherwise a bank-1 block reads as
+    // "not on this rig" and a healthy subscription is refused.
+    final global = globalIndexFor(ref.typeIndex, ref.instance);
     var block = blocks
-        .where((b) => b.type == ref.typeIndex && b.instance == ref.instance)
+        .where((b) => b.type == ref.typeIndex && b.instance == global)
         .firstOrNull;
     // A ref may name a banked block by its service word (a capture made before the banked
     // types, or a descriptor carrying the app's marker): match the word AND the instance, so
@@ -711,6 +720,16 @@ class RestoreItem {
   /// other kind, and for a script whose compile refused - [issue] names that refusal.
   ScriptCompiled? compiledScript;
 
+  /// The whole compile, kept for the one thing [compiledScript] cannot carry: the text that
+  /// compiled when an old archive's address had to be re-spelled (`compileArchivedDocument`), so
+  /// the app records the text the device's body actually came from.
+  ScriptDocumentCompile? compiledDocument;
+
+  /// How this row's archive text was READ, one sentence per address re-spelled because the old
+  /// form wrote a row's LABEL where the language now writes its number. Empty for a text that
+  /// compiled as written, and derived per resolve so a re-resolve cannot leave a stale line.
+  final List<String> textNotes = [];
+
   /// The hex strings this row's value was read from with a digit left over, each already
   /// attributed to the row (`hex_bytes.dart`, Akyirr's ruling 2026-11-12). Empty for every row
   /// whose value is not hex-encoded or whose digits pair up.
@@ -809,6 +828,15 @@ class RestorePlan {
   /// is resolved twice reports one line per row and not two.
   List<HexTruncation> get hexWarnings => [
     for (final item in items) ...item.hexWarnings,
+  ];
+
+  /// How this plan READ the archive's script texts, one sentence per address it had to re-spell
+  /// because the old address form wrote a row's LABEL (`compileArchivedDocument`).
+  ///
+  /// Derived from the items like [hexWarnings], so a re-resolve reports what it read now. A row
+  /// whose text compiled as written contributes nothing.
+  List<String> get scriptTextNotes => [
+    for (final item in items) ...item.textNotes,
   ];
 
   RestorePlan({
@@ -937,6 +965,8 @@ class RestorePlan {
       item.targetEntry = null;
       item.resolvedBytes = null;
       item.compiledScript = null;
+      item.compiledDocument = null;
+      item.textNotes.clear();
       item.issue = null;
       item.hexWarnings.clear();
       final target = item.targetDevice;
@@ -1010,9 +1040,14 @@ class RestorePlan {
             final compiled = compile.compiled;
             if (compiled != null) {
               item.compiledScript = compiled;
+              item.compiledDocument = compile;
             } else {
               item.issue = 'Cannot compile: ${compile.refusalText}';
             }
+            // How the text was READ, when an address the old form wrote as a row's label had to be
+            // re-spelled: on the item, so the plan page and the report can say it, and so the
+            // source record keeps the text this body came from.
+            item.textNotes.addAll(compile.notes);
           } on ScriptCompileRefused catch (refusal) {
             item.issue = 'Cannot compile: ${refusal.text}';
           } on ScriptEmitRefused catch (refusal) {
@@ -3491,7 +3526,7 @@ ScriptDocumentCompile compileArchivedScript(
     );
   }
   if (script.text != null) {
-    return compileScriptDocument(
+    return compileArchivedDocument(
       script.text!,
       fields: fields,
       properties: script.propertiesWord,
@@ -3518,7 +3553,7 @@ ScriptDocumentCompile compileArchivedScript(
   final draft = hints.draft;
   final text = archivedDocumentText(draft);
   if (text != null) {
-    return compileScriptDocument(
+    return compileArchivedDocument(
       text,
       fields: fields,
       properties: script.propertiesWord,
@@ -3570,14 +3605,32 @@ ScriptSourceRecord? archiveSourceRecord(
   BackupScript script, {
   required int bodyHash,
   List<HexTruncation>? warnings,
+  String? text,
 }) {
   if (script.text != null) {
+    // The text that COMPILED, when the archive door had to re-spell an address the old form wrote
+    // as a row's label (`compileArchivedDocument`): the record must open as the document whose
+    // bytes the device holds, and the archive's own spelling no longer compiles.
+    final document = text ?? script.text!;
+    if (document != script.text) {
+      return ScriptSourceRecord.fromText(
+        document,
+        bodyHash: bodyHash,
+        slot: script.slot,
+        functionName: script.functionName,
+        properties: script.propertiesWord,
+        links: script.links,
+      );
+    }
     return ScriptSourceRecord.fromArchive(script, bodyHash: bodyHash);
   }
-  final text = archivedScriptText(script, warnings: warnings);
-  if (text == null) return null;
+  // The old structured form: its text is converted HERE (`archivedScriptText`), and that is also
+  // where a hex value read short is counted, so the `text` override (which only ever carries a
+  // re-spelled ARCHIVE TEXT) has no meaning on this path.
+  final converted = archivedScriptText(script, warnings: warnings);
+  if (converted == null) return null;
   return ScriptSourceRecord.fromText(
-    text,
+    converted,
     bodyHash: bodyHash,
     slot: script.slot,
     functionName: script.functionName,
@@ -3681,7 +3734,11 @@ List<ScriptSourceAdoption> archiveSourceAdoptions(RestorePlan plan) {
       );
       continue;
     }
-    final record = archiveSourceRecord(script, bodyHash: heldHash);
+    final record = archiveSourceRecord(
+      script,
+      bodyHash: heldHash,
+      text: item.compiledDocument?.text,
+    );
     if (record == null) {
       out.add(
         refuse(
@@ -5587,6 +5644,7 @@ Future<RestoreReport> applyRestorePlan(
             script,
             bodyHash: scriptBodyHash(image),
             warnings: scriptWarnings,
+            text: item.compiledDocument?.text,
           );
           // Collected after every pass that can add one (the compile above, and the archive's own
           // hex decode), so a warning is reported once and not dropped.

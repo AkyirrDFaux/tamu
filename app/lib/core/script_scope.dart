@@ -182,6 +182,11 @@ ScriptType scriptTypeOfField({required int dataType, required int sizeBytes}) {
     DataType.integer => const ScriptType.index(),
     DataType.bool_ => const ScriptType.bool(),
     DataType.colour => const ScriptType.colour(),
+    // A `Uint32` row is its own type - one cell holding the field's raw 32-bit word - exactly as
+    // the compile's own view of a field's metadata reads it (`_aliasTypeView`). Missing here, a
+    // uint32 field was offered to the editor and the completion as `vector<1>`, which is a type
+    // the field does not have (card t_f290608c).
+    DataType.uint32 => const ScriptType.uint32(),
     _ => ScriptType.vector(cells < 1 ? 1 : cells),
   };
 }
