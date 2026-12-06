@@ -244,6 +244,24 @@ void main() {
       expect(refusal.message, contains('(0, 1, 4)'));
     });
 
+    test('the card example on this rig: Field 10 is a Texture dict with no Size row', () {
+      // The card writes `@Left_Eye.Field_10.Size`. Measured against the akyirr archive's own rows,
+      // Field 10 holds keys 0 (the Texture marker), 1 (Type) and 4 (Colour 1) - so the NAME
+      // resolves (Texture `Size` is key 3) and the ADDRESS is what the field lacks. The compile
+      // says exactly that, and does not invent a row.
+      final outcome = compileScriptDocument(
+        '@Left_Eye.Field_10.Size = 9.0\n',
+        fields: dictFields(),
+      );
+      expect(outcome.ok, isFalse);
+      final refusal = outcome.refusal!;
+      // ignore: avoid_print
+      print('--- @Left_Eye.Field_10.Size on this archive: ${refusal.text}');
+      expect(refusal.name, 'SCRIPT_COMPILE_NO_KEY');
+      expect(refusal.message, contains('key 3'));
+      expect(refusal.message, contains('(0, 1, 4)'));
+    });
+
     test('a name on a field that is not a dictionary is refused by its own kind', () {
       final outcome = compileScriptDocument(
         '@Panel.Lux.Size = 1.0\n',
