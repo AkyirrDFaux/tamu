@@ -440,7 +440,7 @@ void main() {
       );
       // A number is resolved against the metadata too: no guessed `BlockInfo`.
       expect(
-        () => compileScriptText('v := @9.9\n', fields: fields),
+        () => compileScriptText('v := @9.0.9\n', fields: fields),
         throwsA(
           isA<ScriptCompileRefused>().having(
             (r) => r.fault,

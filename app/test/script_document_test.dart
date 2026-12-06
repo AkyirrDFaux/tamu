@@ -29,7 +29,7 @@ import 'package:tamuapp/core/types.dart';
 import 'support/sha256.dart';
 
 /// The device metadata the compile resolves a `@Block.Field` against (`Script Language.md:104`):
-/// one scalar field. `@6.2` is this entry.
+/// one scalar field. `@6.2.2` is this entry (type 6, instance 2, field 2).
 const Map<String, ScriptFieldBinding> panel = {
   'Panel.Lux': ScriptFieldBinding(
     target: 0x01820200, // type 6, instance 2, field 2, key 0
@@ -105,12 +105,15 @@ ScriptDraft pickerDraft() =>
     );
 
 /// The same program, hand-written in the language (`Script Language.md`).
-const String handWrittenText = 'lux := @6.2\n'
+///
+/// The numeric address states the instance too (`type.instance.field`): a block type and a field
+/// with no instance between them is the older `@type.field`, which the parser refuses.
+const String handWrittenText = 'lux := @6.2.2\n'
     'number steps\n'
     'steps = 0\n'
     'while (lux < 10):\n'
     '\tsteps = (steps + 1)\n'
-    '@6.4 = (lux * 10)\n'
+    '@6.2.4 = (lux * 10)\n'
     'end\n';
 
 void main() {
@@ -195,7 +198,7 @@ void main() {
     });
 
     test('a field the metadata does not hold refuses by name, with the line', () {
-      const text = 'number a = 0\n@9.1 = 1\n';
+      const text = 'number a = 0\n@9.0.1 = 1\n';
       final compile = compileScriptDocument(text, fields: panel);
       expect(compile.ok, isFalse);
       debugPrint('refusal: ${compile.refusalText}');

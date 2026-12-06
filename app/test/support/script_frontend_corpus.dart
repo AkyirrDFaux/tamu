@@ -52,9 +52,9 @@ const List<ScriptSnippet> scriptValidCorpus = [
   ),
   ScriptSnippet(
     'alias: a field named by number, and an inline store with no alias',
-    'twelve := @12.2\n'
+    'twelve := @12.0.2\n'
         'twelve = 1\n'
-        '@12.3 = 2\n',
+        '@12.0.3 = 2\n',
   ),
   ScriptSnippet(
     'constant: decimal, hex, negative, fraction and bracketed',
@@ -267,6 +267,12 @@ const List<ScriptSnippet> scriptValidCorpus = [
 
 /// The refusal corpus: one snippet per diagnostic the front end reports.
 const List<ScriptRefusalCase> scriptRefusalCorpus = [
+  ScriptRefusalCase(
+    name: 'address: a block type and a field with no instance between them',
+    text: 'twelve := @12.2\n',
+    diagnostic: ScriptDiagnostics.unexpectedToken,
+    line: 1,
+  ),
   ScriptRefusalCase(
     name: 'layout: a space in the leading run',
     text: 'number n = 1\n  number m = 2\n',

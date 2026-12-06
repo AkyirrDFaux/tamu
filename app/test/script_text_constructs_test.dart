@@ -171,7 +171,7 @@ void main() {
 
   group('while', () {
     test('an undecidable loop warns and still compiles, with one Yield at its back edge', () {
-      const text = 'lux := @6.2\n'
+      const text = 'lux := @6.2.2\n'
           'number steps = 0\n'
           'while (lux < 10):\n'
           '\tsteps = steps + 1\n';
@@ -610,10 +610,10 @@ void main() {
 
   group('alias', () {
     test('a read and a store are one live field access each', () {
-      const text = 'lux := @6.2\n'
+      const text = 'lux := @6.2.2\n'
           'number seen = 0\n'
           'seen = lux\n'
-          '@6.4 = seen\n';
+          '@6.2.4 = seen\n';
       final result = compile(text);
       expect(result.ok, isTrue, reason: result.refusalText);
       final listing = mnemonics(result);
