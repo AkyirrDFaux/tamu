@@ -510,6 +510,19 @@ Open:
 
 ## Open work
 
+- **Dynamic block files v2 - firmware done 2026-12-06 (kanban t_4d44fe39); the app's half is open.**
+  The name left the block table and the RAM descriptor: `.DT_` is now `version u16 | entryCount u16
+  | tableHash u32 | entries`, `.DV_` is `version u16 | tableHash u32 | byteLen u32 | bytes`, and a
+  new `.DN_` file carries the names positionally for the app alone (`version u16 | tableHash u32`,
+  then `(entryCount + 1) * 16` B: the block's name, then one per entry). The hash is CRC-32 over the
+  table's entry bytes, so a value space or names file from another table revision is detected: a
+  mismatched `.DV_` is refused (persistent space zeroed, block kept, `STORAGE` line) and a mismatched
+  `.DN_` is the app's own check (labels fall back to `Field k Key n`). A v1 `.DT_`/`.DV_` pair
+  (name in the table, raw values) still loads; the first save writes v2. **Open (app lane):** the
+  Register service view must read a block's name from `.DN_` (Get Name/Set Name and the field-`0xFF`
+  name write now answer FLAG_FAIL), and the `.DT_`/`.DV_` readers must decode v2 beside v1.
+  Docs/Services/Register.md still specifies the v1 table - see Issues.md.
+
 - **Packaged images with a manifest — tooling done 2026-11-12 (kanban t_676cffeb); the flashers do
   not read it yet.** `firmware/tools/pack_firmware.py` writes `binaries/<env>-<version>.fw.zip` next
   to the loose `.bin`: the image plus a `manifest.json` (format 1) naming its address, size, sha256,

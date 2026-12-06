@@ -62,7 +62,10 @@ struct DynamicBlockDescriptor
     uint16_t VolatileLen = 0, VolatileAllocated = 0;
     uint8_t *PersistentData = nullptr;
     uint16_t PersistentLen = 0, PersistentAllocated = 0;
-    char Name[BLOCK_NAME_LEN] = {};
+    // No name here: a block is addressed by type + instance, and the name is the app's -
+    // it lives in the block's `.DN_XX` file beside the table and the value space
+    // (Core/Functions/MemoryDynamic.h, "The three files"). The descriptor is what the firmware
+    // uses at run time and only that.
     uint32_t Generation = 0;
     // A live block occupies its slot; a tombstone is an empty slot that keeps the position
     // stable (Docs/Services/Register.md: "Create/write is in specified place"). The block's
@@ -134,6 +137,12 @@ struct DynamicBlockDescriptor
 
         uint8_t *Nv = VNeeded ? (uint8_t *)malloc(VNeeded) : nullptr;
         uint8_t *Np = PNeeded ? (uint8_t *)malloc(PNeeded) : nullptr;
+        // The gaps between values (each value is aligned to its own size) are part of the space the
+        // `.DV_` file stores, so they must read as zeros, not as whatever the heap handed back:
+        // a saved value space that carries unrelated heap bytes is both non-deterministic and a
+        // leak of another allocation's contents into a file the app reads.
+        if (Nv) memset(Nv, 0, VNeeded);
+        if (Np) memset(Np, 0, PNeeded);
         if ((VNeeded && !Nv) || (PNeeded && !Np)) {
             // Out of memory: skip compaction. The value just written already sits at its
             // entry's memoryOffset in the right space and the other entries are untouched,
@@ -318,7 +327,6 @@ struct DynamicBlockDescriptor
         EntryCount = EntryAllocated = 0;
         VolatileLen = VolatileAllocated = 0;
         PersistentLen = PersistentAllocated = 0;
-        memset(Name, 0, sizeof(Name));
         Present = false;
     }
 };

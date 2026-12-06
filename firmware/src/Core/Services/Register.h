@@ -76,7 +76,6 @@ private:
                                uint8_t MapCount, const char *Name, uint16_t NameLen);
     void SendFieldResponse(const PacketFrame &Frame, uint32_t Bi, const FieldResult &Fr);
     void SendKeyResponse(const PacketFrame &Frame, uint32_t Bi, const KeyResult &Kr);
-    void SendBlockIndexAck(const PacketFrame &Frame, uint8_t Index);
 #ifdef USE_DYNAMIC_BLOCKS
     uint16_t DynamicFieldCount(const DynamicBlockDescriptor &Block);
     void ReplyDynamicBlockOrField(const PacketFrame &Frame, uint32_t Bi,

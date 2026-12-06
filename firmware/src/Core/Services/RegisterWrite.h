@@ -15,14 +15,16 @@ inline void RegisterService::HandleDynamicBlockWrite(const PacketFrame &Frame, u
     DynamicBlockDescriptor *Block = DynamicBlockRegistry.GetBlock(Inst);
     if (!Block || !Block->Present) { RespondStatus(Frame,false); return; }
 
-    if (Field == INVALID_INDEX) { // set block name; writing type None deletes the block
+    if (Field == INVALID_INDEX) { // block name write; writing type None deletes the block
         if (ValueInfoType(*Desc) == (uint16_t)DataType::None) {
             DynamicBlockRegistry.TombstoneBlock(Inst);
             RespondStatus(Frame, true);
             return;
         }
-        SetBlockName(Block->Name, (const char *)Val, Vlen);
-        SendBlockIndexAck(Frame, (uint8_t)Inst);
+        // A name is not stored in the register any more: it is the app's, in the block's `.DN_XX`
+        // file (Core/Functions/MemoryDynamic.h, "The three files"). Answering success here would
+        // claim a name had been kept, so the write is refused and the block is left as it is.
+        RespondStatus(Frame, false);
         return;
     }
 

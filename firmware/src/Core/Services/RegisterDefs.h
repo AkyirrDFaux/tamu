@@ -156,16 +156,6 @@ inline void RegisterService::SendKeyResponse(const PacketFrame &Frame, uint32_t 
     SendValueResponse(Frame, Bi, Kr.Meta, (const uint8_t *)Kr.DataPtr, Kr.DataLen);
 }
 
-// Replies with the assigned BlockIndex followed by an ack (the dynamic field-write path).
-inline void RegisterService::SendBlockIndexAck(const PacketFrame &Frame, uint8_t Index) {
-    uint8_t Payload[sizeof(BlockIndex) + 1];
-    BlockIndex OutIndex = {Index, 0xFF, 0xFF};
-    memcpy(Payload, &OutIndex, sizeof(BlockIndex));
-    Payload[sizeof(BlockIndex)] = 1;
-    SendResponse(Frame, Payload, sizeof(Payload));
-}
-
-
 #ifdef USE_DYNAMIC_BLOCKS
 // Distinct field count for a dynamic block's meta reply. The table is sorted by Field&Key, so
 // the block's own ListFields counts field changes; a zero cap makes it skip writing the
@@ -183,7 +173,10 @@ inline void RegisterService::ReplyDynamicBlockOrField(const PacketFrame &Frame, 
         // The block's bank type is derived from its global index, which the request's
         // BlockInfo carries; a tombstone reports None (Docs "Dynamic Block Descriptor").
         uint16_t Type = Block.Present ? BlockInfoType(Bi) : (uint16_t)BlockType::None;
-        SendBlockMetaResponse(Frame, Bi, Type, (uint8_t)DynamicFieldCount(Block), Block.Name, BLOCK_NAME_LEN);
+        // The reply keeps its 16-character name slot, but the register no longer holds a name:
+        // it is the app's, in the block's `.DN_XX` file (Core/Functions/MemoryDynamic.h). The slot
+        // answers empty rather than inventing one.
+        SendBlockMetaResponse(Frame, Bi, Type, (uint8_t)DynamicFieldCount(Block), "", 0);
         return;
     }
     KeyResult Kr = Block.GetKey(Field, Key);
