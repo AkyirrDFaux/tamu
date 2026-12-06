@@ -135,6 +135,8 @@ class ScriptDeclaredName {
       return (type: const ScriptType.colour(), next: at + 1);
     case 'uint32':
       return (type: const ScriptType.uint32(), next: at + 1);
+    case 'unknown':
+      return (type: const ScriptType.unknown(), next: at + 1);
     case 'vector':
       if (at + 3 >= tokens.length) return null;
       if (!tokens[at + 1].isSymbol('<')) return null;

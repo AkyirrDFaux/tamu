@@ -784,6 +784,11 @@ class _ProgramFrontEnd {
       case ScriptTypeKind.colour:
       case ScriptTypeKind.uint32:
         return 1;
+      case ScriptTypeKind.unknown:
+        // One cell, whose own type is not stated: it is a raw word, so it has no size beyond the
+        // cell and cannot appear where a shape is required (`Script Language.md` "Types", card
+        // t_e3198576).
+        return 1;
       case ScriptTypeKind.vector:
         return type.vectorLength ?? 0;
       case ScriptTypeKind.matrix:
@@ -1593,6 +1598,11 @@ class _ProgramFrontEnd {
         value is ScriptLiteral ? value.source : '$number',
         line,
       ),
+      ScriptTypeKind.unknown => _unknownWord(
+        number,
+        value is ScriptLiteral ? value.source : '$number',
+        line,
+      ),
       _ => malformed(line, 'a ${type.text} constant is not one cell'),
     };
   }
@@ -1708,12 +1718,19 @@ Object _counterKey(ScriptForIndex loop) => (loop, 'counter');
 Object _elementKey(ScriptForSelector loop) => (loop, 'element');
 Object _indexKey(ScriptForSelector loop) => (loop, 'index');
 
+/// The representation a written [ScriptType] takes in the instruction stream.
+///
+/// `ScriptTypeKind.unknown` maps to [DataType.none]: no device type, no conversion, one raw cell.
+/// The emitter reads `none` as "this cell's type is not stated" - `_coerce` applies nothing to it,
+/// an arithmetic result stays `none` when no typed operand fixes it, and a value of it entering a
+/// typed place is refused by kind instead of converted (card t_e3198576).
 DataType _programDataType(ScriptType type) => switch (type.kind) {
   ScriptTypeKind.number => DataType.number,
   ScriptTypeKind.indexCell => DataType.integer,
   ScriptTypeKind.bool => DataType.bool_,
   ScriptTypeKind.colour => DataType.colour,
   ScriptTypeKind.uint32 => DataType.uint32,
+  ScriptTypeKind.unknown => DataType.none,
   ScriptTypeKind.vector => DataType.vector,
   ScriptTypeKind.matrix => DataType.vector,
   ScriptTypeKind.named => DataType.vector,
@@ -1754,6 +1771,34 @@ int _uint32Word(num number, String written, int line) {
     );
   }
   return number.toInt();
+}
+
+/// The cell word a literal names in an `unknown` site (card t_e3198576).
+///
+/// `unknown` states that the cell's own type is NOT known, so no conversion is applied to a value
+/// that enters it: the literal is the cell's raw 32-bit word - no Q16.16 scaling, no colour reorder
+/// and no 0/1 fold. A fraction has no raw cell, and a value outside the cell's 32 bits would wrap;
+/// both are refused rather than rounded or wrapped, so a declaration never states one word and store
+/// another.
+int _unknownWord(num number, String written, int line) {
+  if (number != number.truncateToDouble()) {
+    throw ScriptCompileRefused(
+      ScriptCompileFault.unknownLiteral,
+      line,
+      'the literal $written is not a whole number, and an `unknown` cell holds the raw 32-bit '
+      'word: a fraction has no raw cell, and rounding it would be the conversion the type says is '
+      'not known (card t_e3198576)',
+    );
+  }
+  if (number < -0x80000000 || number > scriptUint32Max) {
+    throw ScriptCompileRefused(
+      ScriptCompileFault.unknownLiteral,
+      line,
+      'the literal $written is outside the 32 bits of a cell (-2147483648 to 4294967295), and an '
+      '`unknown` cell IS those 32 bits: writing it would wrap (card t_e3198576)',
+    );
+  }
+  return number.toInt() & 0xFFFFFFFF;
 }
 
 /// The opcode each arithmetic or comparison operator of the language names.
@@ -2119,6 +2164,13 @@ class _ProgramEmitter {
     }
     final value = store.value;
     if (cells == 1) {
+      _checkUnknownValue(
+        value,
+        ctx,
+        what: store.field.atText,
+        typeName: _representationName(type),
+        placeIsUnknown: false,
+      );
       _value(value, ctx, want: type);
     } else {
       if (value is! ScriptBracket) {
@@ -2618,6 +2670,7 @@ class _ProgramEmitter {
     DataType.bool_ => 'bool',
     DataType.colour => 'colour',
     DataType.uint32 => 'uint32',
+    DataType.none => 'unknown',
     _ => type.name,
   };
 
@@ -2737,6 +2790,10 @@ class _ProgramEmitter {
     }
     final value = literal.number!;
     switch (want ?? DataType.number) {
+      case DataType.none:
+        // An `unknown` site states no type, so the literal IS the cell's raw word: no Q16.16
+        // scaling, no colour reorder and no 0/1 fold (card t_e3198576).
+        _pushLiteral(_unknownWord(value, literal.source, line));
       case DataType.integer:
         if (value != value.truncateToDouble()) {
           _refuse(line, 'the literal ${literal.source} is not a whole index');
@@ -2903,6 +2960,13 @@ class _ProgramEmitter {
     if (left == null && right == DataType.integer) return DataType.integer;
     if (right == null && left == DataType.integer) return DataType.integer;
     if (left == DataType.integer && right == null) return DataType.integer;
+    // Neither operand is typed: two literals take the site's type, and two `unknown`s - or an
+    // `unknown` beside a literal - stay `unknown`, because nothing here says what the cell holds
+    // (card t_e3198576).
+    final neitherTyped =
+        (left == null || left == DataType.none) &&
+        (right == null || right == DataType.none);
+    if (want == DataType.none && neitherTyped) return DataType.none;
     return DataType.number;
   }
 
@@ -2942,8 +3006,17 @@ class _ProgramEmitter {
         if (left == DataType.number || right == DataType.number) {
           return DataType.number;
         }
-        if (left != null && right != null) return DataType.integer;
-        return left ?? right;
+        // An `unknown` operand (`DataType.none`) fixes nothing, and neither does a literal: a typed
+        // operand is what gives the arithmetic its meaning (card t_e3198576).
+        final leftTyped = left != null && left != DataType.none;
+        final rightTyped = right != null && right != DataType.none;
+        if (leftTyped && rightTyped) return DataType.integer;
+        if (leftTyped) return left;
+        if (rightTyped) return right;
+        // Two `unknown` operands stay `unknown`; two literals take the site's type.
+        return (left == DataType.none || right == DataType.none)
+            ? DataType.none
+            : null;
       case ScriptCall call:
         final type = _callType(call, ctx);
         return type == null ? null : _programDataType(type);
@@ -3065,9 +3138,45 @@ class _ProgramEmitter {
       _containerAssign(destination, value, ctx);
       return;
     }
+    _checkUnknownValue(
+      value,
+      ctx,
+      what: '"${destination.name}"',
+      typeName: destination.type.text,
+      placeIsUnknown: destination.type.kind == ScriptTypeKind.unknown,
+    );
     _value(value, ctx, want: _programDataType(destination.type));
     _store(destination, 0);
   }
+
+  /// Refuses [value] when its type is not known and the place it enters holds a KNOWN type
+  /// (card t_e3198576).
+  ///
+  /// `unknown` states that the cell's own type is not known. It is not a wildcard and not a cast:
+  /// the language has no conversion from it, so `number a = p` and `@Block.Number = p` are refused
+  /// by kind, naming both types, rather than reading the raw word as a `number`. A place that IS
+  /// `unknown` takes any value's word unchanged, which is the other direction and needs no check.
+  void _checkUnknownValue(
+    ScriptExpression value,
+    _Ctx ctx, {
+    required String what,
+    required String typeName,
+    required bool placeIsUnknown,
+  }) {
+    if (placeIsUnknown) return;
+    if (_representationOf(value, ctx) != DataType.none) return;
+    _refuseUnknownInto(what, typeName, value.line);
+  }
+
+  Never _refuseUnknownInto(String what, String typeName, int line) =>
+      throw ScriptCompileRefused(
+        ScriptCompileFault.unknownAssign,
+        line,
+        'the value is `unknown` and $what holds `$typeName`: an `unknown` cell is a raw 32-bit '
+        'word whose meaning is not stated, and the language has no conversion from it - write the '
+        'value as a `$typeName`, or declare $what as `unknown` (Script Language.md "Types", card '
+        't_e3198576)',
+      );
 
   void _containerAssign(
     _ProgramSlot destination,
@@ -3811,6 +3920,16 @@ class _ProgramEmitter {
         _refuse(target.line, '"${destination.name}" is read-only');
       }
       if (cells == 1) {
+        // A function whose result is `unknown` leaves a raw word: storing it into a value of known
+        // type is the same refusal an assignment earns (card t_e3198576).
+        if (_programDataType(type) == DataType.none &&
+            _programDataType(destination.type) != DataType.none) {
+          _refuseUnknownInto(
+            '"${destination.name}"',
+            destination.type.text,
+            target.line,
+          );
+        }
         _coerce(
           _programDataType(type),
           _programDataType(destination.type),
@@ -3881,6 +4000,13 @@ class _ProgramEmitter {
       }
       return;
     }
+    _checkUnknownValue(
+      argument,
+      ctx,
+      what: 'this call\'s parameter',
+      typeName: parameter.text,
+      placeIsUnknown: parameter.kind == ScriptTypeKind.unknown,
+    );
     _value(argument, ctx, want: _programDataType(parameter));
   }
 

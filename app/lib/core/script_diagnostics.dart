@@ -78,6 +78,11 @@ abstract final class ScriptDiagnostics {
   /// another."
   static const structFieldType = 'SCRIPT_PARSE_STRUCT_FIELD_TYPE';
 
+  /// A shape is written in cells whose type it states: `vector<unknown>` and `matrix<unknown, 3>`
+  /// are refused, because `unknown` says the cell's type is NOT known and a shape is a count of
+  /// `number` cells. `unknown` is one cell, so it cannot size anything (card t_e3198576).
+  static const unknownShape = 'SCRIPT_PARSE_UNKNOWN_SHAPE';
+
   /// `Script Language.md:95`: "comparisons do not chain: `a < b < c` is refused."
   static const chainedComparison = 'SCRIPT_PARSE_CHAINED_COMPARISON';
 
@@ -130,6 +135,15 @@ abstract final class ScriptDiagnostics {
   /// An expression mixes a `uint32` with another type; no silent promotion exists (card
   /// t_537d3062).
   static const uint32Mix = 'SCRIPT_COMPILE_UINT32_MIX';
+
+  /// A literal in an `unknown` site is fractional or outside the cell's 32 bits, so it has no raw
+  /// cell to write (card t_e3198576).
+  static const unknownLiteral = 'SCRIPT_COMPILE_UNKNOWN_LITERAL';
+
+  /// A value whose type is not known is put where a known type is declared. `unknown` states the
+  /// cell's type is not known; it is no wildcard and no cast, so the store is refused by kind
+  /// naming both types (card t_e3198576).
+  static const unknownAssign = 'SCRIPT_COMPILE_UNKNOWN_ASSIGN';
 
   // --- checks the document states without naming a code ----------------------------------------
 

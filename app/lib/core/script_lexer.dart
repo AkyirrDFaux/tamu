@@ -18,12 +18,16 @@ import 'script_diagnostics.dart';
 const Set<String> scriptBoolLiteralNames = {'true', 'false'};
 
 /// The scalar type names (`Script Language.md:26`), `vector<n>` excluded because it needs a length.
+///
+/// `unknown` is one of them: it is a type a declaration may state, not a decompiler internal
+/// (card t_e3198576).
 const Set<String> scriptScalarTypeNames = {
   'number',
   'index',
   'bool',
   'colour',
   'uint32',
+  'unknown',
 };
 
 /// Every type name that starts a `variable` line, `vector` included.
@@ -538,6 +542,8 @@ ScriptType? scriptTypeNamed(String name, Set<String> structNames) {
       return const ScriptType.colour();
     case 'uint32':
       return const ScriptType.uint32();
+    case 'unknown':
+      return const ScriptType.unknown();
   }
   if (structNames.contains(name)) return ScriptType.named(name);
   return null;

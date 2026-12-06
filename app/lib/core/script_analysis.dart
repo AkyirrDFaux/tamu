@@ -357,6 +357,16 @@ class _Analyzer {
             binary.op == ScriptBinaryOp.divideElementwise) {
           return const ScriptType.number();
         }
+        // An `unknown` operand fixes nothing (card t_e3198576): a typed operand gives the
+        // arithmetic its meaning, and with none the value is `unknown` - the same rule the compile
+        // lowers with, so a Check that passes is a Save that compiles.
+        if (left?.kind == ScriptTypeKind.unknown ||
+            right?.kind == ScriptTypeKind.unknown) {
+          final other = left?.kind == ScriptTypeKind.unknown ? right : left;
+          if (other == null || other.kind == ScriptTypeKind.unknown) {
+            return const ScriptType.unknown();
+          }
+        }
         // `%` on two `index` is the integer remainder of two counts, so it stays an `index`
         // (`Script.md:113`); on anything else it is the Q16.16 remainder of two number cells.
         if (binary.op == ScriptBinaryOp.modulo) {
@@ -471,6 +481,7 @@ class _Analyzer {
       case ScriptCallStmt call:
         _expression(call.call);
       case ScriptFieldStore store:
+        _checkUnknownFieldStore(store);
         _expression(store.value);
       case ScriptIf branch:
         for (final arm in branch.branches) {
@@ -1144,6 +1155,26 @@ class _Analyzer {
     }
   }
 
+  /// A store into a field of KNOWN type cannot take a value whose type is not known (card
+  /// t_e3198576): `@Block.Number = p` would read a raw word as a `number`, which is the
+  /// conversion the type says is not known. A field the caller's metadata does not state, or one
+  /// of several cells, is left to the compile - the analysis refuses only what it can prove.
+  void _checkUnknownFieldStore(ScriptFieldStore store) {
+    final keys = _blockKeys[store.field.text];
+    if (keys == null || keys.fields.length != 1) return;
+    final type = keys.fields.first.type;
+    if (type.kind == ScriptTypeKind.unknown) return;
+    if (_typeOf(store.value)?.kind != ScriptTypeKind.unknown) return;
+    _error(
+      ScriptDiagnostics.unknownAssign,
+      store.value.line,
+      store.value.column,
+      'the value is `unknown` and ${store.field.atText} holds `${type.text}`: an `unknown` cell is '
+      'a raw 32-bit word whose meaning is not stated, and the language has no conversion from it - '
+      'write the value as a `${type.text}` (Script Language.md "Types", card t_e3198576)',
+    );
+  }
+
   /// `Script Language.md:75`: a bracketed literal fills a vector's elements or a struct's fields,
   /// and its count must agree with the declaration.
   void _checkShape(
@@ -1154,6 +1185,25 @@ class _Analyzer {
   ) {
     if (declared.kind == ScriptTypeKind.uint32) {
       _checkUint32Literal(value, line, column);
+      return;
+    }
+    if (declared.kind == ScriptTypeKind.unknown) {
+      _checkUnknownLiteral(value, line, column);
+      return;
+    }
+    // A value whose own type is not known cannot become one of a declared type: the language has
+    // no conversion from `unknown`, so the store is refused by kind rather than guessed
+    // (card t_e3198576).
+    if (_typeOf(value)?.kind == ScriptTypeKind.unknown) {
+      _error(
+        ScriptDiagnostics.unknownAssign,
+        line,
+        column,
+        'the value is `unknown` and `${declared.text}` is declared here: an `unknown` cell is a '
+        'raw 32-bit word whose meaning is not stated, and the language has no conversion from it - '
+        'write the value as a `${declared.text}`, or declare the destination `unknown` '
+        '(Script Language.md "Types", card t_e3198576)',
+      );
       return;
     }
     if (value is ScriptStructLiteral) {
@@ -1269,7 +1319,54 @@ class _Analyzer {
       case ScriptTypeKind.bool:
       case ScriptTypeKind.colour:
       case ScriptTypeKind.uint32:
+      case ScriptTypeKind.unknown:
         break;
+    }
+  }
+
+  /// An `unknown` place is one raw 32-bit cell, so a literal filling it must be a whole value the
+  /// cell can hold (card t_e3198576): the compile refuses a fraction or a value outside those bits
+  /// rather than round or wrap, and Check refuses the same so it never passes what Save rejects.
+  void _checkUnknownLiteral(ScriptExpression value, int line, int column) {
+    final literal =
+        value is ScriptUnary && value.op == ScriptUnaryOp.negate
+        ? value.operand
+        : value;
+    if (literal is ScriptBracket) {
+      _error(
+        ScriptDiagnostics.unknownLiteral,
+        line,
+        column,
+        'an `unknown` is ONE cell that holds a raw 32-bit word, and this literal writes '
+        '${literal.elements.length} element(s): a shape is declared as `vector<n>` '
+        '(Script Language.md "Types", card t_e3198576)',
+      );
+      return;
+    }
+    if (literal is ScriptStructLiteral) {
+      _error(
+        ScriptDiagnostics.unknownLiteral,
+        line,
+        column,
+        'an `unknown` is ONE cell that holds a raw 32-bit word, and braces fill a struct\'s fields '
+        '(Script Language.md "Types", card t_e3198576)',
+      );
+      return;
+    }
+    if (literal is! ScriptLiteral) return;
+    final number = literal.number;
+    if (number == null) return;
+    if (number != number.truncateToDouble() ||
+        number < -0x80000000 ||
+        number > 0xFFFFFFFF) {
+      _error(
+        ScriptDiagnostics.unknownLiteral,
+        line,
+        column,
+        'the literal ${literal.source} is no raw 32-bit cell: an `unknown` holds a whole value in '
+        '-2147483648 to 4294967295, and rounding or wrapping it would be the conversion the type '
+        'says is not known (Script Language.md "Types", card t_e3198576)',
+      );
     }
   }
 

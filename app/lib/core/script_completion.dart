@@ -535,6 +535,10 @@ List<String> _membersOf(ScriptType type, ScriptLexResult lexed) {
     case ScriptTypeKind.colour:
     case ScriptTypeKind.uint32:
       return const [];
+    case ScriptTypeKind.unknown:
+      // The cell's own type is not known, so no member of a type can be offered for it: `floor()`
+      // on a raw word would be a guess (card t_e3198576).
+      return const [];
   }
 }
 
@@ -600,7 +604,14 @@ ScriptCompletionResult _typeCompletion(
     start: start,
     end: end,
     items: [
-      for (final name in const ['bool', 'colour', 'index', 'number', 'uint32'])
+      for (final name in const [
+        'bool',
+        'colour',
+        'index',
+        'number',
+        'uint32',
+        'unknown',
+      ])
         ScriptCompletionItem(name, ScriptCompletionKind.type, 'type'),
       for (final name in structs)
         ScriptCompletionItem(name, ScriptCompletionKind.type, 'struct'),
@@ -694,6 +705,11 @@ List<String> _operatorsOf(ScriptType left) {
       return const ['==', '!='];
     case ScriptTypeKind.named:
       return const [];
+    case ScriptTypeKind.unknown:
+      // Nothing is stated about what the cell holds, so only the operators that need no type are
+      // offered: a comparison compares two raw words (`Script Language.md` "Types", card
+      // t_e3198576).
+      return const ['==', '!='];
   }
 }
 

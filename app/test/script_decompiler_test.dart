@@ -112,12 +112,19 @@ while (true):
       expect(text, contains('lux := @Subscriptions.Field_0')); // `@1008.0` -> the name
       expect(text, isNot(contains('\nend\n'))); // `end` gone
       expect(text, contains('previousLux = 0')); // initialised at the declaration
-      // The type of both cells is not fixed by the stream, and the verdict says so rather than
-      // pretending to know it.
-      expect(
-        result.notes.join('\n'),
-        contains('does not fix the type of previousLux, passStreak'),
-      );
+      // The type of both cells is not fixed by the stream, and the text SAYS so rather than
+      // pretending to know it. The declaration spells `unknown` (card t_e3198576); while the
+      // language had no such type the verdict said it in a note instead. Either way no `number` is
+      // guessed for a cell the stream does not type.
+      if (unknownAccepted) {
+        expect(text, contains('unknown previousLux'));
+        expect(result.notes.join('\n'), isNot(contains('does not fix the type')));
+      } else {
+        expect(
+          result.notes.join('\n'),
+          contains('does not fix the type of previousLux, passStreak'),
+        );
+      }
 
       // The claim, measured again from the text alone: this is the acceptance's own recompile.
       // `optimize: false` is the door the verdict names - the text's own lowering. The optimising

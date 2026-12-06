@@ -145,6 +145,18 @@ enum ScriptCompileFault {
   /// so the refusal names the conversion the text would need (card t_537d3062, G3).
   uint32Mix(ScriptRefusalCode.operand, 'SCRIPT_COMPILE_UINT32_MIX'),
 
+  /// A literal in an `unknown` site has no raw cell: it is fractional or outside the cell's 32
+  /// bits, so writing it would round or wrap. Named with the value rather than folded into
+  /// [malformedSource], because the literal is well-formed and the CELL is what cannot hold it
+  /// (card t_e3198576).
+  unknownLiteral(ScriptRefusalCode.operand, 'SCRIPT_COMPILE_UNKNOWN_LITERAL'),
+
+  /// A value whose type is not known - an `unknown` - is assigned to a variable or stored into a
+  /// field of known type. `unknown` is a statement about the cell, not a wildcard: the language
+  /// states no conversion from it, so the assignment is refused by kind, naming both types, rather
+  /// than inventing one (card t_e3198576).
+  unknownAssign(ScriptRefusalCode.bindingType, 'SCRIPT_COMPILE_UNKNOWN_ASSIGN'),
+
   /// The call graph has a cycle; the format has no recursion (`Script.md:32`).
   recursion(ScriptRefusalCode.encoding, 'SCRIPT_COMPILE_RECURSION'),
 
@@ -2082,6 +2094,12 @@ class _Compiler {
   /// used where a `Number` is written becomes 0.0 or 1.0, never a Q16.16 cell reading 1/65,536.
   void _coerce(DataType from, DataType to, int at) {
     if (from == to) return;
+    // `DataType.none` is an `unknown` cell's representation (`script_program_compiler.dart`'s
+    // `_programDataType`). The cell's own type is NOT known, so no conversion is applied to it: the
+    // raw word travels unchanged, which is what `unknown p = 0` and `p + 1` both mean. A value of
+    // `unknown` entering a TYPED place is refused by kind where the store is made, never converted
+    // (card t_e3198576).
+    if (from == DataType.none) return;
     if (to == DataType.number &&
         (from == DataType.integer ||
             from == DataType.uint32 ||

@@ -27,8 +27,8 @@ abstract class ScriptNode {
 /// What a [ScriptType] names (`Script Language.md` "Grammar" `type`, `scalar-type`, `matrix-type`).
 ///
 /// The `index` cell type is spelled `indexCell` because `Enum` already has an `index` member.
-/// `uint32` is appended so the members that came before keep their `Enum.index`.
-enum ScriptTypeKind { number, indexCell, bool, colour, vector, matrix, named, uint32 }
+/// `uint32` and `unknown` are appended so the members that came before keep their `Enum.index`.
+enum ScriptTypeKind { number, indexCell, bool, colour, vector, matrix, named, uint32, unknown }
 
 /// A written type: one of the five scalar types, `vector<n>`, `matrix<r, c>`, or the name of a
 /// declared struct.
@@ -64,6 +64,24 @@ class ScriptType {
   /// should be in script too)").
   const ScriptType.uint32() : this._(ScriptTypeKind.uint32);
 
+  /// `unknown`: one cell whose own type the body does not state.
+  ///
+  /// It is a TYPE, not a wildcard that silences the checker (Akyirr, 2026-12-06: "if type is unknown
+  /// it's acceptable to say so in the variable declaration ... Try to backpropagate it from the
+  /// outputs, but if it is uncertain leave the type unknown"). The cell is a raw 32-bit word:
+  ///
+  ///  * a store and a load apply no conversion to it;
+  ///  * an operation over it takes the meaning of a typed operand (`number` on either side makes the
+  ///    arithmetic `number`) and is `unknown` itself when no operand fixes one;
+  ///  * a value of it cannot be assigned to a variable or stored into a field of known type: the
+  ///    language has no conversion from `unknown`, so that is refused by kind rather than guessed;
+  ///  * it has no size of its own beyond the one cell, so `vector<unknown>` and `matrix<unknown, 3>`
+  ///    are refused - a shape is written in `number` cells.
+  ///
+  /// The decompiler writes it for a recovered declaration whose type the instruction stream does
+  /// not fix (card t_e3198576): the honest form, never a guessed `number`.
+  const ScriptType.unknown() : this._(ScriptTypeKind.unknown);
+
   /// `vector<n>`, n elements of `number`.
   const ScriptType.vector(int length) : this._(ScriptTypeKind.vector, vectorLength: length);
 
@@ -92,7 +110,10 @@ class ScriptType {
   /// The struct's name for a [ScriptTypeKind.named] type, and null otherwise.
   final String? name;
 
-  /// Whether the type is one of the five scalar types (so a `struct` field may hold it).
+  /// Whether the type is one of the scalar types (so a `struct` field may hold it).
+  ///
+  /// `unknown` is one of them: it is one cell, and what that cell means is what is not stated
+  /// (card t_e3198576).
   bool get isScalar =>
       kind != ScriptTypeKind.vector &&
       kind != ScriptTypeKind.matrix &&
@@ -109,6 +130,7 @@ class ScriptType {
     ScriptTypeKind.bool => 'bool',
     ScriptTypeKind.colour => 'colour',
     ScriptTypeKind.uint32 => 'uint32',
+    ScriptTypeKind.unknown => 'unknown',
     ScriptTypeKind.vector => 'vector<$vectorLength>',
     ScriptTypeKind.matrix => 'matrix<$matrixRows, $matrixColumns>',
     ScriptTypeKind.named => name!,

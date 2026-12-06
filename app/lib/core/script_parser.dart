@@ -1699,6 +1699,14 @@ class _ScriptParser {
     if (token.text == 'vector') {
       _expectSymbol(cursor, '<', '`<` after `vector`');
       final length = cursor.peek();
+      if (length != null && length.isName('unknown')) {
+        _fail(
+          ScriptDiagnostics.unknownShape,
+          length,
+          '`vector<unknown>` is refused: a vector is n `number` cells, and `unknown` is one cell '
+          'whose type is not known - it states no size a shape could hold (card t_e3198576)',
+        );
+      }
       if (length == null || length.kind != ScriptTokenKind.decimal) {
         _fail(
           ScriptDiagnostics.unexpectedToken,
@@ -1722,6 +1730,15 @@ class _ScriptParser {
     if (token.text == 'matrix') {
       _expectSymbol(cursor, '<', '`<` after `matrix`');
       final rows = cursor.peek();
+      if (rows != null && rows.isName('unknown')) {
+        _fail(
+          ScriptDiagnostics.unknownShape,
+          rows,
+          '`matrix<unknown, c>` is refused: a matrix is r rows of c `number` cells, and `unknown` '
+          'is one cell whose type is not known - it states no size a shape could hold '
+          '(card t_e3198576)',
+        );
+      }
       if (rows == null || rows.kind != ScriptTokenKind.decimal) {
         _fail(
           ScriptDiagnostics.unexpectedToken,
@@ -1746,6 +1763,15 @@ class _ScriptParser {
         '`,` between the rows and the columns of a matrix (Script Language.md:26)',
       );
       final columns = cursor.peek();
+      if (columns != null && columns.isName('unknown')) {
+        _fail(
+          ScriptDiagnostics.unknownShape,
+          columns,
+          '`matrix<r, unknown>` is refused: a matrix is r rows of c `number` cells, and `unknown` '
+          'is one cell whose type is not known - it states no size a shape could hold '
+          '(card t_e3198576)',
+        );
+      }
       if (columns == null || columns.kind != ScriptTokenKind.decimal) {
         _fail(
           ScriptDiagnostics.unexpectedToken,
@@ -1782,8 +1808,8 @@ class _ScriptParser {
       _fail(
         ScriptDiagnostics.unknownType,
         token,
-        '`${token.text}` is not a type: the scalar types are number, index, bool, colour and '
-        'vector<n>, matrix<r, c> is the grid, and a declared struct is the only other '
+        '`${token.text}` is not a type: the scalar types are number, index, bool, colour, uint32, '
+        'unknown and vector<n>, matrix<r, c> is the grid, and a declared struct is the only other '
         '(Script Language.md:25-26)',
       );
     }
