@@ -34,7 +34,7 @@ import 'fake_channel.dart';
 List<int> akyirrControlFile() => <int>[
   // 1 "Left Eye" f1 k4: the eye's colour.
   ...DiFile.encodeRecord(
-    blockId: 1,
+    blockWord: _blockWord(1),
     field: 1,
     key: 4,
     uiType: ScriptUiType.swatch,
@@ -46,7 +46,7 @@ List<int> akyirrControlFile() => <int>[
   ),
   // 1 "Left Eye" f2 k1: the shape, an enum.
   ...DiFile.encodeRecord(
-    blockId: 1,
+    blockWord: _blockWord(1),
     field: 2,
     key: 1,
     uiType: ScriptUiType.dropdown,
@@ -59,7 +59,7 @@ List<int> akyirrControlFile() => <int>[
   ),
   // 0 "Subscriptions" f0 k0: a number with limits.
   ...DiFile.encodeRecord(
-    blockId: 0,
+    blockWord: _blockWord(0),
     field: 0,
     key: 0,
     uiType: ScriptUiType.slider,
@@ -70,7 +70,7 @@ List<int> akyirrControlFile() => <int>[
   ),
   // 0 "Subscriptions" f4 k0: a bool.
   ...DiFile.encodeRecord(
-    blockId: 0,
+    blockWord: _blockWord(0),
     field: 4,
     key: 0,
     uiType: ScriptUiType.toggle,
@@ -78,7 +78,7 @@ List<int> akyirrControlFile() => <int>[
   ),
   // 2 "Right Eye" f1 k4: the other eye's colour.
   ...DiFile.encodeRecord(
-    blockId: 2,
+    blockWord: _blockWord(2),
     field: 1,
     key: 4,
     uiType: ScriptUiType.swatch,
@@ -90,7 +90,7 @@ List<int> akyirrControlFile() => <int>[
   ),
   // STALE: the image holds block 2 field 2 key 2 as an Enum of 1 byte, not a Number of 4.
   ...DiFile.encodeRecord(
-    blockId: 2,
+    blockWord: _blockWord(2),
     field: 2,
     key: 2,
     uiType: ScriptUiType.slider,
@@ -100,13 +100,26 @@ List<int> akyirrControlFile() => <int>[
   ),
   // ABSENT: there is no dynamic block 9 in this image.
   ...DiFile.encodeRecord(
-    blockId: 9,
+    blockWord: _blockWord(9),
+    field: 0,
+    key: 0,
+    uiType: ScriptUiType.toggle,
+    valueInfo: ValueInfo(type: DataType.bool_.value, size: 1),
+  ),
+  // NOT DYNAMIC: type 0x09 (Button) instance 5. A `.DI` record addresses a dynamic block only, so
+  // this one is refused from the file itself - the device is never asked about it.
+  ...DiFile.encodeRecord(
+    blockWord: diBlockWord(0x09, 5),
     field: 0,
     key: 0,
     uiType: ScriptUiType.toggle,
     valueInfo: ValueInfo(type: DataType.bool_.value, size: 1),
   ),
 ];
+
+/// The `BlockIndex` word of a dynamic block's global index: `type << 6 | instance`.
+int _blockWord(int index) =>
+    diBlockWord(dynamicTypeForIndex(index), index & 0x3F);
 
 /// One keyed row of a fixture block.
 class DiFixtureRow {

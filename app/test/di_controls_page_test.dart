@@ -53,7 +53,7 @@ void main() {
     expect(find.textContaining('could not be read'), findsNothing);
   });
 
-  testWidgets('the real setup produces its control list and its two refusals', (
+  testWidgets('the real setup produces its control list and its refusals', (
     tester,
   ) async {
     await pump(tester, di: akyirrControlFile());
@@ -79,11 +79,11 @@ void main() {
       print('shown: $row');
     }
     // The reports sit below the controls; the page scrolls, so reach them the way a user does.
-    await tester.scrollUntilVisible(find.text('Refused records (2)'), 200);
+    await tester.scrollUntilVisible(find.text('Refused records (3)'), 200);
     expect(
-      find.text('Refused records (2)'),
+      find.text('Refused records (3)'),
       findsOneWidget,
-      reason: 'the stale and the absent record are reported',
+      reason: 'the stale, the absent and the non-dynamic record are reported',
     );
     expect(
       find.textContaining(
@@ -92,6 +92,11 @@ void main() {
       findsOneWidget,
     );
     expect(find.textContaining('block 9'), findsOneWidget);
+    expect(
+      find.textContaining('Button (type 0x09, instance 5) is not a dynamic block'),
+      findsOneWidget,
+      reason: 'a BlockIndex outside 0x3F0-0x3F3 is refused through the page',
+    );
     // A refused record draws no control: the stale address is not on screen.
     expect(find.text('Right Eye.f2.k2'), findsNothing);
   });

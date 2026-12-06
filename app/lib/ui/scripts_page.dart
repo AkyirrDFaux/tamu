@@ -23,6 +23,7 @@ import 'dialogs.dart';
 import 'loading.dart';
 import 'script_editor_page.dart';
 import 'script_create_dialog.dart';
+import 'script_di_controls.dart';
 import 'script_widgets.dart';
 import 'theme.dart';
 import 'wait.dart';
@@ -36,6 +37,11 @@ class _LoadedScript {
   final int instructionCounter;
   final List<ScriptInputSpec> inputSpecs;
   final List<String> inputNames;
+
+  /// The script file's bytes, or null when the read failed or was absent. The `.DI` section of the
+  /// card reads this body's own Binding Records, so a control is shown only for a field this script
+  /// really binds.
+  final List<int>? image;
 
   /// The decoded fault of this slot, or null when it is not in error (Docs/Services/Script.md
   /// "Error Model"). Built from the CID 3 report against the stored file's own program.
@@ -53,6 +59,7 @@ class _LoadedScript {
     required this.instructionCounter,
     this.inputSpecs = const [],
     this.inputNames = const [],
+    this.image,
     this.fault,
     this.fileError,
   });
@@ -338,6 +345,7 @@ class _ScriptsPageState extends State<ScriptsPage>
           instructionCounter: report?.line ?? 0,
           inputSpecs: specs,
           inputNames: names,
+          image: read.ok ? read.bytes : null,
           fault: fault,
           fileError: fileError,
         ),
@@ -724,6 +732,15 @@ class _ScriptsPageState extends State<ScriptsPage>
                 label: const Text('Open editor'),
               ),
             ],
+          ),
+          // The owner's rule: a field this script binds shows the SAME `.DI` control here as in
+          // the setup, from the same decoded file, writing the register directly. A script that
+          // binds no covered field draws nothing here.
+          ScriptDiControls(
+            deviceId: widget.deviceId,
+            image: s.image,
+            revision: _revision,
+            onChanged: _loadLoaded,
           ),
           ScriptIoSection(
             client: _client,

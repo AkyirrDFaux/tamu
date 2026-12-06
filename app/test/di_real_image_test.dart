@@ -42,7 +42,7 @@ void main() {
 
     final file = DiFile.decode(di);
     expect(file.issues, isEmpty);
-    expect(file.records.length, 7);
+    expect(file.records.length, 8);
 
     final blocks = [
       for (final b in device.blocks.values)
@@ -79,12 +79,16 @@ void main() {
         'Right Eye.f1.k4 - Swatch - Colour, 4 bytes',
       ],
     );
-    expect(plan.refusals.length, 2);
+    expect(plan.refusals.length, 3);
     expect(
       plan.refusals[0].text,
       contains('the file expects Number, 4 bytes; the device has Enum, 1 byte'),
     );
     expect(plan.refusals[1].text, contains('block 9'));
-    expect(plan.refusals[1].text, contains('carries no block'));
+    expect(plan.refusals[1].text, contains('carries no dynamic block'));
+    // The record names Button (type 0x09, instance 5): refused from the file itself, so this
+    // refusal is reachable through the page and not only through a hand-built plan.
+    expect(plan.refusals[2].text, contains('Button (type 0x09, instance 5)'));
+    expect(plan.refusals[2].text, contains('is not a dynamic block'));
   });
 }

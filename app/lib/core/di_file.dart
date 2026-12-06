@@ -15,47 +15,50 @@
 ///
 /// ```
 /// offset size field
-/// 0      2    BlockId       dynamic block's global index (0..255), the index .DT_/.DV_/.DN_ name
-/// 2      2    recordLength  the WHOLE record including these first four bytes
-/// 4      1    field         the value's field index inside that block
-/// 5      1    key           the value's key inside that field
-/// 6      2    valueType     DataType of the value this control presents   \
-/// 8      1    valueSize     its length in bytes                            | ValueInfo, for
-/// 9      1    valueFlags    its ValueFlags bits                            / checking
-/// 10     1    uiType        the input kind (ScriptUiType)
-/// 11     ...  payload       the kind's own limits, in the order the kind defines them
+/// 0      2    BlockIndex.block   block word: type (10 bits) << 6 | instance (6 bits)
+/// 2      1    BlockIndex.field   the value's field index inside that block
+/// 3      1    BlockIndex.key     the value's key inside that field
+/// 4      2    ValueInfo.Type     DataType of the value this control presents   \
+/// 6      1    ValueInfo.Size     its length in bytes                            | for checking
+/// 7      1    ValueInfo.Flags    its ValueFlags bits                           /
+/// 8      2    Length             the WHOLE record including this 10-byte header so far
+/// 10     2    Type               the UI kind (ScriptUiType)
+/// 12     ...  remainder          whatever that kind defines, in the kind's own order
 /// ```
 ///
-/// The two address bytes sit after `recordLength` because a record has to name the value it
-/// presents before its ValueInfo can be checked, and because `recordLength` is defined as the
-/// whole record including the two fields in front of it. Everything after `uiType` is the kind's
-/// own payload:
+/// `BlockIndex` is the same address a script's Binding Record carries (`Script.md` "Binding
+/// Record"): type 10 bits, instance 6, then field 8 and key 8. Only a dynamic block can be named:
+/// its wire types are 0x3F0-0x3F3, 64 instances each, so the word `type << 6 | instance` is the
+/// block's dynamic global index ([diRecordBlockIndex]).
 ///
-/// | kind     | payload                                                        |
-/// |----------|----------------------------------------------------------------|
-/// | auto     | none                                                           |
-/// | number   | min i32, max i32, step i32 (16.16 signed fixed point)          |
-/// | slider   | min i32, max i32, step i32 (16.16 signed fixed point)          |
-/// | toggle   | none                                                           |
-/// | button   | none                                                           |
-/// | dropdown | count u8, then per option: length u8 + that many UTF-8 bytes   |
-/// | swatch   | none                                                           |
+/// The order and widths are the record the owner settled on (`BlockIndex 4B, ValueInfo 4B, Length
+/// 2B, Type 2B, remainder`). Everything after `Type` is the kind's own payload:
 ///
-/// A record is self-delimiting: a reader skips `recordLength` bytes, so a newer writer may append
+/// | kind     | remainder                                                       |
+/// |----------|-----------------------------------------------------------------|
+/// | auto     | none                                                            |
+/// | number   | min i32, max i32, step i32 (16.16 signed fixed point)           |
+/// | slider   | min i32, max i32, step i32 (16.16 signed fixed point)           |
+/// | toggle   | none                                                            |
+/// | button   | none                                                            |
+/// | dropdown | count u8, then per option: length u8 + that many UTF-8 bytes    |
+/// | swatch   | none                                                            |
+///
+/// A record is self-delimiting: a reader skips `Length` bytes, so a newer writer may append
 /// fields to a record (a longer number payload, a longer dropdown tail) without breaking this
-/// reader. A `recordLength` below [diRecordHeaderSize] or past the end of the file makes the rest
-/// of the file unreadable, and that is reported rather than guessed at.
+/// reader. A `Length` below [diRecordHeaderSize] or past the end of the file makes the rest of the
+/// file unreadable, and that is reported rather than guessed at.
 ///
 /// ## Checking, not guessing
 ///
 /// Every record is checked against the live device before a control is drawn ([planDi]):
 ///
-///  * a `blockId` past the dynamic registry, or a block the device does not carry, is refused;
-///  * a block that is present but not a dynamic block is refused;
+///  * a `BlockIndex` whose type is not one of the four dynamic bank types is refused by name;
+///  * a dynamic index the device does not carry is refused;
 ///  * a value missing from the block is refused;
 ///  * a ValueInfo whose type or size disagrees with the live value is refused - a stale file must
 ///    not draw a slider over a value that has since become a colour;
-///  * a `uiType` that is not legal for the live value's type is refused.
+///  * a `Type` that is not legal for the live value's type is refused.
 ///
 /// Every refusal names the block (and the block's name, when the device reports one), what the file
 /// expected and what the device has. A refused record is never drawn.
@@ -72,14 +75,47 @@ import 'types.dart';
 /// the name is spelled out in full here and passes through unchanged).
 const String diFileName = '.DI     ';
 
-/// The record header: `BlockId`, `recordLength`, `field`, `key`, `ValueInfo`, `uiType`.
-const int diRecordHeaderSize = 11;
+/// The record header: `BlockIndex` (4), `ValueInfo` (4), `Length` (2), `Type` (2).
+const int diRecordHeaderSize = 12;
 
 /// The number/slider payload: min, max and step, each 16.16 signed.
 const int diLimitsSize = 12;
 
-/// The highest dynamic global index (the banked range is 0..255).
-const int diMaxBlockId = 255;
+// ---------------------------------------------------------------------------
+// The BlockIndex word
+// ---------------------------------------------------------------------------
+
+/// The `BlockIndex` block word: type 10 bits, instance 6 (`type << 6 | instance`).
+int diBlockWord(int type, int instance) =>
+    ((type & 0x3FF) << 6) | (instance & 0x3F);
+
+/// The block type in a `BlockIndex` block word.
+int diBlockWordType(int word) => (word >> 6) & 0x3FF;
+
+/// The instance in a `BlockIndex` block word.
+int diBlockWordInstance(int word) => word & 0x3F;
+
+/// The dynamic global index a `BlockIndex` names, or null when its type is not a dynamic bank.
+///
+/// `0x3F0` instance 0 is index 0, `0x3F0` instance 63 is 63, `0x3F1` instance 0 is 64, and so on
+/// ([globalIndexFor], `types.dart`), which is exactly the word's own value for a dynamic type.
+int? diRecordBlockIndex(int blockWord) {
+  final type = diBlockWordType(blockWord);
+  if (!isDynamicType(type)) return null;
+  return globalIndexFor(type, diBlockWordInstance(blockWord));
+}
+
+/// A block type's label for a refusal, including the two app-only markers.
+String diBlockTypeName(int type) {
+  if (type == systemBlockTypeValue) return 'System';
+  if (isScriptType(type)) return 'Script';
+  if (isDynamicType(type)) return 'Dynamic';
+  if (type == BlockType.script.value || type == BlockType.dynamic.value) {
+    return 'an app-only marker';
+  }
+  if (type == BlockType.none.value) return 'None';
+  return BlockType.fromValue(type).label;
+}
 
 /// The value address a record presents, packed for map keys: `block << 16 | field << 8 | key`.
 int diValueKey(int block, int field, int key) =>
@@ -134,11 +170,14 @@ String diControlSummary(DiControl control) =>
 /// `1 byte` / `4 bytes`, so a refusal reads as a sentence.
 String diByteCount(int size) => '$size byte${size == 1 ? '' : 's'}';
 
+/// `0x3F0` - a type or a block word, in a refusal or a worked record.
+String diHex(int value) =>
+    '0x${value.toRadixString(16).toUpperCase().padLeft(2, '0')}';
 
 /// One control's record, decoded.
 class DiRecord {
-  /// The dynamic block's global index (0..255).
-  final int blockId;
+  /// The `BlockIndex` block word: type 10 bits, instance 6.
+  final int blockWord;
 
   /// The value's field index inside the block.
   final int field;
@@ -166,7 +205,7 @@ class DiRecord {
   final int offset;
 
   const DiRecord({
-    required this.blockId,
+    required this.blockWord,
     required this.field,
     required this.key,
     required this.uiType,
@@ -178,8 +217,27 @@ class DiRecord {
     this.offset = 0,
   });
 
-  /// The block name when the device reports one, else `Block <id>`.
-  String blockLabel(String name) => name.isEmpty ? 'Block $blockId' : name;
+  /// The block type the `BlockIndex` names.
+  int get blockType => diBlockWordType(blockWord);
+
+  /// The block instance (0..63) the `BlockIndex` names.
+  int get instance => diBlockWordInstance(blockWord);
+
+  /// True only for one of the four dynamic bank types (0x3F0-0x3F3).
+  bool get isDynamic => isDynamicType(blockType);
+
+  /// The dynamic global index this record addresses, or null when its type is not dynamic.
+  int? get blockIndex => diRecordBlockIndex(blockWord);
+
+  /// The `BlockInfo` word the address makes: type 10, instance 6, field 8, key 8.
+  ///
+  /// This is the word a script's Binding Record and its alias records carry, so a `.DI` control
+  /// and a script binding are compared by this one value.
+  int get blockInfo => (blockWord << 16) | ((field & 0xFF) << 8) | (key & 0xFF);
+
+  /// The block name when the device reports one, else `<type> <instance>`.
+  String blockLabel(String name) =>
+      name.isEmpty ? '${diBlockTypeName(blockType)} $instance' : name;
 
   /// `Left Eye.f1.k4` - the value address, with the device's own block name when there is one.
   String addressLabel(String name) => '${blockLabel(name)}.f$field.k$key';
@@ -214,6 +272,10 @@ class DiFile {
   /// Decodes [bytes]. A truncated header, a record length that cannot be followed, an unknown
   /// `uiType` and a kind payload that runs past its record are reported in [issues]; the records
   /// around them are still returned, because a record is self-delimiting.
+  ///
+  /// A record whose `BlockIndex` names a non-dynamic block still decodes: the file is a list of
+  /// controls, and refusing that record is [planDi]'s job (with the type's name in the sentence),
+  /// not the codec's.
   static DiFile decode(List<int> bytes) {
     final records = <DiRecord>[];
     final issues = <DiIssue>[];
@@ -226,14 +288,28 @@ class DiFile {
         issues.add(
           DiIssue(
             offset,
-            'the file ends inside a record header: $remaining byte(s) left at '
-            'byte $offset, where a BlockId and a record length (4 bytes) belong',
+            'the file ends inside a BlockIndex: $remaining byte(s) left at '
+            'byte $offset, where a block word, a field and a key (4 bytes) belong',
           ),
         );
         break;
       }
-      final blockId = u16FromBytes(bytes, offset);
-      final recordLength = u16FromBytes(bytes, offset + 2);
+      final blockWord = u16FromBytes(bytes, offset);
+      final field = bytes[offset + 2];
+      final key = bytes[offset + 3];
+      if (remaining < diRecordHeaderSize) {
+        issues.add(
+          DiIssue(
+            offset,
+            'the file ends inside a record header: $remaining byte(s) left at '
+            'byte $offset, where BlockIndex, ValueInfo, Length and Type '
+            '($diRecordHeaderSize bytes) belong',
+          ),
+        );
+        break;
+      }
+      final valueInfo = ValueInfo.fromBytes(bytes, offset + 4, key);
+      final recordLength = u16FromBytes(bytes, offset + 8);
       if (recordLength < diRecordHeaderSize) {
         issues.add(
           DiIssue(
@@ -256,17 +332,15 @@ class DiFile {
         break;
       }
       final end = offset + recordLength;
-      final field = bytes[offset + 4];
-      final key = bytes[offset + 5];
-      final valueInfo = ValueInfo.fromBytes(bytes, offset + 6, key);
-      final uiType = bytes[offset + 10];
+      final uiType = u16FromBytes(bytes, offset + 10);
       final payload = offset + diRecordHeaderSize;
       if (uiType < ScriptUiType.auto || uiType > ScriptUiType.swatch) {
         issues.add(
           DiIssue(
             offset,
-            'the record at byte $offset (block $blockId) names input kind '
-            '$uiType, which this app does not know; the record was skipped',
+            'the record at byte $offset (block word ${diHex(blockWord)}) names '
+            'input kind $uiType, which this app does not know; the record was '
+            'skipped',
           ),
         );
         offset = end;
@@ -283,8 +357,8 @@ class DiFile {
             DiIssue(
               offset,
               'the ${ScriptUiType.label(uiType)} record at byte $offset (block '
-              '$blockId) carries ${end - payload} byte(s) of limits; min, max and '
-              'step are $diLimitsSize',
+              'word ${diHex(blockWord)}) carries ${end - payload} byte(s) of '
+              'limits; min, max and step are $diLimitsSize',
             ),
           );
           offset = end;
@@ -319,8 +393,9 @@ class DiFile {
           issues.add(
             DiIssue(
               offset,
-              'the dropdown record at byte $offset (block $blockId) declares an '
-              'option list that runs past the record ($recordLength bytes)',
+              'the dropdown record at byte $offset (block word '
+              '${diHex(blockWord)}) declares an option list that runs past the '
+              'record ($recordLength bytes)',
             ),
           );
           offset = end;
@@ -331,7 +406,7 @@ class DiFile {
 
       records.add(
         DiRecord(
-          blockId: blockId,
+          blockWord: blockWord,
           field: field,
           key: key,
           uiType: uiType,
@@ -353,7 +428,7 @@ class DiFile {
   List<int> encode() => [
     for (final r in records)
       ...DiFile.encodeRecord(
-        blockId: r.blockId,
+        blockWord: r.blockWord,
         field: r.field,
         key: r.key,
         uiType: r.uiType,
@@ -366,9 +441,9 @@ class DiFile {
   ];
 
   /// Encodes one record. [recordLength] is computed, never passed: the whole record including the
-  /// four bytes in front of the payload.
+  /// header.
   static List<int> encodeRecord({
-    required int blockId,
+    required int blockWord,
     required int field,
     required int key,
     required int uiType,
@@ -397,17 +472,18 @@ class DiFile {
     }
     final length = diRecordHeaderSize + payload.length;
     return [
-      blockId & 0xFF,
-      (blockId >> 8) & 0xFF,
-      length & 0xFF,
-      (length >> 8) & 0xFF,
+      blockWord & 0xFF,
+      (blockWord >> 8) & 0xFF,
       field & 0xFF,
       key & 0xFF,
       valueInfo.type & 0xFF,
       (valueInfo.type >> 8) & 0xFF,
       valueInfo.size & 0xFF,
       valueInfo.flags & 0xFF,
+      length & 0xFF,
+      (length >> 8) & 0xFF,
       uiType & 0xFF,
+      (uiType >> 8) & 0xFF,
       ...payload,
     ];
   }
@@ -436,8 +512,7 @@ class DiDeviceBlock {
   });
 
   /// True only for a live banked dynamic block: a tombstone (`None`) or any static type is not one.
-  bool get isDynamic =>
-      type != BlockType.none.value && isDynamicType(type);
+  bool get isDynamic => type != BlockType.none.value && isDynamicType(type);
 
   String get typeLabel => isDynamicType(type)
       ? 'Dynamic'
@@ -464,6 +539,12 @@ class DiControl {
     required this.live,
   });
 
+  /// The block's dynamic global index.
+  int get blockIndex => block.index;
+
+  /// The value's address as a `BlockInfo` word - the word a script binding or alias carries.
+  int get blockInfo => record.blockInfo;
+
   String get label => record.addressLabel(block.name);
 
   DataType get dataType => live.meta.dataType;
@@ -472,12 +553,12 @@ class DiControl {
 /// A record the device refused, with the sentence the user is shown.
 class DiRefusal {
   final int offset;
-  final int blockId;
+  final int blockIndex;
   final String text;
 
   const DiRefusal({
     required this.offset,
-    required this.blockId,
+    required this.blockIndex,
     required this.text,
   });
 }
@@ -493,69 +574,69 @@ class DiPlan {
 /// Checks every record of [file] against the device's blocks and live values, and splits the file
 /// into drawable controls and named refusals.
 ///
-/// [blocks] is every block the device reported; only the live banked dynamic ones can carry a
-/// control, and an index that names a present non-dynamic block is refused by name instead of
-/// being silently dropped. [values] is keyed by [diValueKey].
+/// [blocks] is every dynamic block the device reported, by global index; only a live banked
+/// dynamic block can carry a control. [values] is keyed by [diValueKey].
 DiPlan planDi(
   DiFile file, {
   required List<DiDeviceBlock> blocks,
   required Map<int, DiLiveValue> values,
 }) {
   final dynamic = <int, DiDeviceBlock>{};
-  final anyBlock = <int, DiDeviceBlock>{};
   for (final block in blocks) {
-    anyBlock.putIfAbsent(block.index, () => block);
     if (block.isDynamic) dynamic.putIfAbsent(block.index, () => block);
   }
 
   final controls = <DiControl>[];
   final refusals = <DiRefusal>[];
   for (final record in file.records) {
+    final blockIndex = record.blockIndex;
     DiRefusal refuse(String text) => DiRefusal(
       offset: record.offset,
-      blockId: record.blockId,
+      blockIndex: blockIndex ?? 0,
       text: text,
     );
 
-    if (record.blockId > diMaxBlockId) {
+    if (blockIndex == null) {
       refusals.add(
         refuse(
-          'block ${record.blockId} (record at byte ${record.offset}): beyond the '
-          'dynamic registry (0..$diMaxBlockId) - refused, no control is drawn',
+          '${record.addressLabel('')} (block word ${diHex(record.blockWord)}, '
+          'record at byte ${record.offset}): ${diBlockTypeName(record.blockType)} '
+          '(type ${diHex(record.blockType)}, instance ${record.instance}) is not '
+          'a dynamic block (type 0x3F0-0x3F3) - refused, no control is drawn',
         ),
       );
       continue;
     }
-    final block = dynamic[record.blockId];
+    final block = dynamic[blockIndex];
     if (block == null) {
-      final other = anyBlock[record.blockId];
-      if (other != null) {
-        refusals.add(
-          refuse(
-            '${record.blockLabel(other.name)} (block ${record.blockId}, record '
-            'at byte ${record.offset}): the file expects a dynamic block, but the '
-            'device reports ${other.typeLabel} (type 0x'
-            '${other.type.toRadixString(16).toUpperCase()}) at that index - refused',
-          ),
-        );
-      } else {
-        refusals.add(
-          refuse(
-            'block ${record.blockId} (record at byte ${record.offset}): the '
-            'device carries no block at that dynamic index - refused',
-          ),
-        );
-      }
+      refusals.add(
+        refuse(
+          '${record.addressLabel('')} (block $blockIndex, record at byte '
+          '${record.offset}): the device carries no dynamic block at that index '
+          '- refused',
+        ),
+      );
+      continue;
+    }
+    if (block.type != record.blockType) {
+      refusals.add(
+        refuse(
+          '${record.addressLabel(block.name)} (block $blockIndex, record at byte '
+          '${record.offset}): the BlockIndex names type '
+          '${diHex(record.blockType)}, but the device reports type '
+          '${diHex(block.type)} at that index - refused',
+        ),
+      );
       continue;
     }
 
-    final live = values[diValueKey(record.blockId, record.field, record.key)];
+    final live = values[diValueKey(blockIndex, record.field, record.key)];
     if (live == null) {
       refusals.add(
         refuse(
-          '${record.addressLabel(block.name)} (block ${record.blockId}, record '
-          'at byte ${record.offset}): the device has no value at field '
-          '${record.field} key ${record.key} - refused',
+          '${record.addressLabel(block.name)} (block $blockIndex, record at byte '
+          '${record.offset}): the device has no value at field ${record.field} '
+          'key ${record.key} - refused',
         ),
       );
       continue;
@@ -566,8 +647,8 @@ DiPlan planDi(
     if (expected.type != actual.type || expected.size != actual.size) {
       refusals.add(
         refuse(
-          '${record.addressLabel(block.name)} (block ${record.blockId}, record '
-          'at byte ${record.offset}): the file expects '
+          '${record.addressLabel(block.name)} (block $blockIndex, record at byte '
+          '${record.offset}): the file expects '
           '${DataType.fromValue(expected.type).word}, '
           '${diByteCount(expected.size)}; the device has ${actual.dataType.word}, '
           '${diByteCount(actual.size)} - the control is not drawn',
@@ -580,8 +661,8 @@ DiPlan planDi(
     if (!legal.contains(record.uiType)) {
       refusals.add(
         refuse(
-          '${record.addressLabel(block.name)} (block ${record.blockId}, record '
-          'at byte ${record.offset}): ${record.kindLabel} cannot present '
+          '${record.addressLabel(block.name)} (block $blockIndex, record at byte '
+          '${record.offset}): ${record.kindLabel} cannot present '
           '${actual.dataType.word}; the legal kinds are '
           '${legal.map(ScriptUiType.label).join(', ')} - the control is not drawn',
         ),
@@ -592,8 +673,8 @@ DiPlan planDi(
     if (record.uiType == ScriptUiType.slider && record.max <= record.min) {
       refusals.add(
         refuse(
-          '${record.addressLabel(block.name)} (block ${record.blockId}, record '
-          'at byte ${record.offset}): the slider has no range (min '
+          '${record.addressLabel(block.name)} (block $blockIndex, record at byte '
+          '${record.offset}): the slider has no range (min '
           '${record.min.toStringAsFixed(2)}, max '
           '${record.max.toStringAsFixed(2)}) - the control is not drawn',
         ),
