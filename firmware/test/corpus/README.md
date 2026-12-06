@@ -65,7 +65,9 @@ JSON number or as a hex string (`"0x00010000"`). Words in `image` are always `"0
 | `div_zero` | `Divide 2` with a zero divisor: `OPERAND` (3) at instruction 2, logged once. |
 | `if_true`, `if_false` | The same `If` with a non-zero and a zero condition: falls through, or jumps past the guarded region. |
 | `loop_yield` | A counted loop with `Yield` on its back edge: one iteration per dispatch, still `Running` after three dispatches. |
-| `call_two_args` | `Call` a local function by its instruction index (the file has no entry table): two arguments in, one result out. |
+| `call_two_args` | `Call` a local function by its instruction index (the file has no entry table): two arguments in, one result out. The "callee" adds the two pushed words in place, so no `PullN` runs. |
+| `call_param_one` | A parameter prologue: `f(x) = x + 2`, `b = f(a) + a` with `a = 3.0`. The call site pushes f's frame base (cell 2) FIRST as `PullN`'s index, the argument above it, and the callee's single `PullN 1` lands x in cell 2; the result is stored in cell 1 and written through link 0. This is the case that catches the pre-`acd4546` order, where the callee pushed the base after the arguments and `PullN` read the argument (196608) as the index. |
+| `call_param_two` | The same with two parameters: `add2(x, y) = x + y`, `b = add2(a, 7)`. `PullN 2` lands x at cell 2 and y at cell 3, and both cells are asserted, so an argument order swap that still totals 10.0 cannot pass. |
 | `call_lib_good` | Two `CallLib` calls into a two-function library: slot 0 index 0 adds 1.0, slot 0 index 1 doubles. The loaded copy's words show the pairs resolved to instructions 7 and 10. |
 | `call_lib_bad_slot` | `CallLib` naming slot 1 of a one-library file: refused `TARGET` (7) with the parameter word. |
 | `call_lib_bad_index` | `CallLib` naming function index 2 of a two-function library: refused `TARGET` (7) with the parameter word. |

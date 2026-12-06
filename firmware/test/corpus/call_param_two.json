@@ -1,0 +1,88 @@
+{
+  "name": "call_param_two",
+  "description": "A two-parameter call, pinning the argument order: add2(x, y) = x + y, so b = add2(a, 7) is 10.0 with a seeded at 3.0. The call site pushes add2's frame base (cell 2) FIRST as PullN's index, then x and y in declaration order above it, and the callee's single PullN 2 lands x in cell 2 and y in cell 3 - the cells are asserted, so an order swap that still adds to the same sum cannot pass. The result is stored in cell 1 and written through link 0 (block 0 field 0x101). Under the pre-acd4546 emission the base was pushed in the callee after the arguments, so PullN read x (196608 at CellCount 4) as the index and faulted OPERAND before a cell was written.",
+  "image": [
+    "0x0008",
+    "0x0004",
+    "0x0004",
+    "0x0003",
+    "0x0000",
+    "0x0001",
+    "0x000D",
+    "0x0000",
+    "0x0002",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0xC400",
+    "0x0002",
+    "0xC100",
+    "0x0000",
+    "0xC300",
+    "0x0001",
+    "0x4400",
+    "0x0008",
+    "0xC200",
+    "0x0001",
+    "0xC100",
+    "0x0001",
+    "0x8200",
+    "0x0001",
+    "0x4600",
+    "0x0000",
+    "0xC700",
+    "0x0002",
+    "0xC100",
+    "0x0002",
+    "0xC100",
+    "0x0003",
+    "0x0C00",
+    "0x0002",
+    "0x4500",
+    "0x0000",
+    "0x0000",
+    "0x0002",
+    "0x0000",
+    "0x0007",
+    "0x0000",
+    "0x0101",
+    "0x0000",
+    "0x0004"
+  ],
+  "cells": {
+    "0": 196608
+  },
+  "stack_depth": 3,
+  "fields": [
+    {
+      "target": 257,
+      "type": 6,
+      "size": 4,
+      "writable": true,
+      "value": [
+        0
+      ]
+    }
+  ],
+  "ticks": 1,
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "0": 196608,
+      "1": 655360,
+      "2": 196608,
+      "3": 458752
+    },
+    "fields": {
+      "0x00000101": [
+        655360
+      ]
+    },
+    "stack": []
+  }
+}

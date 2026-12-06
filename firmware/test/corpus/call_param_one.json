@@ -1,0 +1,87 @@
+{
+  "name": "call_param_one",
+  "description": "A one-parameter call: f(x) = x + 2, so b = f(a) + a is 8.0 with a seeded at 3.0. The call site pushes f's frame base (cell 2) FIRST, as the index PullN reads as the deepest word it pops, and the argument above it; the callee's prologue is the single PullN 1, so x lands in cell 2. The result is stored in cell 1 and written through link 0 (block 0 field 0x101) in one WriteField. This is the case the corpus lacked: under the pre-acd4546 emission the frame base was emitted in the callee AFTER the arguments, so PullN read the argument word (a, 196608 at CellCount 4) as the index, faulted OPERAND and every parameter call died - the 23 hand cases kept passing because none of them ran a PullN.",
+  "image": [
+    "0x0008",
+    "0x0004",
+    "0x0004",
+    "0x0002",
+    "0x0000",
+    "0x0001",
+    "0x000E",
+    "0x0000",
+    "0x0001",
+    "0xFFFF",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0x0000",
+    "0xC400",
+    "0x0002",
+    "0xC100",
+    "0x0000",
+    "0x4400",
+    "0x0009",
+    "0xC100",
+    "0x0000",
+    "0x0C00",
+    "0x0002",
+    "0xC200",
+    "0x0001",
+    "0xC100",
+    "0x0001",
+    "0x8200",
+    "0x0001",
+    "0x4600",
+    "0x0000",
+    "0xC700",
+    "0x0001",
+    "0xC100",
+    "0x0002",
+    "0xC300",
+    "0x0000",
+    "0x0C00",
+    "0x0002",
+    "0x4500",
+    "0x0000",
+    "0x0000",
+    "0x0002",
+    "0x0000",
+    "0x0101",
+    "0x0000",
+    "0x0004"
+  ],
+  "cells": {
+    "0": 196608
+  },
+  "stack_depth": 2,
+  "fields": [
+    {
+      "target": 257,
+      "type": 6,
+      "size": 4,
+      "writable": true,
+      "value": [
+        0
+      ]
+    }
+  ],
+  "ticks": 1,
+  "expect": {
+    "state": "Finished",
+    "fault": 0,
+    "cells": {
+      "0": 196608,
+      "1": 524288,
+      "2": 196608
+    },
+    "fields": {
+      "0x00000101": [
+        524288
+      ]
+    },
+    "stack": []
+  }
+}
