@@ -86,9 +86,9 @@ const BlockEntry AccGyr_Entries[] = {
     { MakeFieldKey(2, 0), 2, {(uint16_t)DataType::Enum, sizeof(uint8_t), ValueTrigger | ValuePersistent} },
     { MakeFieldKey(3, 0), 4, {(uint16_t)DataType::Number, sizeof(Number), ValuePersistent} },
     { MakeFieldKey(4, 0), 8, {(uint16_t)DataType::Number, sizeof(Number), ValuePersistent} },
-    { MakeFieldKey(5, 0), 0, {(uint16_t)DataType::Vector, sizeof(Vector<3>), ValueReadOnly} },
-    { MakeFieldKey(6, 0), 12, {(uint16_t)DataType::Vector, sizeof(Vector<3>), ValueReadOnly} },
-    { MakeFieldKey(7, 0), 24, {(uint16_t)DataType::Vector, sizeof(Vector<4>), ValueReadOnly} },
+    { MakeFieldKey(5, 0), 0, {Vector<3>::TypeCode(), sizeof(Vector<3>), ValueReadOnly} },
+    { MakeFieldKey(6, 0), 12, {Vector<3>::TypeCode(), sizeof(Vector<3>), ValueReadOnly} },
+    { MakeFieldKey(7, 0), 24, {Vector<4>::TypeCode(), sizeof(Vector<4>), ValueReadOnly} },
 };
 
 const BlockTrigger AccGyr_Triggers[] = {

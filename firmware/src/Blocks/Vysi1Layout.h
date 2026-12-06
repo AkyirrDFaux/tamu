@@ -86,26 +86,31 @@ struct Vysi1Volatile
 };
 struct Vysi1Persistent
 {
-    Matrix<2, 3> Offset = IdentityAffine23(); // 2x3 transformation, offset 0 (28 B: u16 height + u16 width + 6 Numbers)
-    int32_t RenderBlock = -1; // Signed index into DynamicBlockRegistry; -1 = none, offset 28
+    // 2x3 transformation at offset 0. A matrix is exactly its cells - 6 Numbers, 24 B - and its
+    // shape is in the field's type (ValueTypeCode::Matrix(2, 3)); there is no height/width prefix
+    // on the wire or in this struct any more (owner, 2026-12-06). The fields behind it therefore
+    // sit 4 bytes lower than they used to.
+    Matrix<2, 3> Offset = IdentityAffine23();
+    int32_t RenderBlock = -1; // Signed index into DynamicBlockRegistry; -1 = none, offset 24
     // Layout File Name: plain 8-char storage file name, space padded. It starts BLANK: the
     // firmware names no layout, so a board nobody has given a layout file to has none (no map -
     // the panel stays dark). The map is only ever the file this field names, loaded at boot and on
     // a write of this field (a write is rejected if the file cannot be loaded).
-    char LayoutFile[8] = {' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '}; // offset 32
+    char LayoutFile[8] = {' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '}; // offset 28
 };
 
-// The dynamic field offsets in Vysi1_Entries must track the struct layout: the 2x3
-// Offset Matrix occupies 28 B (4-byte header + 6 Numbers), so RenderBlock is at 28
-// and LayoutFile at 32. These asserts fail the build if either drifts.
-static_assert(offsetof(Vysi1Persistent, RenderBlock) == 28, "RenderBlock must be at offset 28");
-static_assert(offsetof(Vysi1Persistent, LayoutFile) == 32, "LayoutFile must be at offset 32");
+// The dynamic field offsets in Vysi1_Entries must track the struct layout: the 2x3 Offset Matrix
+// occupies 24 B (6 Numbers, no prefix), so RenderBlock is at 24 and LayoutFile at 28. These asserts
+// fail the build if either drifts.
+static_assert(sizeof(Matrix<2, 3>) == 24, "a 2x3 matrix is its 6 cells - no wire prefix");
+static_assert(offsetof(Vysi1Persistent, RenderBlock) == 24, "RenderBlock must be at offset 24");
+static_assert(offsetof(Vysi1Persistent, LayoutFile) == 28, "LayoutFile must be at offset 28");
 
 const BlockEntry Vysi1_Entries[] = {
     { MakeFieldKey(0, 0), 0,  {(uint16_t)DataType::Number, sizeof(Number), 0} },                     // Brightness
-    { MakeFieldKey(1, 0), 0,  {(uint16_t)DataType::Matrix, sizeof(Matrix<2, 3>), ValuePersistent} }, // Offset (2x3)
-    { MakeFieldKey(2, 0), 28, {(uint16_t)DataType::Index, sizeof(int32_t), ValuePersistent} },       // Render Block Index (signed, -1 = none)
-    { MakeFieldKey(3, 0), 32, {(uint16_t)DataType::Filename, 8, ValueTrigger | ValuePersistent} },   // Layout File Name
+    { MakeFieldKey(1, 0), 0,  {Matrix<2, 3>::TypeCode(), sizeof(Matrix<2, 3>), ValuePersistent} },    // Offset (2x3)
+    { MakeFieldKey(2, 0), 24, {(uint16_t)DataType::Index, sizeof(int32_t), ValuePersistent} },       // Render Block Index (signed, -1 = none)
+    { MakeFieldKey(3, 0), 28, {(uint16_t)DataType::Filename, 8, ValueTrigger | ValuePersistent} },   // Layout File Name
     { MakeFieldKey(4, 0), 4,  {(uint16_t)DataType::Number, sizeof(Number), ValueReadOnly} },         // Refresh Rate
 };
 

@@ -213,30 +213,27 @@ inline uint8_t ScriptService::Assign(LoadedScript *Script, const uint8_t *DestSy
 }
 
 // Number of elements in a Vector/Matrix value (0 for scalars / malformed containers).
+//
+// The count comes from the TYPE (the shape is in it), not from a header inside the value: a matrix
+// no longer carries a 4-byte height/width prefix on the wire, and `Size` is cross-checked against
+// the shape rather than trusted (ValueShapeOf, Core/Functions/MemoryTypes.h).
 inline uint16_t ScriptService::ContainerCount(uint16_t Dtype, uint8_t Size, const uint8_t *Data) {
-    if (Dtype == (uint16_t)DataType::Vector) return Size / 4;
-    if (Dtype == (uint16_t)DataType::Matrix) {
-        if (Size < 4 || !Data) return 0;
-        uint16_t Rows = ScriptRd16(Data);
-        uint16_t Cols = ScriptRd16(Data + 2);
-        uint32_t Count = (uint32_t)Rows * Cols;
-        if (Count > (uint32_t)(Size - 4) / 4) return 0;
-        return (uint16_t)Count;
-    }
+    (void)Data; // the shape is complete without the value's bytes
+    ValueShape Shape;
+    const ValueShapeStatus Status = ValueShapeOf(Dtype, Size, &Shape);
+    if (Status == ValueShapeStatus::Vector || Status == ValueShapeStatus::Matrix) return Shape.Elements;
     return 0;
 }
 
 // Reads element `e` of a value as a Number. Scalars broadcast (the same value for any e).
+// Both containers are plain cells now: element e is the e-th Number, at no offset.
 inline bool ScriptService::VectorElement(const uint8_t *Data, uint8_t Size, uint16_t Dtype, uint32_t Index, Number &Out) {
-    if (Dtype == (uint16_t)DataType::Vector) {
-        if ((Index + 1) * 4 > Size) return false;
+    ValueShape Shape;
+    const ValueShapeStatus Status = ValueShapeOf(Dtype, Size, &Shape);
+    if (Status == ValueShapeStatus::Vector || Status == ValueShapeStatus::Matrix) {
+        if (Index >= Shape.Elements) return false;
         int32_t Raw = 0;
         memcpy(&Raw, Data + Index * 4, 4); Out = Number::FromRaw(Raw); return true;
-    }
-    if (Dtype == (uint16_t)DataType::Matrix) {
-        if (Index >= ContainerCount(Dtype, Size, Data)) return false;
-        int32_t Raw = 0;
-        memcpy(&Raw, Data + 4 + Index * 4, 4); Out = Number::FromRaw(Raw); return true;
     }
     bool Ok = false;
     int32_t Raw = DecodeScalarInt(Data, Size, Dtype, Ok);
@@ -258,7 +255,8 @@ inline uint8_t ScriptService::ExecVectorMath(LoadedScript *Script, const ScriptL
 
     uint16_t Count = ContainerCount(Dtype, Dsize, Dest);
     if (Count == 0) return SCRIPT_ERR_TYPE;
-    uint8_t Off = (Dtype == (uint16_t)DataType::Matrix) ? 4 : 0;
+    // A container is its cells: element i is at i * 4 for both a vector and a matrix (the matrix
+    // header this used to skip is gone - the shape is in the destination's type).
 
     uint8_t OpCount = Ln.OpCount;
     if (OpCount > 8) OpCount = 8;
@@ -305,7 +303,7 @@ inline uint8_t ScriptService::ExecVectorMath(LoadedScript *Script, const ScriptL
             }
         }
         int32_t Raw = Acc.Value;
-        memcpy(Dest + Off + Index * 4, &Raw, 4);
+        memcpy(Dest + Index * 4, &Raw, 4);
     }
     Script->Ic++;
     return SCRIPT_ERR_NONE;

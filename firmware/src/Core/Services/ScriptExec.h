@@ -30,30 +30,29 @@ inline uint8_t ScriptService::ExecSet(LoadedScript *Script, const ScriptLineInfo
     if (!ExprBin(&Parser, Expr, 1)) return SCRIPT_ERR_OPERAND;
     if (Parser.Index != Parser.Count) return SCRIPT_ERR_OPERAND; // trailing tokens
 
-    if (Dtype == (uint16_t)DataType::Vector)
+    if (ValueTypeCode::IsVector(Dtype))
     {
-        uint8_t Dcount = Dsize / 4;
-        if (Dcount == 0 || Expr.Count != Dcount) return SCRIPT_ERR_TYPE;
-        for (uint8_t k = 0; k < Dcount; k++)
+        ValueShape Dshape;
+        if (ValueShapeOf(Dtype, Dsize, &Dshape) != ValueShapeStatus::Vector) return SCRIPT_ERR_TYPE;
+        if (Expr.Count != Dshape.Elements) return SCRIPT_ERR_TYPE;
+        for (uint8_t k = 0; k < Dshape.Elements; k++)
         {
             int32_t Raw = Expr.Elems[k].Value;
             memcpy(Dest + (size_t)k * 4, &Raw, 4);
         }
     }
-    else if (Dtype == (uint16_t)DataType::Matrix)
+    else if (ValueTypeCode::IsMatrix(Dtype))
     {
-        // A Matrix destination takes its dimensions from the value's header (the dest slot
-        // may be uninitialised). The value must be a Matrix (or a Matrix expression result).
-        if (Expr.Dtype != (uint16_t)DataType::Matrix || Expr.Count == 0) return SCRIPT_ERR_TYPE;
-        if ((uint32_t)Dsize < 4u + (uint32_t)Expr.Count * 4u) return SCRIPT_ERR_TYPE;
-        Dest[0] = (uint8_t)(Expr.Mh & 0xFF);
-        Dest[1] = (uint8_t)(Expr.Mh >> 8);
-        Dest[2] = (uint8_t)(Expr.Mw & 0xFF);
-        Dest[3] = (uint8_t)(Expr.Mw >> 8);
-        for (uint8_t k = 0; k < Expr.Count; k++)
+        // A matrix destination's shape is in ITS OWN type code, so the expression must be the
+        // same matrix: equal element counts are not enough (a 2x3 and a 3x2 are both 6 cells).
+        // Nothing is written as a header any more - the cells are the value.
+        ValueShape Dshape;
+        if (ValueShapeOf(Dtype, Dsize, &Dshape) != ValueShapeStatus::Matrix) return SCRIPT_ERR_TYPE;
+        if (Expr.Dtype != Dtype || Expr.Count == 0 || Expr.Count != Dshape.Elements) return SCRIPT_ERR_TYPE;
+        for (uint8_t k = 0; k < Dshape.Elements; k++)
         {
             int32_t Raw = Expr.Elems[k].Value;
-            memcpy(Dest + 4 + (size_t)k * 4, &Raw, 4);
+            memcpy(Dest + (size_t)k * 4, &Raw, 4);
         }
     }
     else
@@ -87,11 +86,14 @@ inline bool ScriptService::ExprTruthy(LoadedScript *Script, const uint8_t *Tok, 
 }
 
 // Transform dest = rot, ox, oy, sx, sy [, skew] -> a 2x3 affine matrix (rotation in
-// radians), matching the render Position/Offset format.
+// radians), matching the render Position/Offset format. The destination's type states the shape,
+// so it must be a 2x3 matrix; the value written is its six cells and nothing else.
 inline uint8_t ScriptService::ExecTransform(LoadedScript *Script, const ScriptLineInfo &Ln, const uint8_t *Opbase,
                                    uint16_t Dtype, uint8_t *Dest, uint8_t Dsize)
 {
-    if (Dtype != (uint16_t)DataType::Matrix || Dsize < 4 + 6 * 4) return SCRIPT_ERR_TYPE;
+    ValueShape Dshape;
+    if (ValueShapeOf(Dtype, Dsize, &Dshape) != ValueShapeStatus::Matrix ||
+        Dshape.Rows != 2 || Dshape.Cols != 3) return SCRIPT_ERR_TYPE;
     if (Ln.OpCount < 5) return SCRIPT_ERR_OPERAND;
     Number Vals[6] = {Number(0), Number(0), Number(0), Number(0), Number(0), Number(0)};
     uint8_t Count = Ln.OpCount;
@@ -126,11 +128,10 @@ inline uint8_t ScriptService::ExecTransform(LoadedScript *Script, const ScriptLi
     Number Tyr = Cells[3] * Tx + Cells[4] * Ty;
     Cells[2] = Txr;
     Cells[5] = Tyr;
-    Dest[0] = 2; Dest[1] = 0; Dest[2] = 3; Dest[3] = 0;
     for (uint8_t i = 0; i < 6; i++)
     {
         int32_t Raw = Cells[i].Value;
-        memcpy(Dest + 4 + (size_t)i * 4, &Raw, 4);
+        memcpy(Dest + (size_t)i * 4, &Raw, 4);
     }
     Script->Ic++;
     return SCRIPT_ERR_NONE;
@@ -155,7 +156,7 @@ inline uint8_t ScriptService::ExecMath(LoadedScript *Script, const ScriptLineInf
     }
 
     // Vector/Matrix destination: element-wise math (operands resolved raw).
-    if (Dtype == (uint16_t)DataType::Vector || Dtype == (uint16_t)DataType::Matrix) {
+    if (ValueTypeCode::IsVector(Dtype) || ValueTypeCode::IsMatrix(Dtype)) {
         return ExecVectorMath(Script, Ln, Opbase, Cat, Op, Dtype, Dest, Dsize);
     }
 
@@ -586,27 +587,21 @@ inline bool ScriptService::ContainerElement(LoadedScript *Script, const uint8_t 
     uint8_t Size = 0;
     uint16_t Dtype = 0;
     if (!Resolve(Script, Sym[0], Sym[1], SymVal(Sym), Scratch, &Data, &Size, &Dtype)) return false;
+    // A container's elements are its cells: the shape (and so the element count) is in the type,
+    // and a Size that disagrees with it is refused here rather than walked past the end.
+    ValueShape Shape;
+    const ValueShapeStatus Status = ValueShapeOf(Dtype, Size, &Shape);
+    if (Status == ValueShapeStatus::Vector || Status == ValueShapeStatus::Matrix) {
+        if (Index < 0 || (uint32_t)Index >= Shape.Elements) return false;
+        *Elem = Data + (size_t)Index * 4;
+        *ElemSize = 4;
+        *ElemType = (uint16_t)DataType::Number;
+        return true;
+    }
+    // A shape-carrying type that is not a well-formed container (the bare family base, or a Size
+    // that disagrees with the shape) has no elements to index.
+    if (Status != ValueShapeStatus::Scalar) return false;
     switch (Dtype) {
-        case (uint16_t)DataType::Vector:
-            // Test the magnitude before doing arithmetic on it: Index is a signed 32-bit operand, so
-            // Index+1 can overflow and the x4 product can wrap, and either one lets a huge index
-            // through to the pointer below.
-            if (Index < 0 || (uint32_t)Index >= Size / 4) return false;
-            *Elem = Data + (size_t)Index * 4;
-            *ElemSize = 4;
-            *ElemType = (uint16_t)DataType::Number;
-            return true;
-        case (uint16_t)DataType::Matrix: {
-            if (Size < 4 || Index < 0) return false;
-            uint16_t Rows = ScriptRd16(Data);
-            uint16_t Cols = ScriptRd16(Data + 2);
-            if ((uint32_t)Index >= (uint32_t)Rows * Cols) return false;
-            if (4u + (uint32_t)(Index + 1) * 4 > Size) return false;
-            *Elem = Data + 4 + (size_t)Index * 4;
-            *ElemSize = 4;
-            *ElemType = (uint16_t)DataType::Number;
-            return true;
-        }
         case (uint16_t)DataType::Colour:
             if (Index < 0 || Index > 3 || Size < 4) return false;
             *Elem = Data + Index;

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstddef>
+#include "Core/Types/Enums.h"
+
 // Vector/Matrix support is compiled out on SCALAR_ONLY targets (DAS).
 #ifndef SCALAR_ONLY
 template <size_t Size>
@@ -7,6 +10,11 @@ class Vector
 {
 public:
     Number Data[Size];
+
+    // The field type code this vector's shape is stored under, and the Size that shape implies.
+    static constexpr uint16_t TypeCode() { return ValueTypeCode::Vector((uint16_t)Size); }
+    static constexpr uint16_t ByteSize() { return (uint16_t)(Size * 4); }
+
     // Mutable element access by index
     Number &operator[](size_t i) { return Data[i]; }
     // Const element access by index

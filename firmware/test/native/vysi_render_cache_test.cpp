@@ -42,7 +42,7 @@ PacketFrame TxFrame;
 static const ValueInfo Enum1 = { (uint16_t)DataType::Enum, 1, 0 };
 static const ValueInfo Num4 = { (uint16_t)DataType::Number, 4, 0 };
 static const ValueInfo Col4 = { (uint16_t)DataType::Colour, 4, 0 };
-static const ValueInfo Mat23 = { (uint16_t)DataType::Matrix, sizeof(Matrix<2, 3>), 0 };
+static const ValueInfo Mat23 = { Matrix<2, 3>::TypeCode(), sizeof(Matrix<2, 3>), 0 };
 static const ValueInfo Geo0 = { (uint16_t)DataType::Geometry, 0, 0 };
 static const ValueInfo Tex0 = { (uint16_t)DataType::Texture, 0, 0 };
 static const ValueInfo None0 = { (uint16_t)DataType::None, 0, 0 };

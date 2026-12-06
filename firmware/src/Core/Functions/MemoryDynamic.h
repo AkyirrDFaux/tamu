@@ -333,6 +333,18 @@ static bool LoadDynamicBlockFiles(DynamicBlockDescriptor &Block, uint16_t Idx)
         memcpy(&Entry.FieldKey, Tbuf + Cursor, 2);
         memcpy(&Entry.MemoryOffset, Tbuf + Cursor + 2, 2);
         memcpy(&Entry.Info, Tbuf + Cursor + 4, sizeof(ValueInfo));
+        // The type carries a container's shape, and Size must agree with it (ValueShapeOf). A row
+        // that disagrees is this build reading another revision's table - refused by name here,
+        // never served as cells at offsets the shape does not describe.
+        const ValueShapeStatus Shape = ValueShapeOf(Entry.Info.Type, Entry.Info.Size);
+        if (Shape != ValueShapeStatus::Scalar && Shape != ValueShapeStatus::Vector &&
+            Shape != ValueShapeStatus::Matrix)
+        {
+            DeviceLog("STORAGE", "recall: slot %d entry %d type 0x%04lx %s, kept",
+                      (int)Idx, (int)i, (unsigned long)Entry.Info.Type, ValueShapeStatusName(Shape));
+            Block.Release();
+            return false;
+        }
         uint16_t &Needed = ValueIsPersistent(Entry.Info) ? PNeeded : VNeeded;
         uint16_t End = (uint16_t)(Entry.MemoryOffset + Entry.Info.Size);
         if (End > Needed) Needed = End;

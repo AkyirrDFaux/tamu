@@ -119,8 +119,10 @@ inline uint32_t SubscriptionsService::SubscriptionsDeltaHash(const FieldResult &
     uint8_t Size = Fr.Descriptor.Size;
     const uint8_t *Data = (const uint8_t *)Fr.Data;
 #ifndef SCALAR_ONLY
-    if (Dtype == (uint16_t)DataType::Vector && Size >= 4 && (Size % 4) == 0) {
-        uint8_t Axes = (uint8_t)(Size / 4);
+    // The vector's axis count is its type code's element count; a Size that disagrees with the
+    // shape is not a vector this can hash (ValueShapeOf).
+    if (ValueShapeOf(Dtype, Size) == ValueShapeStatus::Vector) {
+        uint8_t Axes = ValueTypeCode::Elements(Dtype);
         if (Axes > 3) Axes = 3;
         int32_t Dz = (int32_t)Deadzone;
         uint32_t packed = 0;
@@ -178,7 +180,8 @@ inline bool SubscriptionsService::SubscriptionsIsScalar(const FieldResult &Fr) {
 // the comparison against the squared deadzone can never overflow (Docs: the delta trigger
 // "Checks distance (euclidian for vectors)").
 inline uint32_t SubscriptionsService::SubscriptionsVectorDist2(const FieldResult &Fr, const int32_t *Last) {
-    uint8_t Axes = (uint8_t)(Fr.Descriptor.Size / 4);
+    // The axis count is the vector's own type code (checked against its Size by the caller).
+    uint8_t Axes = ValueTypeCode::Elements(Fr.Descriptor.Type);
     if (Axes > 3) Axes = 3;
     const uint8_t *Data = (const uint8_t *)Fr.Data;
     uint32_t Sum = 0;
@@ -304,8 +307,7 @@ inline void SubscriptionsService::EvaluateProviderTriggers(uint32_t NowMs) {
                 break;
             }
 #ifndef SCALAR_ONLY
-            if (ValueInfoType(Fr.Descriptor.Type) == (uint16_t)DataType::Vector &&
-                Fr.Descriptor.Size >= 4 && (Fr.Descriptor.Size % 4) == 0) {
+            if (ValueShapeOf(Fr.Descriptor.Type, Fr.Descriptor.Size) == ValueShapeStatus::Vector) {
                 // Vector: lastVec holds the last SENT vector; gate on the euclidean distance.
                 //
                 // Both sides live in Q8.8 (shifted right by 8): squaring a practical change or

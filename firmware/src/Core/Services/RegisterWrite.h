@@ -29,6 +29,20 @@ inline void RegisterService::HandleDynamicBlockWrite(const PacketFrame &Frame, u
     }
 
     // Position-specified entry write; writing type None deletes the entry.
+    //
+    // A container states its shape in the type and its length in Size; one that disagrees (0x0212
+    // with 20 B, a bare 0x0100) is refused BY NAME here, so the operator's log says which, not just
+    // that a write failed.
+    {
+        ValueInfo Given = *Desc;
+        Given.Size = (uint8_t)Vlen;
+        if (const char *Why = ValueShapeRefusal(Given)) {
+            DeviceLog("REGISTER", "write refused: type 0x%04lx %s for %u B",
+                      (unsigned long)Desc->Type, Why, (unsigned)Vlen);
+            RespondStatus(Frame, false);
+            return;
+        }
+    }
     if (!Block->SetEntry(Field, Key, Val, Vlen, *Desc)) { RespondStatus(Frame,false); return; }
     SendResponse(Frame, Frame.Payload, PayloadBytes(Frame));
 }

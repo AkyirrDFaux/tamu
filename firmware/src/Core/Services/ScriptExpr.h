@@ -54,15 +54,23 @@ inline bool ScriptService::ExprResolve(ExprParser *Parser, const uint8_t *Sym, E
     Out.Mw = 0;
 
     uint16_t Cnt = 1;
-    if (Dtype == (uint16_t)DataType::Vector || Dtype == (uint16_t)DataType::Matrix)
+    // The shape is in the type code (ValueTypeCode); a Size that disagrees with it is a refusal,
+    // not a value to decode (ValueShapeOf).
+    ValueShape Shape;
+    const ValueShapeStatus Status = ValueShapeOf(Dtype, Size, &Shape);
+    if (Status == ValueShapeStatus::Vector || Status == ValueShapeStatus::Matrix)
     {
-        Cnt = ContainerCount(Dtype, Size, Data);
+        Cnt = Shape.Elements;
         if (Cnt == 0 || Cnt > SCRIPT_EXPR_MAX_ELEMS) return false;
-        if (Dtype == (uint16_t)DataType::Matrix)
+        if (Status == ValueShapeStatus::Matrix)
         {
-            Out.Mh = ScriptRd16(Data);
-            Out.Mw = ScriptRd16(Data + 2);
+            Out.Mh = Shape.Rows;
+            Out.Mw = Shape.Cols;
         }
+    }
+    else if (Status != ValueShapeStatus::Scalar)
+    {
+        return false; // bad shape / size mismatch: not a value
     }
     for (uint16_t i = 0; i < Cnt; i++)
         if (!VectorElement(Data, Size, Dtype, i, Out.Elems[i])) return false;
@@ -195,10 +203,11 @@ inline bool ScriptService::ExprFnDot(const ExprValue &Lhs, const ExprValue &Rhs,
 }// transpose m: Matrix R x C -> C x R.
 inline bool ScriptService::ExprFnTranspose(const ExprValue &Lhs, ExprValue &Out)
 {
-    if (Lhs.Dtype != (uint16_t)DataType::Matrix || Lhs.Mh == 0 || Lhs.Mw == 0) return false;
+    if (!ValueTypeCode::IsMatrix(Lhs.Dtype) || Lhs.Mh == 0 || Lhs.Mw == 0) return false;
     uint16_t Rows = Lhs.Mh, Cols = Lhs.Mw;
     if ((uint32_t)Rows * Cols > SCRIPT_EXPR_MAX_ELEMS) return false;
-    Out.Dtype = (uint16_t)DataType::Matrix;
+    // The result's type states its own (swapped) shape: the transpose of a matrix is a matrix.
+    Out.Dtype = ValueTypeCode::Matrix(Cols, Rows);
     Out.Mh = Cols;
     Out.Mw = Rows;
     Out.Count = Lhs.Count;
@@ -220,7 +229,7 @@ inline bool ScriptService::ExprFnSize(const ExprValue &Lhs, ExprValue &Out)
 inline bool ScriptService::ExprFnCross(const ExprValue &Lhs, const ExprValue &Rhs, ExprValue &Out)
 {
     if (Lhs.Count != 3 || Rhs.Count != 3) return false;
-    Out.Dtype = (uint16_t)DataType::Vector;
+    Out.Dtype = ValueTypeCode::Vector(3);
     Out.Mh = 0;
     Out.Mw = 0;
     Out.Count = 3;

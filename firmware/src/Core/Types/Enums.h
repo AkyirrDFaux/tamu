@@ -65,8 +65,13 @@ enum class DataType : uint16_t {
     Bool           = 0x04,
     Index          = 0x05,
     Number         = 0x06,
-    Vector         = 0x07,
-    Matrix         = 0x08,
+    // A CONTAINER'S SHAPE IS IN ITS TYPE CODE (owner, 2026-12-06), so these two are family bases
+    // and not what a live field carries: a vector is 0x0100 | n and a matrix is
+    // 0x0200 | ((r-1) << 4) | (c-1). ValueTypeCode below is the only place that arithmetic lives;
+    // a row that carries the bare base is a named refusal (ValueShapeOf, MemoryTypes.h), never a
+    // container of unknown size.
+    Vector         = 0x0100, // 0x0100 | n        n = element count, 1..255
+    Matrix         = 0x0200, // 0x0200 | r-1 << 4 | c-1   rows and cols 1..16 (0x02FF is 16x16)
     Colour         = 0x09,
     Text           = 0x0A,  // variable-size character array
     Filename       = 0x0B,
@@ -77,10 +82,35 @@ enum class DataType : uint16_t {
     Char           = 0x11,  // one character, an element of a string
     Name           = 0x12,  // 16-character reusable type (any 16-char name)
     // Dictionary/texture extensions (not used by DAS)
-    UnknownKeyed   = 0x100,  // generic dictionary marker (Docs/Data Formats.md 0x0100)
-    Geometry       = 0x101,
-    Texture        = 0x102
+    UnknownKeyed   = 0x1000, // generic dictionary marker (Docs/Data Formats.md 0x0100)
+    Geometry       = 0x1001,
+    Texture        = 0x1002
 };
+
+// The ONE place a shaped type code is built or taken apart. A value's shape is in its type, so a
+// matrix field is exactly its cells on the wire (no 4-byte prefix: 2x3 is 24 B, not 28) and a
+// vector never had one. `Size` stays the byte length and is cross-checked against the shape
+// (MemoryTypes.h ValueShapeOf) - a disagreement is refused by name, never trusted.
+//
+// The families: 0x0100-0x01FF vector, 0x0200-0x02FF matrix, 0x1000-0x10FF dictionaries, and
+// 0x0000-0x00FF is the scalar/legacy list above, unchanged. A bare family base (0x0100, 0x0200)
+// is not a shape: it says no element count, so ValueShapeOf refuses it.
+namespace ValueTypeCode {
+constexpr uint16_t Vector(uint16_t Elements)
+{
+    return (uint16_t)((uint16_t)DataType::Vector | (Elements & 0xFF));
+}
+constexpr uint16_t Matrix(uint16_t Rows, uint16_t Cols)
+{
+    return (uint16_t)((uint16_t)DataType::Matrix | (((Rows - 1) & 0xF) << 4) | ((Cols - 1) & 0xF));
+}
+constexpr bool IsVector(uint16_t Type) { return (Type & 0xFF00) == (uint16_t)DataType::Vector; }
+constexpr bool IsMatrix(uint16_t Type) { return (Type & 0xFF00) == (uint16_t)DataType::Matrix; }
+// 0 is the bare base: not a vector, a refusal.
+constexpr uint8_t Elements(uint16_t Type) { return (uint8_t)(Type & 0xFF); }
+constexpr uint8_t Rows(uint16_t Type) { return (uint8_t)(((Type >> 4) & 0xF) + 1); }
+constexpr uint8_t Cols(uint16_t Type) { return (uint8_t)((Type & 0xF) + 1); }
+} // namespace ValueTypeCode
 
 enum class BlockType : uint16_t {
     None           = 0x00,  // tombstone: no block here; stable until save compacts

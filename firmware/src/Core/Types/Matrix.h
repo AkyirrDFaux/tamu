@@ -1,42 +1,46 @@
 #pragma once
 
+#include <cstddef>
+#include "Core/Types/Enums.h"
+
 // Vector/Matrix support is compiled out on SCALAR_ONLY targets (DAS).
 #ifndef SCALAR_ONLY
+// A matrix IS its cells: Rows * Cols Numbers and no header. The shape lives in the value's TYPE
+// (ValueTypeCode::Matrix in Core/Types/Enums.h), so a 2x3 field is 24 bytes on the wire and in the
+// register - not the 28 the old 4-byte height/width prefix cost, which shifted every field behind
+// it (owner, 2026-12-06). sizeof(Matrix<2, 3>) == 24 is pinned in test/native/value_shape_test.cpp.
 template <size_t Rows, size_t Cols>
 class Matrix
 {
 public:
-    struct
-    {
-        uint16_t Height;
-        uint16_t Width;
-        Number Data[Rows * Cols];
-    } Buffer;
+    Number Data[Rows * Cols];
 
-    // Initialises the buffer header with the matrix dimensions and zeroes all elements
+    // The field type code this matrix's shape is stored under.
+    static constexpr uint16_t TypeCode() { return ValueTypeCode::Matrix((uint16_t)Rows, (uint16_t)Cols); }
+    // The shape a field of this type must declare in its Size.
+    static constexpr uint16_t ByteSize() { return (uint16_t)(Rows * Cols * 4); }
+
+    // Zero-initilialises every element.
     Matrix()
     {
-        Buffer.Height = static_cast<uint16_t>(Rows);
-        Buffer.Width = static_cast<uint16_t>(Cols);
         for (size_t i = 0; i < Rows * Cols; ++i)
         {
-            Buffer.Data[i] = Number(0);
+            Data[i] = Number(0);
         }
     }
 
     // Source of truth accessors
-    inline uint16_t RowCount() const { return Buffer.Height; }
-    inline uint16_t ColCount() const { return Buffer.Width; }
+    static constexpr uint16_t RowCount() { return static_cast<uint16_t>(Rows); }
+    static constexpr uint16_t ColCount() { return static_cast<uint16_t>(Cols); }
 
-    // Logic uses the buffer variables as the source of truth
     inline Number &operator()(uint16_t Row, uint16_t Col)
     {
-        return Buffer.Data[Row * Buffer.Width + Col];
+        return Data[Row * Cols + Col];
     }
 
     inline const Number &operator()(uint16_t Row, uint16_t Col) const
     {
-        return Buffer.Data[Row * Buffer.Width + Col];
+        return Data[Row * Cols + Col];
     }
 
     // Matrix-Vector Multiplication: Result = This * Vec (columns must match vector size)
@@ -46,12 +50,12 @@ public:
         static_assert(Size == Cols, "Matrix columns must match Vector size");
 
         Vector<Rows> Result;
-        for (uint16_t Row = 0; Row < Buffer.Height; ++Row)
+        for (uint16_t Row = 0; Row < Rows; ++Row)
         {
             Number RowSum = 0;
-            for (uint16_t Col = 0; Col < Buffer.Width; ++Col)
+            for (uint16_t Col = 0; Col < Cols; ++Col)
             {
-                // Accessing row-major data using header as source of truth
+                // Accessing row-major data
                 RowSum = RowSum + ((*this)(Row, Col) * Vec.Data[Col]);
             }
             Result.Data[Row] = RowSum;
@@ -66,12 +70,12 @@ public:
     {
         Matrix<Rows, OtherCols> Result;
 
-        for (uint16_t i = 0; i < this->RowCount(); ++i)
+        for (uint16_t i = 0; i < RowCount(); ++i)
         {
             for (uint16_t j = 0; j < Other.ColCount(); ++j)
             {
                 Number Sum = 0;
-                for (uint16_t k = 0; k < this->ColCount(); ++k)
+                for (uint16_t k = 0; k < ColCount(); ++k)
                 {
                     Sum = Sum + ((*this)(i, k) * Other(k, j));
                 }

@@ -1096,7 +1096,7 @@ static void TestAccess() {
 static void TestAccessMultiCell() {
     Field V;
     V.Target = 0x00000103u;
-    V.Type = (uint16_t)DataType::Vector;
+    V.Type = ValueTypeCode::Vector(3);
     V.Size = 12;
     V.Value = {65536, 131072, 196608}; // 1.0 2.0 3.0
     ScrLink Vec{};

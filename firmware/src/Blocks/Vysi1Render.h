@@ -31,12 +31,18 @@ inline Matrix<3, 3> Vysi1Display::FieldTransform(const Matrix<2, 3> &Pos)
 // Reads a dictionary Size key that holds either a Number (uniform: both axes take it) or a
 // Vector<2> (width, height); any other or absent entry gives both axes `Def`. Both a geometry
 // and a texture accept either type, so re-typing an entry never leaves an invisible shape.
+//
+// The shape is the value's TYPE here too: a vector's element count is in its code (0x0100 | n), so
+// the test is the shape predicate rather than an equality with the family base, and it requires the
+// two elements this reads.
 static inline void ReadSize2(DynamicBlockDescriptor *Block, uint16_t Field, uint8_t Key, Number Def,
                              Number &OutX, Number &OutY)
 {
     OutX = OutY = Def;
     KeyResult Kr = Block->GetKey(Field, Key);
-    if (ValueInfoType(Kr.Meta.Type) == (uint16_t)DataType::Vector && Kr.DataPtr)
+    ValueShape Shape;
+    const ValueShapeStatus Status = ValueShapeOf(Kr.Meta.Type, Kr.Meta.Size, &Shape);
+    if (Kr.DataPtr && Status == ValueShapeStatus::Vector && Shape.Elements >= 2)
     {
         Vector<2> Size = *reinterpret_cast<const Vector<2> *>(Kr.DataPtr);
         OutX = Size[0];
@@ -62,7 +68,7 @@ inline void Vysi1Display::RenderGeometryField(DynamicBlockDescriptor *Block, uin
         return;
 
     // Combined transform: (Position) * (Offset * centering).
-    Matrix<2, 3> Pos = Block->GetKeyValue<Matrix<2, 3>>(Field, (uint8_t)GeometryKey::Position, DataType::Matrix, IdentityAffine23());
+    Matrix<2, 3> Pos = Block->GetKeyValueAs<Matrix<2, 3>>(Field, (uint8_t)GeometryKey::Position, Matrix<2, 3>::TypeCode(), IdentityAffine23());
     Matrix<3, 3> Combined = FieldTransform(Pos);
 
     Params.Rounding = Block->GetKeyValue<Number>(Field, (uint8_t)GeometryKey::Rounding, DataType::Number, N(0));
@@ -197,7 +203,7 @@ inline void Vysi1Display::RenderTextureField(DynamicBlockDescriptor *Block, uint
         return;
 
     // Texture-local transform for gradients: (Position) * (Offset * centering).
-    Matrix<2, 3> Pos = Block->GetKeyValue<Matrix<2, 3>>(Field, (uint8_t)TextureKey::Position, DataType::Matrix, IdentityAffine23());
+    Matrix<2, 3> Pos = Block->GetKeyValueAs<Matrix<2, 3>>(Field, (uint8_t)TextureKey::Position, Matrix<2, 3>::TypeCode(), IdentityAffine23());
     Matrix<3, 3> Combined = FieldTransform(Pos);
 
     switch (Type)
@@ -413,7 +419,7 @@ inline void Vysi1Display::Render()
         const Matrix<2, 3> &Off = Per.Offset;
         bool OffsetChanged = false;
         for (int i = 0; i < 6; i++)
-            if (Off.Buffer.Data[i].Value != CacheOffset[i]) { OffsetChanged = true; break; }
+            if (Off.Data[i].Value != CacheOffset[i]) { OffsetChanged = true; break; }
 
         // What a scene change (a layout load, a different render block, an Offset write) does: every
         // part's mask depends on the shared transform, so all of them are rebuilt. A write to the
@@ -425,7 +431,7 @@ inline void Vysi1Display::Render()
         if (SceneChanged || BlockChanged)
         {
             for (int i = 0; i < 6; i++)
-                CacheOffset[i] = Off.Buffer.Data[i].Value;
+                CacheOffset[i] = Off.Data[i].Value;
             CacheBlockPtr = Block;
             CacheBlockGen = Block->Generation;
             CacheLayoutGen = LayoutGen;

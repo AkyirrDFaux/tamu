@@ -616,7 +616,7 @@ static void TestRefuseLink() {
 
     // Block 0 (type 0, instance 0) has field 1 in three shapes; block 2 is another block entirely.
     S.Fields.push_back({0x00000101u, (uint16_t)DataType::Number, 4, true, {}});
-    S.Fields.push_back({0x00000102u, (uint16_t)DataType::Vector, 12, true, {}});
+    S.Fields.push_back({0x00000102u, ValueTypeCode::Vector(3), 12, true, {}});
     S.Fields.push_back({0x00020101u, (uint16_t)DataType::Text, 16, true, {}});
 
     ScrLink Read{};
@@ -710,7 +710,7 @@ static void TestRefuseAccess() {
     ScrIo Io = MakeIo(S);
 
     S.Fields.push_back({0x00000101u, (uint16_t)DataType::Number, 4, true, {}});
-    S.Fields.push_back({0x00000102u, (uint16_t)DataType::Vector, 12, true, {}});
+    S.Fields.push_back({0x00000102u, ValueTypeCode::Vector(3), 12, true, {}});
 
     ScrLink One{};
     One.Block = 0;
@@ -774,7 +774,7 @@ static void TestRefuseAccess() {
     // (`StackTop + Cells > StackDepth`), which allows equality, and the owner's rule is "refuse at
     // compile when the field is BIGGER than SCRIPT_STACK_CELLS" - so a 32-cell field read at depth
     // 0 loads and runs.
-    S.Fields.push_back({0x00000105u, (uint16_t)DataType::Vector, 128, true, {}});
+    S.Fields.push_back({0x00000105u, ValueTypeCode::Vector(32), 128, true, {}});
     ScrLink Wide{};
     Wide.Block = 0;
     Wide.Field = 0x0105;

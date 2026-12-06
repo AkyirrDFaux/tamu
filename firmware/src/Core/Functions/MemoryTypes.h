@@ -37,10 +37,104 @@ enum ValueFlags : uint8_t
     ValueTrigger    = 0x04,
 };
 
-inline uint16_t ValueInfoType(const ValueInfo &Info) { return (uint16_t)(Info.Type & 0x3FF); }
-inline uint16_t ValueInfoType(uint16_t Type) { return (uint16_t)(Type & 0x3FF); }
+// The value's type code, whole. `Info.Type` is a uint16_t and nothing else lives in it: the code
+// itself carries a container's shape (ValueTypeCode, Core/Types/Enums.h), so masking it to 10 bits
+// would flatten a 0x1000 dictionary marker into 0x000 and a 0x0212 matrix into 0x012.
+inline uint16_t ValueInfoType(const ValueInfo &Info) { return Info.Type; }
+inline uint16_t ValueInfoType(uint16_t Type) { return Type; }
 inline bool ValueIsReadOnly(const ValueInfo &Info)   { return (Info.Flags & ValueReadOnly) != 0; }
 inline bool ValueIsPersistent(const ValueInfo &Info) { return (Info.Flags & ValuePersistent) != 0; }
+
+// ===== The shape predicate ==================================================
+//
+// A shaped value's dimensions come from its TYPE (ValueTypeCode), and `Size` is the byte length
+// that must agree with them: a vector of n Numbers is 4n bytes, a matrix of r x c is 4rc. The
+// result names WHICH case it was, so a caller can refuse a disagreement by name instead of
+// guessing at the bytes it was handed:
+//
+//   Scalar        not a shaped type (any 0x0000-0x00FF type, a dictionary marker) - no shape
+//   Vector        0x0100 | n, Size == 4n
+//   Matrix        0x0200 | shape, Size == 4rc
+//   BadShape      a shaped family code that names no shape: the bare base 0x0100/0x0200, or a
+//                 shape whose cells cannot be expressed in the 8-bit Size at all (> 63 cells)
+//   SizeMismatch  the shape and Size disagree: 0x0212 with Size 20, 0x0104 with Size 12
+//
+// The last two are refusals: a caller that reads the value anyway would read cells that are not
+// there (or miss cells that are). ValueShapeStatusName is the name a refusal is reported with.
+enum class ValueShapeStatus : uint8_t
+{
+    Scalar       = 0,
+    Vector       = 1,
+    Matrix       = 2,
+    BadShape     = 3,
+    SizeMismatch = 4,
+};
+
+struct ValueShape
+{
+    uint8_t Elements = 0; // vector: n; matrix: rows * cols
+    uint8_t Rows = 0;
+    uint8_t Cols = 0;
+};
+
+inline const char *ValueShapeStatusName(ValueShapeStatus Status)
+{
+    switch (Status)
+    {
+        case ValueShapeStatus::Scalar:       return "scalar";
+        case ValueShapeStatus::Vector:       return "vector";
+        case ValueShapeStatus::Matrix:       return "matrix";
+        case ValueShapeStatus::BadShape:     return "bad shape";
+        case ValueShapeStatus::SizeMismatch: return "size mismatch";
+    }
+    return "?";
+}
+
+// Given a type code and a byte length, says what the value is and (for a container) its shape.
+// `Out` is written only when the value IS a well-formed container.
+inline ValueShapeStatus ValueShapeOf(uint16_t Type, uint8_t Size, ValueShape *Out = nullptr)
+{
+    if (ValueTypeCode::IsVector(Type))
+    {
+        const uint8_t Count = ValueTypeCode::Elements(Type);
+        if (Count == 0) return ValueShapeStatus::BadShape;              // the bare base: no shape
+        if ((uint16_t)Count * 4u != (uint16_t)Size) return ValueShapeStatus::SizeMismatch;
+        if (Out) { Out->Elements = Count; Out->Rows = 1; Out->Cols = Count; }
+        return ValueShapeStatus::Vector;
+    }
+    if (ValueTypeCode::IsMatrix(Type))
+    {
+        const uint8_t Rows = ValueTypeCode::Rows(Type);
+        const uint8_t Cols = ValueTypeCode::Cols(Type);
+        const uint16_t Cells = (uint16_t)Rows * (uint16_t)Cols;
+        // Size is one byte, so a shape over 63 cells can never be stated: a 16x16 panel matrix is
+        // 1024 B. That is BadShape, not a mismatch - no Size could ever satisfy it.
+        if (Cells * 4u > 255u) return ValueShapeStatus::BadShape;
+        if (Cells * 4u != (uint16_t)Size) return ValueShapeStatus::SizeMismatch;
+        if (Out) { Out->Elements = (uint8_t)Cells; Out->Rows = Rows; Out->Cols = Cols; }
+        return ValueShapeStatus::Matrix;
+    }
+    return ValueShapeStatus::Scalar;
+}
+
+// The same question about a whole descriptor, as a yes/no: a shaped type whose Size disagrees (or
+// that names no shape) is NOT ok. A scalar row is always ok - it has no shape to disagree with.
+inline bool ValueShapeConsistent(const ValueInfo &Info)
+{
+    const ValueShapeStatus Status = ValueShapeOf(Info.Type, Info.Size);
+    return Status == ValueShapeStatus::Scalar || Status == ValueShapeStatus::Vector ||
+           Status == ValueShapeStatus::Matrix;
+}
+
+// The NAME a descriptor is refused with, or nullptr when it is fine. Callers that can log say WHY a
+// value did not land (the register's write path); the block itself refuses it either way.
+inline const char *ValueShapeRefusal(const ValueInfo &Info)
+{
+    const ValueShapeStatus Status = ValueShapeOf(Info.Type, Info.Size);
+    if (Status == ValueShapeStatus::BadShape || Status == ValueShapeStatus::SizeMismatch)
+        return ValueShapeStatusName(Status);
+    return nullptr;
+}
 
 // Whether a value of `Len` bytes may be applied to a target at all.
 //

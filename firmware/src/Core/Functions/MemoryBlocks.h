@@ -206,6 +206,12 @@ struct DynamicBlockDescriptor
             !ValueMarkerCreatable(Desc.Type, Exists, Exists ? Table[i].Info.Size : 0))
             return false;
 
+        // The type code carries the shape, and the bytes the write actually carries are the value:
+        // a shaped type whose Size disagrees (0x0212 with 20 B, a bare 0x0100) is refused here
+        // rather than stored as a row every later reader would have to guess at.
+        if (!ValueShapeConsistent(ValueInfo{ Desc.Type, (uint8_t)Len, Desc.Flags }))
+            return false;
+
         ValueInfo Info = Desc;
         Info.Size = Len;              // the stored length is the bytes actually present
         Info.Flags &= ~ValueTrigger;  // the Trigger flag is static-only (Docs: dynamic triggers are gone)
@@ -287,15 +293,26 @@ struct DynamicBlockDescriptor
 
     // Reads a keyed value as type `T`, falling back to `defaultValue` when missing or
     // of a different type.
+    //
+    // The expected type is the WHOLE type code, because a container's shape is in it: a matrix
+    // field is 0x0200 | shape, so a comparison against the family base would never match. Callers
+    // that know the shape pass the code itself (Matrix<r, c>::TypeCode()); the DataType overload
+    // below stays for the shape-less types and compares the code the enum names.
     template <typename Value>
-    Value GetKeyValue(uint16_t Field, uint8_t Key, DataType ExpectedType, Value DefaultValue = 0)
+    Value GetKeyValueAs(uint16_t Field, uint8_t Key, uint16_t ExpectedType, Value DefaultValue = 0)
     {
         KeyResult Res = GetKey((uint8_t)Field, Key);
         // The allocator aligns each value to its size (capped at 4), so a value of type T is
         // aligned for T - a direct load.
-        if (Res.DataPtr && (ValueInfoType(Res.Meta) == (uint16_t)ExpectedType))
+        if (Res.DataPtr && (ValueInfoType(Res.Meta) == ExpectedType))
             return *reinterpret_cast<const Value *>(Res.DataPtr);
         return DefaultValue;
+    }
+
+    template <typename Value>
+    Value GetKeyValue(uint16_t Field, uint8_t Key, DataType ExpectedType, Value DefaultValue = 0)
+    {
+        return GetKeyValueAs<Value>(Field, Key, (uint16_t)ExpectedType, DefaultValue);
     }
 
     // Distinct field indexes present among the entries.

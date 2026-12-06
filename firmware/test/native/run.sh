@@ -137,7 +137,7 @@ if sed 's|//.*||' "$ATT_SRC" | grep -qE '\b(float|double)\b'; then
     echo "FAIL $ATT_SRC: the estimator must be fixed point only - it names a floating type"
     att_fail=1
 fi
-if [ "$(grep -c 'MakeFieldKey(7, 0), 24, {(uint16_t)DataType::Vector, sizeof(Vector<4>), ValueReadOnly}' "$ATT_BLOCK")" != 1 ]; then
+if [ "$(grep -c 'MakeFieldKey(7, 0), 24, {Vector<4>::TypeCode(), sizeof(Vector<4>), ValueReadOnly}' "$ATT_BLOCK")" != 1 ]; then
     echo "FAIL $ATT_BLOCK: field 7 must be one read-only Vector<4> row at offset 24"
     att_fail=1
 fi
@@ -151,8 +151,8 @@ if [ "$(grep -c '^#ifndef SCALAR_ONLY' "$ATT_SRC")" != 1 ] ||
     att_fail=1
 fi
 # The two fields it must NOT disturb: 5 and 6 keep their offsets and their EMA behaviour.
-if [ "$(grep -c 'MakeFieldKey(5, 0), 0, {(uint16_t)DataType::Vector, sizeof(Vector<3>), ValueReadOnly}' "$ATT_BLOCK")" != 1 ] ||
-   [ "$(grep -c 'MakeFieldKey(6, 0), 12, {(uint16_t)DataType::Vector, sizeof(Vector<3>), ValueReadOnly}' "$ATT_BLOCK")" != 1 ]; then
+if [ "$(grep -c 'MakeFieldKey(5, 0), 0, {Vector<3>::TypeCode(), sizeof(Vector<3>), ValueReadOnly}' "$ATT_BLOCK")" != 1 ] ||
+   [ "$(grep -c 'MakeFieldKey(6, 0), 12, {Vector<3>::TypeCode(), sizeof(Vector<3>), ValueReadOnly}' "$ATT_BLOCK")" != 1 ]; then
     echo "FAIL $ATT_BLOCK: fields 5/6 moved - the existing consumers read them at 0 and 12"
     att_fail=1
 fi
@@ -979,6 +979,47 @@ echo
 
 echo "### native register-read tests (a row with no bytes is unreadable, not a type mismatch)"
 build_run "registerread" "register_read_test.cpp"
+echo
+
+# t_186b3d79: a value's SHAPE lives in its TYPE (owner, 2026-12-06) - vector 0x0100 | n, matrix
+# 0x0200 | r-1<<4 | c-1, dictionaries 0x1000-0x1002 - and a matrix field is exactly its cells
+# (2x3 is 24 B, not the old 28), so it carries no 4-byte prefix on the wire or in the register.
+# Measured on the host: the enum's every changed value, ValueInfoType returning the whole word
+# (it used to mask with 0x3FF and would flatten a 0x1000 marker), the shape predicate with its
+# REFUSALS BY NAME (0x0104/12 B, 0x0212/20 B, 0x0212 at the old 28 B), and sizeof(Matrix<2,3>) == 24.
+# Built twice: the core shape, and the DAS shape (SCALAR_ONLY), where the containers do not exist but
+# the predicate still serves the register.
+echo "### native value-shape tests (0x01nn vector, 0x02xy matrix, 0x1xxx dictionaries, Size refused by name)"
+build_run "valueshape" "value_shape_test.cpp"
+echo
+
+echo "### native value-shape tests (DAS shape: NUMBER_ONLY_32BIT + SCALAR_ONLY)"
+build_run "valueshape_das" "value_shape_test.cpp" -DNUMBER_ONLY_32BIT -DSCALAR_ONLY
+echo
+
+# The register layout that assumed the 28-byte matrix prefix: the Vysi register's 2x3 Offset is a
+# 24-byte cell block, so RenderBlock sits at 24 and LayoutFile at 28, and the entry's TYPE is the
+# matrix's own code. Pinned on the source because Vysi1Layout.h pulls the register bus and cannot
+# be linked on the host (the header's static_asserts fail the build as well).
+echo "### source guard: a 2x3 matrix field is 24 B and the register behind it shifted"
+LAYOUT_H="src/Blocks/Vysi1Layout.h"
+shape_fail=0
+if [ "$(grep -c 'sizeof(Matrix<2, 3>) == 24' "$LAYOUT_H")" != 1 ] ||
+   [ "$(grep -c 'offsetof(Vysi1Persistent, RenderBlock) == 24' "$LAYOUT_H")" != 1 ] ||
+   [ "$(grep -c 'offsetof(Vysi1Persistent, LayoutFile) == 28' "$LAYOUT_H")" != 1 ]; then
+    echo "FAIL $LAYOUT_H: the 2x3 Offset matrix must be 24 B, putting RenderBlock at 24 and LayoutFile at 28"
+    shape_fail=1
+fi
+if [ "$(grep -c 'MakeFieldKey(1, 0), 0,  {Matrix<2, 3>::TypeCode(), sizeof(Matrix<2, 3>), ValuePersistent}' "$LAYOUT_H")" != 1 ]; then
+    echo "FAIL $LAYOUT_H: the Offset entry must carry the matrix's own type code (0x0212), not the family base"
+    shape_fail=1
+fi
+if grep -qE 'DataType::(Vector|Matrix), sizeof' src/Blocks/*.h; then
+    echo "FAIL src/Blocks: a register row still declares the bare Vector/Matrix family base - a field states its shape"
+    shape_fail=1
+fi
+[ $shape_fail = 0 ] && echo "PASS: the 2x3 matrix field is 24 B, RenderBlock/LayoutFile sit at 24/28, and every register row states its shape"
+fail=$((fail + shape_fail))
 echo
 
 # t_4d44fe39: the dynamic block's three files. The name leaves the table and the descriptor;
