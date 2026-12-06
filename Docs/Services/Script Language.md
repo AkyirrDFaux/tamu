@@ -22,7 +22,7 @@ parameters     = parameter ( "," parameter )*
 parameter      = type IDENT
 
 type           = scalar-type | matrix-type | IDENT
-scalar-type    = "number" | "index" | "bool" | "colour" | "vector" "<" NUMBER ">"
+scalar-type    = "number" | "index" | "bool" | "colour" | "uint32" | "unknown" | "vector" "<" NUMBER ">"
 matrix-type    = "matrix" "<" NUMBER "," NUMBER ">"
 register       = "@" ( IDENT | NUMBER ( "[" NUMBER "]" )? ) "." ( IDENT | NUMBER ) ( "." ( IDENT | NUMBER ) )?
 
@@ -77,6 +77,8 @@ A line that begins with a type is a `variable` declaration, wherever it sits. A 
 | `index` | 1 | A signed 32-bit count or position. |
 | `bool` | 1 | 0 or 1. |
 | `colour` | 1 | R in the lowest byte, then G, B, A. |
+| `uint32` | 1 | A raw unsigned 32-bit value, 0 to 4294967295. |
+| `unknown` | 1 | A raw 32-bit word whose own type the script does not state. |
 | `vector<n>` | n | n `number` cells, element 0 in the lowest. |
 | `matrix<r, c>` | r × c | r rows of c `number` cells, row 0 first, row-major. |
 | a struct | its fields | The fields' cells, consecutive in declaration order. |
@@ -85,7 +87,7 @@ There is one numeric type: every number is Q16.16, a literal rounds to the neare
 
 `unknown` is a scalar type, written where the others are: `unknown p = 0`, `const unknown K = 0x456A`. It states that the value's own type is not known: it stores a raw cell with no conversion, an operation with a typed operand takes that operand's type, and assigning an `unknown` to a typed variable or field is refused by kind, naming both types. It has no shape, so `vector<unknown>` is refused. It exists so a recovered or hand-written declaration can say what is not known instead of guessing.
 
-A struct's fields are the five scalar types, so no struct holds another. A bracketed literal fills a vector's elements, a struct literal fills a struct's fields by name, and a count that disagrees with a vector's n is refused with `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration. A matrix literal fills its rows and columns in the same way, and one that gives a row count or a column count other than r and c is refused with that same code and the declaration.
+A struct's fields are the scalar types, so no struct holds another. A bracketed literal fills a vector's elements, a struct literal fills a struct's fields by name, and a count that disagrees with a vector's n is refused with `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration. A matrix literal fills its rows and columns in the same way, and one that gives a row count or a column count other than r and c is refused with that same code and the declaration.
 ### Aliases
 `:=` links a name to a field of the device's [[Services/Register|Register]]: `lux := @Block.Frame`. `@` reads at register, so the name after `:=` is the register's field and the name before it is the body's. An alias carries no type and no direction, because it is the field and not a copy of it: a read of the name reads the field, a store into it writes the field, and a field the body does both to is one alias.
 
