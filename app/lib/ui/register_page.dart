@@ -655,7 +655,18 @@ class _RegisterPageState extends State<RegisterPage>
 
   /// Persists the whole device to its backup (CID 5 "Save All", docs Register.md): the System
   /// block's persistent fields, every static block, and every dynamic block's .DT_/.DV_ files.
-  Future<bool> _saveAll() => _client.saveAll();
+  ///
+  /// Save All is also what writes a dynamic block's `.DT_`, so the app's `.DN_` name file is
+  /// written by the client right after it ([RegisterClient.saveDynamicNames]); its notes are the
+  /// blocks whose names could not be put beside their table, and they are said here rather than
+  /// lost.
+  Future<bool> _saveAll() async {
+    final ok = await _client.saveAll();
+    if (ok && _client.lastNameNotes.isNotEmpty) {
+      showNotice(_client.lastNameNotes.join('\n'), tone: NoticeTone.warning);
+    }
+    return ok;
+  }
 
   /// The entries the settings panels hold for this device, named, or null when there are none.
   String? get _unsavedFields => unsavedDirty ? unsavedDescription : null;

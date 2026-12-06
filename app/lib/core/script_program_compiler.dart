@@ -402,12 +402,17 @@ class _ProgramFrontEnd {
       if (dot <= 0) continue;
       final blockName = base.substring(0, dot);
       final fieldName = base.substring(dot + 1);
-      // The block's name stands even when the field's does not: a walk names a block and labels an
-      // unnamed field `Field 7`, and only the LABEL is skipped. A name that begins with a numeral
-      // cannot be written at all, so it is skipped too (the store refuses it where names are made).
+      // The block's name stands even when the field's does not: the metadata can name a block
+      // and leave a row unnamed, and only a stated name is a name. A name that begins with a
+      // numeral cannot be written at all, so it is skipped (the store refuses it where names are
+      // made).
       if (scriptAddressNameWritable(blockName)) block.names.add(blockName);
-      if (scriptAddressNameWritable(fieldName) &&
-          !scriptNameIsSynthetic(fieldName)) {
+      // A name is a name because the metadata STATES it - a dynamic block's row name comes from
+      // the block's `.DN_` file, which is the only place a dynamic name lives now (firmware card
+      // t_4d44fe39). The walk passes '' for a row its file does not name, so a label like
+      // `Field 7` never reaches this map, and a stored name that happens to read `Field 0` is
+      // still the stored name the file states - not a label to filter out.
+      if (scriptAddressNameWritable(fieldName)) {
         block.fieldNames.putIfAbsent(field, () => <String>{}).add(fieldName);
         block.fieldIndexesByName
             .putIfAbsent(foldScriptName(fieldName), () => <int>{})

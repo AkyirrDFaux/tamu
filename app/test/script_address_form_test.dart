@@ -332,8 +332,11 @@ void main() {
   });
 
   group('names and numbers never overlap', () {
-    test('the walk label `Field 5` is not a name: @Left_Eye.Field_5 refuses', () {
-      final labelled = scriptFieldsFromSites([
+    test('a row the name file does not name has no name: only its number addresses it', () {
+      // What the walk hands the compile for a dynamic block whose `.DN_` file states no name
+      // for this row: the block is named, the field is not (`fieldName` is ''). A label the walk
+      // could print (`Field 5`) is never in the map.
+      final unnamedRow = scriptFieldsFromSites([
         for (final row in [
           (key: 0, type: DataType.texture, size: 0),
           (key: 3, type: DataType.number, size: 4),
@@ -344,13 +347,13 @@ void main() {
             blockName: 'Left Eye',
             field: 5,
             key: row.key,
-            fieldName: 'Field 5',
+            fieldName: '',
             meta: ValueInfo(type: row.type.value, size: row.size),
           ),
       ]);
       final byLabel = compileScriptDocument(
         '@Left_Eye.Field_5 = 9.0\n',
-        fields: labelled,
+        fields: unnamedRow,
       );
       // ignore: avoid_print
       print('--- @Left_Eye.Field_5: ${byLabel.refusal?.text}');
@@ -360,7 +363,7 @@ void main() {
       // The number is how that field is written.
       final byNumber = compileScriptText(
         '@Left_Eye.5.3 = 9.0\n',
-        fields: labelled,
+        fields: unnamedRow,
         optimize: false,
       );
       expect(byNumber.ok, isTrue, reason: byNumber.diagnostics.join('\n'));

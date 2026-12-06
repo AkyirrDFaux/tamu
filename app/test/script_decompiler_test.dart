@@ -38,11 +38,12 @@ void main() {
       expect(result.reportedSha256, sha256Hex(xmas000));
       expect(result.reproducedBy, ScriptDecompileDoor.lowering);
       final text = result.text!;
-      // The body's description names its field `Field 0`, which is a walk label, not a name: the
-      // address language writes the field by number (owner, 2026-12-06), and the record's own name
-      // is reproduced on the way back, so the bytes still match.
-      expect(text, contains('lux := @1008.0'));
-      expect(text, isNot(contains('Field_0')));
+      // The body's description states the block's and the field's names ("Subscriptions",
+      // "Field 0"), and a STATED name is a name: a dynamic block's names live in its `.DN_` file
+      // (firmware card t_4d44fe39), so the text writes `@Subscriptions.Field_0` - the very
+      // reference the xmas restore compiles - and the record's own name is reproduced on the way
+      // back, so the bytes still match.
+      expect(text, contains('lux := @Subscriptions.Field_0'));
       expect(text, contains('@LEDDisplay.Brightness = k3'));
       expect(text, contains('while (true):'));
       expect(text, contains('\t\tc1 = c1 + k5'));

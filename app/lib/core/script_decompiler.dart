@@ -805,15 +805,15 @@ class _Synthesis {
   String _atLabel(int blockInfo, ScriptDescriptionEntry? entry) {
     final type = (blockInfo >> 22) & 0x3FF;
     final field = (blockInfo >> 8) & 0xFF;
-    // A record whose field name is a walk LABEL (`Field 7`) states no name: the language cannot
-    // write it as a name (a name never is a number in disguise, owner 2026-12-06), so the address
-    // is written numerically and the record is reproduced from its own bytes on the way back.
+    // A record names a field only when the metadata states a name for it. A dynamic row's name
+    // comes from the block's `.DN_` file (the only place it lives now, firmware card t_4d44fe39);
+    // a row that file leaves blank has NO name, and is written numerically. A name that begins
+    // with a numeral cannot be written at all, so it is written numerically too.
     final named =
         entry != null &&
         entry.blockName.isNotEmpty &&
         entry.fieldName.isNotEmpty &&
-        scriptAddressNameWritable(entry.fieldName) &&
-        !scriptNameIsSynthetic(entry.fieldName);
+        scriptAddressNameWritable(entry.fieldName);
     final base = named
         ? '@${writeScriptName(entry.blockName)}.${writeScriptName(entry.fieldName)}'
         : '@$type.$field';

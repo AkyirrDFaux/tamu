@@ -10,14 +10,13 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   testWidgets('.DT_ dynamic block table decodes entries', (tester) async {
-    // Name (16 chars, NUL-padded), u16 entry_count, u16 reserved, then per entry
-    // u16 fieldKey, u16 type, u8 size, u8 flags.
-    final data = dynamicTable('DYN', [
+    // entry_count (u16), the table's hash (u32), then per entry
+    // u16 fieldKey, u16 offset, u32 ValueInfo(type/size/flags).
+    final data = dynamicTable([
       (0, DataType.number.value, 4, ValueFlags.persistent),
       ((1 << 8) | 5, DataType.bool_.value, 1, 0),
     ]);
     await pumpMemoryBackup(tester, '.DT_00  ', data);
-    expect(find.textContaining('DYN'), findsWidgets);
     expect(find.textContaining('Number'), findsWidgets);
   });
 

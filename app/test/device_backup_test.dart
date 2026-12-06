@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/bootloader.dart';
 import 'package:tamuapp/core/device_backup.dart';
 import 'package:tamuapp/core/types.dart';
 
@@ -143,7 +144,7 @@ void main() {
 
   group('.DT_ / .DV_', () {
     DynamicTable table() => decodeDynamicTable(
-      dynamicTable('Box', [
+      dynamicTable([
         // fieldKey, type, size, flags
         ((0 << 8) | 0, DataType.number.value, 4, ValueFlags.persistent),
         ((1 << 8) | 0, DataType.number.value, 4, 0), // volatile
@@ -151,9 +152,10 @@ void main() {
       ]),
     )!;
 
-    test('the table decodes name and entries', () {
+    test('the hashed table decodes its entries and its own hash', () {
       final t = table();
-      expect(t.name, 'Box');
+      // The table carries no name any more: the name is the block's `.DN_` file.
+      expect(t.name, isEmpty);
       expect(t.entries, hasLength(3));
       expect(t.entries[0].field, 0);
       expect(t.entries[2].field, 2);
@@ -161,15 +163,23 @@ void main() {
       expect(t.entries[1].persistent, isFalse);
       // Only the persistent entries occupy DV space: 4 + 2.
       expect(t.persistentSize, 6);
+      expect(t.entryBytes, hasLength(3 * 8));
+      // The hash is the CRC-32 of the entry bytes - what a `.DN_` must carry.
+      expect(t.tableHash, Bootloader.crc32(t.entryBytes));
     });
 
     test(
       'values pair with the persistent entries in table order, skipping volatile',
       () {
-        final entries = decodeDynamicValues(0x0A, table(), [
-          ...numberToBytes(7),
-          0x34, 0x12, // 2-byte field 2/key 3
-        ]);
+        final t = table();
+        final entries = decodeDynamicValues(
+          0x0A,
+          t,
+          dynamicValues(t.tableHash, [
+            ...numberToBytes(7),
+            0x34, 0x12, // 2-byte field 2/key 3
+          ]),
+        );
         expect(entries, hasLength(2));
         expect(entries[0].blockType, dynamicTypeForIndex(0x0A));
         expect(entries[0].inst, 0x0A);
@@ -183,19 +193,34 @@ void main() {
     );
 
     test(
-      'a DV length that does not match the persistent size yields nothing',
+      'a DV is applied only when it carries its table\'s hash and space',
       () {
-        // Firmware rule: the DV length must equal the table's persistent size.
-        expect(decodeDynamicValues(0, table(), const []), isEmpty);
-        expect(decodeDynamicValues(0, table(), List.filled(8, 0)), isEmpty);
+        final t = table();
+        // No header at all: a v1 value space, which is another format.
+        expect(decodeDynamicValues(0, t, const []), isEmpty);
+        // Header for ANOTHER table revision: a shifted offset would miswrite a field.
+        expect(
+          decodeDynamicValues(0, t, dynamicValues(0x1234, List.filled(6, 0))),
+          isEmpty,
+        );
+        // This table's hash, but a space of the wrong length.
+        expect(
+          decodeDynamicValues(0, t, dynamicValues(t.tableHash, List.filled(8, 0))),
+          isEmpty,
+        );
       },
     );
 
     test('a corrupt or empty table decodes to null', () {
       expect(decodeDynamicTable(const []), isNull);
       expect(decodeDynamicTable([9, 1, 2]), isNull); // shorter than the header
-      // Entry count past the supplied bytes.
+      // Entry count past the supplied bytes (the shape must be the WHOLE file).
       expect(decodeDynamicTable([...List.filled(16, 0), 5, 0, 0, 0]), isNull);
+      // A v1 table (a name first) is not this format.
+      expect(
+        decodeDynamicTable([...'Box'.codeUnits, ...List.filled(20, 0)]),
+        isNull,
+      );
     });
   });
 
@@ -246,15 +271,11 @@ void main() {
     );
 
     test('dynamic entries are looked up by field and key', () {
+      final files = dynamicBlockFiles([
+        ((0 << 8) | 1, DataType.number.value, 4, ValueFlags.persistent),
+      ], numberToBytes(42));
       final backup = DeviceBackup.decode(
-        dynamic: {
-          3: (
-            table: dynamicTable('Box', [
-              ((0 << 8) | 1, DataType.number.value, 4, ValueFlags.persistent),
-            ]),
-            values: numberToBytes(42),
-          ),
-        },
+        dynamic: {3: (table: files.table, values: files.values)},
       );
       expect(backup.dynamicField(3, 0, 1)?.value, numberToBytes(42));
       // The same field at another key is a different entry.
@@ -276,13 +297,15 @@ void main() {
     });
 
     test('a DV file that does not match its DT table contributes no values', () {
+      final files = dynamicBlockFiles([
+        ((0 << 8) | 0, DataType.number.value, 4, ValueFlags.persistent),
+      ], const [1, 2, 3, 4]);
+      // The same table, but the value space belongs to ANOTHER revision of it.
       final backup = DeviceBackup.decode(
         dynamic: {
           1: (
-            table: dynamicTable('Box', [
-              ((0 << 8) | 0, DataType.number.value, 4, ValueFlags.persistent),
-            ]),
-            values: const [1, 2], // wrong length
+            table: files.table,
+            values: dynamicValues(0x1234, const [1, 2, 3, 4]),
           ),
         },
       );
@@ -295,18 +318,16 @@ void main() {
   });
 
   group('DeviceBackup table structure (for the Backup view)', () {
-    DeviceBackup build() => DeviceBackup.decode(
-      dynamic: {
-        2: (
-          table: dynamicTable('Panel', [
-            ((3 << 8) | 1, DataType.number.value, 4, ValueFlags.persistent),
-            ((3 << 8) | 2, DataType.number.value, 4, 0), // volatile
-            ((1 << 8) | 0, DataType.colour.value, 4, ValueFlags.persistent),
-          ]),
-          values: numberToBytes(5) + [1, 2, 3, 4],
-        ),
-      },
-    );
+    DeviceBackup build() {
+      final files = dynamicBlockFiles([
+        ((3 << 8) | 1, DataType.number.value, 4, ValueFlags.persistent),
+        ((3 << 8) | 2, DataType.number.value, 4, 0), // volatile
+        ((1 << 8) | 0, DataType.colour.value, 4, ValueFlags.persistent),
+      ], numberToBytes(5) + [1, 2, 3, 4]);
+      return DeviceBackup.decode(
+        dynamic: {2: (table: files.table, values: files.values)},
+      );
+    }
 
     test('fields and keys come from the stored table, ascending', () {
       final b = build();
@@ -379,12 +400,16 @@ void main() {
 
     test('dvSaveField patches one persistent entry at its table offset', () {
       final table = decodeDynamicTable(
-        dynamicTable('Box', [
+        dynamicTable([
           ((0 << 8) | 0, DataType.number.value, 4, ValueFlags.persistent),
           ((1 << 8) | 0, DataType.number.value, 2, ValueFlags.persistent),
         ]),
       )!;
-      final values = <int>[...numberToBytes(1.0), 5, 6];
+      // The whole file, hash header included - that is what a caller reads off the device.
+      final values = dynamicValues(
+        table.tableHash,
+        [...numberToBytes(1.0), 5, 6],
+      );
       final patched = dvSaveField(table, values, 1, 0, [7, 8])!;
       expect(
         patched.length,
@@ -392,10 +417,12 @@ void main() {
         reason: '.DV_ keeps its exact length',
       );
       expect(
-        patched.sublist(0, 4),
+        patched.sublist(4, 8),
         numberToBytes(1.0),
       ); // the first entry is untouched
-      expect(patched.sublist(4), [7, 8]);
+      expect(patched.sublist(8), [7, 8]);
+      // The header is carried through untouched.
+      expect(patched.sublist(0, 4), u32(table.tableHash));
       // The patched file still pairs with its table.
       expect(
         decodeDynamicValues(0, table, patched).first.value,
@@ -405,6 +432,14 @@ void main() {
       // A wrong size and a non-persistent entry are refused rather than written.
       expect(dvSaveField(table, values, 1, 0, [1]), isNull);
       expect(dvSaveField(table, values, 9, 0, [1, 2]), isNull);
+      // A value space for another table revision is refused, never rewritten under it.
+      expect(
+        dvSaveField(table, dynamicValues(0x1234, [0, 0, 0, 0, 0, 0]), 1, 0, [
+          7,
+          8,
+        ]),
+        isNull,
+      );
     });
   });
 }

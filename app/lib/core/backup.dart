@@ -24,6 +24,7 @@ import 'backup_value.dart';
 import 'block_registry.dart';
 import 'device_identity.dart';
 import 'diagnostics.dart';
+import 'dynamic_names.dart';
 import 'hex_bytes.dart';
 import 'name_fold.dart';
 import 'protocol.dart';
@@ -179,12 +180,19 @@ class VisitedBlock {
   final bool isDynamic;
   final List<VisitedField> fields;
 
+  /// Why a dynamic block's rows carry no names, when they do not: its `.DN_<hex2>` file was
+  /// written for another revision of its table, could not be read, or is not a name file. Null
+  /// when the names were applied (or when the block simply has no name file, which is not a
+  /// fault). A static block's names come from the firmware schema and never carry this.
+  final String? nameFault;
+
   VisitedBlock({
     required this.type,
     required this.instance,
     required this.name,
     required this.isDynamic,
     required this.fields,
+    this.nameFault,
   });
 }
 
@@ -216,6 +224,15 @@ Future<DeviceWalk?> walkDeviceBlocks(RegisterClient reg) async {
     }
     if (isDynamicType(type)) {
       final dyn = DynBlock(index: b.inst, meta: b.meta, name: b.name);
+      // A dynamic block's names - the block's and each row's - are the app's `.DN_<hex2>` file,
+      // read against the table revision it was written for (`dynamic_names.dart`). A file for
+      // another revision is NOT applied: the rows are then addressed by number, and the reason is
+      // carried out on the block so a restore report can name it.
+      final names = await readDynamicBlockNames(
+        deviceId: reg.deviceId,
+        globalIndex: b.inst,
+        storage: RegisterClient.storageFor(reg.deviceId),
+      );
       var fields = await reg.getDynamicFields(b.inst) ?? const <int>[];
       if (fields.isEmpty && b.meta.size > 0) {
         fields = [for (var i = 0; i < b.meta.size; i++) i];
@@ -230,11 +247,11 @@ Future<DeviceWalk?> walkDeviceBlocks(RegisterClient reg) async {
             VisitedField(
               field: field,
               key: key,
-              // No name: the names live in the block's `.DN_` file (the app's own), and a label
-              // like `Field 7` is not one ("never a name that is a number in disguise", owner
-              // 2026-12-06). A view still prints `Field 7` for a nameless row; the script address
-              // language writes `@Block.7` instead.
-              fieldName: '',
+              // The name the block's `.DN_` file stores for this row, or '' when it names none.
+              // No label is invented here ("never a name that is a number in disguise", owner
+              // 2026-12-06): a view still prints `Field 7` for a nameless row, and the script
+              // address language writes `@Block.7` instead.
+              fieldName: names.names?.nameOf(field, key) ?? '',
               keyName: 'Key $key',
               meta: read.meta,
               value: read.value,
@@ -249,6 +266,7 @@ Future<DeviceWalk?> walkDeviceBlocks(RegisterClient reg) async {
           name: b.name,
           isDynamic: true,
           fields: visited,
+          nameFault: names.fault,
         ),
       );
     } else if (type == systemBlockTypeValue) {
@@ -387,12 +405,16 @@ LiveBlock liveBlockFromVisited(VisitedBlock b) => LiveBlock(
   instance: b.instance,
   name: b.name,
   isDynamic: b.isDynamic,
+  nameFault: b.nameFault,
   entries: [
     for (final f in b.fields)
       LiveEntry(
         field: f.field,
         key: f.key,
-        fieldName: visitedFieldLabel(f),
+        // A dynamic row's name is what its `.DN_` file states and nothing else: the walk leaves
+        // an unnamed row '', and a view prints `visitedFieldLabel`'s `Field 7` without that label
+        // ever reaching the compile's map.
+        fieldName: f.fieldName,
         keyName: f.keyName,
         meta: f.meta,
         info: f.info,

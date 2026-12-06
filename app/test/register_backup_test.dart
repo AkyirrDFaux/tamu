@@ -54,11 +54,18 @@ void main() {
 
   /// A backup with: a stored System Name, one stored static field (1 of 2), and a dynamic
   /// slot whose table has one persistent entry (stored) and one volatile entry.
+  ///
+  /// The dynamic files are the HASHED format (firmware card t_4d44fe39): the table states its own
+  /// hash and the value space carries it, so the two can be told apart by revision.
   DeviceBackup backup() {
     // System segment (20 B) + one ResistiveMeasure (0x08, 12 B: SamplingRate@20).
     final sv = List<int>.filled(32, 0);
     sv.setRange(0, 3, 'Eye'.codeUnits);
     sv.setRange(20, 24, numberToBytes(5));
+    final files = dynamicBlockFiles([
+      (0, DataType.number.value, 4, ValueFlags.persistent),
+      (0x0100, DataType.number.value, 4, 0),
+    ], numberToBytes(42));
     return DeviceBackup.decode(
       sv: sv,
       staticRegistry: const [(type: 0x08, inst: 0)],
@@ -69,21 +76,7 @@ void main() {
           (field: 2, size: 4, type: 0x06),
         ],
       },
-      dynamic: {
-        3: (
-          table: <int>[
-            ...'Box'.codeUnits, ...List.filled(13, 0), // 16-byte name
-            ...u16(2), 0, 0, // entry_count + reserved padding
-            ...u16(0),
-            ...u16(0),
-            ...u16(DataType.number.value),
-            4,
-            ValueFlags.persistent,
-            ...u16(0x0100), ...u16(0), ...u16(DataType.number.value), 4, 0,
-          ],
-          values: numberToBytes(42),
-        ),
-      },
+      dynamic: {3: (table: files.table, values: files.values)},
     );
   }
 

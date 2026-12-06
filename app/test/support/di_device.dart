@@ -23,7 +23,16 @@ import 'package:tamuapp/core/script_file.dart' show ScriptUiType;
 import 'package:tamuapp/core/storage_client.dart';
 import 'package:tamuapp/core/types.dart';
 
+import 'byte_fixtures.dart';
 import 'fake_channel.dart';
+
+/// The global index [asked] names when it is this kind of dynamic file (`.DT_`/`.DN_`), else null.
+int? _dynamicFileIndex(String asked, String prefix) {
+  if (!asked.toUpperCase().startsWith(prefix)) return null;
+  final hex = asked.substring(prefix.length);
+  if (hex.isEmpty) return null;
+  return int.tryParse(hex, radix: 16);
+}
 
 /// The `.DI` authored for the akyirr setup image (`test/fixtures/di/akyirr_tamu_v2.0A.json`): five
 /// controls over rows the image really holds, one STALE record (a Number over a row the image holds
@@ -208,6 +217,44 @@ class DiTestDevice extends FakeTolerantChannel {
     return ValueInfo(type: dynamicTypeForIndex(block.index), size: fields);
   }
 
+  /// The block's `.DT_` bytes in the hashed format: its rows sorted by (field, key), the entry
+  /// carrying each row's own ValueInfo. Null when the block holds no row (no table to state).
+  List<int>? _tableOf(DiFixtureBlock block) {
+    if (block.rows.isEmpty) return null;
+    final keys = block.rows.keys.toList()..sort();
+    return dynamicTable([
+      for (final key in keys)
+        (
+          key & 0xFFFF,
+          block.rows[key]!.meta.type,
+          block.rows[key]!.meta.size,
+          block.rows[key]!.meta.flags,
+        ),
+    ]);
+  }
+
+  /// One whole file, in the fragment stream a CID-5 read returns.
+  PacketResponse _fileReply(String name, List<int> bytes) {
+    final chunks = <FragmentChunk>[];
+    for (var off = 0; off < bytes.length; off += 64) {
+      chunks.add(
+        FragmentChunk(chunks.length, [
+          ...StorageClient.padName(name),
+          ...bytes.sublist(off, math.min(off + 64, bytes.length)),
+        ]),
+      );
+    }
+    return PacketResponse(
+      payload: [for (final c in chunks) ...c.body],
+      success: true,
+      fail: false,
+      chunks: chunks,
+      missing: const [],
+      stopped: true,
+      total: chunks.length,
+    );
+  }
+
   @override
   Future<PacketResponse> answer(
     int targetId,
@@ -218,6 +265,32 @@ class DiTestDevice extends FakeTolerantChannel {
   }) async {
     if (service == ServiceType.storage && functionCid == 5) {
       final asked = StorageClient.unpadName(payload);
+      // A dynamic block's NAME lives in its `.DN_` file and is checked against the hash of its
+      // `.DT_` table (firmware card t_4d44fe39), so the device this page reads serves both.
+      final nameFile = _dynamicFileIndex(asked, '.DN_');
+      if (nameFile != null) {
+        final block = blocks[nameFile];
+        final table = block == null ? null : _tableOf(block);
+        if (block == null || table == null) {
+          return const PacketResponse(payload: [], success: true, fail: true);
+        }
+        return _fileReply(
+          asked,
+          dynamicNames(uint32FromBytes(table, 2), [
+            block.name,
+            for (var i = 0; i < block.rows.length; i++) '',
+          ]),
+        );
+      }
+      final tableFile = _dynamicFileIndex(asked, '.DT_');
+      if (tableFile != null) {
+        final block = blocks[tableFile];
+        final table = block == null ? null : _tableOf(block);
+        if (table == null) {
+          return const PacketResponse(payload: [], success: true, fail: true);
+        }
+        return _fileReply(asked, table);
+      }
       if (asked.toUpperCase() == diFileName.trim().toUpperCase()) {
         final bytes = di;
         if (bytes == null) {

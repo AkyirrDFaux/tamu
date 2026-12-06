@@ -161,7 +161,13 @@ extension on _RegisterPageState {
     final (name, index) = result;
 
     final created = await _client.createDynamicBlock(name, index: index);
-    _snack(created != null ? 'Block created' : 'Create failed');
+    // A block's name is the app's `.DN_` file, written beside the table Save All writes: until
+    // then the name is held here, and the register has nothing to send it to.
+    _snack(
+      created != null
+          ? 'Block created (Save All writes its name)'
+          : 'Create failed',
+    );
     await _refreshAll();
   }
 

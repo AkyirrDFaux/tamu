@@ -227,14 +227,14 @@ void main() {
   });
 
   testWidgets('.DT_ dynamic block table renders', (tester) async {
-    // Name (16 chars, NUL-padded), u16 entry_count, u16 reserved, then
-    // (fieldKey, offset, type, size, flags) per entry.
-    final data = dynamicTable('Box', [
+    // entry_count (u16), the table's hash (u32), then (fieldKey, offset, type, size, flags) per
+    // entry. The block's name is its `.DN_` file, not the table.
+    final data = dynamicTable([
       (0, DataType.number.value, 4, ValueFlags.persistent),
       (1 << 8, DataType.text.value, 5, 0),
     ]);
     await pumpMemoryBackup(tester, '.DT_00  ', data);
-    expect(find.textContaining('Box'), findsWidgets);
+    expect(find.textContaining('Block'), findsWidgets);
     expect(find.textContaining('Number'), findsWidgets);
     // Empty + corrupt tables must not throw.
     await pumpMemoryBackup(tester, '.DT_01  ', []);

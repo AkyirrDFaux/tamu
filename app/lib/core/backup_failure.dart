@@ -390,6 +390,12 @@ class RestoreReport {
   /// count these.
   final List<HexTruncation> hexWarnings;
 
+  /// The dynamic blocks whose name file could not be applied, one sentence each: the block and the
+  /// reason (`the .DN_00 file was written for table 0x… and this table is 0x…`). Not a failure -
+  /// a block and its rows are addressed by number - but it is why a block shows no name, so a run
+  /// that says nothing would leave the reader guessing.
+  final List<String> dynamicNameNotes;
+
   RestoreReport({
     required this.at,
     required this.written,
@@ -403,6 +409,7 @@ class RestoreReport {
     this.scriptFiles = const [],
     this.scriptReload = const [],
     this.hexWarnings = const [],
+    this.dynamicNameNotes = const [],
   });
 
   int get failed => reasons.length;
@@ -619,6 +626,9 @@ class RestoreReport {
     // A value read with a digit left over is written anyway (the import stays lenient), so it is
     // neither a failure nor a skip: its own heading, before the reader trusts the bytes.
     section('Read short: an odd hex digit count', hexWarningLines);
+    // A dynamic block whose `.DN_` names another table revision is addressed by number: the run
+    // still wrote every row, and this says why the block and its fields print without names.
+    section('Dynamic blocks addressed by number (no names)', dynamicNameNotes);
     return buffer.toString().trimRight();
   }
 

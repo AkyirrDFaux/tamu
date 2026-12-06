@@ -94,12 +94,18 @@ class LiveBlock {
   final bool isDynamic;
   final List<LiveEntry> entries;
 
+  /// Why this dynamic block's rows carry no names (a `.DN_` file for another table revision, or
+  /// one that could not be read), from [VisitedBlock.nameFault]. Null when the names applied or
+  /// the block has no name file at all.
+  final String? nameFault;
+
   LiveBlock({
     required this.type,
     required this.instance,
     required this.name,
     required this.isDynamic,
     required this.entries,
+    this.nameFault,
   });
 
   String get typeWord => blockTypeDisplayName(type);
@@ -999,7 +1005,7 @@ class RestorePlan {
           try {
             final compile = compileArchivedScript(
               item.script!,
-              fields: scriptFieldsForLive(target),
+              fields: scriptFieldsForLive(target, names: item.device),
             );
             final compiled = compile.compiled;
             if (compiled != null) {
@@ -2331,6 +2337,20 @@ String _noValueOutcome(
       : 'the device carries the row and keeps the value it already holds';
 }
 
+/// One line per dynamic block whose name file could not be applied, for the run's report.
+///
+/// The reason lives on the block the walk read ([LiveBlock.nameFault]): a `.DN_` written for
+/// another table revision, one that could not be read, or one that is not a name file. It is not a
+/// failure - every row was still written - but a run that stayed silent would leave a nameless
+/// block unexplained, so it is named with the block it belongs to.
+List<String> dynamicNameNotes(RestorePlan plan) => [
+  for (final target in plan.deviceTargets.values)
+    for (final block in target.blocks)
+      if (block.nameFault != null)
+        '${target.name} (${idToString(target.id)}) '
+            '${block.typeWord} #${block.instance}: ${block.nameFault}',
+];
+
 /// Creates the dynamic structure a plan's targets are missing - the blocks when absent, and the
 /// entries the backup carries that the device does not - so their values can then be restored: a
 /// restore writes entries into a structure that must already exist. A device wiped by a full
@@ -2377,6 +2397,22 @@ Future<int> prepareDynamicBlocks(RestorePlan plan) async {
         meta: ValueInfo(type: block.typeIndex),
         name: block.name,
       );
+      // The names this restore is about to give the block live in its `.DN_<hex2>` file, and
+      // that file is written beside the table Save All writes (`RegisterClient.saveAll` ->
+      // `saveDynamicNames`). Hand them over here, where every archive row of every target is
+      // already being walked, so the file names the rows the run writes and not just the block.
+      DynamicNameCache.instance.rememberBlock(target.id, global, block.name);
+      for (final entry in block.entries) {
+        if (entry.field.isNotEmpty) {
+          DynamicNameCache.instance.rememberEntry(
+            target.id,
+            global,
+            entry.fieldIndex,
+            entry.keyIndex,
+            entry.field,
+          );
+        }
+      }
       if (existing == null) {
         if (await reg.createDynamicBlock(block.name, index: global) == null) {
           continue;
@@ -3008,6 +3044,10 @@ Map<String, ScriptFieldBinding> scriptFieldsFromSites(
   final byName = <String>{};
   final byNumeric = <String>{};
   for (final site in all) {
+    // A row the metadata does not name has NO name: `Block.` is not an address, so only the
+    // numeric spelling below stands for it. That is the owner's rule - an unnamed field is
+    // addressed by its number - and the reason a label is never folded into a key here.
+    final named = site.fieldName.isNotEmpty;
     final name = '${site.blockName}.${site.fieldName}';
     final numeric = '@${site.blockType}.${site.field}';
     final binding = ScriptFieldBinding(
@@ -3017,19 +3057,26 @@ Map<String, ScriptFieldBinding> scriptFieldsFromSites(
         site.field,
         site.key,
       ),
-      name: scriptNameIsSynthetic(site.fieldName) ||
-              !scriptAddressNameWritable(site.fieldName)
-          ? ''
-          : site.fieldName,
+      name: scriptAddressNameWritable(site.fieldName) ? site.fieldName : '',
       type: site.meta.type,
       size: site.meta.size,
       readOnly: site.meta.readOnly,
     );
-    if (keyedNames.contains(name)) {
+    if (named && keyedNames.contains(name)) {
       out.putIfAbsent('$name[${site.key}]', () => binding);
+    }
+    if (keyedNames.contains(name)) {
       out.putIfAbsent('$numeric[${site.key}]', () => binding);
     }
-    if (byName.add(name)) out[name] = binding;
+    if (named && byName.add(name)) {
+      out[name] = binding;
+    } else if (!named) {
+      // The block's name still stands when the ROW has none: the compiler reads the block's names
+      // out of these keys, so the base spelling `Block.` registers the block while its empty field
+      // component is skipped (an empty name is not writable). `@Block.Field_7` on that row then
+      // refuses - it names a field the metadata does not state - which is the owner's rule.
+      out.putIfAbsent(name, () => binding);
+    }
     if (byNumeric.add(numeric)) out[numeric] = binding;
   }
   return out;
@@ -3144,20 +3191,61 @@ String scriptArchiveRowText(int slot, ScriptArchiveRow row) =>
 /// The map is the target's WALK and nothing else (card t_537d3062, item 1). A script declares no
 /// fields of its own any more, so no entry is added here for one: a document names the fields it
 /// uses and the compile resolves each against this map, refusing a field the target does not have.
-Map<String, ScriptFieldBinding> scriptFieldsForLive(LiveDevice device) =>
-    scriptFieldsFromSites([
-      for (final block in device.blocks)
-        for (final entry in block.entries)
-          (
-            blockType: block.type,
-            instance: block.instance,
-            blockName: block.name,
-            field: entry.field,
-            key: entry.key,
-            fieldName: entry.fieldName,
-            meta: entry.meta,
-          ),
-    ]);
+///
+/// [names] is the ARCHIVE device whose rows this restore is about to write, and it supplies the
+/// names a dynamic block's `.DN_` file does not (yet): the register holds no dynamic name at all
+/// (firmware card t_4d44fe39), so a device whose names live only in the file being written would
+/// refuse `@Subscriptions.Field_0` on its own metadata. The archive's block and row names are
+/// exactly what the restore writes into `.DN_`, so compiling against them is compiling against
+/// the file this run is about to put there - never a name the app invented. A live name from a
+/// matching `.DN_` still wins: the file on the device is the source the card names.
+Map<String, ScriptFieldBinding> scriptFieldsForLive(
+  LiveDevice device, {
+  BackupDevice? names,
+}) => scriptFieldsFromSites([
+  for (final block in device.blocks)
+    for (final entry in block.entries)
+      (
+        blockType: block.type,
+        instance: block.instance,
+        blockName: _archiveOrLiveBlockName(block, names),
+        field: entry.field,
+        key: entry.key,
+        fieldName: _archiveOrLiveFieldName(block, entry, names),
+        meta: entry.meta,
+      ),
+]);
+
+/// The block name a compile resolves against: the device's own (its `.DN_` file) when it has one,
+/// otherwise the archive's for the same type + instance.
+String _archiveOrLiveBlockName(LiveBlock block, BackupDevice? names) {
+  if (block.name.isNotEmpty) return block.name;
+  if (names == null || !block.isDynamic) return block.name;
+  for (final b in names.blocks) {
+    if (b.typeIndex == block.type && b.instance == block.instance) {
+      return b.name;
+    }
+  }
+  return block.name;
+}
+
+/// The row name a compile resolves against: the device's own `.DN_` name for that (field, key)
+/// when it has one, otherwise the archive's row at the same index.
+String _archiveOrLiveFieldName(
+  LiveBlock block,
+  LiveEntry entry,
+  BackupDevice? names,
+) {
+  if (entry.fieldName.isNotEmpty) return entry.fieldName;
+  if (names == null || !block.isDynamic) return entry.fieldName;
+  for (final b in names.blocks) {
+    if (b.typeIndex != block.type || b.instance != block.instance) continue;
+    for (final e in b.entries) {
+      if (e.fieldIndex == entry.field && e.keyIndex == entry.key) return e.field;
+    }
+  }
+  return entry.fieldName;
+}
 
 /// The same map from a device WALK (`walkDeviceBlocks`), which is what a page has.
 ///
@@ -5196,7 +5284,7 @@ Future<RestoreReport> applyRestorePlan(
           } else {
             final compile = compileArchivedScript(
               script,
-              fields: scriptFieldsForLive(target),
+              fields: scriptFieldsForLive(target, names: item.device),
               warnings: scriptWarnings,
             );
             final compiled = compile.image;
@@ -5508,6 +5596,7 @@ Future<RestoreReport> applyRestorePlan(
       skipped: skipped,
       structure: [...plan.structureRows],
       hexWarnings: [...plan.hexWarnings, ...runWarnings],
+      dynamicNameNotes: dynamicNameNotes(plan),
     );
     RestoreSession.record(stopped);
     return stopped;
@@ -5577,6 +5666,7 @@ Future<RestoreReport> applyRestorePlan(
     scriptFiles: sweptFiles.prunes,
     scriptReload: reloadedScripts.reports,
     hexWarnings: [...plan.hexWarnings, ...runWarnings],
+    dynamicNameNotes: dynamicNameNotes(plan),
   );
   // The reasons outlive the page: the backup page can reopen this run, and every failure is also
   // in the diagnostics ring the Logs page dumps.

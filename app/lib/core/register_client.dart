@@ -5,9 +5,11 @@ library;
 
 import 'dart:typed_data';
 
+import 'dynamic_names.dart';
 import 'protocol.dart';
 import 'request_channel.dart';
 import 'service_request.dart';
+import 'storage_client.dart';
 import 'system_schema.dart';
 import 'types.dart';
 
@@ -53,6 +55,15 @@ class RegisterClient {
   final int deviceId;
 
   RegisterClient({required this.deviceId, this.readAttempts = 1});
+
+  /// How this client reaches the device's FILES for a dynamic block's names.
+  ///
+  /// A block's name is its `.DN_<hex2>` file (`dynamic_names.dart`), so reading one and writing
+  /// one rides the Storage service while every other read here rides the Register service. The
+  /// seam exists so a test can serve the files it models; production builds a [StorageClient] on
+  /// the same request channel.
+  static StorageClient Function(int deviceId) storageFor = (id) =>
+      StorageClient(deviceId: id);
 
   /// The first failure of this client's requests since the caller last cleared it, so a caller that
   /// must report WHY a write did not land can say what the device answered (see [RequestTrace]).
@@ -155,17 +166,9 @@ class RegisterClient {
     return reply.sublist(8, 8 + ((size > avail) ? avail : size));
   }
 
-  /// Decodes a block name: a fixed 16-char field, null-padded (Docs "Dynamic Block Table").
+  /// Decodes a block name: a fixed 16-char field, null-padded (the static blocks' own name slot;
+  /// a dynamic block's name is its `.DN_` file and its slot answers empty).
   static String _blockName(List<int> bytes) => decodePaddedString(bytes);
-
-  /// Encodes a block name into the fixed 16-char field (null-padded).
-  static List<int> _padBlockName(String name) {
-    final out = name.codeUnits.take(16).toList();
-    while (out.length < 16) {
-      out.add(0x00);
-    }
-    return out;
-  }
 
   /// The u16 words of a CID 0 stream. The register service emits whole words; a trailing zero
   /// can only ever be padding, because the entries are ordered and a legitimate zero (the System
@@ -453,13 +456,32 @@ class RegisterClient {
         unread.add(a.type);
         continue;
       }
+      // A dynamic block's name is the app's `.DN_<hex2>` file: the register no longer holds one
+      // and this meta read answers an empty name slot (firmware card t_4d44fe39). A block whose
+      // name file is absent or was written for another table revision stays nameless here, and a
+      // view prints it by type + instance; `readDynamicBlockNames` is where the reason lives.
+      var name = a.name ?? block.name;
+      if (name.isEmpty && isDynamicType(a.type)) {
+        final names = await readDynamicBlockNames(
+          deviceId: deviceId,
+          globalIndex: a.inst,
+          storage: storageFor(deviceId),
+        );
+        name = names.names?.blockName ?? '';
+        // A block created or renamed since the last Save All has no `.DT_`, so its name file
+        // cannot be written yet: the app carries the name itself (`DynamicNameCache`) and shows
+        // it until the save puts it beside the table.
+        if (name.isEmpty) {
+          name = DynamicNameCache.instance.blockName(deviceId, a.inst) ?? '';
+        }
+      }
       blocks.add((
         type: a.type,
         inst: a.inst,
         meta: block.meta,
         // The script slot is the global index; the dynamic bank's `inst` is the global index
         // too, while its block type is derived from it.
-        name: a.name ?? block.name,
+        name: name,
       ));
     }
     return (blocks: blocks, unreadTypes: unread);
@@ -562,9 +584,12 @@ class RegisterClient {
   }
 
   /// Reads one dynamic block's meta + name. The meta (type + field count) comes from the basic
-  /// Read at field `0xFF`; the name comes from the Dynamic `Get Name` command (CID 0x12), which
-  /// returns the fixed 16-char name. Pass `withName: false` to skip that second round trip when
-  /// only [DynBlock.meta] is needed.
+  /// Read at field `0xFF`; the NAME comes from the block's own `.DN_<hex2>` file
+  /// (`dynamic_names.dart`), which is the app's file - the register no longer holds a name and
+  /// answers an empty name slot (firmware card t_4d44fe39). A block whose name file is absent, or
+  /// was written for another revision of its table, reads as '' here and is addressed by number;
+  /// `readDynamicBlockNames` says why when a caller needs the reason. Pass `withName: false` to
+  /// skip the name file when only [DynBlock.meta] is needed.
   Future<DynBlock?> readDynamicBlockMeta(
     int block, {
     bool withName = true,
@@ -578,14 +603,12 @@ class RegisterClient {
 
     var name = '';
     if (withName) {
-      // The name is a fixed 16-char field (Docs "Dynamic Block Table"), read by CID 0x12.
-      final nameReply = await requestRead(
-        DynamicCid.getName,
-        payload: [block & 0xFF, (block >> 8) & 0xFF],
+      final names = await readDynamicBlockNames(
+        deviceId: deviceId,
+        globalIndex: block,
+        storage: storageFor(deviceId),
       );
-      if (nameReply != null && nameReply.length >= 16) {
-        name = _blockName(nameReply);
-      }
+      name = names.names?.blockName ?? '';
     }
     return DynBlock(index: block, meta: meta, name: name);
   }
@@ -651,8 +674,13 @@ class RegisterClient {
   /// Creates a new dynamic block (CID 0x10). Returns the assigned global index (0..255).
   /// When [index] is null the block is APPENDED right after the last live block (never
   /// at position 0, and ignoring trailing tombstones).
+  ///
+  /// The payload is the block's index and NOTHING else: the firmware reads `Create Dynamic` as
+  /// index-only (firmware card t_4d44fe39) and a block carries no name. [name] is the app's -
+  /// it is held in [DynamicNameCache] until a Save All writes the block's `.DT_`, and the
+  /// `writeDynamicBlockNames` call that follows a save puts it in `.DN_<hex2>`. There is no
+  /// register write that could carry it.
   Future<int?> createDynamicBlock(String name, {int? index}) async {
-    final nameBytes = _padBlockName(name);
     var target = index;
     if (target == null) {
       // Append = one past the highest LIVE block (tombstones are skipped).
@@ -667,28 +695,39 @@ class RegisterClient {
     final ok = await _requestOk(
       DynamicCid.create,
       timeout: const Duration(seconds: 5),
-      payload: [target & 0xFF, (target >> 8) & 0xFF, ...nameBytes],
+      payload: [target & 0xFF, (target >> 8) & 0xFF],
     );
     if (!ok) return null;
+    DynamicNameCache.instance.rememberBlock(deviceId, target, name);
     invalidateBlockTypes();
     // The device no longer echoes the BlockIndex; the host already picked the target.
     return target;
   }
 
-  /// Sets a dynamic block's name through the Dynamic `Set Name` command (CID 0x13):
-  /// `Index (uint16)` + the fixed 16-char name. [type] is a legacy block-type argument the
-  /// command no longer carries (block deletion goes through [deleteDynamic]); it is ignored.
+  /// Renames a dynamic block. There is no register command for this any more: `Set Name` (CID
+  /// 0x13) was retired with the name field (firmware card t_4d44fe39), so a rename is a write of
+  /// the block's `.DN_<hex2>` file - and a rename is exactly what that file is for.
+  ///
+  /// The name file is written for the table that is on the device NOW, whose hash it carries, so
+  /// it can never be applied to another revision. A block created since the last Save All has no
+  /// `.DT_` yet (Save All is what writes it): the name is then held in [DynamicNameCache] and
+  /// written beside the table at the next save, and this returns true - the app carries the name
+  /// either way. [type] is a legacy argument the command never carried; it is ignored.
   Future<bool> writeDynamicBlockMeta(
     DynBlock block,
     String name,
     BlockType? type,
   ) async {
-    final nameBytes = _padBlockName(name);
-    // The command reports success through the packet SUCCESS flag, not a payload byte.
-    return _requestOk(
-      DynamicCid.setName,
-      payload: [block.index & 0xFF, (block.index >> 8) & 0xFF, ...nameBytes],
+    DynamicNameCache.instance.rememberBlock(deviceId, block.index, name);
+    final write = await writeDynamicBlockNames(
+      deviceId: deviceId,
+      globalIndex: block.index,
+      blockName: name,
+      entryNames: DynamicNameCache.instance.entryNames(deviceId, block.index),
+      storage: storageFor(deviceId),
     );
+    block.name = name;
+    return write.written || write.held;
   }
 
   /// Appends an entry to a dynamic block (CID 2), or fills the slot at `index`
@@ -861,7 +900,17 @@ class RegisterClient {
         DynamicCid.delete,
         payload: [block & 0xFF, (block >> 8) & 0xFF],
       );
-      if (ok) invalidateBlockTypes();
+      if (ok) {
+        invalidateBlockTypes();
+        // The block's names belong to it and go with it. The firmware also removes all three
+        // files on the save that frees the slot; doing it here means a tombstoned block never
+        // leaves a name file naming nothing, and it is idempotent.
+        await deleteDynamicBlockNames(
+          deviceId: deviceId,
+          globalIndex: block,
+          storage: storageFor(deviceId),
+        );
+      }
       return ok;
     }
     final dyn = DynBlock(
@@ -1077,10 +1126,80 @@ class RegisterClient {
   /// Docs/Services/Register.md the command carries no BlockInfo; a single field is saved by
   /// rewriting the backup file the app holds (`device_backup.dart` `svSaveField`/`dvSaveField`)
   /// and writing it back, which is the register page's path.
+  ///
+  /// Once the device confirms, the app's half of a dynamic block is written too: **Save All is
+  /// the only thing that writes a `.DT_`**, so the table a name file must be a statement about
+  /// exists only now. [saveDynamicNames] writes one `.DN_<hex2>` per live dynamic block from the
+  /// table just written, and its notes come back in [lastNameNotes].
   Future<bool> saveAll({Duration timeout = const Duration(seconds: 25)}) async {
     // Writing every dynamic block runs the 64-slot orphan cleanup (flash page erases), which
     // can exceed the default request timeout.
-    return _requestOk(RegisterCid.saveAll, payload: const [], timeout: timeout);
+    final ok = await _requestOk(
+      RegisterCid.saveAll,
+      payload: const [],
+      timeout: timeout,
+    );
+    if (ok) await saveDynamicNames();
+    return ok;
+  }
+
+  /// The notes [saveDynamicNames] produced in the last [saveAll] (empty when every name file was
+  /// written): one sentence per block whose name could not be written, each naming the file.
+  List<String> lastNameNotes = const [];
+
+  /// Writes every live dynamic block's `.DN_<hex2>` for the table Save All has just written.
+  ///
+  /// The names come from [DynamicNameCache] (what the app was told at create/rename, or what a
+  /// restore is applying), falling back to the file already on the device for rows the cache does
+  /// not name - so saving never blanks a name nobody changed. A block with no name anywhere is
+  /// left alone: there is nothing to say, and writing an all-blank file would cost the file table
+  /// two records for it.
+  ///
+  /// Never throws and never fails the save: the table is already on the device, and a missing
+  /// name file is a label the app can print by number.
+  Future<void> saveDynamicNames() async {
+    final notes = <String>[];
+    try {
+      final indices = await enumerateDynamicIndices();
+      if (indices == null) {
+        lastNameNotes = const [
+          'the dynamic block list could not be read after Save All, so no name '
+          'file was written',
+        ];
+        return;
+      }
+      final cache = DynamicNameCache.instance;
+      for (final i in indices) {
+        final meta = await readDynamicBlockMeta(i, withName: false);
+        if (meta == null ||
+            meta.meta.type == BlockType.none.value ||
+            meta.meta.type == BlockType.deleted.value) {
+          continue;
+        }
+        final existing = await readDynamicBlockNames(
+          deviceId: deviceId,
+          globalIndex: i,
+          storage: storageFor(deviceId),
+        );
+        final blockName = cache.blockName(deviceId, i);
+        final entryNames = cache.entryNames(deviceId, i);
+        final name = blockName ?? existing.names?.blockName ?? '';
+        if (name.isEmpty && entryNames.isEmpty && !existing.named) continue;
+        final write = await writeDynamicBlockNames(
+          deviceId: deviceId,
+          globalIndex: i,
+          blockName: name,
+          entryNames: entryNames,
+          storage: storageFor(deviceId),
+        );
+        if (!write.written && !write.held) {
+          notes.add('${dynamicNamesFileName(i)}: ${write.detail}');
+        }
+      }
+    } catch (error) {
+      notes.add('the name files could not be written: $error');
+    }
+    lastNameNotes = List<String>.unmodifiable(notes);
   }
 
   /// Recalls the whole device from its backup (CID 4 "Recall All"), the counterpart of

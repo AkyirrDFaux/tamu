@@ -4,9 +4,38 @@ import 'package:tamuapp/core/backup_format.dart';
 import 'package:tamuapp/core/backup_value.dart';
 import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/register_client.dart';
+import 'package:tamuapp/core/storage_client.dart';
 import 'package:tamuapp/core/types.dart';
 
 import 'support/block_reads.dart';
+import 'support/byte_fixtures.dart';
+
+/// The device's files: the walk reads a dynamic block's `.DT_` table and its `.DN_` name file,
+/// because the register no longer holds either a table view or a name.
+class _FakeStorage extends StorageClient {
+  _FakeStorage() : super(deviceId: 1);
+
+  final files = <String, List<int>>{};
+
+  @override
+  Future<FileRead> readFileWhole(
+    String name, {
+    int? size,
+    void Function(int received, int total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final key = normalizeFileName(name);
+    final bytes = files[key];
+    if (bytes == null) {
+      return FileRead(
+        name: key,
+        fault: FileReadFault.absent,
+        detail: 'The device holds no file "$key".',
+      );
+    }
+    return FileRead(name: key, bytes: List<int>.from(bytes));
+  }
+}
 
 /// A fake Register service that answers the CIDs used by [walkDeviceBlocks] with one
 /// static PWM block and one dynamic block. Every high-level read routes through
@@ -50,7 +79,10 @@ class _FakeRegister extends RegisterClient {
             return blockReply(DataType.none.value, 2, paddedText('Fan', 16));
           }
           if (type == _dyn && inst == 0) {
-            return blockReply(_dyn, 1, paddedText('Panel', 16));
+            // The meta's name slot is EMPTY: the register holds no dynamic name any more
+            // (firmware card t_4d44fe39). The name is the block's `.DN_` file, read from the
+            // fake storage below.
+            return blockReply(_dyn, 1, paddedText('', 16));
           }
           return null; // no System block in this fixture
         }
@@ -74,9 +106,7 @@ class _FakeRegister extends RegisterClient {
         }
         return null;
       case DynamicCid.getName:
-        // The dynamic name (CID 0x12): a raw 16-char name, no header.
-        final idx = payload[0] | (payload[1] << 8);
-        if (idx == 0) return paddedText('Panel', 16);
+        // The retired Dynamic name read: the register answers nothing for a block's name.
         return null;
       default:
         return null;
@@ -85,6 +115,25 @@ class _FakeRegister extends RegisterClient {
 }
 
 void main() {
+  // The one dynamic block's table: field 0 key 0, four bytes, volatile (a live reading).
+  final entries = [((0 << 8) | 0, DataType.number.value, 4, 0)];
+  late _FakeStorage storage;
+
+  setUp(() {
+    storage = _FakeStorage();
+    RegisterClient.storageFor = (id) => storage;
+    final table = dynamicTable(entries);
+    storage.files['.DT_00'] = table;
+    storage.files['.DN_00'] = dynamicNames(uint32FromBytes(table, 2), [
+      'Panel',
+      '',
+    ]);
+  });
+
+  tearDown(() {
+    RegisterClient.storageFor = (id) => StorageClient(deviceId: id);
+  });
+
   test(
     'the shared walk visits static and dynamic blocks in one order',
     () async {
@@ -113,6 +162,39 @@ void main() {
     },
   );
 
+  test('a name file names the block and its rows; a stale one names nothing', () async {
+    var dyn = (await walkDeviceBlocks(_FakeRegister()))!.blocks.firstWhere(
+      (b) => b.isDynamic,
+    );
+    expect(dyn.name, 'Panel');
+    expect(dyn.nameFault, isNull);
+
+    // The file names the row this time - the walk carries it, and that is what a script's
+    // `@Panel.Temperature` resolves against.
+    final table = storage.files['.DT_00']!;
+    storage.files['.DN_00'] = dynamicNames(uint32FromBytes(table, 2), [
+      'Panel',
+      'Temperature',
+    ]);
+    dyn = (await walkDeviceBlocks(_FakeRegister()))!.blocks.firstWhere(
+      (b) => b.isDynamic,
+    );
+    expect(dyn.fields.single.fieldName, 'Temperature');
+
+    // A name file for ANOTHER revision of the table is not applied: the block and its rows are
+    // addressed by number, and the reason is carried so a report can name it.
+    storage.files['.DN_00'] = dynamicNames(0x11223344, [
+      'Panel',
+      'Temperature',
+    ]);
+    dyn = (await walkDeviceBlocks(_FakeRegister()))!.blocks.firstWhere(
+      (b) => b.isDynamic,
+    );
+    expect(dyn.name, isEmpty);
+    expect(dyn.fields.single.fieldName, isEmpty);
+    expect(dyn.nameFault, contains('was written for table 0x11223344'));
+  });
+
   test('capture keeps persistent entries and a dynamic block\'s structure', () async {
     final walked = (await walkDeviceBlocks(_FakeRegister()))!.blocks;
 
@@ -139,9 +221,18 @@ void main() {
     expect(e.type, dataTypeWord(DataType.number));
     expect(e.size, 4);
     expect(
-      [e.field, e.fieldIndex, e.key, e.keyIndex],
-      [l.fieldName, l.field, l.keyName, l.key],
+      [
+        e.field,
+        e.fieldIndex,
+        e.key,
+        e.keyIndex,
+      ],
+      // The ARCHIVE keeps the display label for a row the setup names nowhere, while the live
+      // entry carries the stored name ('' here) - the label is made for display and never
+      // becomes a name.
+      ['Field 0', l.field, l.keyName, l.key],
     );
+    expect(l.fieldName, isEmpty);
   });
 
   test(

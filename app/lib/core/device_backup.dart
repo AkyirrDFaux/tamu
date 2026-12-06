@@ -239,11 +239,13 @@ List<int>? svSaveField(
   return out;
 }
 
-/// Returns [values] (a block's `.DV_<xx>` bytes) with the (`field`, `key`) entry's bytes
-/// replaced by [value], or null when that entry is not persistent or [value] is not the size
-/// the table declares.
+/// Returns [values] (a block's whole `.DV_<xx>` file, hash header included) with the (`field`,
+/// `key`) entry's bytes replaced by [value], or null when that entry is not persistent, when its
+/// value space is another table's, or when [value] is not the size the table declares.
 ///
-/// Each persistent entry's bytes sit at its stored MemoryOffset in the DV space.
+/// Each persistent entry's bytes sit at its stored MemoryOffset in the value space, which starts
+/// AFTER the four-byte `tableHash` header, so the header is carried through untouched: a `.DV_`
+/// whose hash is not the table's is refused rather than rewritten under the wrong identity.
 List<int>? dvSaveField(
   DynamicTable table,
   List<int> values,
@@ -251,14 +253,18 @@ List<int>? dvSaveField(
   int key,
   List<int> value,
 ) {
+  if (values.length < dynamicValuesHeaderSize) return null;
+  if (uint32FromBytes(values, 0) != table.tableHash) return null;
+  final space = values.length - dynamicValuesHeaderSize;
   for (final e in table.entries) {
     if (!e.persistent) continue;
     if (e.field == field && e.key == key) {
-      if (value.length != e.size || e.offset + e.size > values.length) {
+      if (value.length != e.size || e.offset + e.size > space) {
         return null;
       }
       final out = List<int>.from(values);
-      out.setRange(e.offset, e.offset + e.size, value);
+      final at = dynamicValuesHeaderSize + e.offset;
+      out.setRange(at, at + e.size, value);
       return out;
     }
   }
@@ -345,12 +351,50 @@ class DynamicTableEntry {
   bool get persistent => flags & ValueFlags.persistent != 0;
 }
 
+/// The `.DT_` table's header: `entryCount u16 | tableHash u32` (firmware `MemoryDynamic.h`).
+/// There is no name and no reserved word any more, and no version word: the hash IS the version.
+const int dynamicTableHeaderSize = 6;
+
+/// One table entry: `FieldKey u16 | MemoryOffset u16 | ValueInfo u32`.
+const int dynamicEntrySize = 8;
+
+/// The `.DV_` value space's header: the table's `tableHash u32`; the rest of the file is values.
+const int dynamicValuesHeaderSize = 4;
+
+/// The `.DN_` name file's header: the table's `tableHash u32`; the rest is the positional names.
+const int dynamicNamesHeaderSize = 4;
+
+/// A name file's fixed width per name (the old `BLOCK_NAME_LEN`): the block's own, then one per
+/// table entry. The `.DN_` file is the app's (`dynamic_names.dart`).
+const int dynamicNameLength = 16;
+
 /// A dynamic block's saved table (`.DT_<xx>`).
+///
+/// It carries no name: the name is the app's `.DN_<hex2>` file (firmware card t_4d44fe39), so
+/// [name] is always empty here and is kept only so a viewer's `Block` fallback reads the same
+/// shape it did.
 class DynamicTable {
   final String name;
+
+  /// The table's identity - CRC-32 over [entryBytes] - which the `.DT_`, the `.DV_` and the
+  /// `.DN_` all carry, so a set that does not agree is detected instead of misread.
+  final int tableHash;
+
   final List<DynamicTableEntry> entries;
 
-  const DynamicTable({required this.name, required this.entries});
+  /// The table's ENTRY bytes exactly as the file holds them: what [tableHash] is the CRC-32 of,
+  /// and the order the `.DN_` names are positional in.
+  final List<int> entryBytes;
+
+  const DynamicTable({
+    this.name = '',
+    this.tableHash = 0,
+    required this.entries,
+    this.entryBytes = const [],
+  });
+
+  /// The sibling `.DV_` file's whole length: the hash header plus the persistent space.
+  int get valuesFileLength => dynamicValuesHeaderSize + persistentSize;
 
   /// Total bytes the persistent entries occupy in the sibling `.DV_` file (the space is
   /// compacted, so the highest persistent MemoryOffset + size is its length).
@@ -363,20 +407,25 @@ class DynamicTable {
   }
 }
 
-/// Decodes a dynamic block's table. Layout (Docs/Services/Register.md "Dynamic Block
-/// Table"): Name (16 chars), entry count (uint16), 16-bit reserved padding, then the
-/// entries (Field&Key uint16, MemoryOffset uint16, ValueInfo). Returns null when the bytes
-/// are too short to hold the header or the declared entries (a truncated or corrupt table).
-/// The block's bank type is not stored: it is derived from the file's global index.
+/// Decodes a dynamic block's table. Layout (firmware `Core/Functions/MemoryDynamic.h`; the
+/// firmware card is t_4d44fe39): `entryCount u16 | tableHash u32`, then `entryCount` entries of
+/// `FieldKey u16 | MemoryOffset u16 | ValueInfo u32`.
+///
+/// The shape must account for the WHOLE file, which is the firmware's own rule: a v1 table (a
+/// 16-byte name, a count, a reserved word, then entries) is a different format and decodes to
+/// null here rather than being guessed at, as does a truncated or corrupt one. The block's name
+/// is not in the table any more - it is in the block's `.DN_<hex2>` file (`dynamic_names.dart`).
+/// The block's bank type is not stored either: it is derived from the file's global index.
 DynamicTable? decodeDynamicTable(List<int> bytes) {
-  const nameLen = 16;
-  if (bytes.length < nameLen + 4) return null;
-  final name = decodePaddedString(bytes.sublist(0, nameLen));
-  final entryCount = _u16(bytes, nameLen);
-  var c = nameLen + 4; // entry count (2) + reserved padding (2)
-  if (c + entryCount * 8 > bytes.length) return null;
+  if (bytes.length < dynamicTableHeaderSize) return null;
+  final entryCount = _u16(bytes, 0);
+  final tableHash = uint32FromBytes(bytes, 2);
+  if (dynamicTableHeaderSize + entryCount * dynamicEntrySize != bytes.length) {
+    return null;
+  }
 
   final entries = <DynamicTableEntry>[];
+  var c = dynamicTableHeaderSize;
   for (var i = 0; i < entryCount; i++) {
     final fieldKey = _u16(bytes, c);
     final offset = _u16(bytes, c + 2);
@@ -391,26 +440,35 @@ DynamicTable? decodeDynamicTable(List<int> bytes) {
         size: info.size,
       ),
     );
-    c += 8;
+    c += dynamicEntrySize;
   }
-  return DynamicTable(name: name, entries: entries);
+  return DynamicTable(
+    tableHash: tableHash,
+    entries: entries,
+    entryBytes: List<int>.unmodifiable(bytes.sublist(dynamicTableHeaderSize)),
+  );
 }
 
 /// Pairs a decoded table with its `.DV_` bytes.
 ///
-/// Each persistent entry's bytes sit at its stored MemoryOffset in the DV space (the
-/// firmware requires the DV length to be exactly [DynamicTable.persistentSize]); a mismatch
-/// means the two files do not belong together, so nothing is returned.
+/// The value space states which table it belongs to: its first four bytes are that table's hash.
+/// A `.DV_` whose hash is not [table]'s is another revision of the table and is NOT applied - a
+/// shifted offset would write one field's bytes into another - so nothing is returned. The rest
+/// of the file is the persistent space, indexed by each entry's stored MemoryOffset; a length
+/// that is not exactly [DynamicTable.persistentSize] means the two files do not belong together.
 List<BackupEntry> decodeDynamicValues(
   int inst,
   DynamicTable table,
   List<int> values,
 ) {
-  if (values.length != table.persistentSize) return const [];
+  if (values.length < dynamicValuesHeaderSize) return const [];
+  if (uint32FromBytes(values, 0) != table.tableHash) return const [];
+  final space = values.sublist(dynamicValuesHeaderSize);
+  if (space.length != table.persistentSize) return const [];
   final out = <BackupEntry>[];
   for (final e in table.entries) {
     if (!e.persistent) continue;
-    if (e.offset + e.size > values.length) continue;
+    if (e.offset + e.size > space.length) continue;
     out.add(
       BackupEntry(
         blockType: dynamicTypeForIndex(inst),
@@ -418,7 +476,7 @@ List<BackupEntry> decodeDynamicValues(
         field: e.field,
         key: e.key,
         meta: e.meta,
-        value: Uint8List.fromList(values.sublist(e.offset, e.offset + e.size)),
+        value: Uint8List.fromList(space.sublist(e.offset, e.offset + e.size)),
       ),
     );
   }

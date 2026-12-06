@@ -20,6 +20,7 @@ import 'package:tamuapp/core/notice.dart';
 import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/request_channel.dart';
 
+import 'support/byte_fixtures.dart';
 import 'support/fake_channel.dart';
 import 'package:tamuapp/core/storage_client.dart';
 import 'package:tamuapp/core/types.dart';
@@ -225,18 +226,19 @@ class _SiblingDevice extends FakeTolerantChannel {
 List<int> _u16(int v) => [v & 0xFF, (v >> 8) & 0xFF];
 
 /// The `.DT_00` table the viewer decodes: two persistent entries, 4 + 5 = 9 bytes of values.
-final List<int> _dtTable = [
-  ...'Box'.codeUnits, ...List.filled(13, 0), // 16-byte block name
-  ..._u16(2),
-  0, 0, // reserved
-  ..._u16((0 << 8) | 0), ..._u16(0), // f0.k0 @ offset 0
-  ..._u16(DataType.number.value), 4, ValueFlags.persistent,
-  ..._u16((1 << 8) | 0), ..._u16(4), // f1.k0 @ offset 4
-  ..._u16(DataType.text.value), 5, ValueFlags.persistent,
-];
+///
+/// The hashed format (firmware card t_4d44fe39): `entry_count u16 | tableHash u32`, then the
+/// entries. The block's name is its `.DN_` file, so the table carries none.
+final List<int> _dtTable = dynamicTable([
+  ((0 << 8) | 0, DataType.number.value, 4, ValueFlags.persistent),
+  ((1 << 8) | 0, DataType.text.value, 5, ValueFlags.persistent),
+]);
 
-/// The `.DV_00` bytes that pair with [_dtTable]: exactly `persistentSize` (9) long.
-final List<int> _dvValues = [...numberToBytes(1.5), ...'hello'.codeUnits];
+/// The `.DV_00` bytes that pair with [_dtTable]: the table's hash, then 9 bytes of values.
+final List<int> _dvValues = dynamicValues(uint32FromBytes(_dtTable, 2), [
+  ...numberToBytes(1.5),
+  ...'hello'.codeUnits,
+]);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -499,7 +501,7 @@ void main() {
         findsNothing,
         reason: 'the failure is not drawn as the viewer\'s raw-hex shape',
       );
-      expect(find.textContaining('Box'), findsNothing);
+      expect(find.textContaining('Block'), findsNothing);
       expect(find.text('Try again'), findsOneWidget);
 
       // The retry re-reads the table, and this time the device answers whole.
@@ -512,7 +514,7 @@ void main() {
         find.text('The block table (.DT_) could not be read'),
         findsNothing,
       );
-      expect(find.textContaining('Box'), findsWidgets);
+      expect(find.textContaining('Block'), findsWidgets);
       expect(find.text('f0.k0'), findsOneWidget);
       expect(find.text('f1.k0'), findsOneWidget);
     });
@@ -536,7 +538,7 @@ void main() {
         findsOneWidget,
         reason: 'the reason names the fragment that never arrived',
       );
-      expect(find.textContaining('Box'), findsNothing);
+      expect(find.textContaining('Block'), findsNothing);
       expect(find.text('Try again'), findsOneWidget);
     });
 

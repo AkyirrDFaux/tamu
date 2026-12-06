@@ -278,6 +278,9 @@ Future<int> runUpload(List<String> args, {RigOpener? openRig}) async {
   for (final failure in result.failures) {
     stdout.writeln('  FAILED-ITEM $failure');
   }
+  for (final note in result.dynamicNameNotes) {
+    stdout.writeln('  DYNAMIC-NAMES $note');
+  }
   final mismatches = await _readBack(plan, 'READ-BACK (after the write)');
   await channel.close();
   // Every difference gets its own line - device, table, key, expected, actual, class. The count
