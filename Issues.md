@@ -3026,3 +3026,46 @@ same script written either way is the same bytes. Two consequences the owner sho
   `Aliases`: "A dictionary field's entries are named, and the name is the contract:
   `@Block.Field.Size` names that entry, while the key index is an implementation detail that may
   move between setups, so a script states the name."
+
+## `uint32` is a script type, and the conventions it carries (2026-12-06, card t_537d3062)
+
+`Docs/Services/Script Language.md` "Types" lists `number`, `index`, `bool`, `colour`, `vector<n>`,
+`matrix<r, c>` and a struct, and nothing for a raw 32-bit unsigned word - while the Register declares
+`Uint32` rows (`firmware/src/Blocks/PWM.h:21` `Fan2.Duty`, `BLE Settings` `Window`). The owner's
+ruling (2026-12-06): *"make uint32 a separate datatype (if it exists in register, it should be in
+script too)"*. The app's compile now states `uint32` as its own type, one cell bound 1:1 to a
+`Uint32` field's four bytes (`script_ast.dart` `ScriptType.uint32`, `script_program_compiler.dart`
+`_aliasTypeView`), so `@Fan2.Duty = 40` is one `PushImm 40` + one 4-byte `WriteField` with no
+`IntToNumber`/`NumberToInt` anywhere. The conventions the code enforces, and which the document does
+not yet state:
+
+- a `uint32` cell holds a whole 32-bit unsigned value, 0 to 4294967295; a negative literal, a
+  fractional one, and one past the top are compile refusals (`SCRIPT_COMPILE_UINT32_RANGE`) that
+  name the value - nothing rounds and nothing wraps;
+- `+` and `%` are the operators two `uint32` values have (`+` is the VM's 32-bit `Add`, `%` the raw
+  `Modulo`); `-` is refused outright (it can fall below zero), and `*`/`/` are refused because they
+  are Q16.16 and would reinterpret the word;
+- mixing `uint32` with `number`, `index`, `bool` or `colour` in an expression is refused with
+  `SCRIPT_COMPILE_UINT32_MIX`, whose message names the conversion it would have needed
+  (`IntToNumber`/`NumberToInt`/`ToBool`): there is no silent promotion;
+- `==`/`!=` are exact over the whole range; an ordering (`<`, `<=`, `>`, `>=`) against a literal
+  above 2147483647 is refused, because the VM orders cells as signed 32-bit
+  (`Core/Services/ScriptInterp.h:608`);
+- a declaration of another type is the one place a conversion happens: a `uint32` stored into a
+  `number` is `IntToNumber`, and a `number` stored into a `uint32` is `NumberToInt`.
+
+Proposed document change (the parent's to apply, with Akyirr's approval):
+
+- `Grammar`'s `scalar-type` (`Script Language.md:26`) gains `| "uint32"`, and `Types`' table a row:
+  `| \`uint32\` | 1 | A raw 32-bit unsigned value, 0 to 4294967295. |`
+- One paragraph in `Types`: "`uint32` is a Register `Uint32` field's own type: the cell IS the
+  field's four bytes, with no `index` view and no conversion. A literal in a `uint32` site is a
+  whole number from 0 to 4294967295, and a negative, fractional or larger one is refused with
+  `SCRIPT_COMPILE_UINT32_RANGE` naming it. `+` and `%` are the operators two `uint32` values have;
+  `-` is refused because it can fall below zero, and `*` and `/` because they are Q16.16. An
+  expression that mixes `uint32` with `number`, `index`, `bool` or `colour` is refused with
+  `SCRIPT_COMPILE_UINT32_MIX`, naming the conversion (`IntToNumber`/`NumberToInt`) it would need.
+  `==` and `!=` are exact over the whole range; an ordering against a literal above 2147483647 is
+  refused, because the instruction orders cells as signed 32-bit. A declaration of another type is
+  where a conversion happens: `uint32` into `number` is `IntToNumber`, `number` into `uint32` is
+  `NumberToInt`."

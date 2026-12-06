@@ -341,6 +341,16 @@ class _Analyzer {
         if (left?.isCompound ?? false) return left;
         final right = _typeOf(binary.right);
         if (right?.isCompound ?? false) return right;
+        // A `uint32` operand keeps the type through `+`, `-` and `%` (the compile refuses what
+        // would leave the range); `*` and `/` below are Q16.16 and so are `number` (card
+        // t_537d3062, G3).
+        if ((binary.op == ScriptBinaryOp.add ||
+                binary.op == ScriptBinaryOp.subtract ||
+                binary.op == ScriptBinaryOp.modulo) &&
+            (left?.kind == ScriptTypeKind.uint32 ||
+                right?.kind == ScriptTypeKind.uint32)) {
+          return const ScriptType.uint32();
+        }
         if (binary.op == ScriptBinaryOp.multiply ||
             binary.op == ScriptBinaryOp.divide ||
             binary.op == ScriptBinaryOp.multiplyElementwise ||
@@ -755,6 +765,7 @@ class _Analyzer {
         _expression(binary.left);
         _expression(binary.right);
         _checkElementwise(binary);
+        _checkUint32(binary);
       case ScriptIndex index:
         _expression(index.target);
         final type = _typeOf(index.target);
@@ -889,6 +900,90 @@ class _Analyzer {
         '`${binary.opText}` acts on two operands of one shape - two `vector<n>` of one n, or two '
         '`matrix<r, c>` of one r and one c - and this pair is `${left.text}` and `${right.text}` '
         '(Script Language.md:116)',
+      );
+    }
+  }
+
+  /// `uint32` is its own representation (card t_537d3062, G3): this pass refuses the same mixes
+  /// and operators the compile refuses, so a Check that passes is a Save that compiles. A literal
+  /// operand is untyped - it takes the site's type - so only a typed operand can mix.
+  void _checkUint32(ScriptBinary binary) {
+    final left = _operandType(binary.left);
+    final right = _operandType(binary.right);
+    if (left?.kind != ScriptTypeKind.uint32 &&
+        right?.kind != ScriptTypeKind.uint32) {
+      return;
+    }
+    final other = left?.kind == ScriptTypeKind.uint32 ? right : left;
+    if (other != null && other.kind != ScriptTypeKind.uint32) {
+      _error(
+        ScriptDiagnostics.uint32Mix,
+        binary.line,
+        binary.column,
+        '`${binary.opText}` mixes `uint32` with `${other.text}`: a `uint32` cell holds a raw '
+        '32-bit unsigned word and a `${other.text}` holds its own representation, and no '
+        'expression converts between them (`IntToNumber`/`NumberToInt` would change the value). '
+        'Both operands must be `uint32` (card t_537d3062)',
+      );
+      return;
+    }
+    switch (binary.op) {
+      case ScriptBinaryOp.subtract:
+        _error(
+          ScriptDiagnostics.uint32Range,
+          binary.line,
+          binary.column,
+          '`-` between `uint32` values is refused: the result can fall below zero, and a `uint32` '
+          'cell holds 0 to 4294967295, so it would wrap. `+` and `%` are the operators it has '
+          '(card t_537d3062)',
+        );
+      case ScriptBinaryOp.multiply:
+      case ScriptBinaryOp.divide:
+        _error(
+          ScriptDiagnostics.uint32Mix,
+          binary.line,
+          binary.column,
+          '`${binary.opText}` between `uint32` values is refused: `Multiply` and `Divide` are '
+          'Q16.16, so they would reinterpret the raw 32-bit word. `+` and `%` are the arithmetic '
+          'a `uint32` has (card t_537d3062)',
+        );
+      default:
+        break;
+    }
+  }
+
+  /// The type an expression's VALUE already carries, or null for a literal (which takes the
+  /// site's type).
+  ScriptType? _operandType(ScriptExpression expression) {
+    if (expression is ScriptLiteral) return null;
+    if (expression is ScriptUnary && expression.op == ScriptUnaryOp.negate) {
+      return _operandType(expression.operand);
+    }
+    return _typeOf(expression);
+  }
+
+  /// A `uint32` site's literal must be a whole value in 0..4294967295 (card t_537d3062, G3).
+  void _checkUint32Literal(ScriptExpression value, int line, int column) {
+    num? number;
+    if (value is ScriptLiteral) {
+      number = value.number;
+    } else if (value is ScriptUnary && value.op == ScriptUnaryOp.negate) {
+      final operand = value.operand;
+      if (operand is ScriptLiteral) {
+        final inner = operand.number;
+        number = inner == null ? null : -inner;
+      }
+    }
+    if (number == null) return;
+    if (number < 0 || number != number.truncateToDouble() || number > 0xFFFFFFFF) {
+      _error(
+        ScriptDiagnostics.uint32Range,
+        line,
+        column,
+        'the literal ${value is ScriptLiteral ? value.source : '$number'} is not a value a '
+        '`uint32` cell holds: a `uint32` is a whole 32-bit unsigned value, 0 to 4294967295, and '
+        'this one would have to ${number < 0 ? 'wrap below zero' : number != number.truncateToDouble() ? 'round' : 'wrap past the top'} '
+        '(card t_537d3062)',
       );
     }
   }
@@ -1035,6 +1130,10 @@ class _Analyzer {
     int line,
     int column,
   ) {
+    if (declared.kind == ScriptTypeKind.uint32) {
+      _checkUint32Literal(value, line, column);
+      return;
+    }
     if (value is ScriptStructLiteral) {
       if (declared.kind != ScriptTypeKind.named) {
         _error(
@@ -1147,6 +1246,7 @@ class _Analyzer {
       case ScriptTypeKind.indexCell:
       case ScriptTypeKind.bool:
       case ScriptTypeKind.colour:
+      case ScriptTypeKind.uint32:
         break;
     }
   }

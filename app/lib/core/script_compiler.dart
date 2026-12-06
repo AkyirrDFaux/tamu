@@ -134,6 +134,17 @@ enum ScriptCompileFault {
   /// shape.
   malformedSource(ScriptRefusalCode.encoding, 'SCRIPT_COMPILE_MALFORMED'),
 
+  /// A literal in a `uint32` site has no `uint32` value: it is negative, fractional, or past
+  /// 4294967295, so writing it would have to wrap or round. Named with the value rather than
+  /// folded into [malformedSource], because the literal is well-formed and the TYPE is what
+  /// cannot hold it (card t_537d3062, G3).
+  uint32Range(ScriptRefusalCode.operand, 'SCRIPT_COMPILE_UINT32_RANGE'),
+
+  /// An expression mixes `uint32` with `number`, `index`, `bool` or `colour`. There is no silent
+  /// promotion in either direction: a `uint32` cell is a raw 32-bit word and the others are not,
+  /// so the refusal names the conversion the text would need (card t_537d3062, G3).
+  uint32Mix(ScriptRefusalCode.operand, 'SCRIPT_COMPILE_UINT32_MIX'),
+
   /// The call graph has a cycle; the format has no recursion (`Script.md:32`).
   recursion(ScriptRefusalCode.encoding, 'SCRIPT_COMPILE_RECURSION'),
 

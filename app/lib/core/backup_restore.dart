@@ -3064,6 +3064,171 @@ List<ScriptFieldSite> scriptRowSites(int slot, Iterable<ScriptRow> rows) => [
     ),
 ];
 
+/// The rows one TEXT document names, as compile sites (card t_537d3062, G2).
+///
+/// The owner's ruling (2026-12-06): *"the I/O should be compiled from the text"*. A document
+/// states a row where it uses it - `Target := @Script_0.Input[0] = 30` declares Script 0's first
+/// input and its default, `@Script_5.Output[0] = 3` writes Script 5's first output - so an
+/// archive's text entry stores no `inputs`/`outputs` array, and this is the reader.
+///
+/// The type and byte size are the ones the reference's OWN SITE states: a `= literal` after it (a
+/// `true`/`false` is a 1-byte `bool`, a hex is a 4-byte `colour`, a decimal is a 4-byte `number`,
+/// a bracketed literal is a `vector` of 4-byte numbers). A reference that states no type is not
+/// invented - no site is made for it, and the compile then refuses that reference by kind
+/// (`SCRIPT_COMPILE_NO_BINDING`) rather than guessing what the device's row holds.
+///
+/// The lexer is the only scanner, so a comment's `@` is not a token and this reads exactly the
+/// references the compile reads.
+List<ScriptFieldSite> scriptTextRowSitesOf(String text) {
+  final typed = <(int, int, int), ScriptTextRow>{};
+  for (final line in lexScript(text).lines) {
+    final tokens = line.tokens;
+    for (var at = 0; at < tokens.length; at++) {
+      if (!tokens[at].isSymbol('@')) continue;
+      final ref = _scriptRowToken(tokens, at);
+      if (ref == null) continue;
+      final stated = _rowTypeStatedAfter(tokens, ref.$4);
+      if (stated == null) continue;
+      final row = (
+        slot: ref.$1,
+        field: ref.$2,
+        key: ref.$3,
+        type: stated.$1,
+        size: stated.$2,
+      );
+      typed.putIfAbsent((row.slot, row.field, row.key), () => row);
+    }
+  }
+  return [
+    for (final row in typed.values)
+      ...scriptRowSites(row.slot, [
+        (
+          field: row.field,
+          key: row.key,
+          fieldName: row.field == scriptInputField ? 'Input' : 'Output',
+          type: row.type,
+          size: row.size,
+          // The firmware stops setting `ValueReadOnly` on a script's own `OutMeta` (card
+          // t_b11d3c66, Akyirr 2026-12-06), and these are the SCRIPT's view of its own rows, not
+          // the Register's external one: an output row is writable by the script that owns it.
+          readOnly: false,
+        ),
+      ]),
+  ];
+}
+
+/// One `@Script_<slot>.Input[k]`/`.Output[k]` a document names: `(slot, field, key, next)`.
+///
+/// The block is ONE identifier (`Script_5`, because `_` is an identifier character), folded with
+/// [foldScriptName] so `Script_5` and `Script 5` both read as slot 5.
+(int, int, int, int)? _scriptRowToken(List<ScriptToken> tokens, int at) {
+  if (at + 4 >= tokens.length) return null;
+  final block = tokens[at + 1];
+  if (block.kind != ScriptTokenKind.identifier) return null;
+  final slot = _scriptSlotOfName(foldScriptName(block.text));
+  if (slot == null) return null;
+  if (!tokens[at + 2].isSymbol('.')) return null;
+  final fieldToken = tokens[at + 3];
+  if (fieldToken.kind != ScriptTokenKind.identifier) return null;
+  final field = switch (fieldToken.text) {
+    'Input' => scriptInputField,
+    'Output' => scriptOutputField,
+    _ => null,
+  };
+  if (field == null) return null;
+  var next = at + 4;
+  var key = 0;
+  if (next < tokens.length && tokens[next].isSymbol('[')) {
+    if (next + 2 >= tokens.length) return null;
+    final keyToken = tokens[next + 1];
+    final value = keyToken.kind == ScriptTokenKind.hex
+        ? int.tryParse(keyToken.text.substring(2), radix: 16)
+        : scriptWholeIntValue(keyToken);
+    if (value == null || value < 0) return null;
+    key = value;
+    if (!tokens[next + 2].isSymbol(']')) return null;
+    next += 3;
+  }
+  return (slot, field, key, next);
+}
+
+/// The global script slot a written block name states (`Script 5`), or null when the name is not
+/// one of the 256 banked script slots.
+int? _scriptSlotOfName(String folded) {
+  const prefix = 'Script ';
+  if (!folded.startsWith(prefix)) return null;
+  final slot = int.tryParse(folded.substring(prefix.length));
+  if (slot == null || slot < 0 || slot > 255) return null;
+  return slot;
+}
+
+/// The type and byte size a row's site states: a `= literal` right after the reference, or null
+/// when the site states none.
+(int, int)? _rowTypeStatedAfter(List<ScriptToken> tokens, int at) {
+  if (at + 1 >= tokens.length || !tokens[at].isSymbol('=')) return null;
+  final value = tokens[at + 1];
+  if (value.kind == ScriptTokenKind.identifier) {
+    return value.text == 'true' || value.text == 'false'
+        ? (DataType.bool_.value, 1)
+        : null;
+  }
+  if (value.kind == ScriptTokenKind.hex) return (DataType.colour.value, 4);
+  if (value.kind == ScriptTokenKind.decimal) return (DataType.number.value, 4);
+  if (value.isSymbol('-') &&
+      at + 2 < tokens.length &&
+      tokens[at + 2].kind == ScriptTokenKind.decimal) {
+    return (DataType.number.value, 4);
+  }
+  if (!value.isSymbol('[')) return null;
+  var depth = 0;
+  var commas = 0;
+  var content = false;
+  for (var i = at + 1; i < tokens.length; i++) {
+    final token = tokens[i];
+    if (token.isSymbol('[')) {
+      depth++;
+      if (depth > 1) return null; // nested rows are a matrix, not one row
+      continue;
+    }
+    if (token.isSymbol(']')) {
+      depth--;
+      if (depth == 0) {
+        return (DataType.vector.value, (content ? commas + 1 : 0) * 4);
+      }
+      continue;
+    }
+    if (depth != 1) continue;
+    if (token.isSymbol(',')) {
+      commas++;
+    } else {
+      content = true;
+    }
+  }
+  return null;
+}
+
+/// One `@Script_<slot>.Input[k]`/`.Output[k]` a document names, with the type and size its own
+/// site states.
+typedef ScriptTextRow = ({int slot, int field, int key, int type, int size});
+
+/// The row sites every TEXT entry of [scripts] states, merged into one map (card t_537d3062, G2).
+///
+/// Merging is what makes a CROSS-SCRIPT row resolvable with no live device: `@Script_2.Input[5]`
+/// in one document is typed by Script 2's own declaration of that row in its document. The first
+/// site that states a row's type wins, because a second one would be a different text disagreeing
+/// about the same row - which the compile reports when the row is used, not this reader.
+List<ScriptFieldSite> scriptTextRowSites(Iterable<BackupScript> scripts) {
+  final merged = <(int, int, int), ScriptFieldSite>{};
+  for (final script in scripts) {
+    final text = script.text;
+    if (text == null) continue;
+    for (final site in scriptTextRowSitesOf(text)) {
+      merged.putIfAbsent((site.blockType, site.field, site.key), () => site);
+    }
+  }
+  return merged.values.toList(growable: false);
+}
+
 /// The rows a loaded script block ANSWERED for, as compile sites.
 ///
 /// [blocks] are the script blocks a read of the register answered (`readScriptBlocks`), whose
@@ -3082,39 +3247,41 @@ List<ScriptFieldSite> scriptBlockRowSites(Iterable<VisitedBlock> blocks) => [
       ),
 ];
 
-/// The rows an archive's own script entries state: input k is `Script_<slot>.Input[k]`, output k
-/// is `.Output[k]`.
+/// The rows an archive's own script entries state, as compile sites.
 ///
-/// A script's inputs and outputs are RAM, so no setup archive carries their rows and
-/// `walkDeviceBlocks` skips script blocks: the DECLARATIONS in the entry are the only statement of
-/// each row's type and size, and they are exactly what the device exposes for that slot once the
-/// file is loaded (`InMeta`/`OutMeta` come from the same declaration). That is why a restore
-/// compiles against the archive's own entries - the target cannot answer for a script it has not
-/// loaded yet - and why a cross-script link still has an address when the device's own map cannot
-/// carry it.
-List<ScriptFieldSite> archivedScriptRowSites(Iterable<BackupScript> scripts) => [
-  for (final script in scripts)
-    ...scriptRowSites(script.slot, [
-      for (var i = 0; i < script.inputs.length; i++)
-        (
-          field: scriptInputField,
-          key: i,
-          fieldName: 'Input',
-          type: dataTypeFromWord(script.inputs[i].type)?.value ?? DataType.none.value,
-          size: script.inputs[i].size,
-          readOnly: false,
-        ),
-      for (var i = 0; i < script.outputs.length; i++)
-        (
-          field: scriptOutputField,
-          key: i,
-          fieldName: 'Output',
-          type: dataTypeFromWord(script.outputs[i].type)?.value ?? DataType.none.value,
-          size: script.outputs[i].size,
-          readOnly: true,
-        ),
-    ]),
-];
+/// A TEXT entry states its rows where its document uses them (`scriptTextRowSites`), and the
+/// merger reads every text at once so a cross-script reference is typed by the script that
+/// declares it. An entry written before the text form has no document to read, so its declaration
+/// tables remain the only statement of its rows - and only then: a text entry's `inputs`/`outputs`
+/// arrays are not read at all (card t_537d3062, G2).
+List<ScriptFieldSite> archivedScriptRowSites(Iterable<BackupScript> scripts) {
+  final all = scripts.toList(growable: false);
+  return [
+    ...scriptTextRowSites(all),
+    for (final script in all)
+      if (script.text == null)
+        ...scriptRowSites(script.slot, [
+          for (var i = 0; i < script.inputs.length; i++)
+            (
+              field: scriptInputField,
+              key: i,
+              fieldName: 'Input',
+              type: dataTypeFromWord(script.inputs[i].type)?.value ?? DataType.none.value,
+              size: script.inputs[i].size,
+              readOnly: false,
+            ),
+          for (var i = 0; i < script.outputs.length; i++)
+            (
+              field: scriptOutputField,
+              key: i,
+              fieldName: 'Output',
+              type: dataTypeFromWord(script.outputs[i].type)?.value ?? DataType.none.value,
+              size: script.outputs[i].size,
+              readOnly: true,
+            ),
+        ]),
+  ];
+}
 
 /// The Register fields a text compile resolves a document's `@Block.Field` against, from the
 /// TARGET device's own snapshot: its static and dynamic blocks with the `ValueInfo` each field
@@ -3205,7 +3372,15 @@ ScriptDocumentCompile compileArchivedScript(
   if (text != null) {
     return compileScriptDocument(
       text,
-      fields: fields,
+      // The document's OWN rows, from the document: a text entry stores no `inputs`/`outputs`
+      // array, so the compile reads them where the text declares them and the caller's map gains
+      // them without being asked (card t_537d3062, G2). A caller that already built them from
+      // every entry (`scriptFieldsForLive(scripts:)`) gets the same sites twice, which the map
+      // folds to one binding per name.
+      fields: {
+        ...fields,
+        ...scriptFieldsFromSites(scriptTextRowSitesOf(text)),
+      },
       properties: script.propertiesWord,
     );
   }

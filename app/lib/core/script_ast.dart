@@ -27,7 +27,8 @@ abstract class ScriptNode {
 /// What a [ScriptType] names (`Script Language.md` "Grammar" `type`, `scalar-type`, `matrix-type`).
 ///
 /// The `index` cell type is spelled `indexCell` because `Enum` already has an `index` member.
-enum ScriptTypeKind { number, indexCell, bool, colour, vector, matrix, named }
+/// `uint32` is appended so the members that came before keep their `Enum.index`.
+enum ScriptTypeKind { number, indexCell, bool, colour, vector, matrix, named, uint32 }
 
 /// A written type: one of the five scalar types, `vector<n>`, `matrix<r, c>`, or the name of a
 /// declared struct.
@@ -54,6 +55,14 @@ class ScriptType {
 
   /// `colour`.
   const ScriptType.colour() : this._(ScriptTypeKind.colour);
+
+  /// `uint32`: one cell holding a raw 32-bit unsigned value, 0 to 4294967295.
+  ///
+  /// A Register `Uint32` field binds to this type 1:1 - the cell IS the field's four bytes, with
+  /// no `IntToNumber` and no view through `index` - so a write puts the value's own 32-bit word on
+  /// the wire (Akyirr, 2026-12-06: "make uint32 a separate datatype (if it exists in register, it
+  /// should be in script too)").
+  const ScriptType.uint32() : this._(ScriptTypeKind.uint32);
 
   /// `vector<n>`, n elements of `number`.
   const ScriptType.vector(int length) : this._(ScriptTypeKind.vector, vectorLength: length);
@@ -99,6 +108,7 @@ class ScriptType {
     ScriptTypeKind.indexCell => 'index',
     ScriptTypeKind.bool => 'bool',
     ScriptTypeKind.colour => 'colour',
+    ScriptTypeKind.uint32 => 'uint32',
     ScriptTypeKind.vector => 'vector<$vectorLength>',
     ScriptTypeKind.matrix => 'matrix<$matrixRows, $matrixColumns>',
     ScriptTypeKind.named => name!,

@@ -124,6 +124,13 @@ abstract final class ScriptDiagnostics {
   /// its body, is refused with `SCRIPT_COMPILE_NO_BACK_EDGE` and names the loop."
   static const noBackEdge = 'SCRIPT_COMPILE_NO_BACK_EDGE';
 
+  /// A literal in a `uint32` site is negative, fractional, or past 4294967295 (card t_537d3062).
+  static const uint32Range = 'SCRIPT_COMPILE_UINT32_RANGE';
+
+  /// An expression mixes a `uint32` with another type; no silent promotion exists (card
+  /// t_537d3062).
+  static const uint32Mix = 'SCRIPT_COMPILE_UINT32_MIX';
+
   // --- checks the document states without naming a code ----------------------------------------
 
   /// `Script Language.md:117`: "An index at or above the vector's n is an error, and nothing is

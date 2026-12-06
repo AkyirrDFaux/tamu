@@ -73,13 +73,13 @@ const _table = <_Case>[
   _Case(
     'type after const, with a struct declared above',
     'struct frame:\n\tnumber x\n\tnumber y\nconst | x = 1\nnumber q = x\n',
-    ['bool', 'colour', 'index', 'number', 'frame'],
+    ['bool', 'colour', 'index', 'number', 'uint32', 'frame'],
     compiles: 'number',
   ),
   _Case(
     'type at the start of a line',
     'number a = 1\n| q = 1\nnumber b = q\n',
-    ['bool', 'colour', 'index', 'number'],
+    ['bool', 'colour', 'index', 'number', 'uint32'],
     compiles: 'number',
   ),
 

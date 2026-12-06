@@ -533,6 +533,7 @@ List<String> _membersOf(ScriptType type, ScriptLexResult lexed) {
     case ScriptTypeKind.indexCell:
     case ScriptTypeKind.bool:
     case ScriptTypeKind.colour:
+    case ScriptTypeKind.uint32:
       return const [];
   }
 }
@@ -599,7 +600,7 @@ ScriptCompletionResult _typeCompletion(
     start: start,
     end: end,
     items: [
-      for (final name in const ['bool', 'colour', 'index', 'number'])
+      for (final name in const ['bool', 'colour', 'index', 'number', 'uint32'])
         ScriptCompletionItem(name, ScriptCompletionKind.type, 'type'),
       for (final name in structs)
         ScriptCompletionItem(name, ScriptCompletionKind.type, 'struct'),
@@ -681,6 +682,11 @@ List<String> _operatorsOf(ScriptType left) {
       return const ['==', '!=', '<', '<=', '>', '>=', '+', '-', '*', '/'];
     case ScriptTypeKind.indexCell:
       return const ['+', '-', '<', '<=', '>', '>=', '==', '!='];
+    case ScriptTypeKind.uint32:
+      // Only the operators the compile allows between two `uint32` values: `+` (the 32-bit add)
+      // and `%` (the remainder), plus the comparisons. `-` wraps below zero and `*`/`/` are
+      // Q16.16, so neither is offered (card t_537d3062, G3).
+      return const ['+', '%', '==', '!=', '<', '<=', '>', '>='];
     case ScriptTypeKind.vector:
     case ScriptTypeKind.matrix:
       return const ['+', '-', '.*', './'];

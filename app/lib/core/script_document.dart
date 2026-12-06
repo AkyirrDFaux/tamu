@@ -510,8 +510,12 @@ class _DraftPrinter {
       case DataType.number:
         return scriptQ16Text(_int32(bytes));
       case DataType.integer:
-      case DataType.uint32:
         return '${_int32(bytes)}';
+      case DataType.uint32:
+        // A `uint32` cell is the field's raw 32-bit word, so the value is read UNSIGNED: an
+        // `_int32` reading would print 4294967295 as -1 and the text would then refuse it as a
+        // negative literal (card t_537d3062, G3).
+        return '${uint32FromBytes(bytes)}';
       case DataType.bool_:
         return _int32(bytes) == 0 ? 'false' : 'true';
       case DataType.colour:
@@ -565,8 +569,9 @@ class _DraftPrinter {
       case DataType.number:
         return 'number';
       case DataType.integer:
-      case DataType.uint32:
         return 'index';
+      case DataType.uint32:
+        return 'uint32';
       case DataType.bool_:
         return 'bool';
       case DataType.colour:

@@ -641,6 +641,7 @@ class _ProgramFrontEnd {
       case ScriptTypeKind.indexCell:
       case ScriptTypeKind.bool:
       case ScriptTypeKind.colour:
+      case ScriptTypeKind.uint32:
         return 1;
       case ScriptTypeKind.vector:
         return type.vectorLength ?? 0;
@@ -817,6 +818,10 @@ class _ProgramFrontEnd {
     final supported =
         dataType == DataType.number ||
         dataType == DataType.integer ||
+        // A `Uint32` row (`PWM` field 1 `Duty`, a 0-100 % duty cycle) is its own type: one cell
+        // holding the field's raw 32-bit word, exactly as the Register reports it (card
+        // t_537d3062, G3).
+        dataType == DataType.uint32 ||
         dataType == DataType.bool_ ||
         dataType == DataType.colour ||
         dataType == DataType.vector ||
@@ -843,6 +848,9 @@ class _ProgramFrontEnd {
     return switch (dataType) {
       DataType.number => const ScriptType.number(),
       DataType.integer => const ScriptType.index(),
+      // 1:1 with the register: the field's four bytes ARE the cell, so there is no `index` view
+      // and no conversion (card t_537d3062, G3).
+      DataType.uint32 => const ScriptType.uint32(),
       DataType.bool_ => const ScriptType.bool(),
       DataType.colour => const ScriptType.colour(),
       DataType.enum_ => const ScriptType.index(),
@@ -892,6 +900,9 @@ class _ProgramFrontEnd {
     final supported =
         dataType == DataType.number ||
         dataType == DataType.integer ||
+        // A `Uint32` row is a 32-bit integer cell, so a store to it is exact (card t_537d3062,
+        // G3); its fractional literal is refused by `_literal`'s whole-index rule, never rounded.
+        dataType == DataType.uint32 ||
         dataType == DataType.bool_ ||
         dataType == DataType.colour ||
         dataType == DataType.vector ||
@@ -1316,6 +1327,11 @@ class _ProgramFrontEnd {
       ScriptTypeKind.indexCell => number.toInt(),
       ScriptTypeKind.bool => number == 0 ? 0 : 1,
       ScriptTypeKind.colour => _colourWordOf(value, number, line),
+      ScriptTypeKind.uint32 => _uint32Word(
+        number,
+        value is ScriptLiteral ? value.source : '$number',
+        line,
+      ),
       _ => malformed(line, 'a ${type.text} constant is not one cell'),
     };
   }
@@ -1436,10 +1452,57 @@ DataType _programDataType(ScriptType type) => switch (type.kind) {
   ScriptTypeKind.indexCell => DataType.integer,
   ScriptTypeKind.bool => DataType.bool_,
   ScriptTypeKind.colour => DataType.colour,
+  ScriptTypeKind.uint32 => DataType.uint32,
   ScriptTypeKind.vector => DataType.vector,
   ScriptTypeKind.matrix => DataType.vector,
   ScriptTypeKind.named => DataType.vector,
 };
+
+/// The top of a `uint32` cell: one raw 32-bit unsigned word (card t_537d3062, G3).
+const int scriptUint32Max = 0xFFFFFFFF;
+
+/// The top of the range the VM's comparisons ORDER, which is the signed reading of a cell.
+///
+/// `ScrOpLess` and its three siblings cast both operands to `int32_t`
+/// (`Core/Services/ScriptInterp.h:608`), so a `uint32` above 2147483647 compares as negative.
+/// Equality is exact over the whole unsigned range; an ORDERING against a literal above this is
+/// refused, because the literal's value is known and the instruction cannot order it (card
+/// t_537d3062, G3).
+const int scriptUint32OrderMax = 0x7FFFFFFF;
+
+/// The word a `uint32` literal names, or a [ScriptCompileFault.uint32Range] refusal naming the
+/// value it cannot hold.
+///
+/// A `uint32` cell is a whole 32-bit unsigned value: a negative literal and a fractional one have
+/// no `uint32` value, and one past 4294967295 would wrap. All three are refused, so a write never
+/// rounds or wraps silently (card t_537d3062, G3).
+int _uint32Word(num number, String written, int line) {
+  if (number < 0) {
+    throw ScriptCompileRefused(
+      ScriptCompileFault.uint32Range,
+      line,
+      'the literal $written is below zero, and a `uint32` cell holds 0 to 4294967295: a negative '
+      'value has no `uint32` representation and would wrap (Script Language.md "Types")',
+    );
+  }
+  if (number != number.truncateToDouble()) {
+    throw ScriptCompileRefused(
+      ScriptCompileFault.uint32Range,
+      line,
+      'the literal $written is not a whole number, and a `uint32` cell holds a whole 32-bit '
+      'unsigned value: it would have to round (Script Language.md "Types")',
+    );
+  }
+  if (number > scriptUint32Max) {
+    throw ScriptCompileRefused(
+      ScriptCompileFault.uint32Range,
+      line,
+      'the literal $written is above 4294967295, the top of a `uint32` cell: writing it would '
+      'wrap (Script Language.md "Types")',
+    );
+  }
+  return number.toInt();
+}
 
 /// The opcode each arithmetic or comparison operator of the language names.
 ///
@@ -2231,6 +2294,14 @@ class _ProgramEmitter {
       _emit('Not');
       return;
     }
+    if (_representationOf(expression, ctx) == DataType.uint32) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.uint32Mix,
+        expression.line,
+        'a `uint32` is not a condition: it holds a raw 32-bit unsigned value, not a 0/1 `bool`, '
+        'and `ToBool` would silently reinterpret it. Write `value != 0` (card t_537d3062, G3)',
+      );
+    }
     _value(expression, ctx, want: DataType.bool_);
   }
 
@@ -2271,6 +2342,14 @@ class _ProgramEmitter {
   DataType _comparisonRepresentation(ScriptBinary expression, _Ctx ctx) {
     final left = _representationOf(expression.left, ctx);
     final right = _representationOf(expression.right, ctx);
+    if (left == DataType.uint32 || right == DataType.uint32) {
+      final other = left == DataType.uint32 ? right : left;
+      if (other != null && other != DataType.uint32) {
+        _refuseMix(expression, other);
+      }
+      _checkUint32Ordering(expression);
+      return DataType.uint32;
+    }
     if (left == DataType.number || right == DataType.number) {
       return DataType.number;
     }
@@ -2278,6 +2357,56 @@ class _ProgramEmitter {
       return DataType.integer;
     }
     return DataType.integer;
+  }
+
+  /// The type name a refusal prints for [type], in the language's own spelling.
+  static String _representationName(DataType type) => switch (type) {
+    DataType.number => 'number',
+    DataType.integer => 'index',
+    DataType.bool_ => 'bool',
+    DataType.colour => 'colour',
+    DataType.uint32 => 'uint32',
+    _ => type.name,
+  };
+
+  /// A `uint32` operand mixed with [other] (`number`, `index`, `bool` or `colour`) is refused,
+  /// naming the conversion the expression would need (card t_537d3062, G3).
+  ///
+  /// There is no silent promotion either way: a `uint32` cell is the register's raw 32-bit word,
+  /// and `IntToNumber`/`NumberToInt` (Q16.16) or `ToBool` would change the value. The language has
+  /// no cast, so the operands must be written as `uint32` values - a `uint32` variable or a
+  /// literal in 0..4294967295.
+  Never _refuseMix(ScriptBinary expression, DataType other) => throw ScriptCompileRefused(
+    ScriptCompileFault.uint32Mix,
+    expression.line,
+    '`${expression.opText}` mixes `uint32` with `${_representationName(other)}`: a `uint32` cell '
+    'holds a raw 32-bit unsigned word and a `${_representationName(other)}` holds its own '
+    'representation, and no expression converts between them (the conversion would be '
+    '${other == DataType.number || other == DataType.colour ? '`NumberToInt`/`IntToNumber`' : other == DataType.bool_ ? '`ToBool`' : '`IntToNumber`'}). '
+    'Write both operands as `uint32` - a `uint32` variable or a literal in 0..4294967295',
+  );
+
+  /// An ORDERING against a literal above 2147483647 is refused: the VM compares cells as signed
+  /// 32-bit (`ScrOpLess`, `Core/Services/ScriptInterp.h:608`), so such a literal would order as a
+  /// negative number. Equality is exact over the whole unsigned range and is not refused (card
+  /// t_537d3062, G3).
+  void _checkUint32Ordering(ScriptBinary expression) {
+    if (expression.op == ScriptBinaryOp.equal ||
+        expression.op == ScriptBinaryOp.notEqual) {
+      return;
+    }
+    for (final side in [expression.left, expression.right]) {
+      if (side is! ScriptLiteral) continue;
+      final value = side.number;
+      if (value == null || value <= scriptUint32OrderMax) continue;
+      throw ScriptCompileRefused(
+        ScriptCompileFault.uint32Range,
+        expression.line,
+        'the literal ${side.source} is above 2147483647, and `${expression.opText}` orders a '
+        '`uint32` with the VM\'s signed 32-bit comparison, so it would read as negative: compare '
+        'it with `==`/`!=`, which are exact over 0..4294967295, or order it below 2147483648',
+      );
+    }
   }
 
   // -- values ---------------------------------------------------------------------------------
@@ -2315,6 +2444,22 @@ class _ProgramEmitter {
           _condition(unary, ctx);
           _coerce(DataType.bool_, want, expression.line);
         } else {
+          // Unary `-` on a `uint32` would wrap below zero, which the type has no value for. A
+          // negative literal in a `uint32` site refuses the same way (card t_537d3062, G3).
+          if (want == DataType.uint32 ||
+              _representationOf(unary.operand, ctx) == DataType.uint32) {
+            final operand = unary.operand;
+            final written = operand is ScriptLiteral
+                ? '-${operand.source}'
+                : 'the negation of a `uint32`';
+            throw ScriptCompileRefused(
+              ScriptCompileFault.uint32Range,
+              expression.line,
+              'the value $written is below zero, and a `uint32` cell holds 0 to 4294967295: a '
+              'negative value has no `uint32` representation and would wrap (Script Language.md '
+              '"Types")',
+            );
+          }
           _value(unary.operand, ctx, want: want);
           _emit('Negate');
         }
@@ -2343,11 +2488,15 @@ class _ProgramEmitter {
     final value = literal.number!;
     switch (want ?? DataType.number) {
       case DataType.integer:
-      case DataType.uint32:
         if (value != value.truncateToDouble()) {
           _refuse(line, 'the literal ${literal.source} is not a whole index');
         }
         _pushLiteral(value.toInt());
+      case DataType.uint32:
+        // A `uint32` cell is the field's raw 32-bit word: a negative or fractional literal has no
+        // value there, and one past 4294967295 would wrap, so each is a named refusal rather
+        // than a conversion (card t_537d3062, G3).
+        _pushLiteral(_uint32Word(value, literal.source, line));
       case DataType.bool_:
         _pushLiteral(value == 0 ? 0 : 1);
       case DataType.colour:
@@ -2379,20 +2528,32 @@ class _ProgramEmitter {
       _coerce(DataType.bool_, want, expression.line);
       return;
     }
+    final uint32 = _uint32Arithmetic(expression, ctx);
     final DataType representation;
     switch (expression.op) {
       case ScriptBinaryOp.multiply:
       case ScriptBinaryOp.divide:
+        if (uint32 != null) {
+          throw ScriptCompileRefused(
+            ScriptCompileFault.uint32Mix,
+            expression.line,
+            '`${expression.opText}` between `uint32` values is refused: `Multiply` and `Divide` '
+            'are Q16.16, so they would reinterpret the raw 32-bit word. `+` and `%` are the '
+            'arithmetic a `uint32` has (Script Language.md "Types")',
+          );
+        }
         // The fixed-point words read Q16.16 (`Script.md:121-122`).
         representation = DataType.number;
       case ScriptBinaryOp.modulo:
         // `%` is the VM's `Modulo`: the remainder of the two cells' own 32-bit words, so two
         // `index` operands keep their representation and anything else is Q16.16
-        // (`Script.md:113`; the remainder of two Q16.16 words is the Q16.16 remainder).
-        representation = _arithmeticRepresentation(expression, ctx, want);
+        // (`Script.md:113`; the remainder of two Q16.16 words is the Q16.16 remainder). Two
+        // `uint32` operands keep the type, and the remainder is below the divisor (card
+        // t_537d3062, G3).
+        representation = uint32 ?? _arithmeticRepresentation(expression, ctx, want);
       case ScriptBinaryOp.add:
       case ScriptBinaryOp.subtract:
-        representation = _arithmeticRepresentation(expression, ctx, want);
+        representation = uint32 ?? _arithmeticRepresentation(expression, ctx, want);
       default:
         _refuse(expression.line, '`${expression.opText}` has no value lowering');
     }
@@ -2430,6 +2591,32 @@ class _ProgramEmitter {
       return;
     }
     into.add(expression);
+  }
+
+  /// The representation a `+`/`-`/`%` over a `uint32` operand must use, or null when neither
+  /// operand is a `uint32`.
+  ///
+  /// The rules are the type's own (card t_537d3062, G3): `+` is the 32-bit add and `%` the raw
+  /// remainder, so both are allowed with a whole literal or another `uint32`; `-` is refused
+  /// outright because it can fall below zero, which a `uint32` has no value for; and a `number`,
+  /// `index`, `bool` or `colour` operand is refused with the conversion named.
+  DataType? _uint32Arithmetic(ScriptBinary expression, _Ctx ctx) {
+    final left = _representationOf(expression.left, ctx);
+    final right = _representationOf(expression.right, ctx);
+    if (left != DataType.uint32 && right != DataType.uint32) return null;
+    final other = left == DataType.uint32 ? right : left;
+    if (other != null && other != DataType.uint32) {
+      _refuseMix(expression, other);
+    }
+    if (expression.op == ScriptBinaryOp.subtract) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.uint32Range,
+        expression.line,
+        '`-` between `uint32` values is refused: the result can fall below zero, and a `uint32` '
+        'cell holds 0 to 4294967295, so it would wrap. `+` and `%` are the operators it has',
+      );
+    }
+    return DataType.uint32;
   }
 
   DataType _arithmeticRepresentation(
@@ -2864,6 +3051,11 @@ class _ProgramEmitter {
       ScriptTypeKind.indexCell => number.toInt(),
       ScriptTypeKind.bool => number == 0 ? 0 : 1,
       ScriptTypeKind.colour => number.toInt(),
+      ScriptTypeKind.uint32 => _uint32Word(
+        number,
+        value is ScriptLiteral ? value.source : '$number',
+        line,
+      ),
       _ => _refuse(line, 'a ${type.text} element is not one cell'),
     };
   }

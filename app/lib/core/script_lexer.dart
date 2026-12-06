@@ -23,6 +23,7 @@ const Set<String> scriptScalarTypeNames = {
   'index',
   'bool',
   'colour',
+  'uint32',
 };
 
 /// Every type name that starts a `variable` line, `vector` included.
@@ -521,6 +522,8 @@ ScriptType? scriptTypeNamed(String name, Set<String> structNames) {
       return const ScriptType.bool();
     case 'colour':
       return const ScriptType.colour();
+    case 'uint32':
+      return const ScriptType.uint32();
   }
   if (structNames.contains(name)) return ScriptType.named(name);
   return null;

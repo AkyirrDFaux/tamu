@@ -166,6 +166,8 @@ ScriptDocumentRefusal scriptDocumentRefusalOf(ScriptCompileRefused refused) =>
 /// The faults whose `item` is the 1-based source line the refusal came from.
 bool _itemIsALine(ScriptCompileFault fault) => switch (fault) {
   ScriptCompileFault.malformedSource ||
+  ScriptCompileFault.uint32Range ||
+  ScriptCompileFault.uint32Mix ||
   ScriptCompileFault.unresolvedBinding ||
   ScriptCompileFault.ambiguousName ||
   ScriptCompileFault.bindingType ||
