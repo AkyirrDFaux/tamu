@@ -302,7 +302,7 @@ void main() {
       // ignore: avoid_print
       print(
         '--- five cross-script links, ${body.image.length} B\n'
-        'links: ${[for (var i = 0; i < body.source.bindings.length; i++) '${i}:${body.source.bindings[i].target.toRadixString(16)}/${body.source.bindings[i].length}B'].join(' ')}\n'
+        'links: ${[for (var i = 0; i < body.source.bindings.length; i++) '$i:${body.source.bindings[i].target.toRadixString(16)}/${body.source.bindings[i].length}B'].join(' ')}\n'
         '${listing(body.image)}',
       );
     });
