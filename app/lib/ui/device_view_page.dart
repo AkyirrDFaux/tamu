@@ -11,6 +11,7 @@ import '../core/types.dart';
 import '../core/wifi_settings.dart' show hasWifiSettingsBlock;
 import 'ble_security_page.dart';
 import 'dialogs.dart';
+import 'di_controls_page.dart';
 import 'formatters.dart';
 import 'log_page.dart';
 import 'register_page.dart';
@@ -318,6 +319,16 @@ class _DeviceViewPageState extends State<DeviceViewPage>
                               0,
                         ),
                       ),
+                      // The .DI controls layer (core/di_file.dart): the controls a device's own
+                      // `.DI` file describes over its DYNAMIC blocks. Only a device with dynamic
+                      // memory can carry one, so a static-only device shows no Controls tile.
+                      if (entry.capabilities & Capability.dynamicMemory != 0)
+                        _serviceTile(
+                          context,
+                          Icons.tune,
+                          'Controls',
+                          () => DiControlsPage(deviceId: widget.deviceId),
+                        ),
                       _serviceTile(
                         context,
                         Icons.save_outlined,
