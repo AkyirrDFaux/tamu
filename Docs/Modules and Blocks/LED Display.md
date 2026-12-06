@@ -5,7 +5,7 @@ Contains the overall settings.
 | Name                    | F.K | Flags | Size      | Note |
 | ----------------------- | --- | ----- | --------- | ---- |
 | Brightness              | 0   |       | Number    | 0-100 %; mapped linearly onto the layout's brightness limit |
-| Offset                  | 1   | P     | `Matrix<2,3>` | A transformation that defines the 0,0 screen position and the default rotation |
+| Offset                  | 1   | P     | `Matrix<2,3>` | A transformation that defines the 0,0 screen position and the default rotation. It is 24 B, not 28: a matrix field is exactly its cells, with no prefix. |
 | Render Block Index | 2   | P     | `Index`   | Index of the block containing shapes, textures and effects; -1 renders nothing |
 | Layout File Name        | 3   | TR, P | `Filename` | The file containing the layout |
 | Refresh Rate            | 4   | RO    | Number    | In FPS, averaged |

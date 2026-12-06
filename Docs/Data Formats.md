@@ -9,8 +9,8 @@ The data types used across the protocol, with their enum value and encoding. A t
 | `Bool`         | 0x04  | true or false.                                                           |
 | `Index`        | 0x05  | A 32bit signed integer.                                                  |
 | `Number`       | 0x06  | A signed 16.16 fixed point value.                                        |
-| `Vector`       | 0x07  | A 1D array of `Number`, templated as `Vector<N>`.                        |
-| `Matrix`       | 0x08  | A 2D array of `Number`, templated as `Matrix<N,M>`.                      |
+| `Vector`       | 0x01nn | A 1D array of `Number`, templated as `Vector<N>`: `0x0100 \| n`, n = the element count, 1..255. The field is n x 4 bytes, with no prefix. |
+| `Matrix`       | 0x02rc | A 2D array of `Number`, templated as `Matrix<N,M>`: `0x0200 \| (r-1) << 4 \| (c-1)`, rows and cols 1..16, and `0x02FF` is 16 x 16. The field is r x c x 4 bytes, with no prefix: a 2x3 field is 24 B, not 28. |
 | `Colour`       | 0x09  | Four `uint8` values, RGBA.                                               |
 | `Text`         | 0x0A  | A variable-size character array.                                         |
 | `Filename`     | 0x0B  | 8 characters.                                                            |
@@ -20,9 +20,13 @@ The data types used across the protocol, with their enum value and encoding. A t
 | `BlockInfo`    | 0x10  | A 32-bit register pointer: 10-bit type, 6-bit instance, 8-bit field and 8-bit key.                                           |
 | `Char`         | 0x11  | One character, an element of a `Name`.                                   |
 | `Name`         | 0x12  | 16 characters. The reusable type for any 16-character name.              |
-| `UnknownKeyed` | 0x100 | The generic dictionary marker.                                           |
-| `Geometry`     | 0x101 | A dictionary describing a geometric shape.                               |
-| `Texture`      | 0x102 | A dictionary describing a texture.                                       |
+| `UnknownKeyed` | 0x1000 | The generic dictionary marker.                                           |
+| `Geometry`     | 0x1001 | A dictionary describing a geometric shape.                               |
+| `Texture`      | 0x1002 | A dictionary describing a texture.                                       |
+
+`ValueInfo.Type` is the full 16-bit value: nothing else lives in the field, and the whole word is the type. `ValueInfo.Size` is the value's byte length and must agree with a shaped type - a vector of n is 4n bytes and a matrix of r x c is 4rc - and a `Size` that disagrees with the shape is refused, not trusted.
+
+`Vector` and `Matrix` were `0x07` and `0x08`, and those codes are retired: a row that still carries one is a scalar of a type the list no longer defines, never a container. A stored table is rewritten with the new code, not reinterpreted, so a setup upload re-saves every `.DT_XX` and the setup archive's copy.
 ### ID
 A device ID is 16 bits, of which 6 bits are the net and 10 bits are the device.
 
