@@ -139,8 +139,8 @@ void DispatchPacket(const PacketFrame &Frame)
             DeviceLog("DISP", "dispatch Script cid=%d", Cid);
             // Management CIDs 0-7 belong to the new loader and VM
             // (Core/Services/ScriptManage.h, bound in ScriptDevice.h). The previous format's
-            // service is still compiled for the retired Scripts register range, but it no longer
-            // answers a command: it loads nothing and ticks nothing.
+            // service loads nothing and ticks nothing any more, and its Register exposure went
+            // with the Scripts range (card t_0f9e4c89), so it answers no command at all.
             ScriptMgmt.Handle(Frame);
 #endif
             break;

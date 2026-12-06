@@ -44,31 +44,27 @@ enum class DynamicCid : uint8_t {
 };
 
 // ===== Block type ranges (Docs/Services/Register.md "Block types") =====
-// Dynamic and Scripts each own four consecutive types ("banks"), 64 instances per type, so a
-// global 0..255 index maps to (bank, instance) = (index / 64, index % 64).
+// Dynamic owns four consecutive types ("banks"), 64 instances per type, so a global 0..255 index
+// maps to (bank, instance) = (index / 64, index % 64).
+//
+// The Scripts range (0x3F4-0x3F7) is retired and has no constants here any more: a script's inputs
+// and outputs are its own memory, so no block type there names anything, and a BlockInfo in that
+// range resolves like any other unregistered type - it does not (see RegisterEnumerate.h). 0x3F8
+// and above are reserved by the spec for the same reason: nothing in the tree reads a block type
+// there.
 namespace BlockTypeRange {
 constexpr uint16_t DynamicBase  = 0x3F0;
 constexpr uint16_t DynamicCount = 4;
-constexpr uint16_t ScriptBase   = 0x3F4;
-constexpr uint16_t ScriptCount  = 4;
-// 0x3F8 and above are reserved by the spec: no block type there is addressable, so nothing in the
-// tree reads a "ReservedBase" - the range only has to stay empty (Docs/Services/Register.md).
 constexpr uint16_t Instances    = 64; // BlockInstance is 6 bits
 constexpr uint8_t  BankShift    = 6;  // instance bits
 
 inline bool IsDynamic(uint16_t Type) { return Type >= DynamicBase && Type < DynamicBase + DynamicCount; }
-inline bool IsScript(uint16_t Type)  { return Type >= ScriptBase  && Type < ScriptBase  + ScriptCount; }
 inline uint16_t BankOf(uint16_t Type) { return (uint16_t)(Type & (DynamicCount - 1)); }
 inline uint16_t DynamicType(uint16_t Bank) { return (uint16_t)(DynamicBase + (Bank & (DynamicCount - 1))); }
-inline uint16_t ScriptType(uint16_t Bank)  { return (uint16_t)(ScriptBase  + (Bank & (ScriptCount - 1))); }
 inline uint16_t GlobalIndex(uint16_t Bank, uint8_t Instance) { return (uint16_t)((Bank << BankShift) | (Instance & 0x3F)); }
 
 // The single global dynamic index (0..255) addressed by a banked dynamic BlockInfo.
 inline uint16_t DynamicGlobal(uint16_t Type, uint8_t Instance) { return GlobalIndex(BankOf(Type), Instance); }
-// The single global script index (0..255) addressed by a banked script BlockInfo.
-inline uint16_t ScriptGlobal(uint16_t Type, uint8_t Instance) { return GlobalIndex(Type - ScriptBase, Instance); }
-// The banked script block type that owns global index `global`.
-inline uint16_t ScriptTypeOf(uint16_t Global) { return ScriptType((uint16_t)(Global >> BankShift)); }
 }
 
 // Find static block index from Type+Instance.

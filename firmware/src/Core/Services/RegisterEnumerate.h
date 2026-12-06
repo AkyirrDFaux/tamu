@@ -9,13 +9,15 @@
 //   (empty)                      -> the present block types, one packed word each:
 //                                   (type << 6) | maximum instance
 //                                   A type with no instances is omitted (dynamic memory with no
-//                                   blocks); scripts are omitted too - the app reads their loaded
-//                                   slots from the Script service's CID 0.
-//   (type << 6) | instance       -> that block's Field&Key words (field << 8 | key), ascending.
+//                                   blocks).
+//   (type << 6) | instance       -> that block's Field&Keys (field << 8 | key), ascending.
 //                                   Static and System blocks share their type's schema, so their
 //                                   list is type-invariant (the instance is accepted and
-//                                   ignored, and the app caches it per type); dynamic blocks and
-//                                   loaded scripts are per instance.
+//                                   ignored, and the app caches it per type); a dynamic block is
+//                                   per instance.
+//
+// A type in the retired Scripts range (0x3F4-0x3F7) is neither of the above: it is not a block
+// any more, so it falls through to the static lookup and answers an empty list.
 //
 // Every list kind is described by one `EnumSrc` tag plus a context pointer and routed through a
 // *single* streaming loop. That matters on the 16 KB CH32 node: a per-kind template would inline
@@ -67,18 +69,6 @@ inline uint16_t RegisterService::EnumTypeCount() {
     return Count;
 }
 
-#ifdef USE_SCRIPTS
-inline uint16_t RegisterService::EnumScriptWord(uint16_t Inst, uint16_t i) {
-    uint16_t Seen = 0;
-    for (uint16_t Field = 0; Field <= SCRIPT_FIELD_OUTPUT; Field++) {
-        uint8_t Keys = Script.KeyCount(Inst, (uint8_t)Field);
-        for (uint8_t k = 0; k < Keys; k++)
-            if (Seen++ == i) return MakeFieldKey((uint8_t)Field, k);
-    }
-    return 0;
-}
-#endif
-
 // The word at index `i` of the requested list, or 0 past its end. Out of line so LTO cannot
 // clone the streamer's loop once per list kind (which re-inflates it to the pre-refactor size).
 __attribute__((noinline)) inline uint16_t RegisterService::EnumWord(EnumSrc Src, const void *Ctx, uint16_t i) {
@@ -94,10 +84,6 @@ __attribute__((noinline)) inline uint16_t RegisterService::EnumWord(EnumSrc Src,
         const DynamicBlockDescriptor *Block = (const DynamicBlockDescriptor *)Ctx;
         return Block->Table[i].FieldKey;
     }
-#endif
-#ifdef USE_SCRIPTS
-    case EnumSrc::Script:
-        return EnumScriptWord(*(const uint16_t *)Ctx, i);
 #endif
     default:
         break;
@@ -181,8 +167,8 @@ inline void RegisterService::HandleEnumerateFields(const PacketFrame &Frame) {
     uint16_t packed = LoadUnaligned<uint16_t>(Frame.Payload);
     uint16_t Type = (packed >> 6) & 0x3FF;
     uint8_t Inst = (uint8_t)(packed & 0x3F);
-    uint16_t Gi = 0; // the global index of a banked (script/dynamic) block; ctx points at it
-    (void)Inst; (void)Gi; // unused when neither USE_SCRIPTS nor USE_DYNAMIC_BLOCKS is set
+    uint16_t Gi = 0; // the global index of a dynamic block; ctx points at it
+    (void)Inst; (void)Gi; // unused when USE_DYNAMIC_BLOCKS is not set
     EnumSrc Src = EnumSrc::System; // overridden below; unused for a zero-count reply
     const void *Ctx = nullptr;
     uint16_t Count = 0;
@@ -190,16 +176,6 @@ inline void RegisterService::HandleEnumerateFields(const PacketFrame &Frame) {
     if (Type == 0) { // the System block: virtual, its schema is the fixed System_Entries
         Src = EnumSrc::System;
         Count = SystemEntryCount;
-#ifdef USE_SCRIPTS
-    } else if (BlockTypeRange::IsScript(Type)) { // a loaded script: its inputs and outputs, per instance
-        Gi = BlockTypeRange::ScriptGlobal(Type, Inst);
-        LoadedScript *Loaded = Script.Active(Gi);
-        if (Loaded) {
-            Src = EnumSrc::Script;
-            Ctx = &Gi;
-            Count = (uint16_t)(Loaded->InCount + Loaded->OutCount);
-        }
-#endif
 #ifdef USE_DYNAMIC_BLOCKS
     } else if (BlockTypeRange::IsDynamic(Type)) { // a dynamic block: its live entries, per instance
         Gi = BlockTypeRange::DynamicGlobal(Type, Inst);

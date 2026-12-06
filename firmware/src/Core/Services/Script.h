@@ -2,17 +2,21 @@
 
 // Script service (Docs/Services/Script.md).
 //
-// SCR_XXX file parsing, the loaded-script registry, Register exposure (the Scripts range
-// 0x3F4-0x3F7), management commands 0x0500-0x0507, and the execution engine: preloaded
-// instructions, line/block tables, the VM and its state machine. The opcode/symbol encoding
-// is an internal convention shared with the app's script_instructions.dart.
+// SCR_XXX file parsing, the loaded-script registry, management commands 0x0500-0x0507, and the
+// execution engine: preloaded instructions, line/block tables, the VM and its state machine. The
+// opcode/symbol encoding is an internal convention shared with the app's script_instructions.dart.
+//
+// No Range is exposed: a script's inputs and outputs are its own memory, not Register rows (the
+// Scripts range 0x3F4-0x3F7 is retired - Docs/Services/Register.md), so nothing enumerates, reads
+// or writes a `Script.<slot>` block. What the device serves for a script is the new manager's
+// CIDs (Core/Services/ScriptManage.h): the slot map, load/unload, the report record and cells.
 //
 // The whole service is ONE class (ScriptService) with a single instance (`Script`). The former
 // file-scope statics are now private data members and the former free functions private member
 // methods, defined in the split files included after the class so the service stays a single
 // translation unit:
 //   ScriptDefs.h    constants, tables, the loaded-script registry types
-//   ScriptProgram.h SCR_XXX parsing, program compilation, registry/entry access
+//   ScriptProgram.h SCR_XXX parsing, program compilation, registry access
 //   ScriptVm.h      symbol resolution, values, assignment
 //   ScriptExpr.h    infix expression evaluation (Set)
 //   ScriptPow.h     base ^ exp, and its domain rule (free functions, host-testable)
@@ -27,8 +31,9 @@
 // (Core/Services/ScriptLoader.h). The management CIDs, the pass and the boot load are now the
 // loader's and the interpreter's (Core/Services/ScriptManage.h, bound to the device in
 // ScriptDevice.h); what is left in this class is the previous format's engine, which nothing loads
-// and nothing ticks any more and which is reached only by the retired Scripts register range
-// (RegisterDispatch/Read/Write/Enumerate). It is kept until that range and this class go together.
+// and nothing ticks any more. Its Register exposure was removed with the Scripts range (card
+// t_0f9e4c89), so the only entry point left is Dispatcher.h's script-instance reply routing
+// (Script.HandleResponse). It is kept until this class goes.
 //
 // The interpreter (Core/Services/ScriptInterp.h) rides here for the same reason: it must compile
 // for the target from either entry point.
@@ -50,18 +55,15 @@ class ScriptService
 {
 public:
     // Called directly across the tree: the Dispatcher (HandleResponse), the device main loops
-    // (Tick, BootLoad) and the Register service (Active, KeyCount, GetIoPointer, GetEntry,
-    // SetEntry). The management CIDs are NOT here: they belong to the new service
-    // (Core/Services/ScriptManage.h), which the Dispatcher routes to.
+    // (Tick, BootLoad). The management CIDs are NOT here: they belong to the new service
+    // (Core/Services/ScriptManage.h), which the Dispatcher routes to. Neither are the I/O rows:
+    // a script's inputs and outputs are its own memory, not Register content (the Scripts range
+    // 0x3F4-0x3F7 is retired - Docs/Services/Register.md), and ScriptDevice.h binds a script to
+    // the register fields it links instead.
     void HandleResponse(const PacketFrame &Frame);
     void Tick(uint32_t NowMs);
     void BootLoad();
     LoadedScript *Active(uint16_t Slot);
-    uint8_t KeyCount(uint16_t Slot, uint8_t Field);
-    bool GetIoPointer(uint16_t Slot, uint8_t Field, uint8_t Key, ValueInfo &Meta, void *&Data);
-    bool GetEntry(uint16_t Slot, uint8_t Field, uint8_t Key, ValueInfo &Meta, uint8_t *Vbuf, uint8_t &Vsz);
-    bool SetEntry(uint16_t Slot, uint8_t Field, uint8_t Key, const ValueInfo &Meta,
-                  const uint8_t *Val, uint16_t Vlen);
 
 private:
     // ===== Loaded-script registry (was a file-scope static array) =====

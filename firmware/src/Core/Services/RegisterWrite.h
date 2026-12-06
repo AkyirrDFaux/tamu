@@ -32,15 +32,6 @@ inline void RegisterService::HandleDynamicBlockWrite(const PacketFrame &Frame, u
 }
 #endif
 
-#ifdef USE_SCRIPTS
-// Writes a script input (field 1) or variable (field 3) entry.
-inline void RegisterService::HandleScriptBlockWrite(const PacketFrame &Frame, uint16_t Inst, uint8_t Field, uint8_t Key, const ValueInfo *Desc, const uint8_t *Val, uint16_t Vlen) {
-    if (!Script.Active(Inst)) { RespondStatus(Frame,false); return; }
-    if (!Script.SetEntry(Inst, Field, Key, *Desc, Val, Vlen)) { RespondStatus(Frame,false); return; }
-    SendResponse(Frame, Frame.Payload, PayloadBytes(Frame));
-}
-#endif
-
 inline void RegisterService::HandleStaticBlockWrite(const PacketFrame &Frame, uint16_t Type, uint8_t Inst, uint8_t Field, uint8_t Key, const ValueInfo *Desc, const uint8_t *Val, uint16_t Vlen) {
     const StaticBlockDescriptor *Blk = FindBlock(Type, Inst);
     if(!Blk) { RespondStatus(Frame,false); return; }

@@ -28,7 +28,7 @@
 
 // Which list is being streamed (defined here so the class declaration can name it; the
 // enumerate part of the service uses it).
-enum class EnumSrc : uint8_t { System, Static, Dynamic, Script };
+enum class EnumSrc : uint8_t { System, Static, Dynamic };
 
 // Register service: the command handlers and their shared helpers, one instance per binary.
 class RegisterService
@@ -86,9 +86,6 @@ private:
     // Enumerate - CID 0/1 (RegisterEnumerate.h).
     uint16_t EnumTypeWordOf(uint16_t Type, size_t Instances);
     uint16_t EnumTypeCount();
-#ifdef USE_SCRIPTS
-    uint16_t EnumScriptWord(uint16_t Inst, uint16_t i);
-#endif
     uint16_t EnumWord(EnumSrc Src, const void *Ctx, uint16_t i);
     void SendU16Stream(const PacketFrame &Frame, uint16_t Count, EnumSrc Src, const void *Ctx);
     void SendTypeWordsStream(const PacketFrame &Frame);
@@ -102,10 +99,6 @@ private:
     void HandleDynamicBlockRead(const PacketFrame &Frame, uint32_t Bi, uint16_t Inst,
                                 uint8_t Field, uint8_t Key);
 #endif
-#ifdef USE_SCRIPTS
-    void HandleScriptBlockRead(const PacketFrame &Frame, uint32_t Bi, uint16_t Inst,
-                               uint8_t Field, uint8_t Key);
-#endif
     void HandleStaticBlockRead(const PacketFrame &Frame, uint32_t Bi, uint16_t Type,
                                uint8_t Inst, uint8_t Field, uint8_t Key);
 
@@ -114,11 +107,6 @@ private:
     void HandleDynamicBlockWrite(const PacketFrame &Frame, uint16_t Inst, uint8_t Field,
                                  uint8_t Key, const ValueInfo *Desc, const uint8_t *Val,
                                  uint16_t Vlen);
-#endif
-#ifdef USE_SCRIPTS
-    void HandleScriptBlockWrite(const PacketFrame &Frame, uint16_t Inst, uint8_t Field,
-                                uint8_t Key, const ValueInfo *Desc, const uint8_t *Val,
-                                uint16_t Vlen);
 #endif
     void HandleStaticBlockWrite(const PacketFrame &Frame, uint16_t Type, uint8_t Inst,
                                 uint8_t Field, uint8_t Key, const ValueInfo *Desc,

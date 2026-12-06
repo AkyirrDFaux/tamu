@@ -265,6 +265,13 @@ static uint32_t ReadValue(const uint8_t *Data, uint8_t Size) {
     return V;
 }
 
+// A loaded script's I/O is its own memory: the Scripts register range is retired, so nothing
+// serves a `Script.<slot>` row over the Register any more and a test reads the row where the VM
+// holds it - the script's IoSpace, at the offset its own prefix-sum table gives.
+static uint32_t OutValue(LoadedScript *S, uint8_t k) {
+    return k < S->OutCount ? ReadValue(S->IoSpace + S->OutputOffset(k), S->OutMeta[k].Size) : 0;
+}
+
 static void DumpTick(uint32_t Tick)
 {
     printf("t=%02u", (unsigned)Tick);
@@ -272,13 +279,8 @@ static void DumpTick(uint32_t Tick)
         LoadedScript *S = Script.Active(Slot);
         if (!S) { printf(" | s%u=none", (unsigned)Slot); continue; }
         printf(" | s%u=st%u/ic%u", (unsigned)Slot, (unsigned)S->State, (unsigned)S->Ic);
-        for (uint8_t k = 0; k < S->OutCount; k++) {
-            ValueInfo Info;
-            uint8_t Vbuf[8] = {0};
-            uint8_t Vsz = 0;
-            if (!Script.GetEntry(Slot, SCRIPT_FIELD_OUTPUT, k, Info, Vbuf, Vsz)) continue;
-            printf(" o%u=%u", (unsigned)k, (unsigned)ReadValue(Vbuf, Vsz));
-        }
+        for (uint8_t k = 0; k < S->OutCount; k++)
+            printf(" o%u=%u", (unsigned)k, (unsigned)OutValue(S, k));
         for (uint8_t k = 0; k < S->VarCount; k++)
             printf(" v%u=%u", (unsigned)k,
                    (unsigned)ReadValue(S->VarSpace + S->VarOffset(k), S->VarMeta[k].Size));
@@ -322,12 +324,10 @@ int main()
     for (uint32_t Tick = 0; Tick < kTicks; Tick++) {
         // A fixed input sequence: the Wait-until program's input goes true at tick 3.
         if (Tick == 3) {
-            ValueInfo Info;
-            Info.Type = (uint16_t)DataType::Bool;
-            Info.Size = 1;
-            Info.Flags = 0;
-            const uint8_t One = 1;
-            CHECK(Script.SetEntry(4, SCRIPT_FIELD_INPUT, 0, Info, &One, 1));
+            LoadedScript *W = Script.Active(4);
+            CHECK(W != nullptr && W->InCount > 0 && W->InMeta[0].Size >= 1);
+            if (W && W->InCount > 0 && W->InMeta[0].Size >= 1)
+                *(W->IoSpace + W->InputOffset(0)) = 1;
         }
         Script.Tick(Tick);
         for (uint16_t Slot = 0; Slot < 8; Slot++) {
@@ -338,12 +338,7 @@ int main()
             P.Ic = S->Ic;
             for (uint8_t k = 0; k < 4; k++) P.Out[k] = 0;
             for (uint8_t k = 0; k < 3; k++) P.Var[k] = 0;
-            for (uint8_t k = 0; k < S->OutCount && k < 4; k++) {
-                ValueInfo Info;
-                uint8_t Vbuf[8] = {0};
-                uint8_t Vsz = 0;
-                if (Script.GetEntry(Slot, SCRIPT_FIELD_OUTPUT, k, Info, Vbuf, Vsz)) P.Out[k] = ReadValue(Vbuf, Vsz);
-            }
+            for (uint8_t k = 0; k < S->OutCount && k < 4; k++) P.Out[k] = OutValue(S, k);
             for (uint8_t k = 0; k < S->VarCount && k < 3; k++)
                 P.Var[k] = ReadValue(S->VarSpace + S->VarOffset(k), S->VarMeta[k].Size);
         }

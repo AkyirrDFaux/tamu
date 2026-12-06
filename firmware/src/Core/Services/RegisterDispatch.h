@@ -11,23 +11,13 @@
 // Core BlockInfo routing, shared by the copy-out accessor below and the subscription service
 // (which needs the source pointer, not a copy). On success `fr` carries the descriptor and a
 // pointer to the source value (null for a size-0 dynamic entry); the bool reports whether the
-// BlockInfo resolved. Ordering: script I/O, dynamic entries, then statics/System.
+// BlockInfo resolved. Ordering: dynamic entries, then statics/System.
 inline bool RegisterService::RegisterResolveByBlockInfo(uint32_t Bi, FieldResult &Fr) {
     Fr = FieldResult{};
     uint16_t Type = BlockInfoType(Bi);
     uint8_t Inst = BlockInfoInstance(Bi);
     uint8_t Field = BlockInfoField(Bi);
     uint8_t Key = BlockInfoKey(Bi);
-#ifdef USE_SCRIPTS
-    if (BlockTypeRange::IsScript(Type)) { // Script I/O (inputs/outputs)
-        ValueInfo Sm;
-        void *Ptr = nullptr;
-        if (!Script.GetIoPointer(BlockTypeRange::ScriptGlobal(Type, Inst), Field, Key, Sm, Ptr)) return false;
-        Fr.Descriptor = Sm;
-        Fr.Data = Ptr;
-        return true;
-    }
-#endif
 #ifdef USE_DYNAMIC_BLOCKS
     if (BlockTypeRange::IsDynamic(Type)) {
         uint16_t Gi = BlockTypeRange::DynamicGlobal(Type, Inst);
@@ -53,10 +43,6 @@ inline bool RegisterService::RegisterResolveByBlockInfo(uint32_t Bi, FieldResult
 inline bool RegisterService::BlockRegistered(uint32_t Bi) {
     const uint16_t Type = BlockInfoType(Bi);
     const uint8_t Inst = BlockInfoInstance(Bi);
-#ifdef USE_SCRIPTS
-    if (BlockTypeRange::IsScript(Type)) // Script I/O: a loaded slot is the block
-        return Script.Active(BlockTypeRange::ScriptGlobal(Type, Inst)) != nullptr;
-#endif
 #ifdef USE_DYNAMIC_BLOCKS
     if (BlockTypeRange::IsDynamic(Type)) {
         const uint16_t Gi = BlockTypeRange::DynamicGlobal(Type, Inst);
@@ -92,11 +78,6 @@ inline bool RegisterService::RegisterSetByBlockInfo(uint32_t Bi, const ValueInfo
     uint8_t Inst = BlockInfoInstance(Bi);
     uint8_t Field = BlockInfoField(Bi);
     uint8_t Key = BlockInfoKey(Bi);
-#ifdef USE_SCRIPTS
-    if (BlockTypeRange::IsScript(Type)) { // Script I/O: only inputs are writable
-        return Script.SetEntry(BlockTypeRange::ScriptGlobal(Type, Inst), Field, Key, Meta, Val, Vlen);
-    }
-#endif
     if (BlockTypeRange::IsDynamic(Type)) {
 #ifdef USE_DYNAMIC_BLOCKS
         uint16_t Gi = BlockTypeRange::DynamicGlobal(Type, Inst);
@@ -178,12 +159,6 @@ inline bool RegisterService::Handle(const PacketFrame &Frame) {
     // Read (single entry: the request carries one BlockInfo).
     if (Cid == (uint8_t)RegisterCid::Read) {
         if (PayloadBytes(Frame) != 4) { RespondStatus(Frame,false); return true; }
-#ifdef USE_SCRIPTS
-        if (BlockTypeRange::IsScript(Type)) {
-            HandleScriptBlockRead(Frame, Bi, BlockTypeRange::ScriptGlobal(Type, Inst), Field, Key);
-            return true;
-        }
-#endif
 #ifdef USE_DYNAMIC_BLOCKS
         if (BlockTypeRange::IsDynamic(Type)) {
             HandleDynamicBlockRead(Frame, Bi, BlockTypeRange::DynamicGlobal(Type, Inst), Field, Key);
@@ -208,12 +183,6 @@ inline bool RegisterService::Handle(const PacketFrame &Frame) {
         uint16_t Avail = (uint16_t)(PayloadBytes(Frame) - 8);
         if (Vlen > Avail) Vlen = Avail;
         if (Vlen > FIELD_RESPONSE_MAX_VALUE) Vlen = FIELD_RESPONSE_MAX_VALUE;
-#ifdef USE_SCRIPTS
-        if (BlockTypeRange::IsScript(Type)) {
-            HandleScriptBlockWrite(Frame, BlockTypeRange::ScriptGlobal(Type, Inst), Field, Key, Desc, Val, Vlen);
-            return true;
-        }
-#endif
 #ifdef USE_DYNAMIC_BLOCKS
         if (BlockTypeRange::IsDynamic(Type)) {
             HandleDynamicBlockWrite(Frame, BlockTypeRange::DynamicGlobal(Type, Inst), Field, Key, Desc, Val, Vlen);

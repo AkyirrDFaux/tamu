@@ -158,25 +158,6 @@ inline void RegisterService::HandleDynamicBlockRead(const PacketFrame &Frame, ui
 }
 #endif
 
-#ifdef USE_SCRIPTS
-// Reads one entry of a loaded script (block type 0x3F4-0x3F7) or its block meta. The script's
-// input/output/variable/constant tables are addressed as fields 1-4 with key = index.
-inline void RegisterService::HandleScriptBlockRead(const PacketFrame &Frame, uint32_t Bi, uint16_t Inst, uint8_t Field, uint8_t Key) {
-    LoadedScript *Loaded = Script.Active(Inst);
-    if (!Loaded) { RespondStatus(Frame,false); return; }
-    if (Field == 0xFF) {
-        SendBlockMetaResponse(Frame, Bi, BlockTypeRange::ScriptTypeOf(Inst), SCRIPT_FIELD_COUNT,
-                              Loaded->Name, (uint16_t)strlen(Loaded->Name));
-        return;
-    }
-    ValueInfo Meta = {};
-    uint8_t Vbuf[FIELD_RESPONSE_BUF_SIZE];
-    uint8_t Vsz = 0;
-    if (!Script.GetEntry(Inst, Field, Key, Meta, Vbuf, Vsz)) { RespondStatus(Frame,false); return; }
-    SendValueResponse(Frame, Bi, Meta, Vbuf, Vsz);
-}
-#endif
-
 inline void RegisterService::HandleStaticBlockRead(const PacketFrame &Frame, uint32_t Bi, uint16_t Type, uint8_t Inst, uint8_t Field, uint8_t Key) {
     const StaticBlockDescriptor *Blk = FindBlock(Type, Inst);
     if (!Blk) { RespondStatus(Frame,false); return; }

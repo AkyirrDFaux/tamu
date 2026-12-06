@@ -96,7 +96,8 @@ enum class BlockType : uint16_t {
     LED            = 0x0A,
     BleSettings    = 0x0B, // BLE link settings + state (Blocks/BleSettings.h)
     WifiSettings   = 0x0C  // WiFi link settings + state (Blocks/WifiSettings.h; compile-in option)
-    // The banked Dynamic (0x3F0-0x3F3) and Scripts (0x3F4-0x3F7) ranges are not enum members:
-    // they are addressed by BlockTypeRange (Core/Services/RegisterDefs.h).
+    // The banked Dynamic range (0x3F0-0x3F3) is not an enum member: it is addressed by
+    // BlockTypeRange (Core/Services/RegisterDefs.h). The Scripts range (0x3F4-0x3F7) is retired -
+    // a script's inputs and outputs are its own memory, so no block type there names anything.
 };
 

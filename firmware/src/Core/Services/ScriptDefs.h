@@ -32,10 +32,10 @@ bool RegisterResolveByBlockInfo(uint32_t Bi, FieldResult &Fr);
 bool RegisterGetByBlockInfo(uint32_t Bi, ValueInfo &Meta, uint8_t *Vbuf, uint8_t &Vsz);
 bool RegisterSetByBlockInfo(uint32_t Bi, const ValueInfo &Meta, const uint8_t *Val, uint16_t Vlen);
 
-// Number of loaded script slots. The Scripts range is four banked block types (0x3F4-0x3F7) of
-// 64 instances each, addressed by one global index 0..255 (Docs/Services/Register.md "Block
-// types"). The slot index doubles as that global Register index. The *stored file* space is
-// wider - see MAX_SCRIPT_FILES.
+// Number of loaded script slots. A slot is one global script index 0..255 (Docs/Services/Register.md
+// "Block types"): the range is not a block type any more - 0x3F4-0x3F7 is retired and nothing
+// there resolves - but the index still names a loaded slot, the way a dynamic block's index does.
+// The *stored file* space is wider - see MAX_SCRIPT_FILES.
 //
 // RAM-sizing knob (like MAX_PROVIDER_SUBS). It bounds the SLOT SPACE, not the RAM: the registry
 // is a pointer table and a slot's LoadedScript (~170 B) is allocated when the slot is loaded, so
@@ -292,12 +292,11 @@ inline bool ParseScriptHeader(const uint8_t *Buf, uint32_t Size, ScriptHeader &H
     return true;
 }
 
-// Register field categories for the Scripts range (0x3F4-0x3F7). Only the I/O categories are
-// exposed through the Register (docs: "IO is in register"); Variables/Constants are
-// internal (Script management) and Header is metadata.
-#define SCRIPT_FIELD_INPUT    1
-#define SCRIPT_FIELD_OUTPUT   2
-#define SCRIPT_FIELD_COUNT    3 // register categories: Header (reserved) + Input + Output
+// A script's inputs and outputs are its own memory (IoSpace, indexed by the prefix-sum tables
+// below), not Register rows: the Scripts range 0x3F4-0x3F7 is retired and nothing serves a
+// `Script.<slot>` row over the Register. The VM resolves an input/output symbol to that space
+// (ScriptVm.h), and a script that reads or writes a register field does it through a link
+// (ScriptDevice.h) to a field the Register already holds.
 
 // ===== Global-function linking (Stage 3, Docs/Services/Script.md "Functions and Macros") =====
 //

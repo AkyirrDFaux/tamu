@@ -544,64 +544,6 @@ inline void ScriptService::Unload(uint16_t Slot) {
     MaskSet(Slot, false);
 }
 
-inline uint8_t ScriptService::KeyCount(uint16_t Slot, uint8_t Field) {
-    LoadedScript *Script = Active(Slot);
-    if (!Script) return 0;
-    switch (Field) {
-        case SCRIPT_FIELD_INPUT:    return Script->InCount;
-        case SCRIPT_FIELD_OUTPUT:   return Script->OutCount;
-        default: return 0; // Header/Variables/Constants are not register content
-    }
-}
-
-// Non-copying I/O lookup for subscription sources and cross-service register access:
-// returns a pointer straight into the I/O space (inputs then outputs).
-inline bool ScriptService::GetIoPointer(uint16_t Slot, uint8_t Field, uint8_t Key, ValueInfo &Info, void *&Data) {
-    LoadedScript *Script = Active(Slot);
-    if (!Script) return false;
-    if (Field == SCRIPT_FIELD_INPUT && Key < Script->InCount) {
-        Info = Script->InMeta[Key];
-        Data = Script->IoSpace + Script->InputOffset(Key);
-        return true;
-    }
-    if (Field == SCRIPT_FIELD_OUTPUT && Key < Script->OutCount) {
-        Info = Script->OutMeta[Key];
-        Data = Script->IoSpace + Script->OutputOffset(Key);
-        return true;
-    }
-    return false;
-}
-
-// Resolves one I/O entry into a descriptor + value copy. Only inputs (field 1) and
-// outputs (field 2) are exposed through the Register.
-inline bool ScriptService::GetEntry(uint16_t Slot, uint8_t Field, uint8_t Key, ValueInfo &Info, uint8_t *Vbuf, uint8_t &Vsz) {
-    void *Data = nullptr;
-    if (!GetIoPointer(Slot, Field, Key, Info, Data)) return false;
-    uint8_t Len = Info.Size;
-    if (Len) memcpy(Vbuf, Data, Len);
-    Vsz = Len;
-    return true;
-}
-
-// Writes an input (field 1) entry - the only writable Register entry of a script.
-inline bool ScriptService::SetEntry(uint16_t Slot, uint8_t Field, uint8_t Key, const ValueInfo &Info,
-                           const uint8_t *Val, uint16_t Vlen) {
-    LoadedScript *Script = Active(Slot);
-    if (!Script || Field != SCRIPT_FIELD_INPUT || Key >= Script->InCount) return false;
-    const ValueInfo *Meta = &Script->InMeta[Key];
-    uint8_t *Data = Script->IoSpace + Script->InputOffset(Key);
-    if (ValueIsReadOnly(*Meta)) return false;
-    if (ValueInfoType(*Meta) != ValueInfoType(Info)) return false;
-    if (Vlen > Meta->Size) return false;
-    if (Vlen) memcpy(Data, Val, Vlen);
-    // A short write defines the rest of the fixed-size input too. A fixed-size character
-    // field is null-padded (Docs/Services/Register.md "a shorter value is null-padded at the
-    // end"), and every other type is zero-filled as well, so no stale bytes survive. This
-    // matches the static-block path (StaticBlockDescriptor::Set).
-    memset(Data + Vlen, 0, (size_t)(Meta->Size - Vlen));
-    return true;
-}
-
 // Writes a variable's RAM (Script management CID 7 "Write Variable" - editor debug).
 inline bool ScriptService::SetVariable(uint16_t Slot, uint8_t VarId, const uint8_t *Val, uint16_t Vlen) {
     LoadedScript *Script = Active(Slot);
