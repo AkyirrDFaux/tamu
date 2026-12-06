@@ -24,7 +24,7 @@ parameter      = type IDENT
 type           = scalar-type | matrix-type | IDENT
 scalar-type    = "number" | "index" | "bool" | "colour" | "uint32" | "unknown" | "vector" "<" NUMBER ">"
 matrix-type    = "matrix" "<" NUMBER "," NUMBER ">"
-register       = "@" ( IDENT | NUMBER ( "[" NUMBER "]" )? ) "." ( IDENT | NUMBER ) ( "." ( IDENT | NUMBER ) )?
+register       = "@" ( IDENT ( "[" NUMBER "]" )? | NUMBER ) "." ( IDENT | NUMBER ) ( "." ( IDENT | NUMBER ) )?
 
 block          = INDENT statement+ DEDENT
 statement      = variable | assignment | field-store | results-assignment | call-statement
