@@ -572,8 +572,10 @@ class RegisterClient {
   /// are never touched"), so the bank enumeration keeps reporting `BlockCount - 1`
   /// after the Save All that frees the block's three files. The next create reuses
   /// that slot - the append path stops at the highest live block + 1, and the
-  /// firmware fills a tombstone in place. Only a recall/boot clears a trailing
-  /// reservation: it rebuilds the registry from the `.DT_` files that exist.
+  /// firmware fills a tombstone in place. Only a boot clears a trailing reservation:
+  /// `LoadAllBackups` recalls against a registry whose `BlockCount` starts at 0, so the list is
+  /// rebuilt from the `.DT_` files that exist. A runtime Recall All only tombstones
+  /// (`DynamicRecallAll` never shrinks `BlockCount`).
   Future<List<DynBlock>?> readDynamicBlocks() async {
     final indices = await enumerateDynamicIndices();
     if (indices == null) return null;
