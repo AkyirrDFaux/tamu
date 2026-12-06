@@ -5,6 +5,7 @@ import 'package:tamuapp/core/bootloader.dart';
 import 'package:tamuapp/core/dynamic_names.dart';
 import 'package:tamuapp/core/script_compiler.dart';
 import 'package:tamuapp/core/script_description.dart';
+import 'package:tamuapp/core/script_write.dart';
 import 'package:tamuapp/core/storage_client.dart';
 import 'package:tamuapp/core/types.dart';
 
@@ -33,6 +34,12 @@ class _FakeStorage extends StorageClient {
       );
     }
     return FileRead(name: key, bytes: List<int>.from(bytes));
+  }
+
+  @override
+  Future<bool> writeFile(String name, List<int> bytes) async {
+    files[normalizeFileName(name)] = List<int>.from(bytes);
+    return true;
   }
 }
 
@@ -150,7 +157,10 @@ void main() {
             LiveEntry(
               field: 0,
               key: 0,
-              fieldName: 'Field 0',
+              // The walk states no name for a row the block's `.DN_` file leaves unnamed
+              // (`backup.dart` `walkDeviceBlocks`); `Field 0` is the label a view prints, never a
+              // name the compile sees.
+              fieldName: '',
               keyName: 'Key 0',
               meta: const ValueInfo(
                 type: 0x06, // Number
@@ -180,7 +190,7 @@ void main() {
           isDynamic: true,
           entries: [
             BackupEntry(
-              field: 'Field 0',
+              field: 'Temperature',
               fieldIndex: 0,
               key: 'Key 0',
               keyIndex: 0,
@@ -194,9 +204,9 @@ void main() {
       ],
     );
 
-    const text = 'v := @Subscriptions.Field_0\nnumber x\nx = v\n';
+    const text = 'v := @Subscriptions.Temperature\nnumber x\nx = v\n';
 
-    test("the archive's names make @Subscriptions.Field_0 resolve", () {
+    test("the archive's names make @Subscriptions.Temperature resolve", () {
       final compiled = compileScriptText(
         text,
         fields: scriptFieldsForLive(device(), names: archive()),
@@ -219,5 +229,181 @@ void main() {
         ),
       );
     });
+
+    test('a Field 5 label in an archive entry is not a name: @X.Field_5 refuses, @X.5 compiles', () {
+      // A dynamic block whose `.DN_` file names nothing, archived by a capture: the entry states
+      // the LABEL `Field 5` for the row (`visitedFieldLabel`), which an older archive has no other
+      // way to say. The label must not come back out of the handover as a stored name.
+      const blockType = 0x06; // Number
+      final target = LiveDevice(
+        id: 1,
+        name: 'Tamu',
+        blocks: [
+          LiveBlock(
+            type: dynamicTypeForIndex(0),
+            instance: 0,
+            name: 'Subscriptions',
+            isDynamic: true,
+            entries: [
+              LiveEntry(
+                field: 5,
+                key: 0,
+                fieldName: '',
+                keyName: 'Key 0',
+                meta: const ValueInfo(
+                  type: blockType,
+                  size: 4,
+                  flags: ValueFlags.persistent,
+                ),
+                value: numberToBytes(0),
+              ),
+            ],
+          ),
+        ],
+      );
+      final captured = BackupDevice(
+        type: 'Tamu v2.0A',
+        typeId: 1,
+        id: 1,
+        name: 'Tamu',
+        blocks: [
+          BackupBlock(
+            type: 'Dynamic',
+            typeIndex: dynamicTypeForIndex(0),
+            instance: 0,
+            name: 'Subscriptions',
+            isDynamic: true,
+            entries: [
+              BackupEntry(
+                field: 'Field 5',
+                fieldIndex: 5,
+                key: 'Key 0',
+                keyIndex: 0,
+                type: 'Number',
+                flags: const ['Persistent'],
+                value: 0.0,
+                size: 4,
+              ),
+            ],
+          ),
+        ],
+      );
+      final fields = scriptFieldsForLive(target, names: captured);
+
+      final byLabel = compileScriptDocument(
+        '@Subscriptions.Field_5 = 9.0\n',
+        fields: fields,
+      );
+      // ignore: avoid_print
+      print('--- @Subscriptions.Field_5: ${byLabel.refusal?.text}');
+      expect(byLabel.ok, isFalse);
+      expect(byLabel.refusal?.name, ScriptCompileFault.unresolvedBinding.name);
+      expect(byLabel.refusal!.message, contains('"Field_5"'));
+
+      // The number is how that row is written, and it lands on the row's own address.
+      final byNumber = compileScriptText(
+        '@Subscriptions.5 = 9.0\n',
+        fields: fields,
+        optimize: false,
+      );
+      expect(byNumber.ok, isTrue, reason: byNumber.diagnostics.join('\n'));
+      expect(
+        byNumber.compiled!.source.bindings.single.target,
+        makeBlockInfo(dynamicTypeForIndex(0), 0, 5, 0),
+      );
+    });
+  });
+
+  group('a restore writes no display label into a .DN_ file', () {
+    tearDown(() => DynamicNameCache.instance.forgetDevice(1));
+
+    test(
+      'restore_does_not_persist_display_label_for_unnamed_dynamic_row',
+      () async {
+        const deviceId = 1;
+        final global =
+            ((dynamicTypeForIndex(0) - dynamicTypeBase) << 6) | 0;
+        DynamicNameCache.instance.forgetDevice(deviceId);
+
+        // The capture: a dynamic row the block's `.DN_` file leaves unnamed. The walk states no
+        // name for it; the archive keeps the label a reader prints, because that is all an
+        // archive from before the address form can say about the row.
+        final captured = backupBlockFromVisited(
+          VisitedBlock(
+            type: dynamicTypeForIndex(0),
+            instance: 0,
+            name: 'Subscriptions',
+            isDynamic: true,
+            fields: [
+              VisitedField(
+                field: 5,
+                key: 0,
+                fieldName: '',
+                keyName: 'Key 0',
+                meta: const ValueInfo(
+                  type: 0x06, // Number
+                  size: 4,
+                  flags: ValueFlags.persistent,
+                ),
+                value: numberToBytes(0),
+              ),
+            ],
+          ),
+        );
+        final row = captured.entries.single;
+        expect(
+          row.field,
+          'Field 5',
+          reason: "the archive's own entry string is unchanged (back-compat)",
+        );
+        expect(
+          deviceRowName(row.field),
+          isEmpty,
+          reason: 'a label is not a name the device is given',
+        );
+
+        // The handover exactly as `prepareDynamicBlocks` runs it.
+        rememberRestoredRowNames(deviceId, global, captured);
+        final held = DynamicNameCache.instance.entryNames(deviceId, global);
+        expect(
+          held,
+          isEmpty,
+          reason: 'no display label is held for the save to write',
+        );
+
+        // What `saveDynamicNames` then puts in the file: the table Save All wrote, and the names
+        // the cache holds (none for this row).
+        final table = dynamicTable([
+          (
+            (5 << 8) | 0,
+            DataType.number.value,
+            4,
+            ValueFlags.persistent,
+          ),
+        ]);
+        storage.files[dynamicTableFileName(global)] = table;
+        final write = await writeDynamicBlockNames(
+          deviceId: deviceId,
+          globalIndex: global,
+          blockName: captured.name,
+          entryNames: held,
+          storage: storage,
+        );
+        expect(write.written, isTrue, reason: write.detail ?? '');
+
+        final written = await readDynamicBlockNames(
+          deviceId: deviceId,
+          globalIndex: global,
+          storage: storage,
+        );
+        // ignore: avoid_print
+        print(
+          '--- ${dynamicNamesFileName(global)}: block "${written.names!.blockName}", '
+          'row (5,0) "${written.names!.nameOf(5, 0)}"',
+        );
+        expect(written.names!.blockName, 'Subscriptions');
+        expect(written.names!.nameOf(5, 0), isEmpty);
+      },
+    );
   });
 }

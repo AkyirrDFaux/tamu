@@ -2351,6 +2351,50 @@ List<String> dynamicNameNotes(RestorePlan plan) => [
             '${block.typeWord} #${block.instance}: ${block.nameFault}',
 ];
 
+/// The name a restore may hand to the DEVICE for a row: [archiveName] when it is a real name a
+/// script could write, and '' otherwise.
+///
+/// An archive keeps a display LABEL for a row that has no name - `Field 5` for a dynamic row the
+/// block's `.DN_` file left unnamed (`backup.dart` `visitedFieldLabel`), `Key 3` for a key -
+/// because a backup written before names became the address language's business had nothing else
+/// to say about the row, and an archive that may carry it stays readable. A label is not a name:
+/// "a field has a name or it has a number, never a name that is a number in disguise" (owner,
+/// 2026-12-06). Written into `.DN_<hex2>` it would become a stored name no script can write
+/// (`@X.Field_5` is not an address, `@X.5` is) and that a later capture could not tell apart from
+/// a name the user typed. So the label is display only, and this is the one place that decides it:
+/// the `.DN_` handover ([rememberRestoredRowNames]) and the compile's name table
+/// ([scriptFieldsFromSites], [scriptFieldsForLive]) both read their name through here.
+String deviceRowName(String archiveName) =>
+    scriptAddressNameWritable(archiveName) && !scriptNameIsSynthetic(archiveName)
+    ? archiveName
+    : '';
+
+/// Hands one dynamic block's row names to [DynamicNameCache] - the names `saveDynamicNames` writes
+/// into the block's `.DN_<hex2>` file after the next Save All.
+///
+/// The archive's own entry string may be a display label (`Field 5`), so each one passes
+/// [deviceRowName] first: a row stated only as a label is NOT remembered, and the row then stays
+/// nameless on the device. Not remembering is not the same as blanking - `writeDynamicBlockNames`
+/// keeps the name the file already states for a row this write does not name, so a restore never
+/// takes a name away.
+///
+/// The block's own name needs no such guard: an archive's dynamic block name is the device's own
+/// name, read from this same file (or the app's cache before it can be written), never a label
+/// made for a row.
+void rememberRestoredRowNames(int deviceId, int globalIndex, BackupBlock block) {
+  for (final entry in block.entries) {
+    final rowName = deviceRowName(entry.field);
+    if (rowName.isEmpty) continue;
+    DynamicNameCache.instance.rememberEntry(
+      deviceId,
+      globalIndex,
+      entry.fieldIndex,
+      entry.keyIndex,
+      rowName,
+    );
+  }
+}
+
 /// Creates the dynamic structure a plan's targets are missing - the blocks when absent, and the
 /// entries the backup carries that the device does not - so their values can then be restored: a
 /// restore writes entries into a structure that must already exist. A device wiped by a full
@@ -2402,17 +2446,10 @@ Future<int> prepareDynamicBlocks(RestorePlan plan) async {
       // `saveDynamicNames`). Hand them over here, where every archive row of every target is
       // already being walked, so the file names the rows the run writes and not just the block.
       DynamicNameCache.instance.rememberBlock(target.id, global, block.name);
-      for (final entry in block.entries) {
-        if (entry.field.isNotEmpty) {
-          DynamicNameCache.instance.rememberEntry(
-            target.id,
-            global,
-            entry.fieldIndex,
-            entry.keyIndex,
-            entry.field,
-          );
-        }
-      }
+      // A row the archive states only as a LABEL (`Field 5`) stays nameless on the device: the
+      // label is what a view prints, never a name written into the file (see
+      // [rememberRestoredRowNames]).
+      rememberRestoredRowNames(target.id, global, block);
       if (existing == null) {
         if (await reg.createDynamicBlock(block.name, index: global) == null) {
           continue;
@@ -3031,7 +3068,9 @@ Map<String, ScriptFieldBinding> scriptFieldsFromSites(
   final keysByName = <String, Set<int>>{};
   final keyedNames = <String>{};
   for (final site in all) {
-    final name = '${site.blockName}.${site.fieldName}';
+    // A label is not a name ([deviceRowName]): an unnamed row groups under its block's name
+    // alone, which is the key the block's own existence is registered with.
+    final name = '${site.blockName}.${deviceRowName(site.fieldName)}';
     (keysByName[name] ??= <int>{}).add(site.key);
     if (isDynamicType(site.blockType) || isScriptType(site.blockType)) {
       keyedNames.add(name);
@@ -3046,9 +3085,13 @@ Map<String, ScriptFieldBinding> scriptFieldsFromSites(
   for (final site in all) {
     // A row the metadata does not name has NO name: `Block.` is not an address, so only the
     // numeric spelling below stands for it. That is the owner's rule - an unnamed field is
-    // addressed by its number - and the reason a label is never folded into a key here.
-    final named = site.fieldName.isNotEmpty;
-    final name = '${site.blockName}.${site.fieldName}';
+    // addressed by its number - and the reason a label is never folded into a key here. A display
+    // LABEL is not a name either ([deviceRowName]): `Field 5` read out of an archive entry for a
+    // row its setup never named never enters this map, so `@Block.Field_5` refuses and `@Block.5`
+    // is how that row is written.
+    final fieldName = deviceRowName(site.fieldName);
+    final named = fieldName.isNotEmpty;
+    final name = '${site.blockName}.$fieldName';
     final numeric = '@${site.blockType}.${site.field}';
     final binding = ScriptFieldBinding(
       target: makeBlockInfo(
@@ -3057,7 +3100,7 @@ Map<String, ScriptFieldBinding> scriptFieldsFromSites(
         site.field,
         site.key,
       ),
-      name: scriptAddressNameWritable(site.fieldName) ? site.fieldName : '',
+      name: fieldName,
       type: site.meta.type,
       size: site.meta.size,
       readOnly: site.meta.readOnly,
@@ -3231,20 +3274,29 @@ String _archiveOrLiveBlockName(LiveBlock block, BackupDevice? names) {
 
 /// The row name a compile resolves against: the device's own `.DN_` name for that (field, key)
 /// when it has one, otherwise the archive's row at the same index.
+///
+/// Both strings pass [deviceRowName], because this is the COMPILE's name, not a label: a `.DN_`
+/// row that states `Field 5`, or an archive entry carrying that label for a row its setup never
+/// named, gives '' - so the row is addressable only by its number (`@Block.5`), which is the
+/// owner's rule. A view that wants to print `Field 5` takes it from the walk
+/// (`backup.dart` `visitedFieldLabel`), which never hands it to a compile.
 String _archiveOrLiveFieldName(
   LiveBlock block,
   LiveEntry entry,
   BackupDevice? names,
 ) {
-  if (entry.fieldName.isNotEmpty) return entry.fieldName;
-  if (names == null || !block.isDynamic) return entry.fieldName;
+  final live = deviceRowName(entry.fieldName);
+  if (live.isNotEmpty) return live;
+  if (names == null || !block.isDynamic) return live;
   for (final b in names.blocks) {
     if (b.typeIndex != block.type || b.instance != block.instance) continue;
     for (final e in b.entries) {
-      if (e.fieldIndex == entry.field && e.keyIndex == entry.key) return e.field;
+      if (e.fieldIndex == entry.field && e.keyIndex == entry.key) {
+        return deviceRowName(e.field);
+      }
     }
   }
-  return entry.fieldName;
+  return live;
 }
 
 /// The same map from a device WALK (`walkDeviceBlocks`), which is what a page has.
