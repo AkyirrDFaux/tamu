@@ -809,8 +809,8 @@ class _ScriptParser {
         _fail(
           ScriptDiagnostics.unknownType,
           first,
-          '`${first.text}` is not a type: the scalar types are number, index, bool, colour and '
-          'vector<n>, and a declared struct is the only other (Script Language.md:25-26)',
+          '`${first.text}` is not a type: the scalar types are number, index, bool, colour, uint32, '
+          'unknown and vector<n>, and a declared struct is the only other (Script Language.md:25-26)',
         );
       }
     }
