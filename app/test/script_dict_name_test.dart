@@ -25,6 +25,7 @@ import 'package:tamuapp/core/script_frontend.dart';
 import 'package:tamuapp/core/script_decompiler.dart';
 import 'package:tamuapp/core/script_draft.dart' show ScriptFieldBinding;
 import 'package:tamuapp/core/script_printer.dart';
+import 'package:tamuapp/core/script_symbolic.dart';
 import 'package:tamuapp/core/script_write.dart';
 import 'package:tamuapp/core/sha256.dart';
 import 'package:tamuapp/core/types.dart';
@@ -330,6 +331,23 @@ void main() {
         reparsed.compiled!.source.bindings.single.target,
         blockInfo(leftEyeType, 1, 10, 4),
       );
+    });
+
+    test('the symbolic view keeps the name as one atom, so an edit rewrites the access', () {
+      // The editor edits the SYMBOLIC projection: an atom exists only when the text at its
+      // line/column equals the written source, so a name the projection needed to normalise would
+      // lose its atom and the row would stop being editable in place.
+      const text = '@Left_Eye.Field_10.Colour_1 = 0xFF00FF00\n';
+      final document = ScriptSymbolicDocument.parse(text);
+      final atoms = [
+        for (final atom in document.atoms)
+          if (atom.kind == ScriptSymbolicAtomKind.field) atom.text,
+      ];
+      // ignore: avoid_print
+      print('--- field atoms: $atoms; reassembled == source: '
+          '${symbolicRoundTrip(document) == text}');
+      expect(atoms, ['@Left_Eye.Field_10.Colour_1']);
+      expect(symbolicRoundTrip(document), text);
     });
 
     test('an inline name and a key cannot be written for one address', () {
