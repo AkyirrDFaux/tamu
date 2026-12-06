@@ -567,7 +567,13 @@ class RegisterClient {
       );
 
   /// Reads the dynamic block list (CID 0 Enum 1 for instances). None/Deleted
-  /// blocks are hidden (their index stays reserved until a save compacts).
+  /// blocks are hidden, but their index stays RESERVED: a delete tombstones the
+  /// slot and no save compacts it (`DynamicSaveAll`: "positions in the registry
+  /// are never touched"), so the bank enumeration keeps reporting `BlockCount - 1`
+  /// after the Save All that frees the block's three files. The next create reuses
+  /// that slot - the append path stops at the highest live block + 1, and the
+  /// firmware fills a tombstone in place. Only a recall/boot clears a trailing
+  /// reservation: it rebuilds the registry from the `.DT_` files that exist.
   Future<List<DynBlock>?> readDynamicBlocks() async {
     final indices = await enumerateDynamicIndices();
     if (indices == null) return null;
