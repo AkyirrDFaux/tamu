@@ -390,7 +390,12 @@ BackupBlock backupBlockFromVisited(VisitedBlock b) => BackupBlock(
           flags: flagWords(f.meta.flags),
           unit: f.info?.unit,
           value: f.meta.persistent
-              ? encodeSemantic(f.meta.dataType, f.value, info: f.info)
+              ? encodeSemantic(
+                  f.meta.dataType,
+                  f.value,
+                  info: f.info,
+                  typeCode: f.meta.type,
+                )
               : null,
           structural: !f.meta.persistent,
           size: f.value.length,

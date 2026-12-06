@@ -22,7 +22,7 @@
 ///
 /// What is NOT a conflict: one script writing a field twice (its own business), a script that only
 /// reads a field (it writes nothing), and two references the text spells differently (a written
-/// `@Panel.F[3]` and `@Panel.F.Size` are two spellings here, not one address: resolving them would
+/// `@Panel.F.3` and `@Panel.F.Size` are two spellings here, not one address: resolving them would
 /// need the device's metadata, and this map is a statement about the texts - a spelling the app
 /// cannot match is a missed warning, never a false one).
 library;
@@ -52,18 +52,19 @@ class ScriptWrittenField {
   /// A dictionary entry's name as the text wrote it (`Size`), or null when the text names no entry.
   final String? keyName;
 
-  /// A key written as an index (`@Block.Field[4]`), or null when the text writes none or a name.
+  /// A key written as the dotted number component (`@Block.Field.4`), or null when the text writes
+  /// none or a name.
   final int? key;
 
-  /// Whether the text named the field by number (`@12.2`), so [text] reads as numbers.
+  /// Whether the text named the field by number (`@12.2.5`), so [text] reads as numbers.
   final bool blockIsNumber;
 
   /// `Block.Field`, plus the key when the text names one: `Panel.Lux`, `Left_Eye.Field 10.Size`,
-  /// `Panel.Field[4]`.
+  /// `Panel.Field.4` - the key as the component the language writes.
   String get text {
     final base = '$block.$field';
     if (keyName != null) return '$base.$keyName';
-    if (key != null) return '$base[$key]';
+    if (key != null) return '$base.$key';
     return base;
   }
 
@@ -75,7 +76,7 @@ class ScriptWrittenField {
   String get identity {
     final base = '${foldScriptName(block)}.${foldScriptName(field)}';
     if (keyName != null) return '$base.${foldScriptName(keyName!)}';
-    if (key != null) return '$base[$key]';
+    if (key != null) return '$base.$key';
     return base;
   }
 
@@ -392,7 +393,7 @@ ScriptWrittenField _fieldOf(ScriptFieldRef ref) {
         ? foldScriptName(blockName)
         : typeName != null
         ? '${writeScriptName(typeName)}[${ref.instance}]'
-        : '${ref.blockType}${ref.instance == null ? '' : '.${ref.instance}'}',
+        : '${ref.blockType}.${ref.instance}',
     field: ref.field != null ? foldScriptName(ref.field!) : '${ref.fieldIndex}',
     keyName: ref.dictName == null ? null : foldScriptName(ref.dictName!),
     key: ref.keyIndex ?? _keyIndexOf(ref.key),

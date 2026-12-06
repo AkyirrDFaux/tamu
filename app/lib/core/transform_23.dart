@@ -48,20 +48,17 @@ class Transform23 {
     return [a, b, a * offsetX + b * offsetY, cc, d, cc * offsetX + d * offsetY];
   }
 
-  /// 2x3 wire bytes (header + six Numbers).
-  List<int> toMatrix() => [
-    2,
-    0,
-    3,
-    0,
-    for (final v in toCells()) ...numberToBytes(v),
-  ];
+  /// The matrix field's bytes: the six cells, row-major, and NOTHING else.
+  ///
+  /// A matrix is exactly its cells (owner, 2026-12-06): a 2x3 is 6 Numbers, 24 B. There is no
+  /// height/width prefix on the wire or in the value any more - the shape is the field's TYPE
+  /// (`0x0212` for 2x3, `matrixTypeCode`).
+  List<int> toMatrix() => [for (final v in toCells()) ...numberToBytes(v)];
 
-  /// Decomposes a 2x3 wire value (or plain six cells via [cells]) into fields.
+  /// Decomposes a 2x3 matrix value - its six cells, no prefix - into fields.
   void fromMatrix(List<int> bytes) {
-    double m(int i) => bytes.length >= 4 + (i + 1) * 4
-        ? numberFromBytes(bytes, 4 + i * 4)
-        : (i == 0 || i == 4 ? 1 : 0);
+    double m(int i) =>
+        bytes.length >= (i + 1) * 4 ? numberFromBytes(bytes, i * 4) : (i == 0 || i == 4 ? 1 : 0);
     fromCells([m(0), m(1), m(2), m(3), m(4), m(5)]);
   }
 

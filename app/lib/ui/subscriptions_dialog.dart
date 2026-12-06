@@ -16,6 +16,9 @@ import '../core/types.dart'
         ValueInfo,
         RequesterSubscription,
         TriggerType,
+        isDictionaryTypeCode,
+        legacyTextureValueType,
+        legacyUnknownKeyedValueType,
         makeBlockInfo;
 import '../core/notice.dart';
 import 'dialogs.dart';
@@ -39,7 +42,8 @@ class BlockSelection {
 }
 
 /// A field within a [BlockSelection]; `keyed` is true when the field's data type is a
-/// keyed type (>= 0x100), so a key picker is offered.
+/// dictionary marker (`0x1000`-`0x1002`, or the legacy `0x100`-`0x102`), so a key picker is
+/// offered.
 class FieldSelection {
   final int field;
   final ValueInfo meta;
@@ -103,7 +107,12 @@ Future<List<FieldSelection>> fetchFieldSelections(
     final readKey = allKeys.isNotEmpty ? allKeys.first : 0;
     final r = await reg.readBlockField(block.type, block.inst, f, readKey);
     if (r == null) continue;
-    final keyed = r.meta.type >= 0x100;
+    // A keyed field is a dictionary MARKER. The shape-in-the-type encoding (2026-12-06) puts the
+    // containers at 0x01xx/0x02xx, so the old `type >= 0x100` test would offer a key picker on
+    // every vector and matrix; the legacy 0x100-0x102 codes stay keyed for an unwritten image.
+    final keyed = isDictionaryTypeCode(r.meta.type) ||
+        (r.meta.type >= legacyUnknownKeyedValueType &&
+            r.meta.type <= legacyTextureValueType);
     // A render-dictionary field keeps key 0 as its shape/effect marker (no value); the
     // picker offers only the value keys.
     final keys = keyed && isRenderDictType(r.meta.type)

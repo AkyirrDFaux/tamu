@@ -364,7 +364,7 @@ class _ScriptIoSectionState extends State<ScriptIoSection> {
         );
       }
     }
-    final label = formatValue(entry.meta.dataType, entry.value);
+    final label = formatValue(entry.meta.dataType, entry.value, typeCode: entry.meta.type);
     final theme = Theme.of(context);
     return ListTile(
       dense: true,

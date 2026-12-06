@@ -82,7 +82,10 @@ String dataTypeLabel(DataType type) => dataTypeWord(type);
 
 /// Formats a raw value of [type] for display. Absent or short buffers render
 /// `-` rather than throwing: a half-written field is a normal sight on the bus.
-String formatValue(DataType type, List<int> bytes) {
+///
+/// [typeCode] is the row's FULL wire type code when the caller has it: a container's shape is in
+/// it (`0x0212` is a 2x3 matrix), and the bytes no longer carry a prefix to read a shape from.
+String formatValue(DataType type, List<int> bytes, {int? typeCode}) {
   switch (type) {
     case DataType.number:
       if (bytes.length < 4) return '-';
@@ -133,18 +136,15 @@ String formatValue(DataType type, List<int> bytes) {
       final n = bytes.length ~/ 4;
       return '[${List.generate(n, (i) => formatNumber3(numberFromBytes(bytes, i * 4))).join(', ')}]';
     case DataType.matrix:
-      // Matrix buffer: uint16 height, uint16 width, then height*width Numbers.
-      if (bytes.length < 8) return '-';
-      final h = bytes[0] | (bytes[1] << 8);
-      final w = bytes[2] | (bytes[3] << 8);
-      if (h * w * 4 + 4 > bytes.length || h == 0 || w == 0) {
-        return 'matrix ${h}x$w';
-      }
+      // A matrix is exactly its cells: rows and columns come from the TYPE CODE (`0x0212`), and the
+      // bytes carry no height/width prefix any more (2026-12-06).
+      final shape = valueShapeOfType(typeCode ?? -1);
+      if (shape == null) return bytes.isEmpty ? '-' : '${bytes.length} B matrix';
+      if (bytes.length < shape.sizeBytes) return '-';
       String cell(int r, int c) =>
-          formatNumber3(numberFromBytes(bytes, 4 + (r * w + c) * 4));
-      return [
-        for (var r = 0; r < h; r++)
-          '[${[for (var c = 0; c < w; c++) cell(r, c)].join(' ')}]',
+          formatNumber3(numberFromBytes(bytes, (r * shape.cols + c) * 4));
+      return [for (var r = 0; r < shape.rows; r++)
+          '[${[for (var c = 0; c < shape.cols; c++) cell(r, c)].join(' ')}]',
       ].join(' ');
     case DataType.none:
       // Placeholder/deleted slot.

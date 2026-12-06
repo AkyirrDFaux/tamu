@@ -197,7 +197,7 @@ class RegisterBackupView extends StatelessWidget {
     }
     return _BackupRow(
       label: label,
-      value: formatValue(entry.meta.dataType, entry.value),
+      value: formatValue(entry.meta.dataType, entry.value, typeCode: entry.meta.type),
       detail: dataTypeLabel(entry.meta.dataType),
       stored: true,
       field: field,

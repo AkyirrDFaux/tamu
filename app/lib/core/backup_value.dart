@@ -108,7 +108,16 @@ String hexBytes(List<int> bytes) => serialNumberToHex(bytes).toLowerCase();
 /// Encodes raw wire [bytes] of [type] into a semantic JSON value. Enum and
 /// device-type values become their name; numbers stay literal; unknown types fall
 /// back to a `{hex: ...}` map so nothing is lost.
-Object? encodeSemantic(DataType type, List<int> bytes, {FieldInfo? info}) {
+///
+/// [typeCode] is the row's FULL wire type code when the caller has it: a container's shape lives
+/// there (`0x0212` is 2x3), and `type` is only its family. A matrix without one states no shape and
+/// keeps its bytes as hex rather than guessing.
+Object? encodeSemantic(
+  DataType type,
+  List<int> bytes, {
+  FieldInfo? info,
+  int? typeCode,
+}) {
   switch (type) {
     case DataType.none:
       return null;
@@ -148,20 +157,20 @@ Object? encodeSemantic(DataType type, List<int> bytes, {FieldInfo? info}) {
       final n = bytes.length ~/ 4;
       return [for (var i = 0; i < n; i++) numberFromBytes(bytes, i * 4)];
     case DataType.matrix:
-      if (bytes.length < 4) return {'hex': hexBytes(bytes)};
-      final h = bytes[0] | (bytes[1] << 8);
-      final w = bytes[2] | (bytes[3] << 8);
-      if (h == 0 || w == 0 || 4 + h * w * 4 > bytes.length) {
+      // A matrix is exactly its cells: rows and columns come from the TYPE CODE (`0x0212`), never
+      // from a height/width prefix - the wire dropped that prefix on 2026-12-06, so a 2x3 is 24 B.
+      final shape = valueShapeOfType(typeCode ?? type.value);
+      if (shape == null || shape.sizeBytes > bytes.length) {
         return {'hex': hexBytes(bytes)};
       }
       return {
-        'rows': h,
-        'cols': w,
+        'rows': shape.rows,
+        'cols': shape.cols,
         'values': [
-          for (var r = 0; r < h; r++)
+          for (var r = 0; r < shape.rows; r++)
             [
-              for (var c = 0; c < w; c++)
-                numberFromBytes(bytes, 4 + (r * w + c) * 4),
+              for (var c = 0; c < shape.cols; c++)
+                numberFromBytes(bytes, (r * shape.cols + c) * 4),
             ],
         ],
       };
@@ -201,6 +210,7 @@ List<int>? decodeSemantic(
   Object? value, {
   FieldInfo? info,
   int? size,
+  int? typeCode,
   List<HexTruncation>? warnings,
 }) {
   switch (type) {
@@ -253,7 +263,10 @@ List<int>? decodeSemantic(
       }
       return out.toBytes();
     case DataType.matrix:
-      return _matrixBytes(value);
+      return _matrixBytes(
+        value,
+        valueShapeOfType(typeCode ?? semanticMatrixTypeCode(value) ?? -1),
+      );
     case DataType.colour:
       if (value is Map) {
         final r = value['r'], g = value['g'], b = value['b'], a = value['a'];
@@ -337,13 +350,49 @@ List<int>? _idBytes(Object? value, int? size) {
   return null;
 }
 
-List<int>? _matrixBytes(Object? value) {
+/// The type code a matrix's semantic value states (`rows` x `cols` in the archive), or null when
+/// the value states none or a shape no code can hold.
+///
+/// This is the archive-import half of "the shape is in the type": an archive written before the
+/// encoding carries a matrix's shape in its VALUE (`{"rows": 2, "cols": 3, "values": ...}`), and
+/// the wire carries it in the TYPE CODE, so importing derives one from the other.
+int? semanticMatrixTypeCode(Object? value) {
   if (value is! Map) return null;
+  final rows = value['rows'], cols = value['cols'];
+  if (rows is! num || cols is! num) return null;
+  final r = rows.toInt(), c = cols.toInt();
+  if (r < 1 || r > 16 || c < 1 || c > 16) return null;
+  return matrixTypeCode(r, c);
+}
+
+/// The wire type code an archived row declares, or null when its own fields cannot state one.
+///
+/// [typeWord] is the archive's semantic type word, [size] the row's declared byte length and
+/// [value] its semantic value. A scalar is its own code; a vector's shape is `size / 4`; a
+/// matrix's shape is the one its semantic value states. Null means "the archive does not say",
+/// and a caller falls back to the live row's type rather than inventing a shape.
+int? archiveEntryTypeCode(String typeWord, int size, Object? value) {
+  final type = dataTypeFromWord(typeWord);
+  if (type == null) return null;
+  if (type == DataType.vector) {
+    final n = size ~/ 4;
+    if (n >= 1 && n <= 255 && n * 4 == size) return vectorTypeCode(n);
+    return null;
+  }
+  if (type == DataType.matrix) return semanticMatrixTypeCode(value);
+  return type.value;
+}
+
+/// A matrix's cells, row-major, with NO prefix: the shape is in the row's type code, so [shape]
+/// says how many cells there are and the semantic value must state that same grid.
+List<int>? _matrixBytes(Object? value, ValueShape? shape) {
+  if (value is! Map || shape == null) return null;
   final h = value['rows'], w = value['cols'], rows = value['values'];
   if (h is! num || w is! num || rows is! List) return null;
   final hh = h.toInt(), ww = w.toInt();
-  if (hh <= 0 || ww <= 0 || rows.length != hh) return null;
-  final out = BytesBuilder()..add([hh & 0xFF, hh >> 8, ww & 0xFF, ww >> 8]);
+  if (hh != shape.rows || ww != shape.cols) return null;
+  if (rows.length != hh) return null;
+  final out = BytesBuilder();
   for (final row in rows) {
     if (row is! List || row.length != ww) return null;
     for (final cell in row) {
@@ -369,10 +418,15 @@ List<Map<String, dynamic>> encodeDictionary(int dictType, List<int> bytes) {
         'keyIndex': e.key,
         'type': dataTypeWord(e.meta.dataType),
         'flags': flagWords(e.meta.flags),
+        // The archive states a container entry's byte length, because its type WORD is only the
+        // family: on import the shape is rebuilt from this size (a vector) or from the semantic
+        // value itself (a matrix), and the row is written with a whole type code.
+        'size': e.value.length,
         'value': encodeSemantic(
           e.meta.dataType,
           e.value,
           info: renderKeyFieldInfo(dictType, e.key),
+          typeCode: e.meta.type,
         ),
       },
   ];
@@ -394,18 +448,27 @@ List<int>? decodeDictionary(
     final key = _dictKeyIndex(dictType, raw);
     final type = dataTypeFromWord(raw['type'] as String? ?? '');
     if (key == null || type == null) return null;
+    // A container's shape is in the TYPE CODE. Inside an archive it is stated by the entry's own
+    // semantic value, so the row this rebuilds carries the code the new encoding needs.
+    final entryCode = archiveEntryTypeCode(
+      raw['type'] as String? ?? '',
+      (raw['size'] as num?)?.toInt() ?? 0,
+      raw['value'],
+    );
     final bytes = decodeSemantic(
       type,
       raw['value'],
       info: renderKeyFieldInfo(dictType, key),
+      typeCode: entryCode,
       warnings: warnings,
     );
     if (bytes == null) return null;
+    final code = entryCode ?? _containerCodeFromBytes(type, bytes) ?? type.value;
     entries.add(
       KeyedEntry(
         key: key,
         meta: ValueInfo(
-          type: type.value,
+          type: code,
           flags: flagsFromWords((raw['flags'] as List?)?.cast<String>() ?? []),
           key: key,
           size: bytes.length,
@@ -415,6 +478,17 @@ List<int>? decodeDictionary(
     );
   }
   return buildKeyedDict(entries);
+}
+
+/// The type code a container's already-decoded bytes state on their own: a vector's element count
+/// is its byte length, and a matrix has no prefix to read one from (its shape came from the archive
+/// value or the live row), so only the vector case answers.
+int? _containerCodeFromBytes(DataType type, List<int> bytes) {
+  if (type != DataType.vector || bytes.isEmpty || bytes.length % 4 != 0) {
+    return null;
+  }
+  final n = bytes.length ~/ 4;
+  return n <= 255 ? vectorTypeCode(n) : null;
 }
 
 int? _dictKeyIndex(int dictType, Map raw) {

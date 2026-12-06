@@ -19,7 +19,7 @@ void main() {
       (field: 4, size: 4, type: DataType.number.value),
     ],
     0x06: [
-      (field: 1, size: 28, type: DataType.matrix.value),
+      (field: 1, size: 24, type: matrixTypeCode(2, 3)),
       (field: 2, size: 4, type: DataType.integer.value),
       (field: 3, size: 8, type: DataType.filename.value),
     ],
@@ -36,31 +36,31 @@ void main() {
 
   group('.SV', () {
     // One Vysi1 display (0x06) and one ResistiveMeasure (0x08), ascending - the space is stacked
-    // in block-type order. System (20 B) + 0x06 (40 B: Offset@0, RenderBlock@28, LayoutFile@32)
+    // in block-type order. System (20 B) + 0x06 (36 B: Offset@0, RenderBlock@24, LayoutFile@28)
     // + 0x08 (12 B: SamplingRate@0, SensorType@4, FilterCoeff@8).
     const registry = [(type: 0x06, inst: 0), (type: 0x08, inst: 0)];
 
     List<int> svBytes() {
-      final b = List<int>.filled(20 + 40 + 12, 0);
+      final b = List<int>.filled(20 + 36 + 12, 0);
       b.setRange(0, 3, 'Eye'.codeUnits); // System Name @ 0
       b[16] = 3; // System NetID @ 16
-      b[48] = 5; // 0x06 RenderBlock @ 20 + 28 = 48
-      b.setRange(60, 64, numberToBytes(10)); // 0x08 SamplingRate @ 20 + 40 = 60
-      b[64] = 2; // 0x08 SensorType @ 64
+      b[44] = 5; // 0x06 RenderBlock @ 20 + 24 = 44
+      b.setRange(56, 60, numberToBytes(10)); // 0x08 SamplingRate @ 20 + 36 = 56
+      b[60] = 2; // 0x08 SensorType @ 60
       return b;
     }
 
     test('computes each field offset from the field sizes + alignment', () {
       final layout = StaticSpaceLayout.fromRegistry(registry, staticFields);
       expect(layout.offsetOf(0x06, 0, 1), 20);
-      expect(layout.offsetOf(0x06, 0, 2), 48);
-      expect(layout.offsetOf(0x06, 0, 3), 52);
-      expect(layout.offsetOf(0x08, 0, 0), 60);
+      expect(layout.offsetOf(0x06, 0, 2), 44);
+      expect(layout.offsetOf(0x06, 0, 3), 48);
+      expect(layout.offsetOf(0x08, 0, 0), 56);
       expect(
         layout.offsetOf(0x08, 0, 1),
-        64,
+        60,
       ); // SensorType (1 B) follows the 4 B Number
-      expect(layout.offsetOf(0x08, 0, 2), 68); // FilterCoeff re-aligns to 4
+      expect(layout.offsetOf(0x08, 0, 2), 64); // FilterCoeff re-aligns to 4
       // A volatile field and an absent type have no offset.
       expect(layout.offsetOf(0x08, 0, 3), isNull);
       expect(layout.offsetOf(0x05, 0, 0), isNull);
@@ -78,7 +78,7 @@ void main() {
         layout.offsetOf(0x06, 0, 1),
         16,
       ); // the first static block starts at 16, not 20
-      expect(layout.offsetOf(0x08, 0, 0), 56);
+      expect(layout.offsetOf(0x08, 0, 0), 52);
     });
 
     test('decodes the System segment and every static persistent field', () {

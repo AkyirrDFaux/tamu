@@ -319,6 +319,7 @@ extension on _RegisterPageState {
       entry.meta.dataType,
       entry.value,
       info: fieldInfo,
+      typeCode: entry.meta.type,
     );
     if (newValue == null) return;
 
@@ -407,6 +408,7 @@ extension on _RegisterPageState {
       entry.meta.dataType,
       entry.value,
       info: info,
+      typeCode: entry.meta.type,
     );
     if (newValue == null) return;
     final ok = await _writeEntryValue(

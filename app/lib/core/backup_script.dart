@@ -760,7 +760,9 @@ class BackupScript {
           name: v.name,
           type: dataTypeWord(v.type),
           size: v.size,
-          value: v.value.isEmpty ? null : encodeSemantic(v.type, v.value),
+          value: v.value.isEmpty
+              ? null
+              : encodeSemantic(v.type, v.value, typeCode: v.typeCode),
           ui: isInput
               ? BackupInputSpec(
                   style: ScriptUiType.label(v.spec.uiType),
@@ -812,11 +814,15 @@ class BackupScript {
       bool isInput = false,
     }) {
       final type = dataTypeFromWord(v.type) ?? DataType.number;
+      // The whole type code the archived row states: a container's shape is in the type, and the
+      // archive carries it in the row's size (a vector) or its semantic value (a matrix).
+      final code = archiveEntryTypeCode(v.type, v.size, v.value);
       final rowWarnings = <HexTruncation>[];
       final bytes = decodeSemantic(
         type,
         v.value,
         size: v.size,
+        typeCode: code,
         warnings: rowWarnings,
       );
       for (final warning in rowWarnings) {
@@ -827,6 +833,7 @@ class BackupScript {
       return ScriptDraftValue(
         name: v.name,
         type: type,
+        typeCode: code,
         size: v.size,
         value: bytes == null ? Uint8List(0) : Uint8List.fromList(bytes),
         spec: v.ui == null

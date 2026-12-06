@@ -21,13 +21,9 @@ void main() {
   final geometry = [
     ...entry(DataType.enum_.value, 1, [3]), // Shape: Square
     ...entry(DataType.enum_.value, 2, [0]), // Operation: Replace
-    ...entry(DataType.matrix.value, 3, [
-      2,
-      0,
-      3,
-      0,
-      for (var i = 0; i < 24; i++) 0,
-    ]), // identity 2x3
+    // The Position key is a 2x3 matrix: its shape is the TYPE CODE (`0x0212`) and its value is
+    // exactly the six cells, 24 B, with no rows/cols prefix (owner, 2026-12-06).
+    ...entry(matrixTypeCode(2, 3), 3, [for (var i = 0; i < 24; i++) 0]),
     ...entry(DataType.number.value, 4, numberToBytes(4.0)), // Size
     ...entry(DataType.number.value, 5, numberToBytes(0.0)), // Fade
     ...entry(DataType.number.value, 6, numberToBytes(1.0)), // Alpha
@@ -40,7 +36,7 @@ void main() {
     expect(parsed[1].key, 2);
     expect(parsed[2].key, 3);
     expect(parsed[2].meta.dataType, DataType.matrix);
-    expect(parsed[2].value.length, 28);
+    expect(parsed[2].value.length, 24);
     expect(parsed[3].key, 4);
     expect(numberFromBytes(parsed[3].value), 4.0);
     expect(parsed[5].key, 6);

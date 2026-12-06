@@ -185,8 +185,8 @@ class _DraftPrinter {
         continue;
       }
       _lines.add(
-        'const ${_typeName(c.type, c.size, c.value)} ${_name[(ScriptValueCategory.constant, i)]} = '
-        '${_valueText(c.type, c.value)}',
+        'const ${_typeName(c)} ${_name[(ScriptValueCategory.constant, i)]} = '
+        '${_valueText(c)}',
       );
     }
     _printAliases(draft.inputs, ScriptValueCategory.input, 'input');
@@ -194,9 +194,9 @@ class _DraftPrinter {
     for (var i = 0; i < draft.variables.length; i++) {
       final v = draft.variables[i];
       final name = _name[(ScriptValueCategory.variable, i)];
-      final type = _typeName(v.type, v.size, v.value);
+      final type = _typeName(v);
       _lines.add(
-        v.value.isEmpty ? '$type $name' : '$type $name = ${_valueText(v.type, v.value)}',
+        v.value.isEmpty ? '$type $name' : '$type $name = ${_valueText(v)}',
       );
     }
   }
@@ -226,7 +226,7 @@ class _DraftPrinter {
         // starting value (card t_7724fe14): the text states it after the field, and the compile
         // carries it in the image's input-default block. An output has no default
         // (`script_draft.dart` keeps a value for constants and inputs).
-        '${category != ScriptValueCategory.input || v.value.isEmpty ? '' : ' = ${_valueText(v.type, v.value)}'}',
+        '${category != ScriptValueCategory.input || v.value.isEmpty ? '' : ' = ${_valueText(v)}'}',
       );
     }
   }
@@ -517,7 +517,9 @@ class _DraftPrinter {
 
   // -- values and types ---------------------------------------------------------------------------
 
-  String _valueText(DataType type, Uint8List bytes) {
+  String _valueText(ScriptDraftValue declared) {
+    final type = declared.type;
+    final bytes = declared.value;
     switch (type) {
       case DataType.number:
         return scriptQ16Text(_int32(bytes));
@@ -541,28 +543,33 @@ class _DraftPrinter {
             ((word >> 16) & 0xFF);
         return '0x${argb.toRadixString(16).toUpperCase().padLeft(8, '0')}';
       case DataType.vector:
-        final cells = bytes.length ~/ 4;
+        final shape = valueShapeOfType(declared.typeCode);
+        final cells = shape != null
+            ? shape.elements
+            : bytes.length ~/ 4;
         return '[${[
           for (var i = 0; i < cells; i++) scriptQ16Text(_int32(bytes, i * 4)),
         ].join(', ')}]';
       case DataType.matrix:
-        final shape = _matrixShape(bytes.length, bytes);
-        if (shape == null) {
+        final shape = valueShapeOfType(declared.typeCode);
+        if (shape == null || bytes.length < shape.sizeBytes) {
           throw ScriptDocumentRefusal(
             name: ScriptDocumentFaults.noText,
             line: 0,
             message:
-                'the draft holds a ${bytes.length}-byte matrix value with no row and column '
-                'count, and a matrix literal is bracketed rows of the declared shape '
-                '(Script Language.md:136)',
+                'the draft holds a ${bytes.length}-byte matrix value of type '
+                '${valueTypeLabel(declared.typeCode)}, and a matrix literal is the bracketed rows '
+                'of the declared shape (Script Language.md:136): the shape is in the type, so this '
+                'declaration states none',
           );
         }
-        final (rows, columns) = shape;
+        final rows = shape.rows;
+        final columns = shape.cols;
         return '[${[
           for (var row = 0; row < rows; row++)
             '[${[
               for (var column = 0; column < columns; column++)
-                scriptQ16Text(_int32(bytes, 4 + (row * columns + column) * 4)),
+                scriptQ16Text(_int32(bytes, (row * columns + column) * 4)),
             ].join(', ')}]',
         ].join(', ')}]';
       default:
@@ -576,7 +583,9 @@ class _DraftPrinter {
     }
   }
 
-  String _typeName(DataType type, int sizeBytes, [Uint8List? value]) {
+  String _typeName(ScriptDraftValue declared) {
+    final type = declared.type;
+    final sizeBytes = declared.size;
     switch (type) {
       case DataType.number:
         return 'number';
@@ -589,24 +598,25 @@ class _DraftPrinter {
       case DataType.colour:
         return 'colour';
       case DataType.vector:
-        return 'vector<${sizeBytes ~/ 4}>';
+        final shape = valueShapeOfType(declared.typeCode);
+        return 'vector<${shape?.elements ?? sizeBytes ~/ 4}>';
       case DataType.matrix:
-        // A matrix states its shape, and the draft's value carries it as the wire does: u16 rows,
-        // u16 columns, then the numbers row-major. A value-less matrix is the wire's own default,
-        // 2 x 3 (`script_file.dart`, `defaultSizeForType`); anything else states no shape and is
-        // refused rather than guessed.
-        final shape = _matrixShape(sizeBytes, value ?? Uint8List(0));
+        // A matrix states its shape, and the shape is in the declaration's TYPE CODE
+        // (`0x0212` is 2x3): the value carries nothing but its cells now, so a byte count alone
+        // says nothing about rows and columns.
+        final shape = valueShapeOfType(declared.typeCode);
         if (shape == null) {
           throw ScriptDocumentRefusal(
             name: ScriptDocumentFaults.noText,
             line: 0,
             message:
-                'the draft declares a $sizeBytes-byte matrix, and a matrix states its rows and '
-                'columns (Script Language.md:134-136): a cell count alone does not say the shape, '
-                'so the declaration cannot be written as text',
+                'the draft declares a $sizeBytes-byte matrix of type '
+                '${valueTypeLabel(declared.typeCode)}, and a matrix states its rows and columns '
+                '(Script Language.md:134-136): a cell count alone does not say the shape, so the '
+                'declaration cannot be written as text',
           );
         }
-        return 'matrix<${shape.$1}, ${shape.$2}>';
+        return 'matrix<${shape.rows}, ${shape.cols}>';
       default:
         throw ScriptDocumentRefusal(
           name: ScriptDocumentFaults.noText,
@@ -616,24 +626,6 @@ class _DraftPrinter {
               'declared struct (Script Language.md:24-26); a ${type.name} has no spelling',
         );
     }
-  }
-
-  /// The rows and columns a draft's matrix value states, or null when it states none.
-  ///
-  /// A matrix value's wire form is `u16 rows | u16 columns` and then `rows x columns` Q16.16
-  /// words, row-major (`script_file.dart`). A value-less matrix keeps the wire's default, 2 x 3.
-  static (int, int)? _matrixShape(int sizeBytes, Uint8List bytes) {
-    if (bytes.length >= 4) {
-      final rows = bytes[0] | (bytes[1] << 8);
-      final columns = bytes[2] | (bytes[3] << 8);
-      if (rows > 0 &&
-          columns > 0 &&
-          bytes.length >= 4 + rows * columns * 4) {
-        return (rows, columns);
-      }
-    }
-    if (bytes.isEmpty && sizeBytes == 28) return (2, 3);
-    return null;
   }
 
   static int _int32(Uint8List bytes, [int offset = 0]) {

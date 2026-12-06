@@ -69,17 +69,26 @@ void main() {
     expect(encodeSemantic(DataType.vector, vecBytes), [1.0, -2.5, 3.25]);
     expect(round(DataType.vector, vecBytes), vecBytes);
 
-    final matrix = (BytesBuilder()..add([2, 0, 3, 0])).toBytes();
-    final builder = BytesBuilder()..add(matrix);
+    // A matrix is exactly its cells: a 2x3 is 24 B and its shape is the TYPE CODE (`0x0212`).
+    final matrixCode = matrixTypeCode(2, 3);
+    final builder = BytesBuilder();
     for (final v in [1.5, 2.5, 3.5, 4.5, 5.5, 6.5]) {
       builder.add(numberToBytes(v));
     }
     final matBytes = builder.toBytes();
-    final matSemantic = encodeSemantic(DataType.matrix, matBytes) as Map;
+    expect(matBytes.length, 24);
+    final matSemantic = encodeSemantic(
+      DataType.matrix,
+      matBytes,
+      typeCode: matrixCode,
+    ) as Map;
     expect(matSemantic['rows'], 2);
     expect(matSemantic['cols'], 3);
     expect((matSemantic['values'] as List).first, [1.5, 2.5, 3.5]);
-    expect(decodeSemantic(DataType.matrix, matSemantic), matBytes);
+    expect(
+      decodeSemantic(DataType.matrix, matSemantic, typeCode: matrixCode),
+      matBytes,
+    );
 
     expect(encodeSemantic(DataType.colour, [255, 0, 0, 128]), {
       'r': 255,

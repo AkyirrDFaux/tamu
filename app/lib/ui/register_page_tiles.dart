@@ -96,7 +96,7 @@ extension on _RegisterPageState {
             ),
           ),
           Expanded(
-            child: MonoText(formatValue(entry.meta.dataType, entry.value)),
+            child: MonoText(formatValue(entry.meta.dataType, entry.value, typeCode: entry.meta.type)),
           ),
         ],
       ),
@@ -584,7 +584,13 @@ extension on _RegisterPageState {
     // the DAS ResistiveMeasure custom view (Sensor Type at field 1, Measured Value at
     // field 3 with a sensor-derived unit + fuzzy lux level for the LDR).
     String displayValue() {
-      if (isSystemField) return formatValue(field.meta.dataType, field.value);
+      if (isSystemField) {
+        return formatValue(
+          field.meta.dataType,
+          field.value,
+          typeCode: field.meta.type,
+        );
+      }
       final blockInfo = blockInfoFor(BlockType.fromValue(blockType));
       final fieldInfo = blockInfo?.field(fieldIndex);
 
@@ -603,7 +609,11 @@ extension on _RegisterPageState {
         if (fieldIndex == 1) {
           return sensor >= 0
               ? sensorTypeLabel(sensor)
-              : formatValue(field.meta.dataType, field.value);
+              : formatValue(
+                  field.meta.dataType,
+                  field.value,
+                  typeCode: field.meta.type,
+                );
         }
         // Measured Value is field 3 (0 Sampling Rate, 1 Sensor Type, 2 Filter
         // Coefficient, 3 Measured Value, 4 Current Range).
@@ -624,7 +634,11 @@ extension on _RegisterPageState {
         final raw = field.value[0];
         return enumLabels[raw] ?? 'Enum $raw';
       }
-      return formatValue(field.meta.dataType, field.value);
+      return formatValue(
+        field.meta.dataType,
+        field.value,
+        typeCode: field.meta.type,
+      );
     }
 
     // For system block, collect all keys for this field

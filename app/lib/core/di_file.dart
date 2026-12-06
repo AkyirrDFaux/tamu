@@ -644,7 +644,7 @@ DiPlan planDi(
 
     final expected = record.valueInfo;
     final actual = live.meta;
-    if (expected.type != actual.type || expected.size != actual.size) {
+    if (!_recordMatches(expected, actual)) {
       refusals.add(
         refuse(
           '${record.addressLabel(block.name)} (block $blockIndex, record at byte '
@@ -685,4 +685,33 @@ DiPlan planDi(
     controls.add(DiControl(record: record, block: block, live: live));
   }
   return DiPlan(controls, refusals);
+}
+
+/// Whether a `.DI` record describes the live row [actual].
+///
+/// A file written by an OLDER image names a container by its legacy code (`0x07` vector, `0x08`
+/// matrix with the 4-byte prefix) and a dictionary by `0x100`-`0x102`. The firmware card's decision
+/// is "rewrite once, no alias", so such a record is ACCEPTED against the row that code now is - the
+/// legacy code must be the right family and the size must be the one that family has today - rather
+/// than refusing a file the owner has to rebuild by hand. Anything else is compared exactly.
+bool _recordMatches(ValueInfo expected, ValueInfo actual) {
+  if (expected.type == actual.type && expected.size == actual.size) return true;
+  switch (expected.type) {
+    case legacyVectorValueType:
+      return isVectorTypeCode(actual.type) && expected.size == actual.size;
+    case legacyMatrixValueType:
+      final shape = valueShapeOfType(actual.type);
+      // The legacy matrix value carried the 4-byte rows/cols prefix the record's Size counted.
+      return shape != null &&
+          shape.sizeBytes + 4 == expected.size &&
+          shape.sizeBytes == actual.size;
+    case legacyUnknownKeyedValueType:
+      return actual.type == DataType.unknownKeyed.value;
+    case legacyGeometryValueType:
+      return actual.type == DataType.geometry.value;
+    case legacyTextureValueType:
+      return actual.type == DataType.texture.value;
+    default:
+      return false;
+  }
 }

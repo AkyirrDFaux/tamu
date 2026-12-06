@@ -369,7 +369,7 @@ void main() {
       'Panel.Sample': ScriptFieldBinding(
         target: 0x01820300,
         name: 'Sample',
-        type: 0x07, // Vector: a struct is its cells
+        type: 0x0104, // vector<4>: the shape is in the type code
         size: 16,
       ),
     };
@@ -439,8 +439,8 @@ void main() {
         'Panel.Huge': ScriptFieldBinding(
           target: 0x01820900,
           name: 'Huge',
-          type: 0x07, // Vector: a struct is its cells
-          size: 0x40000, // 65,536 cells x 4 B
+          type: 0x01FF, // vector<255>
+          size: 0x40000, // 65,536 cells x 4 B, past what the alias record can state
         ),
       };
       try {

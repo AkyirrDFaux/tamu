@@ -64,6 +64,7 @@ import 'script_emitter.dart';
 import 'script_frontend.dart' show parseScriptText;
 import 'script_instructions.dart';
 import 'script_optimizer.dart';
+import 'script_value_types.dart';
 import 'types.dart';
 
 part 'script_program_compiler.dart';

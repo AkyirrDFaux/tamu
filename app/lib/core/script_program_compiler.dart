@@ -1036,8 +1036,9 @@ class _ProgramFrontEnd {
   /// The cells a field holds, from its byte size.
   ///
   /// `ScriptFile.h`'s `ScrCellSpan` is `(size + 3) / 4`: a cell is four bytes and a container has no
-  /// padding, so a one-byte `bool` row is ONE cell whose low byte is the value and a 28-byte matrix
-  /// is seven. The link keeps the field's own byte length, so the copy the interpreter makes is
+  /// padding, so a one-byte `bool` row is ONE cell whose low byte is the value and a 2x3 matrix
+  /// field (24 B, no prefix) is six. The link keeps the field's own byte length, so the copy the
+  /// interpreter makes is
   /// `min(cells * 4, size)` bytes by construction (`ScrCellsFromBytes`/`ScrBytesFromCells` take the
   /// link's length), which is what lets a link to a one-byte keyed row (`@Left_Eye.Field_11.0`, a
   /// `bool`) name a real address instead of being refused as unaligned. A field with no bytes
@@ -1458,8 +1459,8 @@ class _ProgramFrontEnd {
   /// when the field's rows state none.
   ///
   /// Every keyed row of the field is in the table as `Name[key]` with that key's own `BlockInfo`, and
-  /// a dictionary field's key 0 is the marker whose type IS the dictionary's (`Geometry` 0x101,
-  /// `Texture` 0x102). Key 0 decides when it is present, because that is the app's own rule for
+  /// a dictionary field's key 0 is the marker whose type IS the dictionary's (`Geometry` 0x1001,
+  /// `Texture` 0x1002). Key 0 decides when it is present, because that is the app's own rule for
   /// classifying a dynamic field; a read that answered keys but not the marker falls back to the
   /// dict type among them.
   int? _dictTypeOf(int fieldAddress) {
@@ -1740,17 +1741,9 @@ Object _indexKey(ScriptForSelector loop) => (loop, 'index');
 /// The emitter reads `none` as "this cell's type is not stated" - `_coerce` applies nothing to it,
 /// an arithmetic result stays `none` when no typed operand fixes it, and a value of it entering a
 /// typed place is refused by kind instead of converted (card t_e3198576).
-DataType _programDataType(ScriptType type) => switch (type.kind) {
-  ScriptTypeKind.number => DataType.number,
-  ScriptTypeKind.indexCell => DataType.integer,
-  ScriptTypeKind.bool => DataType.bool_,
-  ScriptTypeKind.colour => DataType.colour,
-  ScriptTypeKind.uint32 => DataType.uint32,
-  ScriptTypeKind.unknown => DataType.none,
-  ScriptTypeKind.vector => DataType.vector,
-  ScriptTypeKind.matrix => DataType.vector,
-  ScriptTypeKind.named => DataType.vector,
-};
+DataType _programDataType(ScriptType type) => DataType.fromValue(
+  scriptValueTypeCode(type) ?? DataType.vector.value,
+);
 
 /// The top of a `uint32` cell: one raw 32-bit unsigned word (card t_537d3062, G3).
 const int scriptUint32Max = 0xFFFFFFFF;

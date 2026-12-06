@@ -458,7 +458,7 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
           final list = <String>[];
           for (final key in keys) {
             final e = await _client.readEntry(_slot, cat.field, key);
-            list.add(e == null ? '-' : formatValue(e.meta.dataType, e.value));
+            list.add(e == null ? '-' : formatValue(e.meta.dataType, e.value, typeCode: e.meta.type));
           }
           values[cat] = list;
         }

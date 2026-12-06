@@ -22,7 +22,8 @@ import 'package:tamuapp/core/script_instructions.dart'
     show ScriptLine, ScriptSymbol, catFlow, catMath, preMathOp;
 import 'package:tamuapp/core/script_printer.dart' show printScript;
 import 'package:tamuapp/core/script_write.dart';
-import 'package:tamuapp/core/types.dart' show DataType;
+import 'package:tamuapp/core/types.dart'
+    show DataType, matrixTypeCode;
 
 import 'support/sha256.dart';
 
@@ -427,8 +428,10 @@ void main() {
           ScriptDraftValue(
             name: 'm',
             type: DataType.matrix,
+            // A 2x2 matrix: its shape is the declaration's TYPE CODE (`0x0211`) and its value is
+            // exactly the four cells, 16 B, with no rows/cols prefix (owner, 2026-12-06).
+            typeCode: matrixTypeCode(2, 2),
             value: Uint8List.fromList(const [
-              2, 0, 2, 0, // rows, columns
               0, 0, 1, 0, // 1.0 in Q16.16, little endian
               0, 0, 2, 0,
               0, 0, 3, 0,

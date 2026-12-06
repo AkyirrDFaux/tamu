@@ -1330,6 +1330,7 @@ class _RegisterPageState extends State<RegisterPage>
       context,
       entry.meta.dataType,
       entry.value,
+      typeCode: entry.meta.type,
     );
     if (next == null || !mounted) return;
     final meta = entry.meta.withSize(next.length);

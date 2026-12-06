@@ -48,7 +48,7 @@ const Map<String, ScriptFieldBinding> panel = {
   'Panel.Sample': ScriptFieldBinding(
     target: 0x01820300,
     name: 'Sample',
-    type: 0x07, // Vector: a field of several cells
+    type: 0x0104, // vector<4>: the shape is in the type code
     size: 16,
   ),
   'Panel.Brightness': ScriptFieldBinding(

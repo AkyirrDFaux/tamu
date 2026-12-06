@@ -1739,6 +1739,18 @@ class _ScriptParser {
         );
       }
       _expectSymbol(cursor, '>', '`>` after the vector\'s length');
+      // The length is the type code's low byte (0x0100 | n), so it has its own bounds: a count the
+      // wire cannot state is refused by NAME here rather than masked into a smaller vector
+      // (owner, 2026-12-06: the shape is in the type).
+      if (count < 1 || count > 255) {
+        _fail(
+          ScriptDiagnostics.vectorLength,
+          length,
+          'a vector of $count element(s) states no wire shape: the element count is the type '
+          "code's low byte (`0x0100 | n`), so a vector is 1..255 elements "
+          '(Script Language.md:25)',
+        );
+      }
       return ScriptType.vector(count);
     }
     if (token.text == 'matrix') {
@@ -1813,6 +1825,17 @@ class _ScriptParser {
           rows,
           'a matrix is `matrix<r, c>` of r rows and c columns, and neither is zero '
           '(Script Language.md:134)',
+        );
+      }
+      // `0x0200 | (r-1) << 4 | (c-1)` gives each of rows and columns four bits, so 1..16 apiece:
+      // a 17th row would have to be masked into the first, which is a different matrix.
+      if (r > 16 || c > 16) {
+        _fail(
+          ScriptDiagnostics.vectorLength,
+          rows,
+          '`matrix<$r, $c>` states no wire shape: the type code (`0x0200 | (r-1) << 4 | (c-1)`) '
+          'gives rows and columns four bits each, so a matrix is 1..16 x 1..16 '
+          '(Script Language.md:134-136)',
         );
       }
       return ScriptType.matrix(r, c);

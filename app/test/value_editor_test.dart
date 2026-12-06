@@ -53,6 +53,7 @@ Future<void> _openValueEditor(
   List<int> current, {
   FieldInfo? info,
   int? deviceId,
+  int? typeCode,
 }) => _host(tester, (context) async {
   out.bytes = await showValueEditor(
     context,
@@ -60,6 +61,7 @@ Future<void> _openValueEditor(
     current,
     info: info,
     deviceId: deviceId,
+    typeCode: typeCode,
   );
 });
 
@@ -156,44 +158,42 @@ void main() {
     expect(out.bytes, List<int>.filled(16, 0));
   });
 
-  testWidgets('matrix editor keeps its header and cells', (tester) async {
+  testWidgets('matrix editor keeps the declared shape and its cells', (tester) async {
     final out = _Recorder();
     final current = <int>[
-      2,
-      0,
-      2,
-      0,
       ...numberToBytes(1),
       ...numberToBytes(2),
       ...numberToBytes(3),
       ...numberToBytes(4),
     ];
-    await _openValueEditor(tester, out, DataType.matrix, current);
+    await _openValueEditor(
+      tester,
+      out,
+      DataType.matrix,
+      current,
+      typeCode: matrixTypeCode(2, 2),
+    );
 
     expect(find.text('Matrix 2x2'), findsOneWidget);
-    expect(find.text('Rows: '), findsOneWidget);
-    expect(find.text('Cols: '), findsOneWidget);
-    // Two stepper fields plus the four cells: the grid is the shared one.
-    expect(find.byType(TextField), findsNWidgets(6));
+    // The shape is the field's TYPE (0x0211 is 2x2), so the grid does not resize: four cells and
+    // no stepper.
+    expect(find.byType(TextField), findsNWidgets(4));
 
     await _confirm(tester);
     expect(out.bytes, current);
   });
 
-  testWidgets('matrix editor shrinks through either stepper', (tester) async {
+  testWidgets('a matrix with no shaped code opens the hex editor', (tester) async {
     final out = _Recorder();
-    await _openValueEditor(tester, out, DataType.matrix, []);
+    await _openValueEditor(tester, out, DataType.matrix, [1, 2, 3]);
 
-    // A brand-new entry offers the identity-like 3x3.
-    expect(find.byType(TextField), findsNWidgets(2 + 9));
-    await tester.tap(find.byIcon(Icons.remove_circle_outline).first);
+    // The shape is in the type, and the bytes carry no prefix to read one from: without a shaped
+    // code there is no grid to draw, so the value is edited as hex rather than guessed at.
+    expect(find.text('Matrix (hex)'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'AB CD EF');
     await tester.pumpAndSettle();
-
-    expect(find.byType(TextField), findsNWidgets(2 + 6));
     await _confirm(tester);
-
-    expect(out.bytes!.length, 4 + 2 * 3 * 4);
-    expect(out.bytes!.sublist(0, 4), [2, 0, 3, 0]);
+    expect(out.bytes, [0xAB, 0xCD, 0xEF]);
   });
 
   testWidgets('transform editor keeps Transform/Raw and Reset', (tester) async {
@@ -247,11 +247,9 @@ void main() {
     await tester.tap(find.text('Reset'));
     await tester.pumpAndSettle();
     await _confirm(tester);
+    // A 2x3 matrix field is exactly its six cells now: 24 B, no rows/cols prefix (owner,
+    // 2026-12-06) - the shape is the field's type (0x0212).
     expect(out.bytes, [
-      2,
-      0,
-      3,
-      0,
       ...numberToBytes(1),
       ...numberToBytes(0),
       ...numberToBytes(0),
@@ -337,18 +335,6 @@ void main() {
     expect(out.bytes, List<int>.generate(14, (i) => i));
   });
 
-  testWidgets('hex fallback reads separated hex bytes', (tester) async {
-    final out = _Recorder();
-    // A matrix buffer too short to carry its header falls back to the hex field.
-    await _openValueEditor(tester, out, DataType.matrix, [1, 2, 3]);
-
-    expect(find.text('Matrix 513x0 (hex)'), findsOneWidget);
-    await tester.enterText(find.byType(TextField), 'AB CD EF');
-    await tester.pumpAndSettle();
-    await _confirm(tester);
-
-    expect(out.bytes, [0xAB, 0xCD, 0xEF]);
-  });
 
   testWidgets('hex editor refuses an odd digit count instead of truncating it', (
     tester,

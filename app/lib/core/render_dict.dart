@@ -2,7 +2,7 @@
 /// (Docs/Modules and blocks/LED display.md).
 ///
 /// A render block is a dynamic block whose fields are keyed dictionaries:
-/// Geometry fields (type 0x101) build the alpha mask, Texture fields (0x102) fill it.
+/// Geometry fields (type 0x1001) build the alpha mask, Texture fields (0x1002) fill it.
 /// Each field's value is a sequence of keyed entries:
 ///   Field&Key(16) + ValueInfo (type, size, flags) + value (padded to a multiple of 4).
 library;
@@ -13,11 +13,26 @@ import 'block_registry.dart' show FieldInfo;
 import 'name_fold.dart';
 import 'types.dart';
 
-const int geometryDictType = 0x101;
-const int textureDictType = 0x102;
+/// The dictionary markers' codes, `0x1000 | n` (owner, 2026-12-06). They moved from 0x100-0x102
+/// because the shape-in-the-type encoding gives `0x01xx`/`0x02xx` to the containers and the whole
+/// 16-bit code is now the value's type - a 10-bit mask would have folded 0x1001 into 0x001.
+const int geometryDictType = 0x1001;
+const int textureDictType = 0x1002;
 
 bool isRenderDictType(int type) =>
     type == geometryDictType || type == textureDictType;
+
+/// The current code for a dictionary marker read from an OLDER image (`0x101`/`0x102`), or null
+/// when [type] is not one.
+///
+/// The firmware card's decision is "rewrite once, no alias": the device has no legacy dictionary
+/// code path, so the APP turns an old marker into the new code when it reads it, and the next save
+/// writes the new form (`migrateLegacyValue` in `types.dart` does the same for a whole row).
+int? migratedRenderDictType(int type) => switch (type) {
+  0x101 => geometryDictType,
+  0x102 => textureDictType,
+  _ => null,
+};
 
 class KeyedEntry {
   final int key;
@@ -96,7 +111,9 @@ const List<String> _textureKeys = [
 ];
 
 String renderDictKeyName(int type, int key) {
-  final names = type == geometryDictType ? _geometryKeys : _textureKeys;
+  final names = (migratedRenderDictType(type) ?? type) == geometryDictType
+      ? _geometryKeys
+      : _textureKeys;
   return key >= 0 && key < names.length ? names[key] : 'Key $key';
 }
 
@@ -105,11 +122,12 @@ String renderDictKeyName(int type, int key) {
 /// This is the TABLE [renderDictKeyName] indexes: a name the dictionary has is one of these, and a
 /// name it does not have is not in the list at all - which is what makes a typo visible instead of
 /// reading as key 0.
-List<String>? renderDictKeyNames(int type) => switch (type) {
-  geometryDictType => _geometryKeys,
-  textureDictType => _textureKeys,
-  _ => null,
-};
+List<String>? renderDictKeyNames(int type) =>
+    switch (migratedRenderDictType(type) ?? type) {
+      geometryDictType => _geometryKeys,
+      textureDictType => _textureKeys,
+      _ => null,
+    };
 
 /// The key index a script's written [name] states, or null when the dictionary [type] has no such
 /// key.
@@ -220,12 +238,13 @@ Set<int> textureKeysForType(int type) {
 /// Field metadata for a dict key, so the value editor shows labels/ranges. The
 /// Position keys (2x3 affine) open the transformation editor.
 FieldInfo renderKeyFieldInfo(int type, int key) {
-  final name = renderDictKeyName(type, key);
+  final resolved = migratedRenderDictType(type) ?? type;
+  final name = renderDictKeyName(resolved, key);
   final isPosition =
-      (type == geometryDictType && key == 3) ||
-      (type == textureDictType && key == 2);
+      (resolved == geometryDictType && key == 3) ||
+      (resolved == textureDictType && key == 2);
   Map<int, String>? enums;
-  if (type == geometryDictType) {
+  if (resolved == geometryDictType) {
     if (key == 2) enums = renderOperations;
     if (key == 1) enums = renderShapes;
   } else {

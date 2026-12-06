@@ -212,106 +212,49 @@ void _popNumbers(
   Navigator.pop(context, out.toBytes());
 }
 
-/// Matrix (Rows x Cols of Number): grid editor with the header (h, w) preserved, and
-/// rows/cols size pickers.
+/// Matrix (Rows x Cols of Number): a grid of the DECLARED shape, whose cells are exactly what the
+/// field holds.
+///
+/// The shape is in the field's TYPE CODE (`0x0212` is 2x3) and the value carries no height/width
+/// prefix any more (2026-12-06), so the grid cannot resize itself: rows and columns are the field's
+/// type, and changing them is a different field. Without a shaped code there is nothing to draw a
+/// grid on, so the value is edited as hex rather than guessed at.
 Future<List<int>?> _editMatrix(
   BuildContext context,
   FieldInfo? info,
-  List<int> current,
-) {
-  var h = current.length >= 2 ? current[0] | (current[1] << 8) : 0;
-  var w = current.length >= 4 ? current[2] | (current[3] << 8) : 0;
-  if (h == 0 || w == 0 || h * w * 4 + 4 > current.length || h > 6 || w > 6) {
-    if (current.isEmpty) {
-      // Brand-new entry: offer a fresh identity-like 3x3 of zeros.
-      h = w = 3;
-      current = [
-        h & 0xFF,
-        h >> 8,
-        w & 0xFF,
-        w >> 8,
-        for (var i = 0; i < h * w * 4; i++) 0,
-      ];
-    } else {
-      return _editHex(context, 'Matrix ${h}x$w', current);
-    }
+  List<int> current, {
+  int? typeCode,
+}) {
+  final shape = valueShapeOfType(typeCode ?? -1);
+  if (shape == null) {
+    return _editHex(context, info?.name ?? 'Matrix', current);
   }
-  if (h < 1) {
-    h = 1;
-  }
-  if (w < 1) {
-    w = 1;
-  }
-  final rowsCtrl = TextEditingController(text: '$h');
-  final colsCtrl = TextEditingController(text: '$w');
+  final h = shape.rows;
+  final w = shape.cols;
   final controllers = List.generate(
     h * w,
     (i) => TextEditingController(
-      text: numberFromBytes(current, 4 + i * 4).toString(),
+      text: i * 4 + 4 <= current.length
+          ? numberFromBytes(current, i * 4).toString()
+          : '0.0',
     ),
   );
-
-  void resize(int newH, int newW) {
-    if (newH < 1) {
-      newH = 1;
-    }
-    if (newW < 1) {
-      newW = 1;
-    }
-    if (newH > 6) {
-      newH = 6;
-    }
-    if (newW > 6) {
-      newW = 6;
-    }
-    h = newH;
-    w = newW;
-    while (controllers.length < h * w) {
-      controllers.add(TextEditingController(text: '0.0'));
-    }
-    while (controllers.length > h * w) {
-      controllers.removeLast();
-    }
-    rowsCtrl.text = '$h';
-    colsCtrl.text = '$w';
-  }
 
   return showTamuDialog<List<int>>(
     context,
     title: info?.name ?? 'Matrix ${h}x$w',
     maxWidth: 320,
-    body: StatefulBuilder(
-      builder: (context, setState) {
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _SizeStepper(
-              label: 'Rows',
-              controller: rowsCtrl,
-              onText: (text) =>
-                  setState(() => resize(int.tryParse(text) ?? 0, w)),
-              onStep: (delta) => setState(() => resize(h + delta, w)),
-            ),
-            _SizeStepper(
-              label: 'Cols',
-              controller: colsCtrl,
-              onText: (text) =>
-                  setState(() => resize(h, int.tryParse(text) ?? 0)),
-              onStep: (delta) => setState(() => resize(h, w + delta)),
-            ),
-            const SizedBox(height: Spacing.sm),
-            _NumberGrid(rows: h, cols: w, controllers: controllers),
-          ],
-        );
-      },
+    body: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text('${h}x$w matrix, ${h * w * 4} B (the shape is the field type)'),
+        const SizedBox(height: Spacing.sm),
+        _NumberGrid(rows: h, cols: w, controllers: controllers),
+      ],
     ),
     actions: tamuDialogActions(
       onCancel: () => Navigator.pop(context),
-      onConfirm: () => _popNumbers(
-        context,
-        controllers,
-        header: [h & 0xFF, h >> 8, w & 0xFF, w >> 8],
-      ),
+      onConfirm: () => _popNumbers(context, controllers),
     ),
   );
 }

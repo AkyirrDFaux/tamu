@@ -438,7 +438,7 @@ class _FileViewPageState extends State<FileViewPage> {
                   type: '${dataTypeLabel(e.meta.dataType)}  ${e.meta.size} B',
                   value: e.meta.dataType == DataType.none
                       ? '∅'
-                      : formatValue(e.meta.dataType, e.value),
+                      : formatValue(e.meta.dataType, e.value, typeCode: e.meta.type),
                 ),
             ],
           ),
@@ -630,7 +630,7 @@ class _MemoryBackupViewState extends State<MemoryBackupView> {
 
   String _formatBytes(ValueInfo meta, List<int> bytes) {
     if (meta.dataType == DataType.none) return '∅';
-    return formatValue(meta.dataType, bytes);
+    return formatValue(meta.dataType, bytes, typeCode: meta.type);
   }
 
   // -------------------------------------------------------------------------

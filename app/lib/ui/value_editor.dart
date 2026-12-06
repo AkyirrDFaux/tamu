@@ -44,6 +44,7 @@ Future<List<int>?> showValueEditor(
   List<int> current, {
   FieldInfo? info,
   int? deviceId,
+  int? typeCode,
 }) async {
   switch (type) {
     case DataType.number:
@@ -67,7 +68,7 @@ Future<List<int>?> showValueEditor(
     case DataType.matrix:
       return (info?.transform == true)
           ? _editTransformMatrix(context, current)
-          : _editMatrix(context, info, current);
+          : _editMatrix(context, info, current, typeCode: typeCode);
     case DataType.colour:
       return _editColour(context, current);
     case DataType.blockInfo:

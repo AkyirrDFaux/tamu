@@ -307,6 +307,14 @@ List<int>? resolveEntryBytes(
   final sourceType = dataTypeFromWord(source.type);
   if (sourceType == null) return null;
   final targetType = target.meta.dataType;
+  // The whole type code the archive states, so a container's shape survives the import: a vector's
+  // is its declared size, a matrix's is the one its semantic value carries. Null means the archive
+  // does not say, and the live row's own code is used.
+  final declaredCode = archiveEntryTypeCode(
+    source.type,
+    source.size,
+    source.value,
+  );
   final text = _isCharacterType(sourceType) && _isCharacterType(targetType);
   final retype = !text && sourceType != targetType;
   if (retype && !allowTypeChange) return null;
@@ -334,6 +342,7 @@ List<int>? resolveEntryBytes(
     source.value,
     info: target.info,
     size: hint > 0 ? hint : null,
+    typeCode: retype ? declaredCode : target.meta.type,
     warnings: warnings,
   );
 }
@@ -368,7 +377,11 @@ int entryWriteType(bool isDynamic, BackupEntry entry, LiveEntry target) {
     return live.value;
   }
   if (_isCharacterType(declared) && _isCharacterType(live)) return live.value;
-  return declared.value;
+  // The whole code, never the family base: a container's SHAPE is in its type (`0x0212`), and the
+  // archive states it in the row's size (a vector) or its semantic value (a matrix). An archive
+  // that does not state one falls back to the live row's code rather than writing a bare base,
+  // which the device refuses as "bad shape".
+  return archiveEntryTypeCode(entry.type, entry.size, entry.value) ?? live.value;
 }
 
 // ---------------------------------------------------------------------------

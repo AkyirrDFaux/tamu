@@ -435,7 +435,7 @@ DynamicTable? decodeDynamicTable(List<int> bytes) {
         field: fieldKey >> 8,
         key: fieldKey & 0xFF,
         offset: offset,
-        type: info.type,
+        type: _migratedTableType(info.type, info.size),
         flags: info.flags,
         size: info.size,
       ),
@@ -447,6 +447,30 @@ DynamicTable? decodeDynamicTable(List<int> bytes) {
     entries: entries,
     entryBytes: List<int>.unmodifiable(bytes.sublist(dynamicTableHeaderSize)),
   );
+}
+
+/// A `.DT_` entry's type with an OLD image's legacy code rewritten, where the TABLE alone states
+/// enough to do it.
+///
+/// The firmware card's decision is "rewrite once, no alias", so reading an old table is where the
+/// app turns 0x07 into `0x0100 | n` - the element count is the row's byte length - and a legacy
+/// dictionary marker (0x100-0x102) into its 0x1000-0x1002 code, which the marker's own size-0 row
+/// states without needing its value. A legacy MATRIX (0x08) is not migrated here: its shape is the
+/// `u16 rows, u16 cols` prefix of its VALUE, not of the table, so it is rewritten where the value is
+/// read (`decodeDynamicValues`).
+int _migratedTableType(int type, int size) {
+  if (type == legacyVectorValueType) {
+    final n = size ~/ 4;
+    return size > 0 && size == n * 4 && n >= 1 && n <= 255
+        ? vectorTypeCode(n)
+        : type;
+  }
+  return switch (type) {
+    legacyUnknownKeyedValueType => DataType.unknownKeyed.value,
+    legacyGeometryValueType => DataType.geometry.value,
+    legacyTextureValueType => DataType.texture.value,
+    _ => type,
+  };
 }
 
 /// Pairs a decoded table with its `.DV_` bytes.
@@ -469,14 +493,32 @@ List<BackupEntry> decodeDynamicValues(
   for (final e in table.entries) {
     if (!e.persistent) continue;
     if (e.offset + e.size > space.length) continue;
+    final bytes = space.sublist(e.offset, e.offset + e.size);
+    // A table written by an OLDER image states a container with 0x07/0x08, and a legacy matrix's
+    // value begins with the `u16 rows, u16 cols` prefix the wire no longer has. Reading it is the
+    // "rewrite once" the firmware card chose: the row leaves this decoder with the new code and
+    // the prefix already dropped, so the next save writes the new form.
+    MigratedValue? migrated;
+    try {
+      migrated = migrateLegacyValue(e.type, bytes);
+    } on FormatException {
+      migrated = null;
+    }
     out.add(
       BackupEntry(
         blockType: dynamicTypeForIndex(inst),
         inst: inst,
         field: e.field,
         key: e.key,
-        meta: e.meta,
-        value: Uint8List.fromList(space.sublist(e.offset, e.offset + e.size)),
+        meta: migrated == null
+            ? e.meta
+            : ValueInfo(
+                type: migrated.type,
+                flags: e.flags,
+                key: e.key,
+                size: migrated.bytes.length,
+              ),
+        value: Uint8List.fromList(migrated?.bytes ?? bytes),
       ),
     );
   }

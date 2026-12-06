@@ -64,6 +64,14 @@ class ScriptDraftValue {
   String name;
   DataType type;
 
+  /// The wire type code this declaration states, or null when it is derived.
+  ///
+  /// A container's SHAPE is in its type code (owner, 2026-12-06): `0x0104` is a vector of 4 and
+  /// `0x0212` a 2x3 matrix. [type] is only the family, so the whole code is kept here whenever it
+  /// is known - from a device field, from a `vector<n>`/`matrix<r, c>` declaration, or from a file
+  /// that carries it - and [typeCode] derives it otherwise.
+  int? _typeCode;
+
   /// Constant value / input default (unused for outputs and variables). When non-empty,
   /// the declared size follows the value's byte length.
   Uint8List value;
@@ -82,24 +90,61 @@ class ScriptDraftValue {
 
   ScriptDraftValue({
     this.name = '',
-    this.type = DataType.number,
+    DataType type = DataType.number,
+    int? typeCode,
     int? size,
     Uint8List? value,
     this.spec = const ScriptInputSpec(),
     this.binding,
-  }) : value = value ?? Uint8List(0),
+  }) : type = typeCode == null ? type : DataType.fromValue(typeCode),
+       value = value ?? Uint8List(0),
        _declaredSize = 0 {
-    _declaredSize = size ?? defaultSizeForType(type);
+    _typeCode = typeCode;
+    _declaredSize = size ?? defaultSizeForType(this.type);
   }
 
   /// Size is derived: from the value bytes when present, otherwise from the type.
   int get size => value.isNotEmpty ? value.length : _declaredSize;
 
+  /// The wire type code: the explicit one when the declaration states it, otherwise the family's
+  /// bare base for a scalar and, for a container, the shape the declaration's own size implies -
+  /// a vector's element count is `size / 4`, and a matrix is 2x3 (the wire's default for a
+  /// declaration that states no shape, `defaultSizeForType`).
+  int get typeCode {
+    final explicit = _typeCode;
+    if (explicit != null) return explicit;
+    switch (type) {
+      case DataType.vector:
+        final n = size ~/ 4;
+        return vectorTypeCode(n < 1 ? 1 : (n > 255 ? 255 : n));
+      case DataType.matrix:
+        // A matrix's shape cannot be derived from a byte count: a declaration that states no shape
+        // takes the default it is created with, 2x3 (24 B, `defaultSizeForType`).
+        return matrixTypeCode(2, 3);
+      default:
+        return type.value;
+    }
+  }
+
   /// Changes the type, deriving a new default size and clearing any value.
   void setType(DataType next) {
     type = next;
+    _typeCode = null;
     value = Uint8List(0);
     _declaredSize = defaultSizeForType(next);
+    if (!uiStylesForType(next).contains(spec.uiType)) {
+      spec = ScriptInputSpec(uiType: ScriptUiType.auto);
+    }
+  }
+
+  /// Declares the whole type code, keeping [type] as its family and the size as the shape's own
+  /// byte length when the code states one.
+  void setTypeCode(int code) {
+    final next = DataType.fromValue(code);
+    type = next;
+    _typeCode = code;
+    value = Uint8List(0);
+    _declaredSize = valueShapeOfType(code)?.sizeBytes ?? defaultSizeForType(next);
     if (!uiStylesForType(next).contains(spec.uiType)) {
       spec = ScriptInputSpec(uiType: ScriptUiType.auto);
     }
@@ -111,7 +156,7 @@ class ScriptDraftValue {
     if (next.isNotEmpty) _declaredSize = next.length;
   }
 
-  ValueInfo get info => ValueInfo(type: type.value, size: size);
+  ValueInfo get info => ValueInfo(type: typeCode, size: size);
 }
 
 /// One constant of a draft and what the small-literal pass decided about it
@@ -393,6 +438,7 @@ class ScriptDraft {
     ) => ScriptDraftValue(
       name: '$prefix ${index + 1}',
       type: info.dataType,
+      typeCode: info.type,
       size: info.size,
       binding: binding,
     );
@@ -455,6 +501,7 @@ class ScriptDraft {
         ScriptDraftValue(
           name: f.nameOf(f.inputNames, i, 'Input'),
           type: f.inputs[i].dataType,
+          typeCode: f.inputs[i].type,
           size: f.inputs[i].size,
           value: f.inputDefault(i),
           spec: i < f.inputSpecs.length
@@ -469,6 +516,7 @@ class ScriptDraft {
         ScriptDraftValue(
           name: f.nameOf(f.outputNames, i, 'Output'),
           type: f.outputs[i].dataType,
+          typeCode: f.outputs[i].type,
           size: f.outputs[i].size,
         ),
       );
@@ -479,6 +527,7 @@ class ScriptDraft {
         ScriptDraftValue(
           name: f.nameOf(f.variableNames, i, 'Variable'),
           type: f.variables[i].dataType,
+          typeCode: f.variables[i].type,
           size: f.variables[i].size,
         ),
       );
@@ -489,6 +538,7 @@ class ScriptDraft {
         ScriptDraftValue(
           name: f.nameOf(f.constantNames, i, 'Constant'),
           type: f.constants[i].dataType,
+          typeCode: f.constants[i].type,
           size: f.constants[i].size,
           value: f.constantValue(i),
         ),

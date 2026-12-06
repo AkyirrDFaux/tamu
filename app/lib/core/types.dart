@@ -194,8 +194,13 @@ enum DataType {
   bool_(0x04),
   integer(0x05), // Index 32-bit signed (firmware DataType::Index)
   number(0x06),
-  vector(0x07),
-  matrix(0x08),
+  // A CONTAINER'S SHAPE IS IN ITS TYPE CODE (owner, 2026-12-06), so these two are family bases and
+  // not what a live row carries: a vector is `0x0100 | n` and a matrix is
+  // `0x0200 | (r-1) << 4 | (c-1)` (`vectorTypeCode`/`matrixTypeCode` are the one place that
+  // arithmetic lives; `valueShapeOfType` is the one place it is taken apart). A bare base states no
+  // shape, which is a named refusal, never a container of unknown size.
+  vector(0x0100),
+  matrix(0x0200),
   colour(0x09),
   text(0x0A), // variable-size character array (firmware DataType::Text)
   filename(0x0B),
@@ -208,15 +213,24 @@ enum DataType {
   char(0x11), // one character, an element of a string (firmware DataType::Char)
   name(0x12), // 16-character reusable name (firmware DataType::Name)
   unknownKeyed(
-    0x100,
+    0x1000,
   ), // generic dictionary marker (firmware DataType::UnknownKeyed)
-  geometry(0x101), // dictionary marker (firmware DataType::Geometry = 0x101)
-  texture(0x102); // dictionary marker (firmware DataType::Texture = 0x102)
+  geometry(0x1001), // dictionary marker (firmware DataType::Geometry = 0x1001)
+  texture(0x1002); // dictionary marker (firmware DataType::Texture = 0x1002)
 
   final int value;
   const DataType(this.value);
 
+  /// The [DataType] a wire type code belongs to.
+  ///
+  /// The match is EXACT first (the scalars and the dictionary markers), then by FAMILY: a live
+  /// container carries its shape in the code (0x0104, 0x0212), so it resolves to `vector` /
+  /// `matrix` as the family it is - and its shape is read with [valueShapeOfType], never inferred
+  /// from the enum. Nothing here masks: a 0x1000 dictionary marker and a 0x0212 matrix are both
+  /// distinct 16-bit codes, and a 10-bit mask would fold one into 0x000 and the other into 0x012.
   static DataType fromValue(int value) {
+    if (value & 0xFF00 == DataType.vector.value) return DataType.vector;
+    if (value & 0xFF00 == DataType.matrix.value) return DataType.matrix;
     for (final type in DataType.values) {
       if (type.value == value) return type;
     }
@@ -278,6 +292,249 @@ bool isDictionaryMarkerType(DataType type) =>
     type == DataType.geometry ||
     type == DataType.texture ||
     type == DataType.unknownKeyed;
+
+// ---------------------------------------------------------------------------
+// Shape in the type code (owner, 2026-12-06)
+// ---------------------------------------------------------------------------
+//
+//  0x0000-0x00FF  the scalar and legacy types, unchanged
+//  0x0100-0x01FF  vector: 0x0100 | n              n = element count, 1..255
+//  0x0200-0x02FF  matrix: 0x0200 | (r-1) << 4 | (c-1)   rows and cols 1..16
+//  0x1000-0x10FF  dictionaries: UnknownKeyed 0x1000, Geometry 0x1001, Texture 0x1002
+//
+// A matrix field is exactly its cells: `r * c * 4` bytes, with no height/width prefix (a 2x3 is
+// 24 B, not 28). `Size` stays the byte length and is a CROSS-CHECK against the shape; a
+// disagreement is refused by name, naming both, rather than trusted.
+
+/// The wire type code of a vector of [elements] `Number` cells: `0x0100 | n`.
+///
+/// The ONE place the vector arithmetic lives. An element count outside 1..255 has no code (the
+/// field is one byte of the type word), so it is refused here rather than masked into a smaller
+/// vector: the language's own refusal names `vector<n>` before this is called, and this is the
+/// backstop for a caller that bypassed it.
+int vectorTypeCode(int elements) {
+  if (elements < 1 || elements > 255) {
+    throw ArgumentError.value(
+      elements,
+      'elements',
+      'a vector type code states 1..255 elements',
+    );
+  }
+  return DataType.vector.value | elements;
+}
+
+/// The wire type code of a matrix of [rows] x [cols]: `0x0200 | (r-1) << 4 | (c-1)`.
+///
+/// Rows and columns are each 1..16; `matrixTypeCode(16, 16)` is `0x02FF`. Out of range is refused
+/// here rather than masked, for the same reason as [vectorTypeCode].
+int matrixTypeCode(int rows, int cols) {
+  if (rows < 1 || rows > 16) {
+    throw ArgumentError.value(rows, 'rows', 'a matrix type code states 1..16 rows');
+  }
+  if (cols < 1 || cols > 16) {
+    throw ArgumentError.value(cols, 'cols', 'a matrix type code states 1..16 columns');
+  }
+  return DataType.matrix.value | ((rows - 1) << 4) | (cols - 1);
+}
+
+/// Whether [type] is in the vector family (`0x0100-0x01FF`).
+bool isVectorTypeCode(int type) => type & 0xFF00 == DataType.vector.value;
+
+/// Whether [type] is in the matrix family (`0x0200-0x02FF`).
+bool isMatrixTypeCode(int type) => type & 0xFF00 == DataType.matrix.value;
+
+/// Whether [type] is one of the dictionary markers (`0x1000-0x1002`).
+bool isDictionaryTypeCode(int type) =>
+    type >= DataType.unknownKeyed.value && type <= DataType.texture.value;
+
+/// A shaped value's dimensions, taken from its TYPE CODE.
+class ValueShape {
+  const ValueShape({
+    required this.elements,
+    required this.rows,
+    required this.cols,
+    required this.matrix,
+  });
+
+  /// Cells in the value: n for a vector, `rows * cols` for a matrix.
+  final int elements;
+
+  /// 1 for a vector, the row count for a matrix.
+  final int rows;
+
+  /// n for a vector, the column count for a matrix.
+  final int cols;
+
+  /// Whether the shape came from a matrix code - a 1x3 matrix is a matrix, never a vector.
+  final bool matrix;
+
+  /// The byte length the shape states: every cell is one Q16.16 `Number`.
+  int get sizeBytes => elements * 4;
+
+  /// The shape as a refusal/report names it: `vector 4`, `matrix 2x3`.
+  String get label => matrix ? 'matrix ${rows}x$cols' : 'vector $elements';
+}
+
+/// What a type code states about its value's shape.
+enum ValueTypeShape {
+  /// Not a shaped type: no shape, and no shape to disagree with.
+  scalar,
+
+  /// `0x0100 | n`, n >= 1.
+  vector,
+
+  /// `0x0200 | (r-1) << 4 | (c-1)`.
+  matrix,
+
+  /// A shaped family code that names no shape: the bare vector base `0x0100`. (The bare matrix
+  /// base `0x0200` is not one of these - it is a 1x1 matrix, and `Size 4` states it.)
+  badShape,
+}
+
+/// What [type] states about its value's shape (see [ValueTypeShape]).
+ValueTypeShape valueTypeShape(int type) {
+  if (isVectorTypeCode(type)) {
+    return (type & 0xFF) == 0 ? ValueTypeShape.badShape : ValueTypeShape.vector;
+  }
+  if (isMatrixTypeCode(type)) return ValueTypeShape.matrix;
+  return ValueTypeShape.scalar;
+}
+
+/// The shape [type] states, or null when it states none ([ValueTypeShape.scalar] or
+/// [ValueTypeShape.badShape]).
+ValueShape? valueShapeOfType(int type) {
+  switch (valueTypeShape(type)) {
+    case ValueTypeShape.vector:
+      final n = type & 0xFF;
+      return ValueShape(elements: n, rows: 1, cols: n, matrix: false);
+    case ValueTypeShape.matrix:
+      final rows = ((type >> 4) & 0xF) + 1;
+      final cols = (type & 0xF) + 1;
+      return ValueShape(
+        elements: rows * cols,
+        rows: rows,
+        cols: cols,
+        matrix: true,
+      );
+    case ValueTypeShape.scalar:
+    case ValueTypeShape.badShape:
+      return null;
+  }
+}
+
+/// How a refusal names a type code: `0x0212 (matrix 2x3)`, `0x0104 (vector 4)`, `0x0100`.
+String valueTypeLabel(int type) {
+  final shape = valueShapeOfType(type);
+  final hex = '0x${type.toRadixString(16).toUpperCase().padLeft(4, '0')}';
+  return shape == null ? hex : '$hex (${shape.label})';
+}
+
+/// Why a row's type and `Size` do not agree, or null when they do.
+///
+/// This is the cross-check the encoding makes possible: the shape is in the TYPE, and the `Size`
+/// is the byte length that must agree with it. A disagreement is refused NAMING BOTH - the type
+/// code with its shape, and the size the row declares - because a reader that took either one on
+/// faith would read cells that are not there (or miss cells that are). A scalar row has no shape,
+/// so it is always consistent; a size-0 row is a dictionary marker or an empty row, and is not a
+/// shaped value.
+String? valueShapeRefusal(int type, int size) {
+  switch (valueTypeShape(type)) {
+    case ValueTypeShape.scalar:
+      return null;
+    case ValueTypeShape.badShape:
+      return 'type 0x${type.toRadixString(16).toUpperCase().padLeft(4, '0')} names no shape: '
+          'a vector states its element count in the type code, `0x0100 | n` (`0x0104` is a '
+          '4-element vector), and the bare base names none';
+    case ValueTypeShape.vector:
+    case ValueTypeShape.matrix:
+      final shape = valueShapeOfType(type)!;
+      // `Size` is one byte, so a shape over 63 cells (a 16x16 panel matrix is 1024 B) can never be
+      // a FIELD. The code still decodes - `0x02FF` IS 16 rows by 16 columns - but no row can
+      // declare it, which is why this is asked of a row and not of the code alone.
+      if (shape.sizeBytes > 255) {
+        return 'type ${valueTypeLabel(type)} is ${shape.sizeBytes} B, and the one-byte Size '
+            'cannot state it: a shaped value is refused when its cells do not fit the size field';
+      }
+      if (size == shape.sizeBytes) return null;
+      return 'type ${valueTypeLabel(type)} is ${shape.sizeBytes} B, and the row declares '
+          'Size $size: the shape is in the type, and the Size must agree with it';
+  }
+}
+
+/// The legacy (pre-2026-12-06) container codes: `0x07` vector, `0x08` matrix (with the 4-byte
+/// height/width prefix), and the dictionaries at `0x100`-`0x102`.
+const int legacyVectorValueType = 0x07;
+const int legacyMatrixValueType = 0x08;
+const int legacyGeometryValueType = 0x101;
+const int legacyTextureValueType = 0x102;
+const int legacyUnknownKeyedValueType = 0x100;
+
+/// Whether [type] is a code an image written before the shape-in-the-type encoding used.
+bool isLegacyValueType(int type) =>
+    type == legacyVectorValueType ||
+    type == legacyMatrixValueType ||
+    type == legacyUnknownKeyedValueType ||
+    type == legacyGeometryValueType ||
+    type == legacyTextureValueType;
+
+/// A row rewritten from a legacy code to the current one.
+class MigratedValue {
+  const MigratedValue(this.type, this.bytes);
+  final int type;
+  final List<int> bytes;
+}
+
+/// Rewrites a row read from an OLDER image into the shape-in-the-type encoding, or null when
+/// [type] is not a legacy code.
+///
+/// The firmware card's decision is "rewrite once, no alias": the device has no `0x07`/`0x08` code
+/// path at all, so the APP is what turns an old `.DT_`/`.DV_`, `.DI` record or v1 draft into the
+/// new codes when it reads it - and the next save writes the new form. A legacy vector's shape is
+/// its byte length (`n = size / 4`); a legacy matrix's shape is the `u16 rows, u16 cols` prefix its
+/// value began with, which is dropped here, so 28 B becomes 24 B. A value that cannot be stated
+/// throws [FormatException] naming the row rather than being guessed.
+MigratedValue? migrateLegacyValue(int type, List<int> bytes) {
+  switch (type) {
+    case legacyVectorValueType:
+      if (bytes.isEmpty || bytes.length % 4 != 0 || bytes.length > 255 * 4) {
+        throw FormatException(
+          'the row is a legacy vector (type 0x07) of ${bytes.length} byte(s), which is no whole '
+          'number of 4-byte cells, so its element count is not statable',
+        );
+      }
+      return MigratedValue(vectorTypeCode(bytes.length ~/ 4), bytes);
+    case legacyMatrixValueType:
+      if (bytes.length < 4) {
+        throw FormatException(
+          'the row is a legacy matrix (type 0x08) of ${bytes.length} byte(s), too short to carry '
+          'its u16 rows / u16 columns prefix',
+        );
+      }
+      final rows = bytes[0] | (bytes[1] << 8);
+      final cols = bytes[2] | (bytes[3] << 8);
+      if (rows < 1 || rows > 16 || cols < 1 || cols > 16) {
+        throw FormatException(
+          'the row is a legacy matrix (type 0x08) declaring $rows x $cols, and a matrix states '
+          '1..16 rows and columns',
+        );
+      }
+      if (bytes.length != 4 + rows * cols * 4) {
+        throw FormatException(
+          'the row is a legacy matrix (type 0x08) declaring $rows x $cols - '
+          '${4 + rows * cols * 4} B with its prefix - and the row carries ${bytes.length} B',
+        );
+      }
+      return MigratedValue(matrixTypeCode(rows, cols), bytes.sublist(4));
+    case legacyUnknownKeyedValueType:
+      return MigratedValue(DataType.unknownKeyed.value, bytes);
+    case legacyGeometryValueType:
+      return MigratedValue(DataType.geometry.value, bytes);
+    case legacyTextureValueType:
+      return MigratedValue(DataType.texture.value, bytes);
+    default:
+      return null;
+  }
+}
 
 /// The System block is type 0 instance 0 in the Register service; it shares the numeric
 /// value with the dynamic "None" tombstone, so it is not a [BlockType] member (that would
@@ -501,7 +758,7 @@ class Capability {
 /// One type, on the wire and internally. The key is not part of it - it travels in the
 /// request's/reply's BlockInfo, or in a table entry's Field&Key.
 class ValueInfo {
-  final int type; // DataType (10 bits)
+  final int type; // the full 16-bit DataType code - the shape is IN it (0x0212 is a 2x3 matrix)
   final int size; // value length in bytes
   final int flags; // ValueFlags bits
   final int key; // carried separately, not on the wire
@@ -515,6 +772,17 @@ class ValueInfo {
 
   DataType get dataType => DataType.fromValue(type);
   BlockType get blockType => BlockType.fromValue(type);
+
+  /// The shape this row's TYPE states (`0x0104` -> a vector of 4, `0x0212` -> a 2x3 matrix), or
+  /// null when the type states none (a scalar, or the bare vector base `0x0100`; `0x0200` is a
+  /// 1x1 matrix and does state a shape).
+  ValueShape? get shape => valueShapeOfType(type);
+
+  /// Why this row's type and [size] disagree, or null when they agree ([valueShapeRefusal]).
+  String? get shapeRefusal => valueShapeRefusal(type, size);
+
+  /// The type code with its shape, as a refusal names it: `0x0212 (matrix 2x3)`.
+  String get typeLabel => valueTypeLabel(type);
 
   /// The same type, flags and key, declaring [size] bytes.
   ///

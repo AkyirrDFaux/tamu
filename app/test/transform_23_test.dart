@@ -3,6 +3,7 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/transform_23.dart';
+import 'package:tamuapp/core/types.dart' show numberFromBytes;
 
 /// Round-trip the transform fields through compose/decompose and compare cells.
 bool nearList(List<double> a, List<double> b, [double eps = 0.001]) {
@@ -115,9 +116,9 @@ void main() {
       ..rotation = 45
       ..scaleX = 2;
     final wire = t.toMatrix();
-    expect(wire.length, 28);
-    expect(wire[0], 2);
-    expect(wire[2], 3);
+    // A 2x3 matrix field is exactly its six cells: 24 B, no rows/cols prefix (owner, 2026-12-06).
+    expect(wire.length, 24);
+    expect(numberFromBytes(wire, 0), closeTo(t.toCells()[0], 0.001));
     final t2 = Transform23()..fromMatrix(wire);
     expect(t2.rotation, closeTo(45, 0.1));
     expect(t2.scaleX, closeTo(2, 0.01));

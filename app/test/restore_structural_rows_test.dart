@@ -317,7 +317,7 @@ BackupBlock _eye(String name, int global) => BackupBlock(
               [0, 1, 0],
             ],
           },
-          size: 28,
+          size: 24,
         ),
     ],
   ],
@@ -343,7 +343,7 @@ final List<int> _identity23 = decodeSemantic(DataType.matrix, const {
   ],
 })!;
 
-/// The same blocks as the device holds them. [matrix] is the 28 bytes of the one Matrix row the
+/// The same blocks as the device holds them. [matrix] is the 24 bytes of the one Matrix row the
 /// archive also carries, so a case can make it identical (nothing to write) or different (one
 /// value write beside the eighteen markers).
 LiveBlock _liveEye(String name, int global, {List<int>? matrix}) {
@@ -361,13 +361,16 @@ LiveBlock _liveEye(String name, int global, {List<int>? matrix}) {
           fieldName: entry.field,
           keyName: entry.key,
           meta: ValueInfo(
-            type: dataTypeFromWord(entry.type)!.value,
+            // The whole type code, as the device carries it: a container's shape is in it.
+            type:
+                archiveEntryTypeCode(entry.type, entry.size, entry.value) ??
+                dataTypeFromWord(entry.type)!.value,
             size: entry.keyIndex == 0 ? 0 : entry.size,
             flags: ValueFlags.persistent,
           ),
           value: entry.keyIndex == 0
               ? const <int>[]
-              : entry.size == 28
+              : entry.size == 24
               ? (matrix ?? _identity23)
               : const [1],
         ),
@@ -514,7 +517,7 @@ void main() {
     final device = _DynamicDevice();
     // The device holds both eyes exactly as the rig does, with ONE value row that differs - so
     // the run still has a write to make next to the markers a restore must not touch.
-    final live = _live(matrix: List<int>.filled(28, 0));
+    final live = _live(matrix: List<int>.filled(24, 0));
     // The markers are zero-length rows, present and persistent, as measured on the rig; every other
     // row holds what the live device holds for it.
     _seedEyes(
@@ -553,7 +556,7 @@ void main() {
     expect(report.text, contains('Skipped as structural (18)'));
 
     // NOTHING with an empty value ever reached the bus, and the value rows beside the markers
-    // did - including the 28-byte Matrix, at its declared size.
+    // did - including the 24-byte Matrix, at its declared size.
     expect(device.zeroLengthValueWrites, 0);
     final writes = _writes(device);
     expect(writes, hasLength(20));
@@ -565,7 +568,7 @@ void main() {
       );
     }
     expect(
-      writes.where((w) => w.payload.length - 8 == 28),
+      writes.where((w) => w.payload.length - 8 == 24),
       hasLength(2),
       reason: 'the two Matrix rows (one per eye)',
     );
@@ -577,12 +580,12 @@ void main() {
 
   test('a genuine refusal still fails with its code, and is not a skip', () async {
     final device = _DynamicDevice();
-    final live = _live(matrix: List<int>.filled(28, 0));
-    // The device's rows differ from the archive only in the Matrix (28 zero bytes) and the Enum
+    final live = _live(matrix: List<int>.filled(24, 0));
+    // The device's rows differ from the archive only in the Matrix (24 zero bytes) and the Enum
     // values, so exactly one value write is refused.
     _seedEyes(
       device,
-      (eye, row) => row.size == 28 ? List<int>.filled(28, 0) : const [0],
+      (eye, row) => row.size == 24 ? List<int>.filled(24, 0) : const [0],
     );
     // The device refuses the one value write - FLAG_FAIL, no payload, as this firmware answers.
     device.refuse.add('1:4:3');
