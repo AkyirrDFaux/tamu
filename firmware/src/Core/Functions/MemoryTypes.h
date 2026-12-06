@@ -55,8 +55,10 @@ inline bool ValueIsPersistent(const ValueInfo &Info) { return (Info.Flags & Valu
 //   Scalar        not a shaped type (any 0x0000-0x00FF type, a dictionary marker) - no shape
 //   Vector        0x0100 | n, Size == 4n
 //   Matrix        0x0200 | shape, Size == 4rc
-//   BadShape      a shaped family code that names no shape: the bare base 0x0100/0x0200, or a
-//                 shape whose cells cannot be expressed in the 8-bit Size at all (> 63 cells)
+//   BadShape      a shaped family code that states no shape at all: the bare VECTOR base 0x0100,
+//                 which names no count, or a matrix shape whose cells cannot be expressed in the
+//                 8-bit Size at all (> 63 cells). The bare MATRIX base is not this - 0x0200 is a
+//                 real 1x1, Matrix at Size 4 and SizeMismatch at every other Size.
 //   SizeMismatch  the shape and Size disagree: 0x0212 with Size 20, 0x0104 with Size 12
 //
 // The last two are refusals: a caller that reads the value anyway would read cells that are not

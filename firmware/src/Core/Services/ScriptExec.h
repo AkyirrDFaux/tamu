@@ -598,8 +598,8 @@ inline bool ScriptService::ContainerElement(LoadedScript *Script, const uint8_t 
         *ElemType = (uint16_t)DataType::Number;
         return true;
     }
-    // A shape-carrying type that is not a well-formed container (the bare family base, or a Size
-    // that disagrees with the shape) has no elements to index.
+    // A shape-carrying type that is not a well-formed container (the bare vector base 0x0100, a
+    // matrix over 63 cells, or a Size that disagrees with the shape) has no elements to index.
     if (Status != ValueShapeStatus::Scalar) return false;
     switch (Dtype) {
         case (uint16_t)DataType::Colour:
