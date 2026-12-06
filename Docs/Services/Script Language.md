@@ -83,7 +83,7 @@ A line that begins with a type is a `variable` declaration, wherever it sits. A 
 | `matrix<r, c>` | r × c | r rows of c `number` cells, row 0 first, row-major. |
 | a struct | its fields | The fields' cells, consecutive in declaration order. |
 
-There is one numeric type: every number is Q16.16, a literal rounds to the nearest 1/65536, and no operation truncates a fraction. `index` is the other cell width, and it is a count: no arithmetic produces one and no value narrows into it. A type is a compile-time view of untyped cells, so it says what a cell holds and what an operation does, and it does not exist on the device.
+Every `number` is Q16.16, a literal rounds to the nearest 1/65536, and no operation truncates a fraction. `uint32` is the other numeric type: it holds a whole value 0 to 4294967295, `+`, `-`, `==` and `!=` act on it, `%`, the four orderings, `*` and `/` are refused, and mixing it with any other type is refused naming both. `index` is a count: no arithmetic produces one and no value narrows into it. A type is a compile-time view of untyped cells, so it says what a cell holds and what an operation does, and it does not exist on the device.
 
 `unknown` is a scalar type, written where the others are: `unknown p = 0`, `const unknown K = 0x456A`. It states that the value's own type is not known: it stores a raw cell with no conversion, an operation with a typed operand takes that operand's type, and assigning an `unknown` to a typed variable or field is refused by kind, naming both types. It has no shape, so `vector<unknown>` is refused. It exists so a recovered or hand-written declaration can say what is not known instead of guessing.
 
