@@ -1,6 +1,6 @@
 #pragma once
 
-// CID 4/5 save+recall and the 0x10-0x13 dynamic management.
+// CID 4/5 save+recall and the 0x10-0x11 dynamic management (0x12/0x13 are retired names).
 //
 // Part of Core/Services/Register.h (included from there).
 
@@ -159,9 +159,10 @@ inline void RegisterService::HandleCreateDynamic(const PacketFrame &Frame, uint1
     // AddBlockAt pad tombstones past `block_count` so the block is enumerated (8 bits,
     // truncated) but never saved or cleaned up.
     if (Index >= MAX_DYNAMIC_BLOCKS) { RespondStatus(Frame,false); return; }
-    // The request's name (the bytes after the index) is accepted and dropped: a block is
-    // addressed by type + instance, and its name is the app's, kept in the block's `.DN_XX`
-    // file (Core/Functions/MemoryDynamic.h, "The three files").
+    // The payload is the 2-byte global index and nothing more: a block has no name in the register.
+    // Its name is the app's, kept in the block's `.DN_XX` file (Core/Functions/MemoryDynamic.h,
+    // "The three files"), so Create takes no name and a trailing one from an older app is not part
+    // of the command's format.
     DynamicBlockDescriptor *Block = CreateDynamicBlock(Index);
     if (!Block) { RespondStatus(Frame,false); return; }
     RespondStatus(Frame, true); // the host knows the index it asked for (Docs: no BlockIndex echo)
@@ -175,23 +176,14 @@ inline void RegisterService::HandleDeleteDynamic(const PacketFrame &Frame, uint1
     RespondStatus(Frame, true);
 }
 
-// Get Name / Set Name are REFUSED: the register keeps no name for a dynamic block any more.
+// The name of a dynamic block is NOT a register command any more.
 //
-// The name is what the APP sees, and it lives in the block's `.DN_XX` file beside the table and
-// the value space (Core/Functions/MemoryDynamic.h, "The three files") - the firmware never reads
-// that file and never holds the name in RAM, which is the whole point of the split: what the
-// firmware uses at run time (type + instance + the table) and what the app shows are separated.
-// Answering one of these with success would claim a name was stored when no storage exists for it,
-// so both answer FLAG_FAIL and the app reads/writes `.DN_` itself.
-inline void RegisterService::HandleGetName(const PacketFrame &Frame, uint16_t BlockIdx) {
-    (void)BlockIdx;
-    RespondStatus(Frame, false);
-}
-
-inline void RegisterService::HandleSetName(const PacketFrame &Frame, uint16_t BlockIdx) {
-    (void)BlockIdx;
-    RespondStatus(Frame, false);
-}
+// Get Name (0x12) / Set Name (0x13) are retired: the name is what the APP sees, and it lives in the
+// block's `.DN_XX` file beside the table and the value space (Core/Functions/MemoryDynamic.h, "The
+// three files"). The firmware never reads that file and never holds the name in RAM - what it uses at
+// run time (type + instance + the table) and what the app shows are separate. Nothing answers the two
+// CIDs here: the dispatcher refuses them by their own CID (RegisterDispatch.h), so an old app gets a
+// FLAG_FAIL rather than a status claiming a name was stored.
 
 #endif
 

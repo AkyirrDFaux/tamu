@@ -36,12 +36,20 @@ enum class RegisterCid : uint8_t {
 };
 
 // Dynamic/keyed management commands.
+//
+// Create and Delete are the whole set. A dynamic block has NO name in the register any more: the
+// name is what the APP reads, kept in the block's `.DN_XX` file beside its table and value space
+// (Core/Functions/MemoryDynamic.h, "The three files"), and the firmware never reads it.
+//
+// 0x12 (Get Name) and 0x13 (Set Name) are RETIRED, and `DynamicCidRetiredMax` keeps them inside the
+// dynamic range so the dispatcher still answers them: a request that carries one gets FLAG_FAIL by
+// its own CID instead of falling through to the BlockInfo path (where a 18-byte Set Name payload
+// would look like a BlockInfo and be silently dropped). An old app is told no, not left waiting.
 enum class DynamicCid : uint8_t {
     Create  = 0x10,
     Delete  = 0x11,
-    GetName = 0x12,
-    SetName = 0x13,
 };
+constexpr uint8_t DynamicCidRetiredMax = 0x13;
 
 // ===== Block type ranges (Docs/Services/Register.md "Block types") =====
 // Dynamic owns four consecutive types ("banks"), 64 instances per type, so a global 0..255 index

@@ -75,8 +75,9 @@ uint32_t TimeFromBoot();
 //     applied twice. NOTE: a fragment whose index is 0 always RE-OPENS the stream
 //     (Storage.h), so a repeated fragment 0 rewrites the same bytes at offset 0 - harmless, but not
 //     refused. Every later fragment must be exactly WriteSeq+1, so a repeat of it is refused.
-//   * Register value writes and the dynamic-block CIDs (Create/Delete/GetName/SetName): the value
-//     and the tombstone live in RAM; only Save All (guarded) writes `.DT_`/`.DV_`/`.SV`.
+//   * Register value writes and the dynamic-block CIDs (Create/Delete): the value and the tombstone
+//     live in RAM; only Save All (guarded) writes `.DT_`/`.DV_`/`.SV`. The retired name CIDs
+//     (0x12/0x13) write nothing at all - they are refused by the dispatcher.
 //   * Subscriptions requester CIDs (0x11 Set / 0x13 Save): they DO append `.SUBREQ`, but the writer
 //     already skips the rewrite when the file holds exactly the bytes it would write
 //     (SubscriptionsPersist.h SaveRequesterTable), so a duplicate execution spends no record - and

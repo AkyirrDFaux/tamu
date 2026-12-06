@@ -133,16 +133,20 @@ inline bool RegisterService::Handle(const PacketFrame &Frame) {
     // carries the global Index (uint16), not a BlockInfo, so handle it before the
     // BlockInfo guard below.
 #ifdef USE_DYNAMIC_BLOCKS
-    if (Cid >= (uint8_t)DynamicCid::Create && Cid <= (uint8_t)DynamicCid::SetName) {
+    // The range ends at 0x13, not at Delete: 0x12/0x13 (Get Name / Set Name) are retired and are
+    // REFUSED here rather than left to fall through. The switch has an arm per live CID only, so a
+    // retired one reaches the RespondStatus after it - FLAG_FAIL, no payload - whatever its payload
+    // length is (a Set Name's 16-name-body would otherwise parse as a BlockInfo below and vanish
+    // without a reply).
+    if (Cid >= (uint8_t)DynamicCid::Create && Cid <= DynamicCidRetiredMax) {
         if (PayloadBytes(Frame) < 2) { RespondStatus(Frame, false); return true; }
         uint16_t Gi = LoadUnaligned<uint16_t>(Frame.Payload);
         switch ((DynamicCid)Cid) {
             case DynamicCid::Create:  HandleCreateDynamic(Frame, Gi); return true;
             case DynamicCid::Delete:  HandleDeleteDynamic(Frame, Gi); return true;
-            case DynamicCid::GetName: HandleGetName(Frame, Gi); return true;
-            case DynamicCid::SetName: HandleSetName(Frame, Gi); return true;
-            default: break;
         }
+        RespondStatus(Frame, false);
+        return true;
     }
 #endif
 

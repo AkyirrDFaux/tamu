@@ -15,11 +15,10 @@ DynamicRegistry DynamicBlockRegistry;
 
 // Creates a dynamic block at position `index` (see AddBlockAt). Returns the block or nullptr.
 //
-// A block carries NO name. The firmware addresses a block by type + instance (its global index),
-// and the name is what the APP reads: it lives in the block's `.DN_XX` file, beside the table and
-// the value space (see "The three files" below). The Create Dynamic command still carries a name
-// on the wire - it is accepted for compatibility and dropped, exactly like a v1 file's table name
-// when that file is migrated.
+// A block carries NO name and takes none: Create Dynamic's payload is the 2-byte global index and
+// nothing else. The firmware addresses a block by type + instance, and the name is what the APP
+// reads: it lives in the block's `.DN_XX` file, beside the table and the value space (see "The three
+// files" below), and the app writes that entry itself when it creates or renames the block.
 static DynamicBlockDescriptor *CreateDynamicBlock(uint16_t Index)
 {
     if (!DynamicBlockRegistry.AddBlockAt(Index))

@@ -9,7 +9,7 @@
 //   RegisterEnumerate.h CID 0/1 (block types, a block's Field&Keys)
 //   RegisterRead.h      CID 2
 //   RegisterWrite.h     CID 3
-//   RegisterPersist.h   CID 4 (Recall All) / CID 5 (Save All) and 0x10-0x13
+//   RegisterPersist.h   CID 4 (Recall All) / CID 5 (Save All) and 0x10-0x11
 //   RegisterDispatch.h  the shared accessors and the dispatcher
 
 // Types the class declaration below needs (the split files pull these in too).
@@ -111,14 +111,13 @@ private:
                                 uint8_t Field, uint8_t Key, const ValueInfo *Desc,
                                 const uint8_t *Val, uint16_t Vlen);
 
-    // Save/Recall and dynamic management - CID 4/5, 0x10-0x13 (RegisterPersist.h).
+    // Save/Recall and dynamic management - CID 4/5, 0x10-0x11 (RegisterPersist.h). 0x12/0x13 were
+    // Get Name / Set Name and are retired: the dispatcher refuses them, no handler exists.
     bool StaticSaveAll();
 #ifdef USE_DYNAMIC_BLOCKS
     bool DynamicSaveAll();
     void HandleCreateDynamic(const PacketFrame &Frame, uint16_t Index);
     void HandleDeleteDynamic(const PacketFrame &Frame, uint16_t BlockIdx);
-    void HandleGetName(const PacketFrame &Frame, uint16_t BlockIdx);
-    void HandleSetName(const PacketFrame &Frame, uint16_t BlockIdx);
 #endif
     void HandleSaveRecallAll(const PacketFrame &Frame, bool Save);
 };
