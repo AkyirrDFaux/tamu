@@ -24,7 +24,7 @@ parameter      = type IDENT
 type           = scalar-type | matrix-type | IDENT
 scalar-type    = "number" | "index" | "bool" | "colour" | "vector" "<" NUMBER ">"
 matrix-type    = "matrix" "<" NUMBER "," NUMBER ">"
-register       = "@" IDENT "." IDENT | "@" NUMBER "." NUMBER
+register       = "@" ( IDENT | NUMBER ( "[" NUMBER "]" )? ) "." ( IDENT | NUMBER ) ( "." ( IDENT | NUMBER ) )?
 
 block          = INDENT statement+ DEDENT
 statement      = variable | assignment | field-store | results-assignment | call-statement
@@ -83,11 +83,17 @@ A line that begins with a type is a `variable` declaration, wherever it sits. A 
 
 There is one numeric type: every number is Q16.16, a literal rounds to the nearest 1/65536, and no operation truncates a fraction. `index` is the other cell width, and it is a count: no arithmetic produces one and no value narrows into it. A type is a compile-time view of untyped cells, so it says what a cell holds and what an operation does, and it does not exist on the device.
 
+`unknown` is a scalar type, written where the others are: `unknown p = 0`, `const unknown K = 0x456A`. It states that the value's own type is not known: it stores a raw cell with no conversion, an operation with a typed operand takes that operand's type, and assigning an `unknown` to a typed variable or field is refused by kind, naming both types. It has no shape, so `vector<unknown>` is refused. It exists so a recovered or hand-written declaration can say what is not known instead of guessing.
+
 A struct's fields are the five scalar types, so no struct holds another. A bracketed literal fills a vector's elements, a struct literal fills a struct's fields by name, and a count that disagrees with a vector's n is refused with `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration. A matrix literal fills its rows and columns in the same way, and one that gives a row count or a column count other than r and c is refused with that same code and the declaration.
 ### Aliases
 `:=` links a name to a field of the device's [[Services/Register|Register]]: `lux := @Block.Frame`. `@` reads at register, so the name after `:=` is the register's field and the name before it is the body's. An alias carries no type and no direction, because it is the field and not a copy of it: a read of the name reads the field, a store into it writes the field, and a field the body does both to is one alias.
 
-The field is written `@Block.Field`, a block's name and one of its fields' names, and it is reachable through no other form. A store needs no alias at all: `@Block.Field = value` writes the field where the line stands. A field is named by number too, `@12.2`, the block type's index and the field's index, which the app resolves against the block metadata exactly as it resolves a name.
+A script's inputs and outputs are links to fields that already exist: the aliases it declares, `x := @Block.Field`. There is no script-owned row to write and none to create, so a value the script needs is a field someone declared, and a script that wants one names it.
+
+The field is written one way, `@` then the block, the field and an optional key, and each component is a name or a number: `@Left_Eye.Pupil.Size` names the block, the field and a dictionary key, `@Left_Eye.10` writes the field by its number, and `@1008.1.5.4` writes every level. A static block is `Type[instance]`, as `@PWM[0].Duty` writes it, and a dynamic block is its own name; the numeric route mirrors the block index, `type.instance.field.key`, the levels of the address the register holds. The key may be omitted where the field holds one value. A name never begins with a numeral: a component that starts with a digit is an index, so a name that starts with one is refused at load, naming it, and that is what keeps the two routes unambiguous. Both routes end at the same address, so a text is portable between two setups with the same layout. A store needs no alias at all: `@Block.Field = value` writes the field where the line stands.
+
+The names in `@Name.Path` are the register's own: a block's name, its fields' names and a dictionary's key names, as the register states them. For a dynamic block those names live in the block's `.DN_` file, which is register-owned information the app reads and the firmware never loads, and the field map is the authority for everything else. A name the register does not state is not a name: the value is then addressed by its number.
 
 The `_` in a written `@Block.Field` stands for a space in the stored name, because an identifier holds none: the comparison replaces every `_` in the written name with a space and compares the result literally, with nothing collapsed, so `Lux_value` names a stored `Lux value`, and `a__b` names only a stored `a  b`. The fold runs on the script side alone, so a name read back from the device is the stored name.
 
