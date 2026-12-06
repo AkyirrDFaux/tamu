@@ -1039,7 +1039,7 @@ class _ProgramFrontEnd {
   /// padding, so a one-byte `bool` row is ONE cell whose low byte is the value and a 28-byte matrix
   /// is seven. The link keeps the field's own byte length, so the copy the interpreter makes is
   /// `min(cells * 4, size)` bytes by construction (`ScrCellsFromBytes`/`ScrBytesFromCells` take the
-  /// link's length), which is what lets a link to a one-byte keyed row (`@Left_Eye.Field_11[0]`, a
+  /// link's length), which is what lets a link to a one-byte keyed row (`@Left_Eye.Field_11.0`, a
   /// `bool`) name a real address instead of being refused as unaligned. A field with no bytes
   /// holds nothing to read or write and is refused.
   int _cellsOfField(ScriptFieldBinding field, int line, String what) {
@@ -1159,13 +1159,12 @@ class _ProgramFrontEnd {
     }
     final rows = block.rows[field]!;
     if (!ref.keyed) return rows[block.lowestKey(field)]!;
-    // The key is resolved FIRST, so a name on a field that is not a dictionary is refused by that
-    // kind rather than as "this field holds one value": the two are repaired differently.
-    final key = _keyIndexOf(ref, line, what, block, field);
-    // A static field that holds one row has ONE value. A key SELECTION on it (`[k]` or a
-    // dictionary name) names nothing and is refused; a numeric key COMPONENT is the address' own
-    // last level (`type.instance.field.key`), so it must be that row's key or the key is missing.
-    if (!block.dynamic && rows.length == 1 && ref.keyIndex == null) {
+    // A key written as a SUBSCRIPT on a field that holds one value is refused as that first: the
+    // field is what cannot hold a key, and the spelling is a second thing to repair. A static field
+    // that holds one row has ONE value, so a `[...]` on it names nothing and is refused; a numeric
+    // key COMPONENT is the address' own last level (`type.instance.field.key`), so it must be that
+    // row's key or the key is missing.
+    if (!block.dynamic && rows.length == 1 && ref.key != null) {
       throw ScriptCompileRefused(
         ScriptCompileFault.keyOnSingleValue,
         line,
@@ -1174,6 +1173,10 @@ class _ProgramFrontEnd {
         'as the field itself',
       );
     }
+    // A DICTIONARY name is resolved first, so a name on a field that is not a dictionary is
+    // refused by that kind rather than as "this field holds one value": the two are repaired
+    // differently.
+    final key = _keyIndexOf(ref, line, what, block, field);
     final binding = rows[key];
     if (binding != null) return binding;
     final keys = rows.keys.toList()..sort();
@@ -1188,9 +1191,9 @@ class _ProgramFrontEnd {
 
   /// Every block the reference's BLOCK component can name, in the order a refusal lists them.
   ///
-  /// Four spellings, one answer: a name, a static `Type[instance]`, `type.instance` and the older
-  /// two-number `@type.field` (which names no instance, so it stands for every instance of the
-  /// type and the field decides which one - the compatible reading of the older form).
+  /// Three spellings, one answer: the block's own NAME, a static `Type[instance]`, and the numbers
+  /// `type.instance`. The numeric route states the instance - a block number with no instance in
+  /// the text is the older two-number `@type.field`, which the parser refuses (card t_10773674).
   List<_BlockView> _resolveBlocks(ScriptFieldRef ref, int line, String what) {
     final name = ref.block;
     if (name != null) {
@@ -1245,38 +1248,24 @@ class _ProgramFrontEnd {
       return exact;
     }
     final type = ref.blockType!;
-    final instance = ref.instance;
-    if (instance != null) {
-      final block = blocks[blockKey(type, instance)];
-      if (block == null) {
-        final ofType =
-            blocks.values.where((b) => b.type == type).toList()
-              ..sort((a, b) => a.instance - b.instance);
-        final text = ofType.isEmpty
-            ? 'the metadata states no block of type $type, only ${_typeListText()}'
-            : 'type $type has instance(s) '
-                  '${ofType.map((b) => b.instance).join(', ')}';
-        throw ScriptCompileRefused(
-          ScriptCompileFault.unresolvedBinding,
-          line,
-          '$what, ${ref.writtenAt}, names block type $type instance $instance, and '
-          '$text (Script Language.md:104)',
-        );
-      }
-      return [block];
-    }
-    final ofType =
-        blocks.values.where((b) => b.type == type).toList()
-          ..sort((a, b) => a.instance - b.instance);
-    if (ofType.isEmpty) {
+    final instance = ref.instance!;
+    final block = blocks[blockKey(type, instance)];
+    if (block == null) {
+      final ofType =
+          blocks.values.where((b) => b.type == type).toList()
+            ..sort((a, b) => a.instance - b.instance);
+      final text = ofType.isEmpty
+          ? 'the metadata states no block of type $type, only ${_typeListText()}'
+          : 'type $type has instance(s) '
+                '${ofType.map((b) => b.instance).join(', ')}';
       throw ScriptCompileRefused(
         ScriptCompileFault.unresolvedBinding,
         line,
-        '$what, ${ref.writtenAt}, names block type $type, and the device metadata '
-        'the compile was given states ${_typeListText()} (Script Language.md:104)',
+        '$what, ${ref.writtenAt}, names block type $type instance $instance, and '
+        '$text (Script Language.md:104)',
       );
     }
-    return ofType;
+    return [block];
   }
 
   /// The field index [ref] names inside [block], or null when the block does not hold it.
@@ -1317,7 +1306,12 @@ class _ProgramFrontEnd {
   }
 
   /// The key index [ref] names for [field] of [block]: a dictionary entry's name through the
-  /// field's dict type, a dotted number, or the bracketed expression the compile can fold.
+  /// field's dict type, or a dotted number.
+  ///
+  /// A key written as a SUBSCRIPT (`@Block.Field[COLOUR_1]`) is refused here, naming the component
+  /// form the language does write and the entry the subscript meant: a key is a component of the
+  /// address, and a bracket names only a static block's instance (`Script Language.md:27`,
+  /// owner 2026-12-06; card t_10773674).
   int _keyIndexOf(
     ScriptFieldRef ref,
     int line,
@@ -1325,6 +1319,18 @@ class _ProgramFrontEnd {
     _BlockView block,
     int field,
   ) {
+    final subscript = ref.key;
+    if (subscript != null) {
+      final component = _keyComponent(subscript, block, field);
+      throw ScriptCompileRefused(
+        ScriptCompileFault.keyAsSubscript,
+        line,
+        '$what, ${ref.writtenAt}, writes its key as a subscript, and a key is a component of the '
+        'address, not a subscript: '
+        '${component == null ? 'write the entry\'s own name or its number after the field, as `@Block.Field.Colour_1` or `@Block.Field.4`' : 'write `${ref.atText}.$component`'}'
+        ' (owner, 2026-12-06)',
+      );
+    }
     final named = ref.dictName;
     if (named != null) {
       return _dictKeyIndexOfName(
@@ -1334,9 +1340,44 @@ class _ProgramFrontEnd {
         makeBlockInfo(block.type, block.instance, field, 0),
       );
     }
-    final number = ref.keyIndex;
-    if (number != null) return number;
-    return _keyOf(ref.key!, line, ref);
+    return ref.keyIndex!;
+  }
+
+  /// The component form of a key the text wrote as a subscript: the dictionary's own written name
+  /// when the subscript is one word the field's dictionary declares, the word itself when it is
+  /// not (a name the dictionary does not have is the compile's next refusal, not this one), and the
+  /// number when the subscript folds to one.
+  ///
+  /// The dictionary's name is the one a text writes, with `_` for its spaces (`Colour 1` ->
+  /// `Colour_1`), and it is matched without case because the old spelling shouted (`COLOUR_1`):
+  /// the refusal quotes the entry's own name, not the shouting.
+  ///
+  /// Null when the subscript is an expression the compile cannot fold: then there is no component
+  /// to name and the refusal says how the key is written instead of guessing an address.
+  String? _keyComponent(
+    ScriptExpression subscript,
+    _BlockView block,
+    int field,
+  ) {
+    final word = subscript is ScriptNameRef && subscript.member == null
+        ? subscript.name
+        : null;
+    if (word != null) {
+      final dictType = _dictTypeOf(
+        makeBlockInfo(block.type, block.instance, field, 0),
+      );
+      for (final name in renderDictKeyNames(dictType ?? 0) ?? const <String>[]) {
+        final component = writeScriptName(name);
+        if (component.toLowerCase() == word.toLowerCase()) return component;
+      }
+      // A word that names no entry of the field's dictionary is not a component the text could
+      // write: offering it would print a second refusal.
+      return null;
+    }
+    final number = _foldKey(subscript);
+    // A key is an index in 0..255 (`Register.md`, BlockInfo), so a negative one names no component
+    // the text could write: the refusal says how a key is written instead.
+    return number == null || number < 0 ? null : '$number';
   }
 
   /// How a refusal lists the blocks the metadata holds: `"Left Eye" (Dynamic[1]), PWM[0]`.
@@ -1433,38 +1474,13 @@ class _ProgramFrontEnd {
     return zeroed != 0 ? zeroed : fallback;
   }
 
-  /// The whole number a key expression names, resolved at compile time.
+  /// [expression] as a whole number, or null when it is not one the compile can read.
   ///
   /// A literal, a `const`, and a top-level name declared with a literal initializer that no body
   /// stores into are all values the compile can read (`literalValues`); `+`, `-` and `*` over
-  /// those, and a bracketed expression, are folded here with `int` arithmetic. `Script
-  /// Language.md:117`'s "a subscript's index is a number written in the text" is the rule for a
-  /// container element; a register key is different in kind, because the key is part of the address
-  /// a LINK carries and a link is static - the ISA has no keyed access instruction - so a key the
-  /// compile cannot fold has no address to name and is refused.
-  int _keyOf(ScriptExpression key, int line, ScriptFieldRef ref) {
-    final value = _foldKey(key);
-    if (value == null) {
-      throw ScriptCompileRefused(
-        ScriptCompileFault.malformedSource,
-        line,
-        'line $line: the key of ${ref.writtenAt} is not a whole number the compile can resolve: a '
-        'key is a literal, a const, or a top-level name whose value is a literal, and a link '
-        'carries one address, so there is no run-time key',
-      );
-    }
-    if (value < 0) {
-      throw ScriptCompileRefused(
-        ScriptCompileFault.missingKey,
-        line,
-        'the key ${ref.keySource} of ${ref.atText} is negative, and a key is an index in '
-        '0..255 (Register.md, BlockInfo): the reference is refused',
-      );
-    }
-    return value;
-  }
-
-  /// [expression] as a whole number, or null when it is not one the compile can read.
+  /// those are folded here with `int` arithmetic. It answers one question now: which key did a
+  /// SUBSCRIPT name, so the refusal can name that key's component (`@Block.Field.4`) instead of
+  /// leaving the reader to work it out (card t_10773674).
   int? _foldKey(ScriptExpression expression) {
     if (expression is ScriptLiteral) {
       final number = expression.number;

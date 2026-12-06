@@ -176,8 +176,7 @@ void main() {
     test('the dictionary key by name and by number is the same key', () {
       final byNameRoute = compilePlain('@Left_Eye.Pupil.Size = 9.0\n');
       final byIndex = compilePlain('@Left_Eye.Pupil.3 = 9.0\n');
-      final bracketed = compilePlain('@Left_Eye.Pupil[3] = 9.0\n');
-      for (final outcome in [byNameRoute, byIndex, bracketed]) {
+      for (final outcome in [byNameRoute, byIndex]) {
         expect(outcome.ok, isTrue, reason: outcome.diagnostics.join('\n'));
       }
       // ignore: avoid_print
@@ -191,10 +190,20 @@ void main() {
         byIndex.compiled!.source.bindings.single.target,
         byNameRoute.compiled!.source.bindings.single.target,
       );
-      expect(
-        bracketed.compiled!.source.bindings.single.target,
-        byNameRoute.compiled!.source.bindings.single.target,
-      );
+      // The SUBSCRIPT spelling of that same key is refused, and the refusal names the component
+      // form this test just compiled (owner, 2026-12-06).
+      ScriptCompileRefused? refused;
+      try {
+        compilePlain('@Left_Eye.Pupil[3] = 9.0\n');
+      } on ScriptCompileRefused catch (error) {
+        refused = error;
+      }
+      expect(refused, isNotNull);
+      // ignore: avoid_print
+      print('--- subscript key: ${refused!.text}');
+      expect(refused.fault, ScriptCompileFault.keyAsSubscript);
+      expect(refused.problem, contains('not a subscript'));
+      expect(refused.problem, contains('@Left_Eye.Pupil.3'));
     });
 
     test('a static block by type and instance is the same field as its numbers', () {
@@ -233,7 +242,7 @@ void main() {
         '@Left_Eye.5.3 = 9.5',
         '@PWM[0].Duty = 40',
         '@4.0.1.0 = 40',
-        '@Left_Eye.Pupil[3] = 9.5',
+        '@Left_Eye.Pupil.3 = 9.5',
       ]) {
         final parsed = parseScriptText('$line\n');
         expect(parsed.ok, isTrue, reason: '$line: ${parsed.report}');

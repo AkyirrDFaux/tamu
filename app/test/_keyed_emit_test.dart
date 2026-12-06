@@ -32,25 +32,44 @@ void main() {
         ),
     ]);
     final literal = compileScriptText(
-      'px := @Left_Eye.10[4]\npx = 1\n',
+      'px := @Left_Eye.10.4\npx = 1\n',
       fields: fields,
       optimize: false,
     );
-    final computed = compileScriptText(
-      'const index NOTIFY = 4\npx := @Left_Eye.10[NOTIFY]\npx = 1\n',
+    // A key is a COMPONENT of the address (owner, 2026-12-06; card t_10773674), so the second image
+    // is the same field's key 5 written the same way - the subscript form `@Left_Eye.10[4]` is
+    // refused, and there is no computed-key image any more.
+    final second = compileScriptText(
+      'px := @Left_Eye.10.5\npx = 1\n',
       fields: fields,
       optimize: false,
     );
     final owner = compileScriptText(
-      'px := @Left_Eye.10[4]\n'
-      'num := @Left_Eye.10[5]\n'
+      'px := @Left_Eye.10.4\n'
+      'num := @Left_Eye.10.5\n'
       'px = 1\n'
       'num = 0.5\n',
       fields: fields,
       optimize: false,
     );
     expect(literal.ok, isTrue);
-    expect(computed.ok, isTrue);
+    expect(second.ok, isTrue);
+    // A key is a COMPONENT of the address: the subscript spelling is refused, and the refusal names
+    // the dotted form. `compileScriptText` throws a refusal rather than answering diagnostics.
+    expect(
+      () => compileScriptText(
+        'const index NOTIFY = 4\npx := @Left_Eye.10[NOTIFY]\npx = 1\n',
+        fields: fields,
+        optimize: false,
+      ),
+      throwsA(
+        isA<ScriptCompileRefused>().having(
+          (refused) => refused.fault,
+          'fault',
+          ScriptCompileFault.keyAsSubscript,
+        ),
+      ),
+    );
     if (!owner.ok) {
       // ignore: avoid_print
       print('two_keys diagnostics: ${owner.diagnostics.map((d) => d.text).join(' | ')}');
@@ -58,12 +77,12 @@ void main() {
     expect(owner.ok, isTrue);
     final dir = Directory('.dart_tool/hermes/keyed')..createSync(recursive: true);
     File('${dir.path}/literal.bin').writeAsBytesSync(literal.compiled!.image);
-    File('${dir.path}/computed.bin').writeAsBytesSync(computed.compiled!.image);
+    File('${dir.path}/second.bin').writeAsBytesSync(second.compiled!.image);
     File('${dir.path}/two_keys.bin').writeAsBytesSync(owner.compiled!.image);
     // ignore: avoid_print
     print(
       'wrote ${dir.path}/literal.bin (${literal.compiled!.image.length} B), '
-      'computed.bin (${computed.compiled!.image.length} B) and two_keys.bin '
+      'second.bin (${second.compiled!.image.length} B) and two_keys.bin '
       '(${owner.compiled!.image.length} B); key 4 target '
       '0x${literal.compiled!.source.bindings.single.target.toRadixString(16)}',
     );

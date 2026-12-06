@@ -642,10 +642,10 @@ String? _registerText(List<ScriptToken> tokens, int at) {
     }
     final part = StringBuffer(token.text);
     i++;
-    // A bracket run after a component is the component's own: the INSTANCE of `Fan[0]` when it
-    // follows the block, the KEY of `Pupil[3]` when it follows the field. Only the block's is part
-    // of the block's text - a key is a second lookup under the field whose type this answers, and
-    // the field is what the setup states either way.
+    // A bracket run after a component is the BLOCK's own: `Fan[0]`'s instance, which is part of the
+    // block's text. A bracket after the field is the subscript spelling the compile refuses (a key
+    // is a component, `@Block.Field.4`), so it is read past and never part of the address; a third
+    // dotted component is a key, and it does not change which field the setup states.
     if (i < tokens.length && tokens[i].isSymbol('[')) {
       final start = i;
       var depth = 0;

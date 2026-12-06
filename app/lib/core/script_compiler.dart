@@ -52,7 +52,8 @@ library;
 import 'dart:typed_data';
 
 import 'name_fold.dart';
-import 'render_dict.dart' show isRenderDictType, renderDictKeyIndexOf;
+import 'render_dict.dart'
+    show isRenderDictType, renderDictKeyIndexOf, renderDictKeyNames;
 import 'script_analysis.dart' show ScriptBlockKeys;
 import 'script_ast.dart';
 import 'script_description.dart';
@@ -113,8 +114,14 @@ enum ScriptCompileFault {
   missingKey(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_NO_KEY'),
 
   /// A keyed register reference names a key of a field that holds one value, so there is no key to
-  /// choose: the subscript the text wrote is meaningless and is refused rather than ignored.
+  /// choose: the key the text wrote is meaningless and is refused rather than ignored.
   keyOnSingleValue(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_SINGLE_VALUE_KEY'),
+
+  /// A register reference writes its key as a SUBSCRIPT (`@Block.Field[COLOUR_1]`). A key is a
+  /// component of the address (`Script Language.md:27` brackets the block's instance and nothing
+  /// else), so the reference is refused naming the entry's own component form - the dictionary's
+  /// name, or the index (owner, 2026-12-06; card t_10773674).
+  keyAsSubscript(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_KEY_SUBSCRIPT'),
 
   /// A dictionary reference names an entry the field's dictionary does not have, so the name is a
   /// typo and the address it asks for is not one the device holds. The keys of a dictionary field

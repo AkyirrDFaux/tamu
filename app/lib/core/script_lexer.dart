@@ -445,10 +445,17 @@ int _number(
       stop++;
     }
     if (stop == fraction) {
-      refuse('a point takes a digit on both sides (Script Language.md:7)');
-      return stop;
+      // A point with no digit after it is not a fraction. In an ADDRESS the point introduces the
+      // next component instead (`@Block.3.Colour_1` - a numeric field and a named key, owner
+      // 2026-12-06; card t_10773674), so the number ends here and the point is a symbol the parser
+      // reads; anywhere else it is the malformed number `Script Language.md:7` refuses.
+      if (!_inAddressComponent(tokens)) {
+        refuse('a point takes a digit on both sides (Script Language.md:7)');
+        return stop;
+      }
+    } else {
+      end = stop;
     }
-    end = stop;
   }
   tokens.add(
     ScriptToken(
@@ -472,6 +479,17 @@ bool _followsAddressComponent(List<ScriptToken> tokens) {
   return last.kind == ScriptTokenKind.identifier ||
       last.kind == ScriptTokenKind.decimal ||
       last.isSymbol(']');
+}
+
+/// Whether the number being read is a COMPONENT of a register address: the token before it is the
+/// `@` or the `.` that introduces a component (`@0.1.5.4`, `@Block.3.Colour_1`).
+///
+/// The difference matters where a point follows the number: in an address it separates the next
+/// component, and anywhere else it is a malformed fraction (`Script Language.md:7`).
+bool _inAddressComponent(List<ScriptToken> tokens) {
+  if (tokens.isEmpty) return false;
+  final last = tokens.last;
+  return last.isSymbol('@') || last.isSymbol('.');
 }
 
 bool _isHexDigit(String char) {

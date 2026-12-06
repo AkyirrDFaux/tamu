@@ -42,7 +42,7 @@ import 'support/restore_core.dart';
 import 'support/restore_script_fixtures.dart';
 
 /// The device metadata the compile resolves a `@Panel.Lux` against (`Script Language.md:104`):
-/// two scalar fields, `@6.2` and `@6.4`.
+/// two scalar fields, `@6.2.2` and `@6.2.4` (type 6, instance 2, fields 2 and 4).
 const Map<String, ScriptFieldBinding> panel = {
   'Panel.Lux': ScriptFieldBinding(
     target: 0x01820200, // type 6, instance 2, field 2, key 0
@@ -73,12 +73,12 @@ const String authoredText =
 /// (`script_document.dart`'s `_fieldText`). The restore compiles THIS, so a link that moved on the
 /// target is refused by name rather than resolved to whatever field sits at that index.
 const String numberedText =
-    'lux := @6.2\n'
+    'lux := @6.2.2\n'
     'number steps\n'
     'steps = 0\n'
     'while (lux < 10):\n'
     '\tsteps = (steps + 1)\n'
-    '@6.4 = (lux * 10)\n'
+    '@6.2.4 = (lux * 10)\n'
     'end\n';
 
 /// The archive entry an authoring session saves: the document plus the facts outside it.

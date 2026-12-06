@@ -111,10 +111,11 @@ void main() {
       );
       expect(map.conflicts, isEmpty, reason: 'one entry each, not the field');
 
-      // The same with keys written as indices: `[3]` and `[4]` are two addresses.
+      // The same with keys written as the address' last component: `.3` and `.4` are two addresses
+      // (the subscript spelling `[3]`/`[4]` is refused, card t_10773674).
       final byIndex = buildScriptWriterMap([
-        _source(2, 'Eyes', '@Left_Eye.Field_10[3] = 1\n'),
-        _source(3, 'Glow', '@Left_Eye.Field_10[4] = 2\n'),
+        _source(2, 'Eyes', '@Left_Eye.Field_10.3 = 1\n'),
+        _source(3, 'Glow', '@Left_Eye.Field_10.4 = 2\n'),
       ]);
       expect(byIndex.conflicts, isEmpty);
     });

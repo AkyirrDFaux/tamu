@@ -3222,13 +3222,14 @@ typedef ScriptFieldSite = ({
 /// compile takes the lowest key for a name (`_resolveField`).
 ///
 /// A field that is a store of KEYED ROWS also carries one entry per key - `Name[key]` and
-/// `@T.F[key]`, each its own `BlockInfo` - so `@Block.Field[k]` (card t_579e5b5e) resolves to that
+/// `@T.F[key]`, each its own `BlockInfo` - so a keyed reference (`.Name` or `.4`, card t_579e5b5e;
+/// the subscript `[k]` is the spelling the compile refuses, card t_10773674) resolves to that
 /// key's address, byte length and type. A field holds keyed rows when its block is a dynamic block
 /// (every `(field, key)` is its own row with its own `ValueInfo`), when a device still answers a
 /// loaded script's rows (an image written before firmware card t_0f9e4c89; a script has no field
 /// of its own any more, card t_537d3062), or when it answered more than one key. A single-value
 /// field of a static block - `Panel.Lux`, one record at key 0 - has NO keyed entry: the compile
-/// reads that absence as "there is no key to choose" and refuses the subscript
+/// reads that absence as "there is no key to choose" and refuses the key
 /// (`ScriptCompileFault.keyOnSingleValue`) instead of quietly reading the field.
 Map<String, ScriptFieldBinding> scriptFieldsFromSites(
   Iterable<ScriptFieldSite> sites,

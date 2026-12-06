@@ -194,14 +194,12 @@ class ScriptProgram extends ScriptNode {
 ///    `@Fan[0].5.4`). A component that starts with a digit is an index; anything else is a name,
 ///    which is what makes the two routes unambiguous, so no name may begin with a numeral.
 ///
-/// A **key** (`@Block.Field[k]`, card t_579e5b5e) names one key of a multi-key field. The key is an
-/// expression rather than a literal because it is resolved by the compile, not by the parser: a
-/// literal, a `const`, or a top-level name whose value is a literal all name a key. A key that
-/// survives that resolution unresolved is refused, never guessed: a link is a static address.
-///
-/// A **dictionary entry's name** (`@Block.Field.Size`, card t_74c7dd6f) is the other way to name one
-/// key: the field's keys are already named (`renderDictKeyName`), so the text states the name and
-/// the compile resolves it to the key index through the field's dict type.
+/// A **key** is a COMPONENT of the address (`@Block.Field.Size`, `@Block.Field.4`), never a
+/// subscript (owner, 2026-12-06; card t_10773674): a dictionary field's keys are already named
+/// (`renderDictKeyName`), so the text states the entry's name and the compile resolves it to the
+/// key index through the field's dict type, or states the index itself. A `[...]` after the FIELD
+/// is the older subscript spelling, read only so the compile can refuse it naming the component
+/// form; the one bracket the language has names a static block's instance (`@Fan[0]`).
 class ScriptFieldRef extends ScriptNode {
   /// Builds a reference from the components the text wrote. Every component is optional because
   /// the text may name any of them by name or by number.
@@ -235,21 +233,6 @@ class ScriptFieldRef extends ScriptNode {
        fieldIndex = null,
        keyIndex = null;
 
-  /// `@12.2`, the two-number form; [instance] when the text named `type.instance`.
-  const ScriptFieldRef.numbered(
-    super.line,
-    super.column,
-    this.blockType,
-    this.fieldIndex, {
-    this.key,
-    this.keySource,
-    this.dictName,
-    this.instance,
-    this.keyIndex,
-  }) : block = null,
-       typeName = null,
-       field = null;
-
   /// The block's own name (`LeftEye`), for a block named as the setup names it.
   final String? block;
 
@@ -261,8 +244,7 @@ class ScriptFieldRef extends ScriptNode {
 
   /// The block instance: after `Type[...]`, or the second of a numeric `type.instance` pair.
   ///
-  /// Null has two meanings, both structural: a block named by its own name has no instance in the
-  /// text, and the older two-number `@type.field` form names no instance at all.
+  /// Null is one thing, structural: a block named by its own name has no instance in the text.
   final int? instance;
 
   /// The field's name, for a field named by name.
@@ -271,11 +253,16 @@ class ScriptFieldRef extends ScriptNode {
   /// The field's index, for a field named by number.
   final int? fieldIndex;
 
-  /// The key this reference names by expression, or null when the text names no key that way.
+  /// The key this reference writes as a SUBSCRIPT (`@Block.Field[4]`), or null when the text names
+  /// no key that way.
+  ///
+  /// No compile resolves it: a key is a component, so this spelling is refused naming the entry's
+  /// own component form (`SCRIPT_COMPILE_KEY_SUBSCRIPT`). It is kept so the refusal can quote the
+  /// key the text gave, and so the printer and the symbolic view reproduce the line it came from.
   final ScriptExpression? key;
 
-  /// The key as the text wrote it, kept so the printer and the symbolic view can reproduce the
-  /// line byte for byte.
+  /// The key as the text wrote it inside the subscript, kept for the refusal's quote and for the
+  /// printer.
   final String? keySource;
 
   /// The key as a NUMBER, written as the dotted component after the field (`@Block.Field.4`).
@@ -295,7 +282,7 @@ class ScriptFieldRef extends ScriptNode {
   /// Whether the block is written as a number rather than as a name or `Type[instance]`.
   bool get blockByNumber => blockType != null;
 
-  /// Whether the text named one key of the field (`[...]`, `.Name` or `.4`).
+  /// Whether the text named one key of the field (`.Name`, `.4`, or the refused `[...]`).
   bool get keyed => key != null || dictName != null || keyIndex != null;
 
   /// The block as the text names it, without the field.

@@ -991,15 +991,17 @@ class _Synthesis {
   }
 
   /// The `@Block.Field` a link is written as: the stored names folded to their written form, or
-  /// the numeric `@type.field` when the description block names the block with nothing.
+  /// the numeric `@type.instance.field` when the description block names the block with nothing.
   ///
   /// A link to a KEY of the field carries the key byte in its `BlockInfo`, and the text has to say
   /// which key or the round trip would link key 0 instead (`@Block.Field.Size`, card t_74c7dd6f).
-  /// When the field's dict type is known the entry is written by its NAME, because that is the
+  /// A key is the address' last COMPONENT, never a subscript (owner, 2026-12-06; card t_10773674):
+  /// when the field's dict type is known the entry is written by its NAME, because that is the
   /// contract - a key index can move between setups; otherwise the index is written, which is the
   /// only spelling the image alone can support, and it is still exact.
   String _atLabel(int blockInfo, ScriptDescriptionEntry? entry) {
     final type = (blockInfo >> 22) & 0x3FF;
+    final instance = (blockInfo >> 16) & 0x3F;
     final field = (blockInfo >> 8) & 0xFF;
     // A record names a field only when the metadata states a name for it. A dynamic row's name
     // comes from the block's `.DN_` file (the only place it lives now, firmware card t_4d44fe39);
@@ -1012,7 +1014,7 @@ class _Synthesis {
         scriptAddressNameWritable(entry.fieldName);
     final base = named
         ? '@${writeScriptName(entry.blockName)}.${writeScriptName(entry.fieldName)}'
-        : '@$type.$field';
+        : '@$type.$instance.$field';
     final key = blockInfo & 0xFF;
     if (key == 0) return base;
     final dictType = dictTypes[blockInfo & ~0xFF];
@@ -1020,7 +1022,7 @@ class _Synthesis {
       final names = renderDictKeyNames(dictType)!;
       if (key < names.length) return '$base.${writeScriptName(names[key])}';
     }
-    return '$base[$key]';
+    return '$base.$key';
   }
 
   /// Cuts the cell space into slots.

@@ -384,13 +384,18 @@ class _DraftPrinter {
   }
 
   /// `@Block.Field` by the metadata's own indices (`Script Language.md:96`).
-  /// A field reference as the language writes one: `@12.2`, and the key when the binding names
-  /// one - `@12.2[5]`. A key is part of the address (`Script Language.md:96`), so a conversion
-  /// that dropped it would print a document that reads key 0 instead of the row it means.
+  /// A field reference as the language writes one: `@type.instance.field`, and the key when the
+  /// binding names one - `@12.2.5.4`. A key is a COMPONENT of the address, never a subscript
+  /// (`Script Language.md:27`, owner 2026-12-06), so a conversion that dropped it would print a
+  /// document that reads key 0 instead of the row it means, and one that printed `@12.2[5]` would
+  /// print a spelling the parser refuses (card t_10773674).
   String _fieldText(int info) {
-    final base = '@${(info >> 22) & 0x3FF}.${(info >> 8) & 0xFF}';
+    final type = (info >> 22) & 0x3FF;
+    final instance = (info >> 16) & 0x3F;
+    final field = (info >> 8) & 0xFF;
     final key = info & 0xFF;
-    return key == 0 ? base : '$base[$key]';
+    final base = '@$type.$instance.$field';
+    return key == 0 ? base : '$base.$key';
   }
 
   // -- expressions --------------------------------------------------------------------------------

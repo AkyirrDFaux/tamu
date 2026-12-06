@@ -252,10 +252,10 @@ class _Analyzer {
   /// their count and type - one key is a scalar, several are that many number cells - and without
   /// them it is unknown, so no check may refuse on it.
   ///
-  /// A KEYED alias (`@Block.Sample[1]`, card t_579e5b5e) is the view of THAT key, not of the field:
-  /// when the metadata states the key it is the key's own type, and when it does not (a computed
-  /// key the analysis cannot fold, or a key past the list it was given) the view is unknown, for the
-  /// same reason - a check must not refuse on a type the caller did not state.
+  /// A KEYED alias (`@Block.Sample.1`, card t_579e5b5e) is the view of THAT key, not of the field:
+  /// when the metadata states the key it is the key's own type, and when it does not (a key past
+  /// the list it was given) the view is unknown, for the same reason - a check must not refuse on a
+  /// type the caller did not state.
   ScriptType? _aliasType(ScriptAliasDecl alias) {
     final keys = _blockKeys[alias.field.text];
     if (keys == null || keys.fields.isEmpty) return null;
@@ -268,10 +268,12 @@ class _Analyzer {
     return ScriptType.vector(keys.fields.length);
   }
 
-  /// The key a keyed alias writes, when the analysis can read it: a whole-number literal, or a
-  /// `const` the program declares with a literal. Anything else is null - the compile resolves it
-  /// against the device, and the analysis says nothing it cannot prove.
+  /// The key a keyed alias writes, when the analysis can read it: the dotted number component
+  /// (`.4`), or a whole-number literal a subscript wrote. Anything else is null - the compile
+  /// resolves a dictionary NAME against the device, and the analysis says nothing it cannot prove.
   int? _aliasKeyIndex(ScriptFieldRef field) {
+    final component = field.keyIndex;
+    if (component != null) return component;
     final key = field.key;
     if (key is ScriptLiteral) {
       final number = key.number;

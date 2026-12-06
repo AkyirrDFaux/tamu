@@ -226,7 +226,7 @@ class _ScriptParser {
   /// Three routes to one address, and any component may take either route independently:
   ///  * a block's own NAME - `@LeftEye.Pupil.Size`, `@LeftEye.5.Size`;
   ///  * a static block written `Type[instance]` - `@Fan[0].Value`, `@Fan[0].5.4`;
-  ///  * numbers - `@type.instance.field.key` (`@0.1.5.4`), or the older `@type.field` (`@12.2`).
+  ///  * numbers - `@type.instance.field.key` (`@0.1.5.4`).
   ///
   /// A field and a key may each be a name or a number: `@LeftEye.Pupil.Size`, `@LeftEye.10.4`,
   /// `@0.1.Value`. A component that starts with a digit is an INDEX and anything else is a NAME,
@@ -235,9 +235,9 @@ class _ScriptParser {
   ///
   /// The lexical pass reads `12.2` as one decimal, because a decimal's fraction is part of the
   /// number (`Script Language.md:7`). That is why a numeric field-and-key pair (`@LeftEye.10.4`)
-  /// arrives as one token and is split at the point here, exactly as the older `@12.2` was. A
-  /// single decimal directly after `@` is that older `type.field` form; a decimal followed by `.`
-  /// is the numeric `type.instance` block of the new form.
+  /// arrives as one token and is split at the point here. A single decimal directly after `@`
+  /// states no block instance, and the numeric route is `type.instance.field.key`, so it is
+  /// refused rather than read as the older two-number `@type.field` (card t_10773674).
   ScriptFieldRef _field(_Line cursor) {
     final at = cursor.peek();
     if (at == null || !at.isSymbol('@')) {
@@ -306,15 +306,16 @@ class _ScriptParser {
           keyIndex: written.keyIndex,
         );
       }
-      // The older `@type.field`, optionally with a `[key]`.
-      final key = _fieldKey(cursor);
-      return ScriptFieldRef.numbered(
-        at.line,
-        at.column,
-        type,
-        second,
-        key: key?.$1,
-        keySource: key?.$2,
+      // `@type.field` - a block type and a field with no instance between them - is the older
+      // two-number form the language does not have: a block is its own name, `Type[instance]` or
+      // `type.instance`, so this spelling states no address and is refused (card t_10773674).
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        first,
+        '`@${first.text}` states a block type and a field with no instance between them, and a '
+        'block is written as its own name, as `Type[instance]` or as `type.instance` '
+        '(Script Language.md:27): the numeric route is `type.instance.field.key` '
+        '(`@1008.1.5.4`)',
       );
     }
     _fail(
@@ -426,8 +427,15 @@ class _ScriptParser {
     );
   }
 
-  /// The key a field may name after it: `[expression]`, `.Name` (a dictionary entry) or `.4`
-  /// (the key's index). Nothing when the reference names the field itself.
+  /// The key a field may name after it: `.Name` (a dictionary entry) or `.4` (the key's index), the
+  /// two components a key is written as (owner, 2026-12-06). Nothing when the reference names the
+  /// field itself.
+  ///
+  /// A `[` here is the SUBSCRIPT spelling (`@Block.Field[COLOUR_1]`), which the language does not
+  /// have: a key is a component of the address, and the one bracket there is names a static block's
+  /// instance (`@Fan[0]`). It is read into the reference so the compile can refuse it naming the
+  /// entry the text meant - which dictionary the field holds is a fact about the device, and the
+  /// parser has no device (card t_10773674).
   ({
     ScriptExpression? key,
     String? keySource,
@@ -445,6 +453,8 @@ class _ScriptParser {
       );
     }
     if (next.isSymbol('[')) {
+      // A key as a subscript: refused by the compile, which names the component form
+      // (`SCRIPT_COMPILE_KEY_SUBSCRIPT`).
       final key = _fieldKey(cursor);
       return (
         key: key?.$1,
@@ -514,8 +524,12 @@ class _ScriptParser {
     );
   }
 
-  /// `key = "[" expression "]"`: the key a register reference names, with the text it was written
-  /// as. Null when the reference names no key.
+  /// `key = "[" expression "]"`: the key a reference writes as a SUBSCRIPT, with the text it was
+  /// written as.
+  ///
+  /// No compile resolves it: a key is a component of the address, and this spelling is refused
+  /// naming the component form (`SCRIPT_COMPILE_KEY_SUBSCRIPT`, card t_10773674). It is read at all
+  /// so the refusal can quote the key the text gave and name the dictionary entry it meant.
   ///
   /// The written text is rebuilt from the tokens' own columns, so the spacing inside a computed key
   /// (`[1 + 2]`) survives exactly and the symbolic view's atom still matches the line it came from.

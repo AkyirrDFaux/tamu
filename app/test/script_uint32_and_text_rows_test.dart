@@ -498,15 +498,22 @@ void main() {
         blockInfo(scriptTypeForIndex(0), scriptInstanceForIndex(0), scriptInputField, 1),
       ]);
       // The hint's text names the fields by number AND key, so the row it binds is the row it
-      // means: a conversion that dropped the key would bind key 0 twice. Key 0 is the field
-      // itself (no subscript), key 1 is written out.
+      // means: a conversion that dropped the key would bind key 0 twice. Every level is written -
+      // the type, the instance, the field and the key (card t_10773674) - because a block type and
+      // a field with no instance between them states no address.
       expect(
         compiled.text,
-        contains('Target_temperature := @${scriptTypeForIndex(0)}.$scriptInputField '),
+        contains(
+          'Target_temperature := @${scriptTypeForIndex(0)}.'
+          '${scriptInstanceForIndex(0)}.$scriptInputField ',
+        ),
       );
       expect(
         compiled.text,
-        contains('P_constant := @${scriptTypeForIndex(0)}.$scriptInputField[1]'),
+        contains(
+          'P_constant := @${scriptTypeForIndex(0)}.'
+          '${scriptInstanceForIndex(0)}.$scriptInputField.1',
+        ),
       );
     });
   });

@@ -285,21 +285,21 @@ void main() {
     });
 
     test('a field named by number is written back as a number', () {
-      const text = 'count := @18.5\ncount = 1\n@18.6 = 2\n';
+      const text = 'count := @18.0.5\ncount = 1\n@18.0.6 = 2\n';
       final result = parseScriptText(text);
       expect(result.diagnostics, isEmpty, reason: result.report);
       final printed = printScript(result.program!);
       debugPrint('numbered fields print back as:\n$printed');
-      expect(printed, contains('count := @18.5'));
-      expect(printed, contains('@18.6 = 2'));
+      expect(printed, contains('count := @18.0.5'));
+      expect(printed, contains('@18.0.6 = 2'));
       final again = parseScriptText(printed);
       expect(again.diagnostics, isEmpty, reason: again.report);
     });
 
     test('a numbered field resolves against the metadata, never a guessed BlockInfo', () {
-      // `@18.4` is block type 18, field 4: the metadata holds no such block.
+      // `@18.0.4` is block type 18, instance 0, field 4: the metadata holds no such block.
       expect(
-        () => compileScriptText('v := @18.4\n'),
+        () => compileScriptText('v := @18.0.4\n'),
         throwsA(
           isA<ScriptCompileRefused>().having(
             (refused) => refused.fault,
@@ -310,7 +310,7 @@ void main() {
       );
       // With the metadata in hand it resolves, and the record carries the metadata's own name.
       final compiled = compileScriptText(
-        'count := @6.5\nnumber n = 0\nn = count\n',
+        'count := @6.2.5\nnumber n = 0\nn = count\n',
         fields: panel,
       ).compiled!;
       final block = ScriptDescription.read(compiled.image)!;

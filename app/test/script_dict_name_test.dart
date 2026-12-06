@@ -206,7 +206,7 @@ void main() {
 
     test('a bare index still works and compiles to the identical image', () {
       final byName = compilePlain('@Left_Eye.Pupil.Size = 9.0\n');
-      final byIndex = compilePlain('@Left_Eye.Pupil[4] = 9.0\n');
+      final byIndex = compilePlain('@Left_Eye.Pupil.4 = 9.0\n');
       expect(byName.ok, isTrue);
       expect(byIndex.ok, isTrue);
       expect(byName.compiled!.image, byIndex.compiled!.image);
@@ -300,7 +300,7 @@ void main() {
       expect(refusal.name, 'SCRIPT_COMPILE_NAME_NOT_DICTIONARY');
       // The index still resolves, because a key needs no dictionary - only a name does.
       final byIndex = compileScriptText(
-        '@Left_Eye.Iris[3] = 9.0\n',
+        '@Left_Eye.Iris.3 = 9.0\n',
         fields: unmarkedDictFields(),
         optimize: false,
       );
@@ -402,7 +402,7 @@ void main() {
         '${result.summaryLine}',
       );
       expect(result.offered, isTrue, reason: result.summaryLine);
-      expect(result.text, contains('@Left_Eye.Lid[4]'));
+      expect(result.text, contains('@Left_Eye.Lid.4'));
       expect(sha256Hex(image), result.reportedSha256);
     });
   });
