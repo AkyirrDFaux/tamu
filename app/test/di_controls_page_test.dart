@@ -67,6 +67,17 @@ void main() {
     ]) {
       expect(find.text(label), findsOneWidget, reason: label);
     }
+    // Each row carries its kind and the live ValueInfo, which is the control list on screen.
+    for (final row in [
+      'Left Eye.f1.k4 - Swatch - Colour, 4 bytes',
+      'Left Eye.f2.k1 - Dropdown - Enum, 1 byte',
+      'Subscriptions.f0.k0 - Slider - Number, 4 bytes',
+      'Subscriptions.f4.k0 - Toggle - Bool, 1 byte',
+      'Right Eye.f1.k4 - Swatch - Colour, 4 bytes',
+    ]) {
+      expect(find.text(row), findsOneWidget, reason: row);
+      print('shown: $row');
+    }
     // The reports sit below the controls; the page scrolls, so reach them the way a user does.
     await tester.scrollUntilVisible(find.text('Refused records (2)'), 200);
     expect(

@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/di_file.dart';
 import 'package:tamuapp/core/script_file.dart' show ScriptUiType;
+import 'package:tamuapp/core/storage_client.dart' show StorageClient;
 import 'package:tamuapp/core/types.dart';
 
 /// The `.DI` record layout, and the checks a record has to pass before it draws a control.
@@ -130,6 +131,17 @@ void main() {
       print('Toggle   ${_hex(toggle)}');
       print('Dropdown ${_hex(dropdown)}');
       print('Swatch   ${_hex(swatch)}');
+    });
+  });
+
+  group('the file name', () {
+    test('is .DI padded with SPACES to the eight-character wire name', () {
+      expect(diFileName.length, 8);
+      expect(
+        StorageClient.padName(diFileName),
+        [0x2E, 0x44, 0x49, 0x20, 0x20, 0x20, 0x20, 0x20],
+        reason: '".DI" then five spaces, sent verbatim',
+      );
     });
   });
 
