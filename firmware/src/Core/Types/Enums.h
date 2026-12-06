@@ -67,9 +67,9 @@ enum class DataType : uint16_t {
     Number         = 0x06,
     // A CONTAINER'S SHAPE IS IN ITS TYPE CODE (owner, 2026-12-06), so these two are family bases
     // and not what a live field carries: a vector is 0x0100 | n and a matrix is
-    // 0x0200 | ((r-1) << 4) | (c-1). ValueTypeCode below is the only place that arithmetic lives;
-    // a row that carries the bare base is a named refusal (ValueShapeOf, MemoryTypes.h), never a
-    // container of unknown size.
+    // 0x0200 | ((r-1) << 4) | (c-1). ValueTypeCode below is the only place that arithmetic lives.
+    // A row that carries the bare VECTOR base is a named refusal (ValueShapeOf, MemoryTypes.h),
+    // never a container of unknown size; the bare matrix base is a real 1x1 and is accepted.
     Vector         = 0x0100, // 0x0100 | n        n = element count, 1..255
     Matrix         = 0x0200, // 0x0200 | r-1 << 4 | c-1   rows and cols 1..16 (0x02FF is 16x16)
     Colour         = 0x09,
@@ -82,7 +82,7 @@ enum class DataType : uint16_t {
     Char           = 0x11,  // one character, an element of a string
     Name           = 0x12,  // 16-character reusable type (any 16-char name)
     // Dictionary/texture extensions (not used by DAS)
-    UnknownKeyed   = 0x1000, // generic dictionary marker (Docs/Data Formats.md 0x0100)
+    UnknownKeyed   = 0x1000, // generic dictionary marker (Docs/Data Formats.md 0x1000)
     Geometry       = 0x1001,
     Texture        = 0x1002
 };
@@ -93,8 +93,9 @@ enum class DataType : uint16_t {
 // (MemoryTypes.h ValueShapeOf) - a disagreement is refused by name, never trusted.
 //
 // The families: 0x0100-0x01FF vector, 0x0200-0x02FF matrix, 0x1000-0x10FF dictionaries, and
-// 0x0000-0x00FF is the scalar/legacy list above, unchanged. A bare family base (0x0100, 0x0200)
-// is not a shape: it says no element count, so ValueShapeOf refuses it.
+// 0x0000-0x00FF is the scalar/legacy list above, unchanged. The bare vector base (0x0100) is not a
+// shape - it names no element count - so ValueShapeOf refuses it. The bare matrix base (0x0200) is
+// a shape like any other matrix code: it reads as 1 row and 1 col, a 1x1 of 4 bytes.
 namespace ValueTypeCode {
 constexpr uint16_t Vector(uint16_t Elements)
 {
