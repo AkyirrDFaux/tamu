@@ -118,7 +118,12 @@ class _ScriptPrinter {
 
   void _declaration(ScriptDeclaration declaration, int depth) {
     if (declaration is ScriptAliasDecl) {
-      _line(depth, '${declaration.name} := ${declaration.field.writtenAt}');
+      final declared = declaration.defaultValue;
+      _line(
+        depth,
+        '${declaration.name} := ${declaration.field.writtenAt}'
+        '${declared == null ? '' : ' = ${_expression(declared)}'}',
+      );
       return;
     }
     if (declaration is ScriptConstDecl) {
@@ -312,6 +317,7 @@ class _ScriptPrinter {
     ScriptBinaryOp.multiply ||
     ScriptBinaryOp.multiplyElementwise ||
     ScriptBinaryOp.divide ||
+    ScriptBinaryOp.modulo ||
     ScriptBinaryOp.divideElementwise => _precMultiplicative,
   };
 

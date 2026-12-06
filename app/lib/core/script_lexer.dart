@@ -257,6 +257,7 @@ const Set<String> _shortSymbols = {
   '-',
   '*',
   '/',
+  '%',
   '!',
   '(',
   ')',

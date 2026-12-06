@@ -220,7 +220,14 @@ class _DraftPrinter {
               'nothing to write for this declaration',
         );
       }
-      _lines.add('${_name[(category, i)]} := ${_fieldText(binding.target)}');
+      _lines.add(
+        '${_name[(category, i)]} := ${_fieldText(binding.target)}'
+        // A declaration is the register field it names, and an input's default is that field's
+        // starting value (card t_7724fe14): the text states it after the field, and the compile
+        // carries it in the image's input-default block. An output has no default
+        // (`script_draft.dart` keeps a value for constants and inputs).
+        '${category != ScriptValueCategory.input || v.value.isEmpty ? '' : ' = ${_valueText(v.type, v.value)}'}',
+      );
     }
   }
 
@@ -507,6 +514,16 @@ class _DraftPrinter {
         return '${_int32(bytes)}';
       case DataType.bool_:
         return _int32(bytes) == 0 ? 'false' : 'true';
+      case DataType.colour:
+        // One cell, R in its lowest byte (`Script Language.md:79`), written back as the
+        // `0xAARRGGBB` spelling a colour literal has.
+        final word = uint32FromBytes(bytes);
+        final argb =
+            (((word >> 24) & 0xFF) << 24) |
+            ((word & 0xFF) << 16) |
+            (((word >> 8) & 0xFF) << 8) |
+            ((word >> 16) & 0xFF);
+        return '0x${argb.toRadixString(16).toUpperCase().padLeft(8, '0')}';
       case DataType.vector:
         final cells = bytes.length ~/ 4;
         return '[${[

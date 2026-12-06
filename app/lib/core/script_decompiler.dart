@@ -1127,10 +1127,8 @@ class _Synthesis {
       case 'Maximum':
         return _callNary(index, instruction, instruction.mnemonic == 'Minimum' ? 'min' : 'max');
       case 'Modulo':
-        return _refuseAt(
-          index,
-          'the language has no remainder operator, so `Modulo` has no source form',
-        );
+        // `%` is the remainder of two cells (`Script.md:113`), and the language spells it `%`.
+        return _nary(index, instruction, '%', _multiplicative);
       case 'Power':
         return _binaryCall(index, 'pow');
       case 'Equal':

@@ -91,6 +91,11 @@ const Map<String, _Signature> _builtins = {
   'limit': _Signature(parameters: 3, results: 1),
   'select': _Signature(parameters: 3, results: 1),
   'pow': _Signature(parameters: 2, results: 1),
+  'colour': _Signature(
+    parameters: 4,
+    results: 1,
+    resultType: ScriptType.colour(),
+  ),
   'time': _Signature(parameters: 0, results: 1),
   'delay': _Signature(parameters: 1, results: 0),
   'log': _Signature(parameters: 1, results: 0),
@@ -341,6 +346,15 @@ class _Analyzer {
             binary.op == ScriptBinaryOp.multiplyElementwise ||
             binary.op == ScriptBinaryOp.divideElementwise) {
           return const ScriptType.number();
+        }
+        // `%` on two `index` is the integer remainder of two counts, so it stays an `index`
+        // (`Script.md:113`); on anything else it is the Q16.16 remainder of two number cells.
+        if (binary.op == ScriptBinaryOp.modulo) {
+          final right = _typeOf(binary.right);
+          if (left?.kind == ScriptTypeKind.indexCell &&
+              right?.kind == ScriptTypeKind.indexCell) {
+            return const ScriptType.index();
+          }
         }
         return const ScriptType.number();
     }
@@ -804,17 +818,56 @@ class _Analyzer {
     }
   }
 
+  /// Whether two written types are the same affine shape: `matrix<r, r+1>`, the r rows and the
+  /// last column the translation. Two of them multiply into one of the same shape, which is what
+  /// makes `*` a product there rather than the refused product of two vectors.
+  static bool _isAffineProduct(ScriptType left, ScriptType right) {
+    if (left.kind != ScriptTypeKind.matrix ||
+        right.kind != ScriptTypeKind.matrix) {
+      return false;
+    }
+    final rows = left.matrixRows ?? 0;
+    final columns = left.matrixColumns ?? 0;
+    return rows > 0 &&
+        rows + 1 == columns &&
+        right.matrixRows == rows &&
+        right.matrixColumns == columns;
+  }
+
   /// `Script Language.md:115-120`: `.*`/`./` are element by element on two operands of one shape,
   /// and `*`/`/` between two compounds are refused because the product of two vectors is no vector.
   void _checkElementwise(ScriptBinary binary) {
     final left = _typeOf(binary.left);
     final right = _typeOf(binary.right);
+    if (binary.op == ScriptBinaryOp.modulo) {
+      // `%` is a remainder of two cells, so a compound operand has no meaning here: the operand is
+      // one value or the expression is refused.
+      if ((left?.isCompound ?? false) || (right?.isCompound ?? false)) {
+        _error(
+          ScriptDiagnostics.compoundProduct,
+          binary.line,
+          binary.column,
+          '`%` takes two single values, and this one names '
+          '${left?.isCompound ?? false ? left!.text : right!.text}: a remainder is taken of two '
+          'cells, never of a container',
+        );
+      }
+      return;
+    }
     if (binary.op == ScriptBinaryOp.multiply ||
         binary.op == ScriptBinaryOp.divide) {
       if (left != null &&
           right != null &&
           left.isCompound &&
           right.isCompound) {
+        // A transform is a matrix: the product of two `matrix<r, r+1>` is the affine
+        // composition, which is one matrix again, so `*` means it there (`Script Language.md`
+        // "Matrix"). Everything else stays the refusal, because the product of two vectors is no
+        // vector.
+        if (binary.op == ScriptBinaryOp.multiply &&
+            _isAffineProduct(left, right)) {
+          return;
+        }
         _error(
           ScriptDiagnostics.compoundProduct,
           binary.line,

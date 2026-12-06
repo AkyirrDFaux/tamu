@@ -766,6 +766,10 @@ class _Compiler {
     final aliases = _usedAliases(_sourceAliases(), instructions);
     final entries = <ScriptDescriptionEntry>[
       ...aliases,
+      // A declared input's default is the image's input-default block, and it is not bound to an
+      // access: a declaration that the body never reads still states the value its field starts
+      // at, so these entries are not pruned with the alias records.
+      if (program != null) ...program!.declaredDefaults,
       for (final f in compiledFunctions)
         ScriptDescriptionEntry.localFunction(
           entry: f.entry,

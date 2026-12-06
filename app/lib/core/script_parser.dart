@@ -195,7 +195,12 @@ class _ScriptParser {
     return null;
   }
 
-  /// `alias = IDENT ":=" register` (`Script Language.md:87`).
+  /// `alias = IDENT ":=" register ( "=" expression )?` (`Script Language.md:87`).
+  ///
+  /// The optional `= value` is the declared input's default (card t_7724fe14): a declaration is
+  /// the register field it names, and the default is the value that field starts at. It travels in
+  /// the image's input-default block; a declaration cannot state one without naming a field,
+  /// because the field IS the declaration.
   ScriptAliasDecl _alias(_Line cursor) {
     final nameToken = _name(cursor, 'the alias\'s name');
     _expectSymbol(
@@ -204,6 +209,7 @@ class _ScriptParser {
       '`:=` between the alias\'s name and the field it names (Script Language.md:87)',
     );
     final field = _field(cursor);
+    final defaultValue = cursor.match('=') ? _expression(cursor) : null;
     _finish(cursor);
     _at++;
     return ScriptAliasDecl(
@@ -211,6 +217,7 @@ class _ScriptParser {
       nameToken.column,
       name: nameToken.text,
       field: field,
+      defaultValue: defaultValue,
     );
   }
 
@@ -1136,6 +1143,7 @@ class _ScriptParser {
     var left = _unary(cursor);
     while (cursor.at('*') ||
         cursor.at('/') ||
+        cursor.at('%') ||
         cursor.at('.*') ||
         cursor.at('./')) {
       final token = cursor.take()!;
@@ -1147,6 +1155,7 @@ class _ScriptParser {
         '*' => ScriptBinaryOp.multiply,
         '.*' => ScriptBinaryOp.multiplyElementwise,
         '/' => ScriptBinaryOp.divide,
+        '%' => ScriptBinaryOp.modulo,
         _ => ScriptBinaryOp.divideElementwise,
       };
       left = ScriptBinary(

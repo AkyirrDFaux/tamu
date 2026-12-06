@@ -237,10 +237,20 @@ class ScriptAliasDecl extends ScriptDeclaration {
     super.column, {
     required this.name,
     required this.field,
+    this.defaultValue,
   });
 
   final String name;
   final ScriptFieldRef field;
+
+  /// The default the declaration names (`name := @Block.Field = value`), or null when it states
+  /// none.
+  ///
+  /// A declared input is a register field, and this is the value that field starts at: it travels
+  /// in the image's input-default block (`ScriptDescriptionKind.declaredDefault`), so the app sees
+  /// the same starting value the script would have. It is a constant value - a literal or a
+  /// bracketed literal - because there is no code to run before the field is first read.
+  final ScriptExpression? defaultValue;
 }
 
 /// `register "=" expression` (`Script Language.md:89`): a store with no alias at all, which
@@ -742,6 +752,10 @@ enum ScriptBinaryOp {
 
   /// `./` divides element by element on two operands of one shape (`:115-120`).
   divideElementwise,
+
+  /// `%` is the remainder of two cells, truncated toward zero - the VM's own `Modulo`
+  /// (`Script.md:113`), legal on a `number` and on an `index`.
+  modulo,
   add,
   subtract,
   less,
@@ -774,6 +788,7 @@ class ScriptBinary extends ScriptExpression {
     ScriptBinaryOp.multiply => '*',
     ScriptBinaryOp.multiplyElementwise => '.*',
     ScriptBinaryOp.divide => '/',
+    ScriptBinaryOp.modulo => '%',
     ScriptBinaryOp.divideElementwise => './',
     ScriptBinaryOp.add => '+',
     ScriptBinaryOp.subtract => '-',

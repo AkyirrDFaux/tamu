@@ -112,7 +112,13 @@ enum ScriptDescriptionKind {
   /// the text used (empty when it has none), the field's length in cells, and the names as stored.
   /// One entry per alias, because a field a script reads and writes is one alias and direction no
   /// longer decides what is stored.
-  alias(5, 'alias');
+  alias(5, 'alias'),
+
+  /// A declared input's default: the register field it belongs to and the cells the declaration
+  /// writes into it. This is the image's own input-default block (`Script Language.md` "Aliases":
+  /// the declaration and the field are one thing), carried in the description block because the
+  /// v3 header has no part for it and the device never reads it.
+  declaredDefault(6, 'declared default');
 
   const ScriptDescriptionKind(this.code, this.label);
 
@@ -141,6 +147,7 @@ class ScriptDescriptionEntry {
     this.length = 0,
     this.fieldName = '',
     this.blockName = '',
+    this.words = const [],
   });
 
   /// A local function: [entry] is the instruction index its body starts at (what a `Call`
@@ -154,7 +161,8 @@ class ScriptDescriptionEntry {
        index = entry,
        length = ((outCount & 0xFF) << 8) | (inCount & 0xFF),
        fieldName = '',
-       blockName = '';
+       blockName = '',
+       words = const [];
 
   /// A linked library function: the `CallLib` slot and function index it is named by.
   const ScriptDescriptionEntry.linkedFunction({
@@ -165,7 +173,8 @@ class ScriptDescriptionEntry {
        index = ((slot & 0xF) << 12) | (function & 0xFFF),
        length = 0,
        fieldName = '',
-       blockName = '';
+       blockName = '',
+       words = const [];
 
   /// A field the script aliases, or writes inline: [blockInfo] is the field's `BlockInfo` word -
   /// the id, never a name - [count] its length in cells, [name] the name the text used (empty
@@ -185,9 +194,22 @@ class ScriptDescriptionEntry {
     this.blockName = '',
   }) : kind = ScriptDescriptionKind.alias,
        index = blockInfo,
-       length = count;
+       length = count,
+       words = const [];
 
-  final ScriptDescriptionKind kind;
+  /// A declared input's default: [blockInfo] is the field the declaration names, and [words] the
+  /// cells its `= value` writes - the input-default block of the image, app-only like the rest of
+  /// this payload.
+  const ScriptDescriptionEntry.declaredDefault({
+    required int blockInfo,
+    required List<int> words,
+  }) : kind = ScriptDescriptionKind.declaredDefault,
+       index = blockInfo,
+       length = words.length,
+       name = '',
+       fieldName = '',
+       blockName = '',
+       words = words;
 
   /// The cell index, `BlockInfo`, function entry index, data-word offset or `CallLib` pair the
   /// entry names. For a [ScriptDescriptionKind.alias] it is the field's 32-bit `BlockInfo` word,
@@ -210,6 +232,14 @@ class ScriptDescriptionEntry {
   /// For an [ScriptDescriptionKind.alias], the block's name as stored - decoration, because the
   /// `BlockInfo` is the id that decides which block is meant. Empty when it was not recorded.
   final String blockName;
+
+  /// The cells a [ScriptDescriptionKind.declaredDefault] writes into its field; empty for every
+  /// other kind. This is the image's input-default block: the value a declared input starts at,
+  /// read by [scriptDeclaredInputs] so the app can seed the register row the declaration names.
+  final List<int> words;
+
+  /// What the record names.
+  final ScriptDescriptionKind kind;
 
   /// The block's type, 10 bits of the `BlockInfo` word (`Script.md:315`).
   int get blockType => (index >> 22) & 0x3FF;
@@ -379,6 +409,15 @@ class ScriptDescription {
       if (entry.kind == ScriptDescriptionKind.alias) entry.index: entry.atLabel,
   };
 
+  /// The declared inputs' defaults, by the field's `BlockInfo` word: the cells each `= value` in
+  /// the text wrote. This is the image's input-default block, and [scriptDeclaredInputs] is the
+  /// reader an app-side caller uses.
+  Map<int, List<int>> get declaredDefaults => {
+    for (final entry in entries)
+      if (entry.kind == ScriptDescriptionKind.declaredDefault)
+        entry.index: entry.words,
+  };
+
   Map<int, String> _names(ScriptDescriptionKind kind) => {
     for (final entry in entries)
       if (entry.kind == kind) entry.index: entry.name,
@@ -426,6 +465,24 @@ class ScriptDescription {
     final out = <int>[scriptDescriptionVersion];
     for (final entry in entries) {
       final name = _ascii(entry.name);
+      if (entry.kind == ScriptDescriptionKind.declaredDefault) {
+        if (entry.words.isEmpty || entry.words.length > 0xFF) {
+          throw ArgumentError.value(
+            entry.words.length,
+            'entry.words',
+            'a declared default states its cell count as a uint8, so it cannot carry '
+                '${entry.words.length} cell(s)',
+          );
+        }
+        out
+          ..add(entry.kind.code)
+          ..addAll(_u32(entry.index))
+          ..add(entry.words.length);
+        for (final word in entry.words) {
+          out.addAll(_u32(word));
+        }
+        continue;
+      }
       if (entry.kind == ScriptDescriptionKind.alias) {
         if (entry.length < 0 || entry.length > scriptDescriptionAliasMaxCells) {
           // The record states its count as a uint16; writing the low bytes instead would encode a
@@ -507,6 +564,36 @@ _DecodedPayload _decodePayload(List<int> payload) {
         const [],
         'record kind $kindCode at byte $at is not a kind this app writes',
       );
+    }
+    if (kind == ScriptDescriptionKind.declaredDefault) {
+      if (at + 6 > payload.length) {
+        return _DecodedPayload(
+          version,
+          const [],
+          'a declared-default record at byte $at runs past the payload',
+        );
+      }
+      final blockInfo = uint32FromBytes(payload, at + 1);
+      final cells = payload[at + 5];
+      final wordsAt = at + 6;
+      if (cells == 0 || wordsAt + cells * 4 > payload.length) {
+        return _DecodedPayload(
+          version,
+          const [],
+          'the declared default at byte $at names $cells cell(s) and runs past the payload',
+        );
+      }
+      entries.add(
+        ScriptDescriptionEntry.declaredDefault(
+          blockInfo: blockInfo,
+          words: [
+            for (var i = 0; i < cells; i++)
+              uint32FromBytes(payload, wordsAt + i * 4),
+          ],
+        ),
+      );
+      at = wordsAt + cells * 4;
+      continue;
     }
     if (kind == ScriptDescriptionKind.alias) {
       if (version < 3) {

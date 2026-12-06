@@ -164,6 +164,19 @@ ScriptDiagnostic _tripWarning(int line, int column, String loop) =>
           'written (Script Language.md:119)',
     );
 
+/// Packs a colour written as `0xAARRGGBB` into the one cell the language gives a `colour`
+/// (`Script Language.md:79`: "R in the lowest byte, then G, B, A").
+///
+/// The written form puts alpha first because that is how a colour is written everywhere else in
+/// the app (the value editor's RGBA hex field, the renderer's colour fields); the cell puts red
+/// first because that is what the renderer reads. One function does the reorder, so the literal
+/// path, the constant path and the decompiler cannot disagree about the byte order.
+int scriptColourWord(int argb) =>
+    ((argb >> 16) & 0xFF) |
+    (((argb >> 8) & 0xFF) << 8) |
+    ((argb & 0xFF) << 16) |
+    (((argb >> 24) & 0xFF) << 24);
+
 /// One declared value's cells as the lowering places them, or a named constant's data words.
 ///
 /// [base] is an absolute cell index for every body (a function's frame base is added when the
@@ -334,6 +347,11 @@ class _ProgramFrontEnd {
   /// The `BlockInfo` word of every field an alias record already names, so a field stored inline
   /// as well as aliased keeps the one record that carries its name.
   final Set<int> aliasInfos = {};
+
+  /// The declared inputs' defaults, one entry per alias that writes `= value`: the image's
+  /// input-default block, which the device never reads and the app seeds its Register from
+  /// (`script_input_defaults.dart`).
+  final List<ScriptDescriptionEntry> declaredDefaults = [];
 
   /// The compile-time view of each alias's field, derived from the metadata: an alias states no
   /// type (`Script Language.md:87`).
@@ -712,6 +730,18 @@ class _ProgramFrontEnd {
     aliasTypes[alias] = type;
     final access = _AliasCells(field: field, link: linkFor(field), cells: cells);
     aliasCells[alias] = access;
+    final declared = alias.defaultValue;
+    if (declared != null) {
+      // The declaration and the field are one thing, so the default belongs to the FIELD: its
+      // cells are written exactly as a constant of the field's own type would be, and they travel
+      // in the image's input-default block.
+      declaredDefaults.add(
+        ScriptDescriptionEntry.declaredDefault(
+          blockInfo: field.target,
+          words: _constantWords(type, declared, alias.line),
+        ),
+      );
+    }
     if (writtenAliases.contains(alias.name) && field.readOnly) {
       throw ScriptCompileRefused(
         ScriptCompileFault.readOnlyBinding,
@@ -1202,10 +1232,18 @@ class _ProgramFrontEnd {
       ScriptTypeKind.number => (number * 65536).round(),
       ScriptTypeKind.indexCell => number.toInt(),
       ScriptTypeKind.bool => number == 0 ? 0 : 1,
-      ScriptTypeKind.colour => number.toInt(),
+      ScriptTypeKind.colour => _colourWordOf(value, number, line),
       _ => malformed(line, 'a ${type.text} constant is not one cell'),
     };
   }
+
+  /// A colour's cell from the literal the text wrote: a HEX literal is `0xAARRGGBB` and is
+  /// reordered by [scriptColourWord], a decimal is the cell's own word (the spelling a body
+  /// written before the colour literal carries).
+  int _colourWordOf(ScriptExpression value, num number, int line) =>
+      value is ScriptLiteral && value.kind == ScriptLiteralKind.hex
+      ? scriptColourWord(number.toInt())
+      : number.toInt();
 
   num _literalNumber(ScriptExpression value, int line) {
     if (value is ScriptLiteral) {
@@ -1329,6 +1367,7 @@ const Map<ScriptBinaryOp, String> _astMnemonic = {
   ScriptBinaryOp.subtract: 'Subtract',
   ScriptBinaryOp.multiply: 'Multiply',
   ScriptBinaryOp.divide: 'Divide',
+  ScriptBinaryOp.modulo: 'Modulo',
   ScriptBinaryOp.equal: 'Equal',
   ScriptBinaryOp.notEqual: 'NotEqual',
   ScriptBinaryOp.less: 'Less',
@@ -2227,7 +2266,16 @@ class _ProgramEmitter {
       case DataType.bool_:
         _pushLiteral(value == 0 ? 0 : 1);
       case DataType.colour:
-        _pushLiteral(value.toInt());
+        // A colour is written `0xAARRGGBB`, and the cell keeps R in its lowest byte
+        // (`Script Language.md:79`), so a HEX literal is reordered by `scriptColourWord`. A
+        // DECIMAL in a colour site is the cell's own word, which is what a body written before
+        // the colour literal existed carries; the two spellings are distinguished by their form,
+        // never by a guess.
+        _pushLiteral(
+          literal.kind == ScriptLiteralKind.hex
+              ? scriptColourWord(value.toInt())
+              : value.toInt(),
+        );
       default:
         // Every `number` is Q16.16 (`Script Language.md:73,97`).
         _pushLiteral((value * 65536).round());
@@ -2252,6 +2300,11 @@ class _ProgramEmitter {
       case ScriptBinaryOp.divide:
         // The fixed-point words read Q16.16 (`Script.md:121-122`).
         representation = DataType.number;
+      case ScriptBinaryOp.modulo:
+        // `%` is the VM's `Modulo`: the remainder of the two cells' own 32-bit words, so two
+        // `index` operands keep their representation and anything else is Q16.16
+        // (`Script.md:113`; the remainder of two Q16.16 words is the Q16.16 remainder).
+        representation = _arithmeticRepresentation(expression, ctx, want);
       case ScriptBinaryOp.add:
       case ScriptBinaryOp.subtract:
         representation = _arithmeticRepresentation(expression, ctx, want);
@@ -2259,14 +2312,25 @@ class _ProgramEmitter {
         _refuse(expression.line, '`${expression.opText}` has no value lowering');
     }
     final args = <ScriptExpression>[];
-    _flattenLeft(expression, expression.op, args);
+    if (expression.op == ScriptBinaryOp.modulo) {
+      // `Modulo` is two operands (`Script.md:182`), so `a % b % c` is two remainders, not one
+      // three-operand fold: the tree's own left grouping is the lowering.
+      args
+        ..add(expression.left)
+        ..add(expression.right);
+    } else {
+      _flattenLeft(expression, expression.op, args);
+    }
     for (final argument in args) {
       _value(argument, ctx, want: representation);
     }
-    _emit(
-      _astMnemonic[expression.op]!,
-      literalParameter: args.length,
-    );
+    if (expression.op == ScriptBinaryOp.modulo) {
+      // `Modulo` carries no parameter word (`Script.md:113`: the parameter is 0, its operands are
+      // the two cells), unlike the n-ary folds whose parameter is the count.
+      _emit(_astMnemonic[expression.op]!);
+    } else {
+      _emit(_astMnemonic[expression.op]!, literalParameter: args.length);
+    }
     _coerce(representation, want, expression.line);
   }
 
@@ -2740,6 +2804,24 @@ class _ProgramEmitter {
     final leftSlot = _maybeContainer(expression.left, ctx);
     final rightSlot = _maybeContainer(expression.right, ctx);
     if (leftSlot != null && rightSlot != null) {
+      // A transform is a matrix: the product of two `matrix<r, r+1>` is the affine composition,
+      // so `*` means the product there and `.*` stays the element-wise pair (`Script.md:118`).
+      if (expression.op == ScriptBinaryOp.multiply &&
+          _affineShape(leftSlot.type) &&
+          _affineShape(rightSlot.type) &&
+          leftSlot.type == rightSlot.type &&
+          destination.type == leftSlot.type) {
+        if (leftSlot.cells != cells || rightSlot.cells != cells) {
+          _refuse(
+            expression.line,
+            'the product takes two operands of one shape and "${destination.name}" is '
+            '${destination.type.text}; "${leftSlot.name}" is ${leftSlot.type.text} and '
+            '"${rightSlot.name}" is ${rightSlot.type.text}',
+          );
+        }
+        _matrixProduct(destination, leftSlot, rightSlot, expression.line);
+        return;
+      }
       // `*` and `/` between two compounds are refused, because "the product of two vectors is no
       // vector" (`Script Language.md:118`); `.*`/`./` are the operators that mean element by
       // element.
@@ -2797,6 +2879,54 @@ class _ProgramEmitter {
       _emit(mnemonic, literalParameter: 2);
       _store(destination, at);
     }
+  }
+
+  /// The product of two `matrix<r, r+1>` values: the affine composition, element by element.
+  ///
+  /// A transform is a matrix with the translation in its last column - `[[a, b, tx], [c, d, ty]]`
+  /// - and composing two of them is `A * B` where `B`'s implicit last row is `[0, 0, 1]`:
+  ///
+  ///     out[i][j]   = a[i][0]*b[0][j] + a[i][1]*b[1][j]                  j < c - 1
+  ///     out[i][c-1] = a[i][0]*b[0][c-1] + a[i][1]*b[1][c-1] + a[i][c-1]
+  ///
+  /// which is exactly the cell arithmetic `Transform` performs on the device
+  /// (`ScriptExec.h`, `ExecTransform`: `Cells[2] = M00*Tx + M01*Ty`), with the same Q16.16
+  /// `Multiply` and `Add`. The one difference is the fault: `Transform` faults `TYPE` when a cell
+  /// leaves the range, while `Add`/`Multiply` wrap, so a product that overflows wraps here.
+  void _matrixProduct(
+    _ProgramSlot destination,
+    _ProgramSlot left,
+    _ProgramSlot right,
+    int line,
+  ) {
+    final rows = destination.type.matrixRows ?? 0;
+    final columns = destination.type.matrixColumns ?? 0;
+    final linear = columns - 1;
+    for (var row = 0; row < rows; row++) {
+      for (var column = 0; column < columns; column++) {
+        final translation = column == columns - 1;
+        var terms = 0;
+        for (var k = 0; k < linear; k++) {
+          _loadElement(left, row * columns + k, DataType.number, line);
+          _loadElement(right, k * columns + column, DataType.number, line);
+          _emit('Multiply', literalParameter: 2);
+          terms++;
+        }
+        if (translation) {
+          _loadElement(left, row * columns + linear, DataType.number, line);
+          terms++;
+        }
+        _emit('Add', literalParameter: terms);
+        _store(destination, row * columns + column);
+      }
+    }
+  }
+
+  /// Whether [type] is the affine shape a product is defined on: `matrix<r, r+1>`.
+  static bool _affineShape(ScriptType type) {
+    if (type.kind != ScriptTypeKind.matrix) return false;
+    final rows = type.matrixRows ?? 0;
+    return rows > 0 && type.matrixColumns == rows + 1;
   }
 
   /// One vector instruction over both operands for `+`, `-`, `.*` and `./`; one scalar `And`/`Or`
@@ -3206,7 +3336,7 @@ class _ProgramEmitter {
   }
 
   /// `{x: 1, y: 2}` as a call's argument: the literal's cells reach the callee in the struct's
-  /// declaration order, exactly as a declaration fills them (`Script Language.md:112`: "a struct
+  /// declaration order, exactly as a declaration fills them (`Script Language.md:170`: "a struct
   /// argument fills the parameters a field at a time in field order").
   ///
   /// The parameter names the struct, so the literal needs no destination slot of its own: each
@@ -3284,6 +3414,9 @@ class _ProgramEmitter {
         _emit('Power');
         _coerce(DataType.number, want, call.line);
         return;
+      case 'colour':
+        _colourCall(call, ctx, want: want);
+        return;
       case 'delay':
       case 'log':
         _refuse(call.line, '`$name` is a statement, not a value');
@@ -3306,6 +3439,66 @@ class _ProgramEmitter {
         ? const ScriptType.number()
         : front.bodies[function]!.results.first.type;
     _coerce(_programDataType(result), want, call.line);
+  }
+
+  /// `colour(r, g, b, a)`: the four bytes of one `colour` cell, in the cell's own order
+  /// (`Script Language.md:79`: R lowest, then G, B, A).
+  ///
+  /// `Compose` built a colour from computed channels in the old model, and the retired instruction
+  /// has no successor in this format, so the construction is `BytePut` - "Cell, byte index and
+  /// byte, pushes the edited cell" (`Script.md:180`) - four times over a zero cell. A channel is a
+  /// whole number, and `BytePut` keeps its low byte, so `colour(1, 2, 3, 4)` and a computed
+  /// channel take the same path. Four written channels need no code at all: the word is folded
+  /// here, because a colour whose bytes are all known is a constant.
+  void _colourCall(ScriptCall call, _Ctx ctx, {DataType? want}) {
+    _exactArity(call, 4);
+    final written = <int>[];
+    for (final argument in call.arguments) {
+      final value = _intOfNoContext(argument);
+      if (value == null) {
+        written.clear();
+        break;
+      }
+      written.add(value & 0xFF);
+    }
+    if (written.length == 4) {
+      // R in the lowest byte, then G, B, A (`Script Language.md:79`): the cell itself, with no
+      // reorder - the reorder belongs to the `0xAARRGGBB` spelling, not to four channels.
+      _pushLiteral(
+        (written[0] |
+                (written[1] << 8) |
+                (written[2] << 16) |
+                (written[3] << 24))
+            .toSigned(32),
+      );
+      _coerce(DataType.colour, want, call.line);
+      return;
+    }
+    _pushLiteral(0);
+    for (var channel = 0; channel < 4; channel++) {
+      _pushLiteral(channel);
+      _value(call.arguments[channel], ctx, want: DataType.integer);
+      _emit('BytePut');
+    }
+    _coerce(DataType.colour, want, call.line);
+  }
+
+  /// A whole number written in the text, or null when the expression is not one.
+  ///
+  /// `_intOf` reads a literal and a unary minus, which is the whole of what a folded channel may
+  /// be: a `const` name is a data word rather than a value this fold reads, and folding it here
+  /// would mean deciding what its cell holds.
+  int? _intOfNoContext(ScriptExpression expression) {
+    if (expression is ScriptLiteral && expression.number != null) {
+      final value = expression.number!;
+      if (value != value.truncateToDouble()) return null;
+      return value.toInt();
+    }
+    if (expression is ScriptUnary && expression.op == ScriptUnaryOp.negate) {
+      final inner = _intOfNoContext(expression.operand);
+      return inner == null ? null : -inner;
+    }
+    return null;
   }
 
   void _exactArity(ScriptCall call, int arity) {
@@ -3361,6 +3554,8 @@ class _ProgramEmitter {
       case 'limit':
       case 'pow':
         return const ScriptType.number();
+      case 'colour':
+        return const ScriptType.colour();
       default:
         return null;
     }

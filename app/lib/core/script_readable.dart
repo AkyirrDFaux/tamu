@@ -388,6 +388,10 @@ class ScriptReadable {
             fieldAliases[entry.index] = entry;
             fieldLengths[entry.index] = entry.length == 0 ? 1 : entry.length;
             break;
+          case ScriptDescriptionKind.declaredDefault:
+            // The input-default block names a value, not a cell, a field or a function: it adds
+            // nothing to a view of the body, and `scriptDeclaredInputs` is its reader.
+            break;
         }
       }
     }
