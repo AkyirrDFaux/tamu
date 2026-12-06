@@ -10,6 +10,7 @@ library;
 import 'dart:typed_data';
 
 import 'block_registry.dart' show FieldInfo;
+import 'name_fold.dart';
 import 'types.dart';
 
 const int geometryDictType = 0x101;
@@ -97,6 +98,35 @@ const List<String> _textureKeys = [
 String renderDictKeyName(int type, int key) {
   final names = type == geometryDictType ? _geometryKeys : _textureKeys;
   return key >= 0 && key < names.length ? names[key] : 'Key $key';
+}
+
+/// The dictionary [type]'s key names, in key order, or null when [type] is not a dictionary.
+///
+/// This is the TABLE [renderDictKeyName] indexes: a name the dictionary has is one of these, and a
+/// name it does not have is not in the list at all - which is what makes a typo visible instead of
+/// reading as key 0.
+List<String>? renderDictKeyNames(int type) => switch (type) {
+  geometryDictType => _geometryKeys,
+  textureDictType => _textureKeys,
+  _ => null,
+};
+
+/// The key index a script's written [name] states, or null when the dictionary [type] has no such
+/// key.
+///
+/// `name` is the script's own spelling, so it is folded with [foldScriptName] first: every `_`
+/// stands for the space the stored name holds (`Colour_1` is `Colour 1`), exactly as `Block.Field`
+/// is compared (`Script Language.md:92`). The lookup is on the NAMES the dictionary declares - the
+/// index is an implementation detail of the dict, the name is the contract - so a key that moves
+/// keeps its name.
+int? renderDictKeyIndexOf(int type, String name) {
+  final names = renderDictKeyNames(type);
+  if (names == null) return null;
+  final written = foldScriptName(name);
+  for (var k = 0; k < names.length; k++) {
+    if (names[k] == written) return k;
+  }
+  return null;
 }
 
 const Map<int, String> renderOperations = {

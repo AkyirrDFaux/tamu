@@ -50,6 +50,7 @@ library;
 
 import 'script_compiler.dart';
 import 'name_fold.dart';
+import 'render_dict.dart' show renderDictKeyNames, isRenderDictType;
 import 'script_description.dart';
 import 'script_disassembler.dart';
 import 'script_draft.dart' show ScriptFieldBinding;
@@ -303,7 +304,16 @@ class ScriptDecompile {
 /// The conversion is a pure function of the bytes: it reads no device, no file and no source store.
 /// The body is measured twice (the text's lowering and the optimising door), and no text is
 /// offered unless one of them reproduces it exactly.
-ScriptDecompile decompileScriptBody(List<int> image) {
+///
+/// [dictTypes] is the one fact the IMAGE does not carry: a dictionary field's dict type, by the
+/// field's address (its `BlockInfo` with the key byte cleared). A caller that has the device's
+/// metadata supplies it, and then a keyed access is written by the entry's NAME
+/// (`@Block.Field.Size`, card t_74c7dd6f) instead of by its index. Without it the index is written:
+/// still exact, because a key is part of the address, but not the spelling the contract prefers.
+ScriptDecompile decompileScriptBody(
+  List<int> image, {
+  Map<int, int> dictTypes = const {},
+}) {
   final bodySha256 = sha256Hex(image);
   ScriptDecompile refused(String name, String message,
           {int? instruction, int? byteOffset}) =>
@@ -379,6 +389,7 @@ ScriptDecompile decompileScriptBody(List<int> image) {
   final synthesis = _Synthesis(
     disassembly: disassembly,
     description: description,
+    dictTypes: dictTypes,
   );
   final built = synthesis.run();
   if (built.refusal != null) {
@@ -578,10 +589,23 @@ enum _OpenKind { ifThen, loop }
 
 /// Builds the document from one decoded body.
 class _Synthesis {
-  _Synthesis({required this.disassembly, required this.description});
+  _Synthesis({
+    required this.disassembly,
+    required this.description,
+    this.dictTypes = const {},
+  });
 
   final ScriptDisassembly disassembly;
   final ScriptDescription? description;
+
+  /// The dict type of each dictionary field, by its field address (a `BlockInfo` with the key byte
+  /// cleared), when the caller knows it (`@Block.Field.Size`, card t_74c7dd6f).
+  ///
+  /// The image states the key a link addresses but never the field's dictionary, so without this
+  /// map a keyed access is written as its INDEX - correct and stable in the bytes, and the only
+  /// spelling the image alone supports. With it, the entry is written by its NAME, which is what
+  /// the source said and what survives a key that moves between setups.
+  final Map<int, int> dictTypes;
 
   /// The link table, by link index.
   final Map<int, _Link> links = {};
@@ -736,26 +760,62 @@ class _Synthesis {
         type: DataType.number.value,
         size: cells * 4,
       );
+      final type = (link.blockInfo >> 22) & 0x3FF;
+      final field = (link.blockInfo >> 8) & 0xFF;
+      final key = link.blockInfo & 0xFF;
       if (entry != null &&
           entry.blockName.isNotEmpty &&
           entry.fieldName.isNotEmpty) {
-        fields['${entry.blockName}.${entry.fieldName}'] = binding;
+        final name = '${entry.blockName}.${entry.fieldName}';
+        fields[name] = binding;
+        // The text this synthesis writes for a keyed link names that key (`_atLabel`), so the map
+        // the round-trip compile resolves it against carries that key's own binding - and the base
+        // name keeps pointing at the field so an unkeyed reference is still resolvable.
+        if (key != 0) fields['$name[$key]'] = binding;
       }
-      final type = (link.blockInfo >> 22) & 0x3FF;
-      final field = (link.blockInfo >> 8) & 0xFF;
       fields['@$type.$field'] = binding;
+      if (key != 0) fields['@$type.$field[$key]'] = binding;
+    }
+    // A dictionary field's key 0 is the marker that STATES the field's dict type, and the text this
+    // synthesis writes names entries by NAME when the type is known (`_atLabel`) - so the map the
+    // round-trip compile resolves that name against has to state the type too. The marker's row has
+    // no value (size 0), so it is added only where the body itself has no binding for that key.
+    for (final dict in dictTypes.entries) {
+      if (!isRenderDictType(dict.value)) continue;
+      final type = (dict.key >> 22) & 0x3FF;
+      final field = (dict.key >> 8) & 0xFF;
+      final marker = ScriptFieldBinding(
+        target: dict.key,
+        name: 'f$field',
+        type: dict.value,
+        size: 0,
+      );
+      fields.putIfAbsent('@$type.$field[0]', () => marker);
     }
   }
 
   /// The `@Block.Field` a link is written as: the stored names folded to their written form, or
   /// the numeric `@type.field` when the description block names the block with nothing.
+  ///
+  /// A link to a KEY of the field carries the key byte in its `BlockInfo`, and the text has to say
+  /// which key or the round trip would link key 0 instead (`@Block.Field.Size`, card t_74c7dd6f).
+  /// When the field's dict type is known the entry is written by its NAME, because that is the
+  /// contract - a key index can move between setups; otherwise the index is written, which is the
+  /// only spelling the image alone can support, and it is still exact.
   String _atLabel(int blockInfo, ScriptDescriptionEntry? entry) {
     final type = (blockInfo >> 22) & 0x3FF;
     final field = (blockInfo >> 8) & 0xFF;
-    if (entry == null || entry.blockName.isEmpty || entry.fieldName.isEmpty) {
-      return '@$type.$field';
+    final base = (entry == null || entry.blockName.isEmpty || entry.fieldName.isEmpty)
+        ? '@$type.$field'
+        : '@${writeScriptName(entry.blockName)}.${writeScriptName(entry.fieldName)}';
+    final key = blockInfo & 0xFF;
+    if (key == 0) return base;
+    final dictType = dictTypes[blockInfo & ~0xFF];
+    if (dictType != null && isRenderDictType(dictType)) {
+      final names = renderDictKeyNames(dictType)!;
+      if (key < names.length) return '$base.${writeScriptName(names[key])}';
     }
-    return '@${writeScriptName(entry.blockName)}.${writeScriptName(entry.fieldName)}';
+    return '$base[$key]';
   }
 
   /// Cuts the cell space into slots.

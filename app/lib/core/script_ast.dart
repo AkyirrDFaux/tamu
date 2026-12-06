@@ -160,8 +160,15 @@ class ScriptProgram extends ScriptNode {
 /// literal, a `const`, or a top-level name whose value is a literal all name a key, and the register
 /// resolves the one the text names at compile time. A key that survives that resolution unresolved
 /// is refused, never guessed: a link is a static address, so there is no run-time key.
+///
+/// A **dictionary entry's name** (`@Block.Field.Size`, card t_74c7dd6f) is the other way to name one
+/// key: a dictionary field's keys are already named (`renderDictKeyName`), so the text states the
+/// name and the compile resolves it to the key index through the field's dict type. This is the
+/// stable spelling - a key index can move between setups, a name cannot - and the index stays an
+/// implementation detail. The name is kept exactly as written, so the printer and the symbolic view
+/// reproduce the line, and the one fold (`Script Language.md:92`) is applied where it is resolved.
 class ScriptFieldRef extends ScriptNode {
-  /// `@Block.Field`.
+  /// `@Block.Field`, or `@Block.Field.Name` for one dictionary entry.
   const ScriptFieldRef.named(
     super.line,
     super.column,
@@ -169,6 +176,7 @@ class ScriptFieldRef extends ScriptNode {
     this.field, {
     this.key,
     this.keySource,
+    this.dictName,
   }) : blockIndex = null,
        fieldIndex = null;
 
@@ -180,6 +188,7 @@ class ScriptFieldRef extends ScriptNode {
     this.fieldIndex, {
     this.key,
     this.keySource,
+    this.dictName,
   }) : block = null,
        field = null;
 
@@ -202,11 +211,19 @@ class ScriptFieldRef extends ScriptNode {
   /// line byte for byte.
   final String? keySource;
 
+  /// The dictionary entry's name as the text wrote it (`@Block.Field.Size`), or null when the text
+  /// names the field itself or a key by index.
+  ///
+  /// The index a name stands for is resolved at compile time through the field's dict type and is
+  /// deliberately NOT stored here: the source states the name, and the name is what survives a key
+  /// that moves between setups.
+  final String? dictName;
+
   /// Whether the text named the field by number rather than by name.
   bool get byNumber => blockIndex != null;
 
-  /// Whether the text named one key of the field (`@Block.Field[k]`).
-  bool get keyed => key != null;
+  /// Whether the text named one key of the field (`@Block.Field[k]` or `@Block.Field.Name`).
+  bool get keyed => key != null || dictName != null;
 
   /// `Block.Field`, or `12.2` for a field named by number. The key is NOT part of it: this is the
   /// name the field is looked up by, and a key is a second lookup under that name.
@@ -215,9 +232,12 @@ class ScriptFieldRef extends ScriptNode {
   /// `@Block.Field`, the form the language writes (`Script Language.md:89`).
   String get atText => '@$text';
 
-  /// `@Block.Field[k]` when the text named a key, otherwise [atText].
-  String get writtenAt =>
-      key == null ? atText : '$atText[${keySource ?? key.toString()}]';
+  /// `@Block.Field[k]` (or `@Block.Field.Name`) when the text named a key, otherwise [atText].
+  String get writtenAt => dictName != null
+      ? '$atText.$dictName'
+      : key == null
+      ? atText
+      : '$atText[${keySource ?? key.toString()}]';
 
   /// The same reference without its key: the field the key belongs to.
   ScriptFieldRef unkeyed() => byNumber

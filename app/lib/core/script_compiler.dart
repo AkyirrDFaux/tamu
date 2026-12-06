@@ -52,6 +52,7 @@ library;
 import 'dart:typed_data';
 
 import 'name_fold.dart';
+import 'render_dict.dart' show isRenderDictType, renderDictKeyIndexOf;
 import 'script_analysis.dart' show ScriptBlockKeys;
 import 'script_ast.dart';
 import 'script_description.dart';
@@ -114,6 +115,17 @@ enum ScriptCompileFault {
   /// A keyed register reference names a key of a field that holds one value, so there is no key to
   /// choose: the subscript the text wrote is meaningless and is refused rather than ignored.
   keyOnSingleValue(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_SINGLE_VALUE_KEY'),
+
+  /// A dictionary reference names an entry the field's dictionary does not have, so the name is a
+  /// typo and the address it asks for is not one the device holds. The keys of a dictionary field
+  /// are NAMED, so the name itself is the check: it is refused by name rather than indexed to a
+  /// guessed key, and the refusal lists nothing rather than inviting the reader to count indices.
+  missingKeyName(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_NO_KEY_NAME'),
+
+  /// A dictionary reference names an entry of a field that is not a dictionary, so there are no
+  /// entry names to resolve: the field is named and the reference refused by this kind, not as a
+  /// missing field or a missing key.
+  nameOnNonDictionary(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_NAME_NOT_DICTIONARY'),
 
   /// A symbol names a constant the draft does not hold.
   missingConstant(ScriptRefusalCode.operand, 'SCRIPT_COMPILE_NO_CONSTANT'),

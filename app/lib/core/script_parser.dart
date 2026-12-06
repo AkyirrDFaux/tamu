@@ -222,7 +222,8 @@ class _ScriptParser {
   }
 
   /// `register = "@" IDENT "." IDENT | "@" NUMBER "." NUMBER` (`Script Language.md:89`), with an
-  /// optional key `"[" expression "]"` naming one key of a multi-key field (card t_579e5b5e).
+  /// optional key naming one entry of a multi-key field: `"[" expression "]"` (card t_579e5b5e) or
+  /// `"." IDENT`, the dictionary entry's own NAME (card t_74c7dd6f).
   ///
   /// The lexical pass reads `12.2` as one decimal, because a decimal's fraction is part of the
   /// number (`Script Language.md:7`); the two indices are therefore one token here, and the parser
@@ -233,6 +234,9 @@ class _ScriptParser {
   /// unrolls; a register key is different in kind, because the key becomes part of the address the
   /// link carries and the compile - which holds the device's block metadata - is what resolves it.
   /// A key it cannot resolve to a whole number is refused by name there, never guessed here.
+  ///
+  /// A dictionary NAME is only resolvable when the field's dict type is known, which is the
+  /// compile's business too: the parser records the name and the compile maps it to the key index.
   ScriptFieldRef _field(_Line cursor) {
     final at = cursor.peek();
     if (at == null || !at.isSymbol('@')) {
@@ -259,6 +263,16 @@ class _ScriptParser {
         '`.` between the block and the field (Script Language.md:89)',
       );
       final field = _name(cursor, 'the field\'s name');
+      final dictName = _fieldDictName(cursor);
+      if (dictName != null) {
+        return ScriptFieldRef.named(
+          at.line,
+          at.column,
+          first.text,
+          field.text,
+          dictName: dictName,
+        );
+      }
       final key = _fieldKey(cursor);
       return ScriptFieldRef.named(
         at.line,
@@ -287,6 +301,37 @@ class _ScriptParser {
       first,
       'a field is written `@Block.Field` or `@12.2` (Script Language.md:89)',
     );
+  }
+
+  /// `"." IDENT` after a field's name: the NAME of one dictionary entry (`@Block.Field.Size`, card
+  /// t_74c7dd6f). Null when the reference names no entry by name.
+  ///
+  /// A name is only meaningful where an index would be, so the two spellings are alternatives: a
+  /// reference that names an entry and then writes `[...]` says two different keys for one address
+  /// and is refused here rather than resolved to whichever one the compile happened to read.
+  String? _fieldDictName(_Line cursor) {
+    final dot = cursor.peek();
+    if (dot == null || !dot.isSymbol('.')) return null;
+    cursor.take();
+    final nameToken = cursor.peek();
+    if (nameToken == null || nameToken.kind != ScriptTokenKind.identifier) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        nameToken ?? _lineEnd(cursor),
+        'a dictionary entry is named by its name after the field, as `@Block.Field.Size`',
+      );
+    }
+    cursor.take();
+    final next = cursor.peek();
+    if (next != null && next.isSymbol('[')) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        next,
+        '`@Block.Field.${nameToken.text}` names one dictionary entry by its name, so it takes no '
+        'key: a reference names either the entry\'s name or its index, never both',
+      );
+    }
+    return nameToken.text;
   }
 
   /// `key = "[" expression "]"`: the key a register reference names, with the text it was written
