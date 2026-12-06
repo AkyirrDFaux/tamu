@@ -169,9 +169,15 @@ class RestoreCore extends FakeBus {
           if (refuseLoad.contains(fileId)) return busRefused;
           final slot = payload.length > 2 ? payload[2] : -1;
           if (slot >= 0) loaded[slot] = fileId;
+          // A carried-out load answers its refusal code 0 and the item word, carrying no packet
+          // flag: this service reports in the reply (`Docs/Services/Script.md`, command 1).
+          return scriptLoadCarriedOut;
         case 2: // unload: slot (u8)
           if (refuseUnload.contains(payload[0])) return busRefused;
           loaded.remove(payload[0]);
+          return scriptCarriedOut;
+        case 4: // set state: slot (u8), action (u8)
+          return scriptCarriedOut;
       }
     }
     if (service == ServiceType.storage) {

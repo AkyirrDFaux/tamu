@@ -20,6 +20,7 @@ import 'package:tamuapp/core/notice.dart';
 import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/request_channel.dart';
 
+import 'support/fake_bus.dart' show scriptLoadCarriedOut;
 import 'support/byte_fixtures.dart';
 import 'support/fake_channel.dart';
 import 'package:tamuapp/core/storage_client.dart';
@@ -73,7 +74,9 @@ class _ScriptDevice extends FakeTolerantChannel {
           fileId: payload[0] | (payload[1] << 8),
           slot: payload.length > 2 ? payload[2] : -1,
         ));
-        return const PacketResponse(payload: [], success: true, fail: false);
+        // A carried-out load answers code 0 and no packet flag (`Docs/Services/Script.md`,
+        // command 1) - an empty success is not a reply this service sends.
+        return scriptLoadCarriedOut;
       }
     }
     if (service == ServiceType.storage && functionCid == 5) {

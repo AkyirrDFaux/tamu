@@ -57,6 +57,10 @@ String restoreItemSubject(RestoreItem item) => switch (item.kind) {
 /// this firmware sends none (`RespondStatus(Frame, false)`), so the honest answer for a refusal is
 /// "FAIL, no reason payload" rather than a numeric code invented by the app.
 ///
+/// A command whose ANSWER is a code - the Script service's management verbs - refuses in the reply
+/// instead of with `FLAG_FAIL`, and then the code the device sent IS the reason
+/// (`RequestFaultKind.codeRefused`), quoted as it arrived.
+///
 /// A failure the app decided on its own has no device code at all, and says so: a blank would read
 /// as "the device said nothing useful" when in fact nothing was ever sent.
 String restoreCodeText({RequestFault? fault, String? clientReason}) {
@@ -74,6 +78,12 @@ String restoreCodeText({RequestFault? fault, String? clientReason}) {
             : ', reason 0x${f.payload.map((b) => b.toRadixString(16).padLeft(2, '0')).join()}';
         return 'FAIL (FLAG_FAIL 0x${RequestFault.failFlag.toRadixString(16)}'
             '$reason${f.payload.isEmpty ? ', no reason payload' : ''})';
+      case RequestFaultKind.codeRefused:
+        final bytes = f.payload.isEmpty
+            ? 'no code bytes'
+            : 'code 0x${f.payload.map((b) => b.toRadixString(16).padLeft(2, '0')).join()}';
+        return 'refused in the reply ($bytes)'
+            '${f.detail == null ? '' : ': ${f.detail}'}';
       case RequestFaultKind.unusable:
         return 'no code from the device (it answered ${f.payload.length} byte(s) '
             'where a successful write answers differently'

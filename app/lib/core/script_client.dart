@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'protocol.dart';
 import 'register_client.dart';
 import 'request_channel.dart';
+import 'script_emitter.dart' show ScriptRefusalCode;
 import 'script_file.dart';
 import 'script_functions.dart';
 import 'service_request.dart';
@@ -18,6 +19,90 @@ class ScriptEntry {
   final List<int> value;
 
   const ScriptEntry({required this.meta, required this.value});
+}
+
+/// What the Script service answered to a management command, read the way the service defines it
+/// (Docs/Services/Script.md, "Management Commands (050x)").
+///
+/// CIDs 1, 2, 4, 6 and 7 answer with a CODE, not with the packet's SUCCESS flag: CID 1 sends
+/// `Refusal code (uint8), Item (uint16)`, the others `Result code (uint8)`, and 0 means the request
+/// was carried out. A carried-out answer therefore carries NO packet flag - the firmware renders it
+/// through `SendResponse`, whose status defaults to 0 - so `PacketResponse.ok` (success && !fail)
+/// cannot decide these verbs, and used to report every carried-out one as a failure while the
+/// device had performed it (card t_48d638ad). Only a hard refusal goes through
+/// `RespondStatus(Frame, false)`, which sets FLAG_FAIL and carries no payload.
+class ScriptReply {
+  /// The code the reply carried, or [ScriptRefusalCode.none] (0) when it carried none - a
+  /// FLAG_FAIL, an answer with no code byte, or no answer at all.
+  final int code;
+
+  /// CID 1's item - the file id or slot the refusal names. 0 for the commands whose reply is a
+  /// bare result code, and for a carried-out load.
+  final int item;
+
+  /// The bytes the device answered with, so a caller can quote the code as it arrived.
+  final List<int> bytes;
+
+  /// True when the device answered at all. False for no link, a busy link and a timeout - the
+  /// request layer's own failures, which it records on the trace.
+  final bool answered;
+
+  /// True when the answer arrived with FLAG_FAIL: a refusal the device reported as one, carrying
+  /// no code to read.
+  final bool failedByFlag;
+
+  const ScriptReply({
+    required this.answered,
+    required this.failedByFlag,
+    required this.code,
+    required this.item,
+    required this.bytes,
+  });
+
+  /// A request that reached no device.
+  const ScriptReply.unanswered()
+    : answered = false,
+      failedByFlag = false,
+      code = ScriptRefusalCode.none,
+      item = 0,
+      bytes = const [];
+
+  /// Reads the answer a management command sends: a bare `Result code` (CIDs 2, 4, 6, 7), or CID
+  /// 1's `Refusal code, Item` when [carriesItem] is set.
+  factory ScriptReply.from(PacketResponse response, {bool carriesItem = false}) {
+    final bytes = response.payload;
+    final failedByFlag = response.fail;
+    final hasCode = !failedByFlag && bytes.isNotEmpty;
+    return ScriptReply(
+      answered: true,
+      failedByFlag: failedByFlag,
+      code: hasCode ? bytes[0] : ScriptRefusalCode.none,
+      item: hasCode && carriesItem && bytes.length >= 3
+          ? bytes[1] | (bytes[2] << 8)
+          : 0,
+      bytes: bytes,
+    );
+  }
+
+  /// True when the reply carried the code these commands answer with: it arrived, without
+  /// FLAG_FAIL, and held at least the code byte.
+  bool get carriesCode => answered && !failedByFlag && bytes.isNotEmpty;
+
+  /// True when the device carried the request out: an arrived answer whose code is 0. FLAG_FAIL,
+  /// an answer with no code, and no answer are all false.
+  bool get carriedOut => carriesCode && code == ScriptRefusalCode.none;
+
+  /// What the device said, in one phrase - `SCRIPT_REFUSE_OCCUPIED (4), item 3` - or null when the
+  /// request was carried out. This is the distinction a caller needs: the code the device refused
+  /// with, kept apart from FLAG_FAIL and from the request layer's own failures.
+  String? get refusal {
+    if (carriedOut) return null;
+    if (!answered) return 'no answer';
+    if (failedByFlag) return 'FLAG_FAIL, no code';
+    if (bytes.isEmpty) return 'an answer with no result code';
+    final name = ScriptRefusalCode.name(code);
+    return item == 0 ? '$name ($code)' : '$name ($code), item $item';
+  }
 }
 
 /// CID 4 action enum (Docs/Services/Script.md management command 4: "Script ID, action ...
@@ -112,26 +197,55 @@ class ScriptClient {
     trace: trace,
   );
 
-  /// True when a management command replies FLAG_SUCCESS. These commands carry no status
-  /// byte; the device sets the packet SUCCESS/FAIL flags instead. A transport failure or a
-  /// FLAG_FAIL reply is false, via [PacketResponse.ok].
-  Future<bool> _requestOk(
-    ServiceType service,
+  /// Sends one management command and reads the reply the service defines for it: a result code
+  /// (CIDs 2, 4, 6, 7) or CID 1's refusal code with its item.
+  ///
+  /// The packet's flags are NOT the answer here (see [ScriptReply]): a carried-out command answers
+  /// code 0 and sets no flag. A refusal the device reports as a code is recorded on [trace] as
+  /// [RequestFaultKind.codeRefused] with the code bytes, so a caller that has to report WHY the
+  /// device refused - the archive reload - can name the code; FLAG_FAIL is recorded as
+  /// [RequestFaultKind.refused] by [serviceRequestWithFlags], and an answer with no code at all as
+  /// [RequestFaultKind.unusable].
+  Future<ScriptReply> _requestReply(
     int cid, {
     List<int> payload = const [],
     Duration? timeout,
-  }) async =>
-      // response.ok is success && !fail, matching the subscriptions client
-      (await serviceRequestWithFlags(
-        deviceId,
-        service,
-        cid,
-        payload: payload,
-        timeout: timeout,
-        tag: 'script',
-        trace: trace,
-      ))?.ok ??
-      false;
+    bool carriesItem = false,
+  }) async {
+    final response = await serviceRequestWithFlags(
+      deviceId,
+      ServiceType.script,
+      cid,
+      payload: payload,
+      timeout: timeout,
+      tag: 'script',
+      trace: trace,
+    );
+    if (response == null) return const ScriptReply.unanswered();
+    final reply = ScriptReply.from(response, carriesItem: carriesItem);
+    if (!reply.failedByFlag && !reply.carriedOut) {
+      if (reply.carriesCode) {
+        trace.record(
+          RequestFault(
+            kind: RequestFaultKind.codeRefused,
+            deviceId: deviceId,
+            service: ServiceType.script,
+            cid: cid,
+            payload: reply.bytes,
+            detail: reply.refusal,
+          ),
+        );
+      } else {
+        trace.unusable(
+          deviceId,
+          service: ServiceType.script,
+          cid: cid,
+          detail: 'the answer carried no result code',
+        );
+      }
+    }
+    return reply;
+  }
 
   // ---- Management commands (0x0500-0x0507) ----
 
@@ -187,32 +301,34 @@ class ScriptClient {
     };
   }
 
-  /// CID 1: loads `SCR_<fileId>` (uint16) into slot `loadedId` (uint8). The device answers
-  /// Success - the caller picked the slot, so it already knows it. The file id and the slot are
+  /// CID 1: loads `SCR_<fileId>` (uint16) into slot `loadedId` (uint8). True when the device
+  /// carried it out - a reply whose `Refusal code` is 0 ([ScriptReply]); a refusal code, a
+  /// FLAG_FAIL or no answer is false, with the reason on [trace]. The file id and the slot are
   /// independent: many files (SCR_XXX) exist, at most [maxScripts] load at once.
   Future<bool> load(int fileId, int loadedId) async {
-    return _requestOk(
-      ServiceType.script,
+    return (await _requestReply(
       1,
+      carriesItem: true,
       payload: [fileId & 0xFF, (fileId >> 8) & 0xFF, loadedId & 0xFF],
-    );
+    )).carriedOut;
   }
 
   /// CID 1: loads `SCR_<fileId>` into the lowest free slot - the request names no slot, so it
   /// is only the 2-byte file id (Docs/Services/Script.md CID 1: "a load that names no slot takes
-  /// the lowest free one"; the request is then "Script File ID (uint16)"). The reply is Success
-  /// only, so the caller learns which slot was chosen from the CID 0 slot map.
+  /// the lowest free one"; the request is then "Script File ID (uint16)"). The reply is the
+  /// refusal code only, so the caller learns which slot was chosen from the CID 0 slot map.
   Future<bool> loadLowestFree(int fileId) async {
-    return _requestOk(
-      ServiceType.script,
+    return (await _requestReply(
       1,
+      carriesItem: true,
       payload: [fileId & 0xFF, (fileId >> 8) & 0xFF],
-    );
+    )).carriedOut;
   }
 
-  /// CID 2: unloads a loaded script.
+  /// CID 2: unloads a loaded script. True when the device carried it out (result code 0); a
+  /// refusal code (`SCRIPT_REFUSE_ID` for a slot that holds no script) is false.
   Future<bool> unload(int loadedId) async {
-    return _requestOk(ServiceType.script, 2, payload: [loadedId & 0xFF]);
+    return (await _requestReply(2, payload: [loadedId & 0xFF])).carriedOut;
   }
 
   /// CID 3: a loaded script's report record (Docs "Report Record"). 4 bytes normally -
@@ -251,13 +367,13 @@ class ScriptClient {
   }
 
   /// CID 4: applies a [ScriptAction] to a loaded script (Docs CID 4: "Script ID, action ...
-  /// drives start, stop, pause and resume; clears the error").
+  /// drives start, stop, pause and resume; clears the error"). True when the device carried it out
+  /// (result code 0); a refusal code, a FLAG_FAIL or no answer is false.
   Future<bool> setAction(int loadedId, int action) async {
-    return _requestOk(
-      ServiceType.script,
+    return (await _requestReply(
       4,
       payload: [loadedId & 0xFF, action & 0xFF],
-    );
+    )).carriedOut;
   }
 
   /// CID 5: the variable RAM and the entire instruction-counter call stack (editor debug),
@@ -289,20 +405,22 @@ class ScriptClient {
     return (callStack: callStack, variables: variables);
   }
 
-  /// CID 6: moves the instruction counter (editor debug).
+  /// CID 6: moves the instruction counter (editor debug). True when the device carried it out
+  /// (result code 0).
   Future<bool> moveToInstruction(int loadedId, int instruction) async {
     final payload = <int>[loadedId & 0xFF, ...uint32ToBytes(instruction)];
-    return _requestOk(ServiceType.script, 6, payload: payload);
+    return (await _requestReply(6, payload: payload)).carriedOut;
   }
 
-  /// CID 7: writes a variable (editor debug).
+  /// CID 7: writes a variable (editor debug). True when the device carried the write out (result
+  /// code 0); `SCRIPT_REFUSE_OPERAND` for a cell range outside the script's space is false.
   Future<bool> writeVariable(
     int loadedId,
     int variableId,
     List<int> value,
   ) async {
     final payload = <int>[loadedId & 0xFF, variableId & 0xFF, ...value];
-    return _requestOk(ServiceType.script, 7, payload: payload);
+    return (await _requestReply(7, payload: payload)).carriedOut;
   }
 
   // ---- Register access (the Scripts range 0x3F4-0x3F7, addressed by the global slot) ----

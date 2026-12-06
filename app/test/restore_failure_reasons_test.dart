@@ -172,7 +172,20 @@ class _RefusingBus extends FakeBus {
           fail: false,
         );
       }
-      return busAccepted;
+      // The management verbs answer a CODE and carry no packet flag (`Docs/Services/Script.md`,
+      // "Management Commands (050x)"). Answering them with `busAccepted` was a reply this service
+      // never sends, so the app was being told nothing where the device says "carried out".
+      switch (functionCid) {
+        case 1: // load: file id (u16), slot (u8)
+          final fileId = payload[0] | (payload[1] << 8);
+          final slot = payload.length > 2 ? payload[2] : -1;
+          if (slot >= 0) loaded[slot] = fileId;
+          return scriptLoadCarriedOut;
+        case 2: // unload: slot (u8)
+          if (payload.isNotEmpty) loaded.remove(payload[0]);
+          return scriptCarriedOut;
+      }
+      return scriptCarriedOut;
     }
     return busAccepted;
   }

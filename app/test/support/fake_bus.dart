@@ -124,6 +124,25 @@ const PacketResponse busAccepted = PacketResponse(
   fail: false,
 );
 
+/// The reply the Script service sends when it CARRIED a management command out: its result code 0
+/// and no packet flag at all (`Docs/Services/Script.md`, "Management Commands (050x)"; the firmware
+/// renders it through `SendResponse`, whose status defaults to 0). `PacketResponse.ok` reads that as
+/// a failure - which is the defect `ScriptClient` fixes by reading the code instead of the packet
+/// (card t_48d638ad). A fake that answered such a command with [busAccepted] was never modelling the
+/// device: that is an empty payload where the service answers a code.
+const PacketResponse scriptCarriedOut = PacketResponse(
+  payload: [0],
+  success: false,
+  fail: false,
+);
+
+/// The same for CID 1, whose reply is `Refusal code (uint8), Item (uint16)`: code 0, item 0.
+const PacketResponse scriptLoadCarriedOut = PacketResponse(
+  payload: [0, 0, 0],
+  success: false,
+  fail: false,
+);
+
 /// The reply an accepted register write gives: the request's own payload back (the address, the
 /// `ValueInfo` it stored and the value bytes), carrying the success flag.
 PacketResponse registerWriteEcho(List<int> payload) =>

@@ -15,6 +15,7 @@ import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/request_channel.dart';
 import 'package:tamuapp/core/storage_client.dart';
 
+import 'fake_bus.dart' show busRefused, scriptLoadCarriedOut;
 import 'fake_channel.dart';
 
 /// Whether a read answers, or comes back as nothing at all - which is the shape a lost reply and a
@@ -106,11 +107,9 @@ class ReadDevice extends FakeTolerantChannel {
       return wholeReply(List<int>.filled(32, 0xFF));
     }
     if (service == ServiceType.script && functionCid == 1) {
-      return PacketResponse(
-        payload: const [],
-        success: !loadFails,
-        fail: loadFails,
-      );
+      // A carried-out load answers `Refusal code (uint8), Item (uint16)` with code 0 and no packet
+      // flag (`Docs/Services/Script.md`, command 1); a refusal is the device layer's FLAG_FAIL.
+      return loadFails ? busRefused : scriptLoadCarriedOut;
     }
     if (service == ServiceType.device && functionCid == 0x13) {
       if (rosterAnswer != ReadAnswer.whole) {

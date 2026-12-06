@@ -245,6 +245,15 @@ enum RequestFaultKind {
   /// bytes it sent with it, which for every command the app uses is empty.
   refused('FAIL'),
 
+  /// The device refused the request in the REPLY, with the code that command answers with - not
+  /// with FLAG_FAIL and not by staying silent. The Script service's management verbs are the
+  /// commands shaped this way (`Docs/Services/Script.md`: CID 1 answers `Refusal code (uint8), Item
+  /// (uint16)`, CIDs 2, 4, 6 and 7 a `Result code (uint8)`). [RequestFault.payload] carries the
+  /// code bytes as they arrived and [RequestFault.detail] names the code, because a caller that
+  /// reports why needs the code itself - a refusal of this shape is not the app's own failure and
+  /// not a lost reply.
+  codeRefused('refused (code)'),
+
   /// The device answered, but with nothing the command could use: an empty or short reply where a
   /// value is echoed on success. That is how a FAIL looks on the payload-only commands, whose flag
   /// the client never sees - so it is reported as "answered nothing", not as a lost reply.
