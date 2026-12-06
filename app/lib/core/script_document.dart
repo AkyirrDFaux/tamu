@@ -384,7 +384,14 @@ class _DraftPrinter {
   }
 
   /// `@Block.Field` by the metadata's own indices (`Script Language.md:89`).
-  String _fieldText(int info) => '@${(info >> 22) & 0x3FF}.${(info >> 8) & 0xFF}';
+  /// A field reference as the language writes one: `@12.2`, and the key when the binding names
+  /// one - `@12.2[5]`. A key is part of the address (`Script Language.md:91`), so a conversion
+  /// that dropped it would print a document that reads key 0 instead of the row it means.
+  String _fieldText(int info) {
+    final base = '@${(info >> 22) & 0x3FF}.${(info >> 8) & 0xFF}';
+    final key = info & 0xFF;
+    return key == 0 ? base : '$base[$key]';
+  }
 
   // -- expressions --------------------------------------------------------------------------------
 

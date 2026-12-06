@@ -26,7 +26,6 @@ import 'package:tamuapp/core/diagnostics.dart';
 import 'package:tamuapp/core/protocol.dart' show ServiceType;
 import 'package:tamuapp/core/register_client.dart';
 import 'package:tamuapp/core/request_channel.dart';
-import 'package:tamuapp/core/script_client.dart';
 import 'package:tamuapp/core/sndb.dart';
 import 'package:tamuapp/core/service_request.dart';
 import 'package:tamuapp/core/storage_client.dart';
@@ -179,9 +178,7 @@ Future<void> main(List<String> args) async {
 
       phases.add(
         await _time('register: block enumeration', () async {
-          await RegisterClient(deviceId: 1).readBlocks(
-            scriptSlots: await ScriptClient(deviceId: 1).loadedScripts(),
-          );
+          await RegisterClient(deviceId: 1).readBlocks();
         }, requests: 2),
       );
 

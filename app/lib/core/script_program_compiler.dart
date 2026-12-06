@@ -864,9 +864,9 @@ class _ProgramFrontEnd {
   /// padding, so a one-byte `bool` row is ONE cell whose low byte is the value and a 28-byte matrix
   /// is seven. The link keeps the field's own byte length, so the copy the interpreter makes is
   /// `min(cells * 4, size)` bytes by construction (`ScrCellsFromBytes`/`ScrBytesFromCells` take the
-  /// link's length), which is what lets a cross-script link to a script's one-byte input row
-  /// (`Script_2.Input[2]`, a `bool`) name a real address instead of being refused as unaligned.
-  /// A field with no bytes holds nothing to read or write and is refused.
+  /// link's length), which is what lets a link to a one-byte keyed row (`@Left_Eye.Field_11[0]`, a
+  /// `bool`) name a real address instead of being refused as unaligned. A field with no bytes
+  /// holds nothing to read or write and is refused.
   int _cellsOfField(ScriptFieldBinding field, int line, String what) {
     if (field.size < 1) {
       throw ScriptCompileRefused(
@@ -991,8 +991,11 @@ class _ProgramFrontEnd {
       throw ScriptCompileRefused(
         ScriptCompileFault.unresolvedBinding,
         line,
-        '$what, ${ref.atText}, is not in the device metadata the compile was given: it cannot be '
-        'resolved to a guessed BlockInfo (Script Language.md:83)',
+        // A keyed reference is named with its key: the field AND the key are what a reader has
+        // to change, and a report that says only `@Script_2.Input` leaves the key to guesswork
+        // (card t_537d3062, item 3).
+        '$what, ${ref.writtenAt}, is not in the device metadata the compile was given: it cannot '
+        'be resolved to a guessed BlockInfo (Script Language.md:83)',
       );
     }
     if (!ref.keyed) return found;
@@ -1026,14 +1029,18 @@ class _ProgramFrontEnd {
     final key = ref.dictName == null
         ? _keyOf(ref.key!, line, ref)
         : _dictKeyIndexOfName(ref, line, what, field.target & ~0xFF);
-    final keyed = '${ref.byNumber ? base : name}[$key]';
-    final binding = fields[keyed];
+    // The table's own key for one field's one key (`scriptFieldsFromSites`): the STORED name for a
+    // named reference (`Left Eye.Field 10[4]`), `@T.F[key]` for a numeric one - the numeric form
+    // carries the `@` there, so the lookup adds it rather than searching for a spelling the table
+    // never holds.
+    final keyedPrefix = ref.byNumber ? '@$base[' : '$name[';
+    final binding = fields['$keyedPrefix$key]'];
     if (binding != null) return binding;
     // Which of the three: does ANY key of the field stand in the table? A field with keys has
     // `Name[key]` entries; a field that holds one value has none, because a subscript on it is
     // never a key.
     final anyKey = fields.keys.any(
-      (k) => k.startsWith('${ref.byNumber ? base : name}[') && k.endsWith(']'),
+      (k) => k.startsWith(keyedPrefix) && k.endsWith(']'),
     );
     if (!anyKey) {
       throw ScriptCompileRefused(
@@ -1046,7 +1053,7 @@ class _ProgramFrontEnd {
     }
     final keys = <int>[];
     for (final k in fields.keys) {
-      if (!k.startsWith('${ref.byNumber ? base : name}[') || !k.endsWith(']')) {
+      if (!k.startsWith(keyedPrefix) || !k.endsWith(']')) {
         continue;
       }
       final parsed = int.tryParse(k.substring(k.lastIndexOf('[') + 1, k.length - 1));

@@ -852,13 +852,13 @@ class RestorePlan {
   int get selectedCount => items.where((i) => i.selected && i.ready).length;
   int get issueCount => items.where((i) => i.issue != null).length;
 
-  /// Every script entry the plan carries, which is what states a script's own rows for a target
-  /// that has not loaded the slot yet (`scriptFieldsForLive`'s `scripts`).
+  /// Every script entry the plan carries.
   ///
-  /// A script's inputs and outputs are RAM: they are real Register rows at run time
-  /// (`Script.<slot>` field 1/2 key K), but no device read can answer for a slot that is not
-  /// loaded, and the walk skips script blocks. The archive's declarations are the only statement of
-  /// those rows, and a cross-script link (`@Script_4.Input[0]`) needs one to compile.
+  /// A script's inputs and outputs are links to fields the register already holds (owner,
+  /// 2026-12-06: *"script output is a link to an existing register field/block"*), so an entry
+  /// declares no rows for a plan to state. The list is kept for the callers that walk it, and the
+  /// only thing a pre-text entry still contributes is the hint at where its rows used to be
+  /// (`scriptArchiveDraft`).
   List<BackupScript> get archivedScripts =>
       items.map((item) => item.script).whereType<BackupScript>().toList(growable: false);
 
@@ -992,13 +992,14 @@ class RestorePlan {
           // The archive's script is COMPILED here, so an entry the compile cannot turn into a v3
           // body is refused by name before the plan can offer it: the row stays unticked, the file
           // sweep keeps the files an archive script needs, and the apply never asks the storage for
-          // a write. The compile runs on the archive's TEXT with the TARGET's field metadata
+          // a write. The compile runs on the archive's TEXT with the TARGET's own walk
           // (`scriptFieldsForLive`), and names what it refused: a parse or check diagnostic, a
-          // field the target does not carry, a text whose sha256 does not match the archive's.
+          // field the target does not carry, a row of a pre-text entry the target has no field
+          // for, a text whose sha256 does not match the archive's.
           try {
             final compile = compileArchivedScript(
               item.script!,
-              fields: scriptFieldsForLive(target, scripts: archivedScripts),
+              fields: scriptFieldsForLive(target),
             );
             final compiled = compile.compiled;
             if (compiled != null) {
@@ -2934,7 +2935,22 @@ String? archivedScriptText(BackupScript script, {List<HexTruncation>? warnings})
   final text = script.text;
   if (text != null) return text;
   try {
-    final converted = script.convertedText(warnings: warnings);
+    return archivedDocumentText(script.toDraft(warnings: warnings));
+  } on ScriptDocumentRefusal {
+    return null;
+  } on FormatException {
+    return null;
+  }
+}
+
+/// [draft] written as the language's text, or null when the language cannot state it.
+///
+/// The one place the conversion's two refusal paths are swallowed: a caller that keeps the
+/// structured form's own compile needs a null, not an exception, while a caller that has already
+/// bound the draft's rows (`scriptArchiveDraft`) passes the same document the resolve produced.
+String? archivedDocumentText(ScriptDraft draft) {
+  try {
+    final converted = printScriptDraft(draft);
     return converted.isEmpty ? null : converted;
   } on ScriptDocumentRefusal {
     return null;
@@ -2965,13 +2981,13 @@ typedef ScriptFieldSite = ({
 ///
 /// A field that is a store of KEYED ROWS also carries one entry per key - `Name[key]` and
 /// `@T.F[key]`, each its own `BlockInfo` - so `@Block.Field[k]` (card t_579e5b5e) resolves to that
-/// key's address, byte length and type. A field holds keyed rows when its block is one of the two
-/// keyed-row stores (a dynamic block: every `(field, key)` is its own row with its own `ValueInfo`;
-/// a loaded script: `Script[2].f1.k5 (Input)`, one key per declared input or output), or when it
-/// answered more than one key. A single-value field of a static block - `Panel.Lux`, one record at
-/// key 0 - has NO keyed entry: the compile reads that absence as "there is no key to choose" and
-/// refuses the subscript (`ScriptCompileFault.keyOnSingleValue`) instead of quietly reading the
-/// field.
+/// key's address, byte length and type. A field holds keyed rows when its block is a dynamic block
+/// (every `(field, key)` is its own row with its own `ValueInfo`), when a device still answers a
+/// loaded script's rows (an image written before firmware card t_0f9e4c89; a script has no field
+/// of its own any more, card t_537d3062), or when it answered more than one key. A single-value
+/// field of a static block - `Panel.Lux`, one record at key 0 - has NO keyed entry: the compile
+/// reads that absence as "there is no key to choose" and refuses the subscript
+/// (`ScriptCompileFault.keyOnSingleValue`) instead of quietly reading the field.
 Map<String, ScriptFieldBinding> scriptFieldsFromSites(
   Iterable<ScriptFieldSite> sites,
 ) {
@@ -3016,271 +3032,103 @@ Map<String, ScriptFieldBinding> scriptFieldsFromSites(
   return out;
 }
 
-/// One row a loaded script exposes through the Register: `Script_<slot>.Input[k]` (field 1) or
-/// `.Output[k]` (field 2), with the type and byte size the script declares for it.
-typedef ScriptRow = ({
-  int field,
-  int key,
-  String fieldName,
-  int type,
-  int size,
-  bool readOnly,
-});
-
 /// The Register field index of a loaded script's inputs and outputs
-/// (`Core/Services/ScriptDefs.h`, `SCRIPT_FIELD_INPUT`/`SCRIPT_FIELD_OUTPUT`; the app's
-/// `ScriptField`).
+/// (`Core/Services/ScriptDefs.h`, `SCRIPT_FIELD_INPUT`/`SCRIPT_FIELD_OUTPUT`).
+///
+/// Only a PRE-TEXT archive still names these rows. The register no longer carries a script's I/O
+/// (firmware card t_0f9e4c89), so the field index survives for one job: saying where an old
+/// archive's row used to be written, so a row can be located on a target that carries it and
+/// reported by name on a target that does not ([scriptArchiveRowBinding]).
 const int scriptInputField = 1;
 const int scriptOutputField = 2;
 
-/// The written block name of a loaded script slot: `Script 2`, written `Script_2`.
+/// The written block name a loaded script slot had in the register: `Script 2`, written
+/// `Script_2`.
 ///
-/// The register addresses a script by its GLOBAL slot - `Script[2].f1.k5 (Input)`
-/// (`scriptRegisterLabel`) - and a loaded slot has no name of its own (the Script service owns the
-/// file↔slot map), so the name is built from the slot rather than from whatever the block meta
-/// answered. One name per slot is what makes a cross-script link addressable at all.
+/// Used only to NAME a pre-text archive's row (in a report) and to look it up in a target's own
+/// field map - never to make a block or a field.
 String scriptRowBlockName(int slot) => 'Script $slot';
 
-/// One loaded script slot's rows as compile sites.
+/// One row a pre-text archive declares: the Register field index it was written to
+/// (`Input`/`Output`), its key, and the name the archive gave the row.
+typedef ScriptArchiveRow = ({int field, int key, String fieldName, String rowName});
+
+/// The rows [script] declares in the previous generation's structured form.
 ///
-/// `Core/Services/ScriptProgram.h`'s `GetIoPointer`/`SetEntry` are what make these real Register
-/// rows: an input (field 1) is read and writable through `SetEntry`, an output (field 2) is read
-/// only, and each key is one declared input or output. Their metadata is the script's own
-/// declaration, so a link placed inside one carries that row's byte length.
-List<ScriptFieldSite> scriptRowSites(int slot, Iterable<ScriptRow> rows) => [
-  for (final row in rows)
+/// A TEXT entry declares none: its I/O are the `@Block.Field` links its document writes, and
+/// nothing else is stored. These rows are only ever a HINT at where an old entry's field was.
+List<ScriptArchiveRow> scriptArchiveRows(BackupScript script) => [
+  for (var i = 0; i < script.inputs.length; i++)
     (
-      blockType: scriptTypeForIndex(slot),
-      instance: scriptInstanceForIndex(slot),
-      blockName: scriptRowBlockName(slot),
-      field: row.field,
-      key: row.key,
-      fieldName: row.fieldName,
-      meta: ValueInfo(
-        type: row.type,
-        size: row.size,
-        flags: row.readOnly ? ValueFlags.readOnly : 0,
-      ),
+      field: scriptInputField,
+      key: i,
+      fieldName: 'Input',
+      rowName: script.inputs[i].name,
+    ),
+  for (var i = 0; i < script.outputs.length; i++)
+    (
+      field: scriptOutputField,
+      key: i,
+      fieldName: 'Output',
+      rowName: script.outputs[i].name,
     ),
 ];
 
-/// The rows one TEXT document names, as compile sites (card t_537d3062, G2).
+/// The field a pre-text archive's [row] was written to, resolved in [fields] - the TARGET's own
+/// walk map - or null when the target has no field at that address.
 ///
-/// The owner's ruling (2026-12-06): *"the I/O should be compiled from the text"*. A document
-/// states a row where it uses it - `Target := @Script_0.Input[0] = 30` declares Script 0's first
-/// input and its default, `@Script_5.Output[0] = 3` writes Script 5's first output - so an
-/// archive's text entry stores no `inputs`/`outputs` array, and this is the reader.
+/// This is all that survives of the row model (card t_537d3062, item 2b): the row LOCATES a field
+/// the target already has. It never makes one - a target without it is a missing field, reported
+/// by name ([scriptArchiveRowText]), not a site invented for it.
 ///
-/// The type and byte size are the ones the reference's OWN SITE states: a `= literal` after it (a
-/// `true`/`false` is a 1-byte `bool`, a hex is a 4-byte `colour`, a decimal is a 4-byte `number`,
-/// a bracketed literal is a `vector` of 4-byte numbers). A reference that states no type is not
-/// invented - no site is made for it, and the compile then refuses that reference by kind
-/// (`SCRIPT_COMPILE_NO_BINDING`) rather than guessing what the device's row holds.
+/// The lookup is by the name the register gave such a row - `Script 3.Output[1]` - which is the
+/// key `scriptFieldsFromSites` builds for a loaded slot's row on a device that still carries one.
+ScriptFieldBinding? scriptArchiveRowBinding(
+  int slot,
+  ScriptArchiveRow row,
+  Map<String, ScriptFieldBinding> fields,
+) => fields['${scriptRowBlockName(slot)}.${row.fieldName}[${row.key}]'];
+
+/// How a row a target has no field for is named in a report:
+/// `Script 0.Input[0] "Target temperature"`.
+String scriptArchiveRowText(int slot, ScriptArchiveRow row) =>
+    '${scriptRowBlockName(slot)}.${row.fieldName}[${row.key}] "${row.rowName}"';
+
+/// [script]'s structured form as a draft, with every row the archive did not itself bind bound to
+/// the field the target carries at the row's own address, plus the rows it does not carry.
 ///
-/// The lexer is the only scanner, so a comment's `@` is not a token and this reads exactly the
-/// references the compile reads.
-List<ScriptFieldSite> scriptTextRowSitesOf(String text) {
-  final typed = <(int, int, int), ScriptTextRow>{};
-  for (final line in lexScript(text).lines) {
-    final tokens = line.tokens;
-    for (var at = 0; at < tokens.length; at++) {
-      if (!tokens[at].isSymbol('@')) continue;
-      final ref = _scriptRowToken(tokens, at);
-      if (ref == null) continue;
-      final stated = _rowTypeStatedAfter(tokens, ref.$4);
-      if (stated == null) continue;
+/// A row that already names a field ([BackupScriptValue.binding]) keeps that binding: the archive
+/// stated the field, so there is nothing to hint at. Only a row written before the binding
+/// existed needs to be located - and a row that cannot be is a missing field by name, never a
+/// field invented for it (card t_537d3062, item 4).
+({ScriptDraft draft, List<String> missing}) scriptArchiveDraft(
+  BackupScript script,
+  Map<String, ScriptFieldBinding> fields, {
+  List<HexTruncation>? warnings,
+}) {
+  final draft = script.toDraft(warnings: warnings);
+  final missing = <String>[];
+  void bind(List<ScriptDraftValue> values, int field, String fieldName) {
+    for (var i = 0; i < values.length; i++) {
+      if (values[i].binding != null) continue;
       final row = (
-        slot: ref.$1,
-        field: ref.$2,
-        key: ref.$3,
-        type: stated.$1,
-        size: stated.$2,
+        field: field,
+        key: i,
+        fieldName: fieldName,
+        rowName: values[i].name,
       );
-      typed.putIfAbsent((row.slot, row.field, row.key), () => row);
-    }
-  }
-  return [
-    for (final row in typed.values)
-      ...scriptRowSites(row.slot, [
-        (
-          field: row.field,
-          key: row.key,
-          fieldName: row.field == scriptInputField ? 'Input' : 'Output',
-          type: row.type,
-          size: row.size,
-          // The firmware stops setting `ValueReadOnly` on a script's own `OutMeta` (card
-          // t_b11d3c66, Akyirr 2026-12-06), and these are the SCRIPT's view of its own rows, not
-          // the Register's external one: an output row is writable by the script that owns it.
-          readOnly: false,
-        ),
-      ]),
-  ];
-}
-
-/// One `@Script_<slot>.Input[k]`/`.Output[k]` a document names: `(slot, field, key, next)`.
-///
-/// The block is ONE identifier (`Script_5`, because `_` is an identifier character), folded with
-/// [foldScriptName] so `Script_5` and `Script 5` both read as slot 5.
-(int, int, int, int)? _scriptRowToken(List<ScriptToken> tokens, int at) {
-  if (at + 4 >= tokens.length) return null;
-  final block = tokens[at + 1];
-  if (block.kind != ScriptTokenKind.identifier) return null;
-  final slot = _scriptSlotOfName(foldScriptName(block.text));
-  if (slot == null) return null;
-  if (!tokens[at + 2].isSymbol('.')) return null;
-  final fieldToken = tokens[at + 3];
-  if (fieldToken.kind != ScriptTokenKind.identifier) return null;
-  final field = switch (fieldToken.text) {
-    'Input' => scriptInputField,
-    'Output' => scriptOutputField,
-    _ => null,
-  };
-  if (field == null) return null;
-  var next = at + 4;
-  var key = 0;
-  if (next < tokens.length && tokens[next].isSymbol('[')) {
-    if (next + 2 >= tokens.length) return null;
-    final keyToken = tokens[next + 1];
-    final value = keyToken.kind == ScriptTokenKind.hex
-        ? int.tryParse(keyToken.text.substring(2), radix: 16)
-        : scriptWholeIntValue(keyToken);
-    if (value == null || value < 0) return null;
-    key = value;
-    if (!tokens[next + 2].isSymbol(']')) return null;
-    next += 3;
-  }
-  return (slot, field, key, next);
-}
-
-/// The global script slot a written block name states (`Script 5`), or null when the name is not
-/// one of the 256 banked script slots.
-int? _scriptSlotOfName(String folded) {
-  const prefix = 'Script ';
-  if (!folded.startsWith(prefix)) return null;
-  final slot = int.tryParse(folded.substring(prefix.length));
-  if (slot == null || slot < 0 || slot > 255) return null;
-  return slot;
-}
-
-/// The type and byte size a row's site states: a `= literal` right after the reference, or null
-/// when the site states none.
-(int, int)? _rowTypeStatedAfter(List<ScriptToken> tokens, int at) {
-  if (at + 1 >= tokens.length || !tokens[at].isSymbol('=')) return null;
-  final value = tokens[at + 1];
-  if (value.kind == ScriptTokenKind.identifier) {
-    return value.text == 'true' || value.text == 'false'
-        ? (DataType.bool_.value, 1)
-        : null;
-  }
-  if (value.kind == ScriptTokenKind.hex) return (DataType.colour.value, 4);
-  if (value.kind == ScriptTokenKind.decimal) return (DataType.number.value, 4);
-  if (value.isSymbol('-') &&
-      at + 2 < tokens.length &&
-      tokens[at + 2].kind == ScriptTokenKind.decimal) {
-    return (DataType.number.value, 4);
-  }
-  if (!value.isSymbol('[')) return null;
-  var depth = 0;
-  var commas = 0;
-  var content = false;
-  for (var i = at + 1; i < tokens.length; i++) {
-    final token = tokens[i];
-    if (token.isSymbol('[')) {
-      depth++;
-      if (depth > 1) return null; // nested rows are a matrix, not one row
-      continue;
-    }
-    if (token.isSymbol(']')) {
-      depth--;
-      if (depth == 0) {
-        return (DataType.vector.value, (content ? commas + 1 : 0) * 4);
+      final binding = scriptArchiveRowBinding(script.slot, row, fields);
+      if (binding == null) {
+        missing.add(scriptArchiveRowText(script.slot, row));
+      } else {
+        values[i].binding = binding;
       }
-      continue;
-    }
-    if (depth != 1) continue;
-    if (token.isSymbol(',')) {
-      commas++;
-    } else {
-      content = true;
     }
   }
-  return null;
-}
 
-/// One `@Script_<slot>.Input[k]`/`.Output[k]` a document names, with the type and size its own
-/// site states.
-typedef ScriptTextRow = ({int slot, int field, int key, int type, int size});
-
-/// The row sites every TEXT entry of [scripts] states, merged into one map (card t_537d3062, G2).
-///
-/// Merging is what makes a CROSS-SCRIPT row resolvable with no live device: `@Script_2.Input[5]`
-/// in one document is typed by Script 2's own declaration of that row in its document. The first
-/// site that states a row's type wins, because a second one would be a different text disagreeing
-/// about the same row - which the compile reports when the row is used, not this reader.
-List<ScriptFieldSite> scriptTextRowSites(Iterable<BackupScript> scripts) {
-  final merged = <(int, int, int), ScriptFieldSite>{};
-  for (final script in scripts) {
-    final text = script.text;
-    if (text == null) continue;
-    for (final site in scriptTextRowSitesOf(text)) {
-      merged.putIfAbsent((site.blockType, site.field, site.key), () => site);
-    }
-  }
-  return merged.values.toList(growable: false);
-}
-
-/// The rows a loaded script block ANSWERED for, as compile sites.
-///
-/// [blocks] are the script blocks a read of the register answered (`readScriptBlocks`), whose
-/// fields are already the Input/Output categories, one key per declared row.
-List<ScriptFieldSite> scriptBlockRowSites(Iterable<VisitedBlock> blocks) => [
-  for (final block in blocks)
-    for (final field in block.fields)
-      (
-        blockType: block.type,
-        instance: block.instance,
-        blockName: scriptRowBlockName(globalIndexFor(block.type, block.instance)),
-        field: field.field,
-        key: field.key,
-        fieldName: field.fieldName,
-        meta: field.meta,
-      ),
-];
-
-/// The rows an archive's own script entries state, as compile sites.
-///
-/// A TEXT entry states its rows where its document uses them (`scriptTextRowSites`), and the
-/// merger reads every text at once so a cross-script reference is typed by the script that
-/// declares it. An entry written before the text form has no document to read, so its declaration
-/// tables remain the only statement of its rows - and only then: a text entry's `inputs`/`outputs`
-/// arrays are not read at all (card t_537d3062, G2).
-List<ScriptFieldSite> archivedScriptRowSites(Iterable<BackupScript> scripts) {
-  final all = scripts.toList(growable: false);
-  return [
-    ...scriptTextRowSites(all),
-    for (final script in all)
-      if (script.text == null)
-        ...scriptRowSites(script.slot, [
-          for (var i = 0; i < script.inputs.length; i++)
-            (
-              field: scriptInputField,
-              key: i,
-              fieldName: 'Input',
-              type: dataTypeFromWord(script.inputs[i].type)?.value ?? DataType.none.value,
-              size: script.inputs[i].size,
-              readOnly: false,
-            ),
-          for (var i = 0; i < script.outputs.length; i++)
-            (
-              field: scriptOutputField,
-              key: i,
-              fieldName: 'Output',
-              type: dataTypeFromWord(script.outputs[i].type)?.value ?? DataType.none.value,
-              size: script.outputs[i].size,
-              readOnly: true,
-            ),
-        ]),
-  ];
+  bind(draft.inputs, scriptInputField, 'Input');
+  bind(draft.outputs, scriptOutputField, 'Output');
+  return (draft: draft, missing: missing);
 }
 
 /// The Register fields a text compile resolves a document's `@Block.Field` against, from the
@@ -3290,26 +3138,23 @@ List<ScriptFieldSite> archivedScriptRowSites(Iterable<BackupScript> scripts) {
 /// Both written forms are keys - `@12.2` for a numeric reference and `Block.Field` (stored names,
 /// folded) for a named one - so a document is compiled the same way whichever form it writes.
 ///
-/// [scripts] are the archive's own script entries when a caller has them: they carry the rows a
-/// loaded script exposes (`Script_<slot>.Input[k]`/`.Output[k]`) that a device snapshot cannot,
-/// because the walk skips script blocks and because a target may not hold the slot yet.
-Map<String, ScriptFieldBinding> scriptFieldsForLive(
-  LiveDevice device, {
-  Iterable<BackupScript> scripts = const [],
-}) => scriptFieldsFromSites([
-  for (final block in device.blocks)
-    for (final entry in block.entries)
-      (
-        blockType: block.type,
-        instance: block.instance,
-        blockName: block.name,
-        field: entry.field,
-        key: entry.key,
-        fieldName: entry.fieldName,
-        meta: entry.meta,
-      ),
-  ...archivedScriptRowSites(scripts),
-]);
+/// The map is the target's WALK and nothing else (card t_537d3062, item 1). A script declares no
+/// fields of its own any more, so no entry is added here for one: a document names the fields it
+/// uses and the compile resolves each against this map, refusing a field the target does not have.
+Map<String, ScriptFieldBinding> scriptFieldsForLive(LiveDevice device) =>
+    scriptFieldsFromSites([
+      for (final block in device.blocks)
+        for (final entry in block.entries)
+          (
+            blockType: block.type,
+            instance: block.instance,
+            blockName: block.name,
+            field: entry.field,
+            key: entry.key,
+            fieldName: entry.fieldName,
+            meta: entry.meta,
+          ),
+    ]);
 
 /// The same map from a device WALK (`walkDeviceBlocks`), which is what a page has.
 ///
@@ -3317,36 +3162,36 @@ Map<String, ScriptFieldBinding> scriptFieldsForLive(
 /// declarations to read bindings from: it resolves the document's links against the device's
 /// metadata exactly as a restore does, through the one walk that decides which fields a device has
 /// and how they are named.
-///
-/// [scriptBlocks] are the script blocks a page read beside the walk (`readScriptBlocks`): the walk
-/// itself skips them, and the rows they answer for are what makes `Script_<slot>.Input[k]` - a
-/// script's own storage and another script's - addressable from a text.
-Map<String, ScriptFieldBinding> scriptFieldsForWalk(
-  DeviceWalk walk, {
-  Iterable<VisitedBlock> scriptBlocks = const [],
-}) => scriptFieldsFromSites([
-  for (final block in walk.blocks)
-    for (final field in block.fields)
-      (
-        blockType: block.type,
-        instance: block.instance,
-        blockName: block.name,
-        field: field.field,
-        key: field.key,
-        fieldName: field.fieldName,
-        meta: field.meta,
-      ),
-  ...scriptBlockRowSites(scriptBlocks),
-]);
+Map<String, ScriptFieldBinding> scriptFieldsForWalk(DeviceWalk walk) =>
+    scriptFieldsFromSites([
+      for (final block in walk.blocks)
+        for (final field in block.fields)
+          (
+            blockType: block.type,
+            instance: block.instance,
+            blockName: block.name,
+            field: field.field,
+            key: field.key,
+            fieldName: field.fieldName,
+            meta: field.meta,
+          ),
+    ]);
 
 /// Compiles an ARCHIVED script: its text, through the app's one compile door
 /// (`compileScriptDocument`), never the previous generation's encoder and never the image.
 ///
 /// The input is the setup archive's own document ([BackupScript.text]), compiled with the target
-/// device's field metadata ([scriptFieldsForLive]) and the Properties word the archive records. An
-/// archive written before the text form is converted once ([archivedScriptText]); when the language
-/// cannot state that program the old structured form is compiled exactly as it always was, so an
-/// old archive never becomes unreadable.
+/// device's field metadata ([scriptFieldsForLive]) and the Properties word the archive records.
+/// The field map is the TARGET's own walk: the document names the fields it uses (`@Block.Field`,
+/// `@Block.Field.Key`) and each one resolves there or is refused by name - there is no
+/// `inputs`/`outputs` array and no site is synthesised (card t_537d3062, item 1).
+///
+/// An archive written before the text form is converted once from its structured form. Its rows
+/// are HINTS: each locates the field the row was written to on the target ([scriptArchiveDraft]),
+/// and a row the target has no field for is refused by [ScriptArchiveFaults.missingRow], naming
+/// the block, the field, the key and the archive's own row name - never bound to a field that does
+/// not exist (item 4). When the language cannot state that program the old structured form is
+/// compiled exactly as it always was, so an old archive never becomes unreadable.
 ///
 /// The result carries the image the restore writes and its report. A refusal is the DOCUMENT's own
 /// named kind ([ScriptDocumentCompile.refusalText]) - a parse or check diagnostic, a layout fault,
@@ -3368,26 +3213,42 @@ ScriptDocumentCompile compileArchivedScript(
       ),
     );
   }
-  final text = archivedScriptText(script, warnings: warnings);
-  if (text != null) {
+  if (script.text != null) {
     return compileScriptDocument(
-      text,
-      // The document's OWN rows, from the document: a text entry stores no `inputs`/`outputs`
-      // array, so the compile reads them where the text declares them and the caller's map gains
-      // them without being asked (card t_537d3062, G2). A caller that already built them from
-      // every entry (`scriptFieldsForLive(scripts:)`) gets the same sites twice, which the map
-      // folds to one binding per name.
-      fields: {
-        ...fields,
-        ...scriptFieldsFromSites(scriptTextRowSitesOf(text)),
-      },
+      script.text!,
+      fields: fields,
       properties: script.propertiesWord,
     );
   }
-  // The old structured form's own compile, for a program the language cannot state. [toDraft]
-  // rebuilds the draft; `compileScript` is the draft compile the restore has always used.
+  // The previous generation's structured form. Its rows are located on the target before anything
+  // is compiled, so a row with no counterpart is reported as a missing field by name.
+  final hints = scriptArchiveDraft(script, fields, warnings: warnings);
+  final missing = hints.missing;
+  if (missing.isNotEmpty) {
+    return ScriptDocumentCompile(
+      text: '',
+      refusal: ScriptDocumentRefusal(
+        name: ScriptArchiveFaults.missingRow,
+        line: 0,
+        message:
+            'the archive declares ${missing.length} row(s) this target has no field for: '
+            '${missing.join('; ')}. A script\'s inputs and outputs are links to fields that '
+            'already exist (Script.md, "A script has no fields of its own"), so each row has to '
+            'be re-homed to the register field it should read or write',
+      ),
+    );
+  }
+  final draft = hints.draft;
+  final text = archivedDocumentText(draft);
+  if (text != null) {
+    return compileScriptDocument(
+      text,
+      fields: fields,
+      properties: script.propertiesWord,
+    );
+  }
+  // The old structured form's own compile, for a program the language cannot state.
   try {
-    final draft = script.toDraft(warnings: warnings);
     final compiled = compileScript(
       draft,
       functions: scriptCompileFunctions(draft),
@@ -5332,7 +5193,7 @@ Future<RestoreReport> applyRestorePlan(
           } else {
             final compile = compileArchivedScript(
               script,
-              fields: scriptFieldsForLive(target, scripts: plan.archivedScripts),
+              fields: scriptFieldsForLive(target),
               warnings: scriptWarnings,
             );
             final compiled = compile.image;

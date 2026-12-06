@@ -25,7 +25,6 @@ import 'block_registry.dart';
 import 'device_identity.dart';
 import 'diagnostics.dart';
 import 'hex_bytes.dart';
-import 'name_fold.dart';
 import 'protocol.dart';
 import 'register_client.dart';
 import 'request_channel.dart';
@@ -37,7 +36,6 @@ import 'script_document.dart';
 import 'script_draft.dart';
 import 'script_emitter.dart';
 import 'script_file.dart';
-import 'script_lexer.dart';
 import 'script_source_store.dart';
 import 'script_write.dart';
 import 'sndb.dart';
@@ -320,57 +318,15 @@ Future<DeviceWalk?> walkDeviceBlocks(RegisterClient reg) async {
 /// The rows every loaded script slot exposes through the Register, read the same way a device
 /// block's rows are.
 ///
-/// [walkDeviceBlocks] skips script blocks on purpose - a capture archives scripts semantically, not
-/// as rows - so this is the ONE read that answers for them, and it exists for the compile's field
-/// map: an input (field 1) and an output (field 2) of `Script.<slot>` are real Register rows
-/// (`Core/Services/ScriptProgram.h`, `GetIoPointer`), and a text that addresses one - its own
-/// storage, or another script's `Emote` input - has nothing else to resolve against.
+/// RETIRED (card t_537d3062): a loaded script no longer exposes `Input`/`Output` rows through the
+/// Register - firmware card t_0f9e4c89 removed the Scripts range from the register, and the owner
+/// dropped the rows as a model (*"script output is a link to an existing register field/block"*).
+/// This read is gone rather than kept: a text resolves the fields it names against the target's
+/// own walk (`scriptFieldsForWalk`), and a pre-text entry's rows only HINT at where a field is
+/// (`scriptArchiveRowBinding`).
 ///
-/// [slots] are the loaded slots (the Script service's file ids, `ScriptClient.loadedScripts`). A
-/// slot the device does not answer for is left out rather than guessed at: the archive's own entry
-/// states its rows (`archivedScriptRowSites`), which is the half a target that has not loaded the
-/// slot yet can still compile against.
-Future<List<VisitedBlock>> readScriptBlocks(
-  RegisterClient reg, {
-  List<int> slots = const [],
-}) async {
-  final out = <VisitedBlock>[];
-  for (final slot in slots) {
-    final type = scriptTypeForIndex(slot);
-    final rows = await reg.enumerateFieldKeys(type, slot) ?? const <int>[];
-    final fields = <VisitedField>[];
-    for (final packed in rows) {
-      final field = packed >> 8;
-      final key = packed & 0xFF;
-      // A loaded script advertises a Header (field 0) and its Input/Output categories; only the
-      // I/O rows are register content, and only they are what a script addresses.
-      if (field != scriptInputField && field != scriptOutputField) continue;
-      final read = await reg.readBlockField(type, slot, field, key);
-      if (read == null) continue;
-      fields.add(
-        VisitedField(
-          field: field,
-          key: key,
-          fieldName: field == scriptInputField ? 'Input' : 'Output',
-          keyName: 'Key $key',
-          meta: read.meta,
-          value: read.value,
-        ),
-      );
-    }
-    if (fields.isEmpty) continue;
-    out.add(
-      VisitedBlock(
-        type: type,
-        instance: slot,
-        name: scriptRowBlockName(slot),
-        isDynamic: false,
-        fields: fields,
-      ),
-    );
-  }
-  return out;
-}
+/// Kept as a comment, not code, so the next reader knows the Register no longer answers this: a
+/// `Script.<slot>` count reads 0 and its field reads fail.
 
 /// Capture side of the shared walk: a walked block as the semantic backup model.
 ///

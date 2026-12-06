@@ -34,6 +34,12 @@ import 'types.dart';
 abstract final class ScriptArchiveFaults {
   /// The archived text does not hash to the digest the archive recorded (or carries none).
   static const textHash = 'SCRIPT_ARCHIVE_TEXT_HASH';
+
+  /// A row a pre-text archive declares has no field at the address it was written to on the
+  /// target. The row is a hint that LOCATES an existing field (card t_537d3062): when there is
+  /// none, the row is named in the report and the entry is refused, never bound to a field the
+  /// target does not have.
+  static const missingRow = 'SCRIPT_ARCHIVE_MISSING_ROW';
 }
 
 class BackupInputSpec {

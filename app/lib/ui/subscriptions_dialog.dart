@@ -8,7 +8,6 @@ import '../core/block_registry.dart' show blockInfoFor;
 import '../core/device_db.dart';
 import '../core/register_client.dart';
 import '../core/subscription_client.dart';
-import '../core/script_client.dart';
 import '../core/render_dict.dart' show isRenderDictType;
 import '../core/types.dart'
     show
@@ -60,12 +59,13 @@ class FieldSelection {
   });
 }
 
-/// Reads a device's blocks (with any loaded-script slots) as pickable selections.
+/// Reads a device's blocks as pickable selections.
+///
+/// A loaded script is not one (the Scripts range is gone from the register, firmware t_0f9e4c89):
+/// scripts are picked on the Scripts page, and a subscription's target is a register field.
 Future<List<BlockSelection>> fetchBlockSelections(int deviceId) async {
   final reg = RegisterClient(deviceId: deviceId);
-  final read = await reg.readBlocks(
-    scriptSlots: await ScriptClient(deviceId: deviceId).loadedScripts(),
-  );
+  final read = await reg.readBlocks();
   if (read == null) return [];
   final out = <BlockSelection>[];
   for (final b in read.blocks) {

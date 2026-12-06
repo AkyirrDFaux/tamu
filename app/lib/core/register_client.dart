@@ -401,10 +401,11 @@ class RegisterClient {
     value,
   );
 
-  /// Reads all blocks (static + dynamic + loaded scripts) by enumerating types/instances.
+  /// Reads all blocks (static + dynamic) by enumerating types/instances.
   /// The System block (type 0, inst 0) is a virtual block not in the static registry.
-  /// The banked dynamic (0x3F0-0x3F3) and script (0x3F4-0x3F7) ranges are handled separately.
-  Future<BlocksRead?> readBlocks({List<int>? scriptSlots}) async {
+  /// The banked dynamic range (0x3F0-0x3F3) is handled separately; a loaded script has no
+  /// register block any more (the Scripts range 0x3F4-0x3F7 was removed, firmware t_0f9e4c89).
+  Future<BlocksRead?> readBlocks() async {
     final types = await enumerateBlockTypes();
     if (types == null) return null;
     final blocks = <ReportedBlock>[];
@@ -419,9 +420,9 @@ class RegisterClient {
       (type: systemBlockTypeValue, inst: 0, name: 'System'),
     ];
     // The type list is the registry's first-seen order, which the static `.SV` layout depends
-    // on - keep it, then append the dynamic and script memories the firmware omits.
-    // The type list carries every static type *and* the dynamic memory when it has instances;
-    // only the script blocks are missing (the Script service owns their sparse slots).
+    // on - keep it, then append the dynamic memory the firmware omits. The type list carries every
+    // static type *and* the dynamic memory when it has instances; a loaded script has no register
+    // block at all (the Scripts range was removed, firmware t_0f9e4c89).
     for (final t in types) {
       if (t.type == systemBlockTypeValue) {
         continue; // the System block is added above
@@ -439,10 +440,10 @@ class RegisterClient {
         addresses.add((type: t.type, inst: inst, name: null));
       }
     }
-    // Loaded scripts: addressed by their global slot (the Script service owns the file↔slot map).
-    for (final slot in scriptSlots ?? const []) {
-      addresses.add((type: scriptTypeForIndex(slot), inst: slot, name: null));
-    }
+    // Loaded scripts are NOT addressed here: the Scripts range is gone from the register
+    // (firmware card t_0f9e4c89), so a `Script.<slot>` meta read answers nothing and asking for it
+    // would put every loaded slot into `unreadTypes` - which a page reads as "the block list did
+    // not finish", not as "this device has no such block" (card t_537d3062).
 
     final metas = await _readBlockMetas(addresses);
     for (var i = 0; i < addresses.length; i++) {

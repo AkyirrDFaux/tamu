@@ -19,7 +19,6 @@ import '../core/system_schema.dart';
 import '../core/storage_client.dart'
     show FileRead, FileReadFault, StorageClient, normalizeFileName;
 import '../core/types.dart';
-import '../core/script_client.dart';
 import '../core/notice.dart';
 import '../core/orientation.dart' show eulerFromOrientationBytes;
 import '../core/unsaved_settings.dart';
@@ -257,13 +256,10 @@ class _RegisterPageState extends State<RegisterPage>
         await _loadBackup();
         return;
       }
-      // Script blocks are not in the type list (the Script service owns their slots), so
-      // pass its loaded list to keep them in the view.
-      final read = await _client.readBlocks(
-        scriptSlots: await ScriptClient(
-          deviceId: widget.deviceId,
-        ).loadedScripts(),
-      );
+      // A loaded script has no register block any more (firmware t_0f9e4c89): the walk lists the
+      // blocks the register actually carries, and the Script service's own list is where a script
+      // appears (card t_537d3062).
+      final read = await _client.readBlocks();
       if (!mounted) return;
       // A block type lands in `unreadTypes` when an instance's metadata read came back with no
       // answer. That is not "the device carries fewer blocks": it is a topology read that did

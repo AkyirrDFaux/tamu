@@ -12,8 +12,7 @@ library;
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tamuapp/core/backup.dart'
-    show scriptFieldsFromSites, scriptInputField, scriptRowSites;
+import 'package:tamuapp/core/backup.dart' show scriptFieldsFromSites;
 import 'package:tamuapp/core/script_compiler.dart';
 import 'package:tamuapp/core/script_disassembler.dart';
 import 'package:tamuapp/core/script_draft.dart';
@@ -23,18 +22,9 @@ import 'package:tamuapp/core/script_instructions.dart';
 import 'package:tamuapp/core/script_printer.dart';
 import 'package:tamuapp/core/types.dart';
 
-/// The slot the declared input belongs to: a script's own rows are `Script_<slot>.Input[k]`.
-const int scriptSlot = 2;
-
-/// `BlockInfo`: type 10 bits, instance 6, field 8, key 8 (`Script.md:315`).
-int blockInfo(int type, int instance, int field, [int key = 0]) =>
-    ((type & 0x3FF) << 22) |
-    ((instance & 0x3F) << 16) |
-    ((field & 0xFF) << 8) |
-    (key & 0xFF);
-
-/// The device the compile is given: a panel colour, three 2x3 matrices and the rows `Script 2`
-/// exposes (input 0 a `number`, input 1 an `index`, output 0 a 2x3 matrix).
+/// The device the compile is given: a panel colour, three 2x3 matrices, a panel number (the field
+/// a declared input binds to) and nothing else - a script declares no fields of its own, so a
+/// declaration is an alias to a register field that already exists (card t_537d3062).
 Map<String, ScriptFieldBinding> deviceFields() => scriptFieldsFromSites([
   (
     blockType: 0x06,
@@ -55,32 +45,15 @@ Map<String, ScriptFieldBinding> deviceFields() => scriptFieldsFromSites([
       fieldName: name,
       meta: ValueInfo(type: DataType.matrix.value, size: 28),
     ),
-  ...scriptRowSites(scriptSlot, [
-    (
-      field: scriptInputField,
-      key: 0,
-      fieldName: 'Input',
-      type: DataType.number.value,
-      size: 4,
-      readOnly: false,
-    ),
-    (
-      field: scriptInputField,
-      key: 1,
-      fieldName: 'Input',
-      type: DataType.integer.value,
-      size: 4,
-      readOnly: false,
-    ),
-    (
-      field: 2,
-      key: 0,
-      fieldName: 'Output',
-      type: DataType.matrix.value,
-      size: 28,
-      readOnly: true,
-    ),
-  ]),
+  (
+    blockType: 0x06,
+    instance: 0,
+    blockName: 'Panel',
+    field: 1,
+    key: 0,
+    fieldName: 'Lux',
+    meta: ValueInfo(type: DataType.number.value, size: 4),
+  ),
 ]);
 
 /// A text compile with the optimiser OFF, so a listing is the lowering itself.
@@ -332,17 +305,12 @@ void main() {
 
   group('a declared input is a register field', () {
     test('its default travels in the image, and a host seeds the row from it', () {
-      final compiled = compilePlain('Target := @Script_2.Input[0] = 21.5\n');
+      // A declaration IS the register field it names (owner, 2026-12-06: a script's I/O are links
+      // to existing fields); here the panel's own `Lux`.
+      final compiled = compilePlain('Target := @Panel.Lux = 21.5\n');
       expect(compiled.ok, isTrue, reason: outcome(compiled));
       final body = compiled.compiled!;
-      // The declaration names the row by name; the compile resolves it to that row's own
-      // `BlockInfo`, which is the address the app's Register uses.
-      final row = deviceFields().values.firstWhere(
-        (binding) =>
-            ((binding.target >> 8) & 0xFF) == scriptInputField &&
-            (binding.target & 0xFF) == 0,
-      );
-      final field = row.target;
+      final field = ((0x06 & 0x3FF) << 22) | ((1 & 0xFF) << 8);
       final defaults = scriptDeclaredInputs(body.image);
       // ignore: avoid_print
       print(
@@ -352,8 +320,8 @@ void main() {
       expect(defaults.ok, isTrue, reason: defaults.problem);
       expect(defaults.inputs.single.field, field);
       expect(defaults.inputs.single.words.single, (21.5 * 65536).round());
-      // The row the declaration names: the script's Input field, key 0.
-      expect((field >> 8) & 0xFF, scriptInputField);
+      // The row the declaration names: Panel's field 1 (`Lux`), key 0.
+      expect((field >> 8) & 0xFF, 1);
       expect(field & 0xFF, 0);
       // A host read: the seed writes the declared default into the row, and the row reads back
       // the same bytes the declaration stated.
@@ -371,18 +339,21 @@ void main() {
       expect(register[field]!.single, (21.5 * 65536).round());
     });
 
-    test('a declaration whose register row does not exist is refused by kind', () {
+    test('a declaration whose field the target has not got is refused by kind', () {
+      // A script's own I/O rows are gone from the register (firmware t_0f9e4c89), so a text that
+      // still names one is refused by the LIVE compile's own kind, with the block, the field AND
+      // the key in the sentence (card t_537d3062, item 3).
       final text = refusalOf('Target := @Script_2.Input[2] = 21.5\n');
       // ignore: avoid_print
       print('--- no such row: $text');
-      expect(text, contains('SCRIPT_COMPILE_NO_KEY'));
-      expect(text, contains('Script_2.Input'));
+      expect(text, contains('SCRIPT_COMPILE_NO_BINDING'));
+      expect(text, contains('@Script_2.Input[2]'));
     });
 
     test('the printer writes the default, and the default is a literal', () {
-      const text = 'Target := @Script_2.Input[0] = 21.5\n';
+      const text = 'Target := @Panel.Lux = 21.5\n';
       expect(printedText(text), contains('= 21.5'));
-      final computed = refusalOf('Target := @Script_2.Input[0] = 21.5 + 1\n');
+      final computed = refusalOf('Target := @Panel.Lux = 21.5 + 1\n');
       // ignore: avoid_print
       print('--- computed default: $computed');
       expect(computed, contains('a constant value is a literal'));

@@ -787,43 +787,26 @@ final List<HilTest> serviceTests = <HilTest>[
           expect(blockMeta!.name, 'Blink');
           expect(blockMeta.meta.size, ScriptField.count);
 
-          // The script block is visible through the Register service.
+          // A loaded script has NO register block any more (firmware cards t_0f9e4c89 and
+          // t_537d3062): the register's block list does not carry it and its I/O rows do not
+          // exist there. What identifies the slot is the Script service's own meta and state, the
+          // three reads above and below this comment.
           final sType = scriptTypeForIndex(slot);
           final sInst = scriptInstanceForIndex(slot);
-          final blocks = await reg.readBlocks(scriptSlots: [slot]);
+          final blocks = await reg.readBlocks();
           expect(blocks, isNotNull);
           expect(
             blocks!.blocks.any((b) => isScriptType(b.type) && b.inst == slot),
-            isTrue,
-            reason: 'script block listed by readBlocks()',
+            isFalse,
+            reason: 'a loaded script is not a register block',
           );
           final inKeys = await reg.getBlockKeys(
             sType,
             sInst,
             ScriptField.input,
           );
-          expect(inKeys, isNotNull);
-          expect(inKeys!.length, 1, reason: 'script input keys');
-          final inEntry = await reg.readBlockField(
-            sType,
-            sInst,
-            ScriptField.input,
-            0,
-          );
-          expect(inEntry, isNotNull);
-          expect(inEntry!.meta.dataType, DataType.number);
-          final outEntry = await reg.readBlockField(
-            sType,
-            sInst,
-            ScriptField.output,
-            0,
-          );
-          expect(outEntry, isNotNull);
-          expect(
-            outEntry!.meta.readOnly,
-            isTrue,
-            reason: 'script output is RO',
-          );
+          expect(inKeys ?? const <int>[], isEmpty,
+              reason: 'the register answers no script input rows');
 
           // State: a fresh load is Stopped; set/read round-trips.
           expect((await c.readState(slot))!.state, ScriptState.stopped);

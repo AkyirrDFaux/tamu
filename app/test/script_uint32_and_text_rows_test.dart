@@ -1,26 +1,29 @@
-/// `uint32` as its own script type, and an archive's text stating its own I/O rows.
+/// `uint32` as its own script type, and a script's I/O as links to fields the text names.
 ///
-/// Card `t_537d3062`, the two blockers the akyirr rewrite measured in round 2 that remain after
-/// the owner's rulings of 2026-12-06:
+/// Card `t_537d3062`, on the owner's rulings of 2026-12-06:
 ///
-///  * **G2 - the rows are compiled from the TEXT.** "The I/O should be compiled from the text":
-///    a document declares a row where it uses it (`Target := @Script_0.Input[0] = 30`), so a text
-///    archive entry carries no `inputs`/`outputs` array and the compile derives the row sites
-///    from the document. `compileArchivedScript` must compile such an entry with no live device.
-///  * **G3 - `uint32` is a script type.** "Make uint32 a separate datatype (if it exists in
-///    register, it should be in script too)": a Register `Uint32` field binds 1:1 - the cell IS
+///  * **A - there are no script rows.** *"Script blocks don't exist anymore, we dropped them in
+///    favour of more dynamic blocks... script output is a link to an existing register
+///    field/block"*. A loaded script exposes no `Input`/`Output` rows, so an archive stores none:
+///    the compile's field map is the TARGET's own walk, and the document names the fields it uses
+///    (`@Fan2.Duty`). A pre-text entry's rows are only a HINT at the field each row was written to,
+///    and a row with no counterpart on the target is a missing field named in the report - never a
+///    field invented for it.
+///  * **B - `uint32` is a script type.** *"Make uint32 a separate datatype (if it exists in
+///    register, it should be in script too)"*: a Register `Uint32` field binds 1:1 - the cell IS
 ///    the field's raw 32-bit word, with no `index` view and no conversion - `@Fan2.Duty = 40` is
 ///    one 4-byte `WriteField`, and a value the type cannot hold is a compile refusal naming it.
 ///
 /// G1 (a script's own Output row writable) is NOT here: the owner struck the read-only guard
-/// itself (firmware card `t_b11d3c66`), so there is no app-side exception to write and a store to
-/// an output row still refuses exactly as it did before this card.
+/// itself (firmware card `t_b11d3c66`) and the rows are gone altogether (firmware card
+/// `t_0f9e4c89`), so there is no app-side exception to write.
 library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/backup.dart';
 import 'package:tamuapp/core/backup_script.dart';
 import 'package:tamuapp/core/script_disassembler.dart';
+import 'package:tamuapp/core/script_input_defaults.dart';
 import 'package:tamuapp/core/script_draft.dart' show ScriptFieldBinding;
 import 'package:tamuapp/core/script_write.dart';
 import 'package:tamuapp/core/types.dart';
@@ -63,6 +66,64 @@ Map<String, ScriptFieldBinding> deviceRows() => scriptFieldsFromSites([
     meta: ValueInfo(type: DataType.number.value, size: 4),
   ),
 ]);
+
+/// The TARGET's own walk, as `scriptFieldsForLive` builds it from a device snapshot: `Fan2.Duty`,
+/// `Panel.Lux`, and - when [scriptRows] is set - the two `Input` rows of `Script 0` that the
+/// register answered before firmware card `t_0f9e4c89` removed them. Nothing is invented here:
+/// the script block exists only in the second shape, and only because a device answered it.
+LiveDevice target({bool scriptRows = false}) => LiveDevice(
+  id: 1,
+  name: 'Tamu',
+  blocks: [
+    LiveBlock(
+      type: 0x04,
+      instance: 1,
+      name: 'Fan2',
+      isDynamic: false,
+      entries: [
+        LiveEntry(
+          field: 1,
+          key: 0,
+          fieldName: 'Duty',
+          keyName: 'Key 0',
+          meta: ValueInfo(type: DataType.uint32.value, size: 4),
+        ),
+      ],
+    ),
+    LiveBlock(
+      type: 0x06,
+      instance: 0,
+      name: 'Panel',
+      isDynamic: false,
+      entries: [
+        LiveEntry(
+          field: 1,
+          key: 0,
+          fieldName: 'Lux',
+          keyName: 'Key 0',
+          meta: ValueInfo(type: DataType.number.value, size: 4),
+        ),
+      ],
+    ),
+    if (scriptRows)
+      LiveBlock(
+        type: scriptTypeForIndex(0),
+        instance: scriptInstanceForIndex(0),
+        name: scriptRowBlockName(0),
+        isDynamic: false,
+        entries: [
+          for (var key = 0; key < 2; key++)
+            LiveEntry(
+              field: scriptInputField,
+              key: key,
+              fieldName: 'Input',
+              keyName: 'Key $key',
+              meta: ValueInfo(type: DataType.number.value, size: 4),
+            ),
+        ],
+      ),
+  ],
+);
 
 /// A compile of [text] with the optimiser OFF, so a quoted listing is the lowering itself.
 ScriptDocumentCompile compilePlain(String text, {Map<String, ScriptFieldBinding>? fields}) =>
@@ -197,7 +258,8 @@ void main() {
         // ignore: avoid_print
         print('--- $source\n${listing(compiled.image!)}');
       }
-      // `-` wraps below zero; `*` and `/` are Q16.16 and would reinterpret the word.
+      // `-` wraps below zero, so it is REFUSED rather than defined to wrap; `*` and `/` are
+      // Q16.16 and would reinterpret the word.
       for (final (source, kind) in [
         ('duty = duty - 1', 'SCRIPT_COMPILE_UINT32_RANGE'),
         ('duty = duty * 2', 'SCRIPT_COMPILE_UINT32_MIX'),
@@ -268,92 +330,132 @@ void main() {
     });
   });
 
-  group('G2: a text entry states its rows, and the compile reads them', () {
-    final temperature = BackupScript.fromText(
-      0,
-      'Target := @Script_0.Input[0] = 30\n'
-      'number t = Target\n',
+  group('A: a text entry names its fields, and there are no rows', () {
+    /// The akyirr archive's slot 0 in its own shape: `Temperature regulation` with two `Number`
+    /// inputs, no `binding` field (the archive predates it), and no document.
+    BackupScript akyirrSlotZero() => const BackupScript(
+      slot: 0,
       functionName: 'Temperature regulation',
-      properties: const ['Load on boot', 'Run on load'],
-    );
-    final lidTimer = BackupScript.fromText(
-      2,
-      'P := @Script_2.Input[5] = true\n'
-      'bool p = P\n',
-      functionName: 'Lid timer',
-      properties: const ['Load on boot'],
+      properties: ['Load on boot', 'Run on load'],
+      inputs: [
+        BackupScriptValue(
+          name: 'Target temperature',
+          type: 'Number',
+          size: 4,
+          value: 30.0,
+        ),
+        BackupScriptValue(name: 'P constant', type: 'Number', size: 4, value: 4.0),
+      ],
+      outputs: [],
+      variables: [],
+      constants: [],
+      lines: [],
     );
 
-    test('the document states its own rows: no inputs/outputs array is read', () {
-      expect(temperature.inputs, isEmpty);
-      expect(temperature.outputs, isEmpty);
-      final sites = scriptTextRowSitesOf(temperature.text!);
-      final rendered = [
-        for (final site in sites)
-          '${site.blockName}.${site.fieldName}[${site.key}] type 0x${site.meta.type.toRadixString(16)} '
-              '${site.meta.size} B${site.meta.readOnly ? ' read-only' : ''}',
-      ];
+    test('the text compiles against the target walk, with no rows array', () {
+      final entry = BackupScript.fromText(
+        0,
+        'duty := @Fan2.Duty\n'
+        'lux := @Panel.Lux\n'
+        '@Fan2.Duty = 40\n'
+        '@Panel.Lux = lux + 1.0\n',
+        functionName: 'Duty and lux',
+        properties: const ['Load on boot'],
+      );
+      // A text entry stores NO rows and no declarations: the document is the whole definition.
+      expect(entry.inputs, isEmpty);
+      expect(entry.outputs, isEmpty);
+      expect(entry.text, isNotNull);
+
+      final fields = scriptFieldsForLive(target());
+      final compiled = compileArchivedScript(entry, fields: fields);
+      expect(compiled.ok, isTrue, reason: compiled.refusalText);
+      // The fields the text names, and nothing else: the map it resolved against is the target's
+      // own walk (two fields), and the image links exactly the two the document names.
+      final named = [
+        for (final b in compiled.compiled!.source.bindings) b.target,
+      ]..sort();
       // ignore: avoid_print
-      print('--- rows "${temperature.functionName}" states: $rendered');
-      expect(rendered, [
-        'Script 0.Input[0] type 0x6 4 B',
+      print(
+        '--- text-only compile: ${compiled.image!.length} B, target walk ${fields.length} '
+        'field(s), links ${named.length}: ${compiled.summaryLine}\n'
+        '${listing(compiled.image!)}',
+      );
+      expect(named, [
+        blockInfo(0x04, 1, 1, 0),
+        blockInfo(0x06, 0, 1, 0),
       ]);
-      final cross =
-          scriptTextRowSitesOf(lidTimer.text!)
-              .map((s) => '${s.blockName}.${s.fieldName}[${s.key}] 0x${s.meta.type.toRadixString(16)} '
-                  '${s.meta.size} B')
-              .toList();
-      // ignore: avoid_print
-      print('--- rows "${lidTimer.functionName}" states: $cross');
-      expect(cross, ['Script 2.Input[5] 0x4 1 B']);
+      expect(RegExp('WriteField').allMatches(listing(compiled.image!)).length, 2);
     });
 
-    test('no live device: the target answers no blocks, the rows come from the texts', () {
-      final target = LiveDevice(id: 1, name: 'Tamu', blocks: const []);
-      final fields = scriptFieldsForLive(
-        target,
-        scripts: [temperature, lidTimer],
+    test('a field the target does not have refuses by kind, naming block, field, key', () {
+      for (final (text, named) in [
+        ('x := @Fan3.Duty\nnumber n = x\n', '@Fan3.Duty'),
+        ('x := @Script_2.Input[5]\nnumber n = x\n', '@Script_2.Input[5]'),
+        ('x := @Script_2.Input\nnumber n = x\n', '@Script_2.Input'),
+      ]) {
+        final entry = BackupScript.fromText(4, text);
+        final compiled = compileArchivedScript(
+          entry,
+          fields: scriptFieldsForLive(target()),
+        );
+        expect(compiled.ok, isFalse, reason: '$named compiled');
+        // ignore: avoid_print
+        print('--- $named: ${compiled.refusalText}');
+        expect(faultName(compiled), 'SCRIPT_COMPILE_NO_BINDING');
+        expect(compiled.refusalText, contains(named));
+      }
+    });
+
+    test('a row with no counterpart on the target is a missing field by name', () {
+      final entry = akyirrSlotZero();
+      final compiled = compileArchivedScript(
+        entry,
+        fields: scriptFieldsForLive(target()),
       );
-      final rows = fields.keys
-          .where((k) => k.startsWith('Script') && k.contains('['))
-          .toList()
-        ..sort();
-      // ignore: avoid_print
-      print('--- rows scriptFieldsForLive derives: $rows');
-      expect(rows, ['Script 0.Input[0]', 'Script 2.Input[5]']);
-      expect(fields['Script 0.Input[0]']!.type, DataType.number.value);
-      expect(fields['Script 0.Input[0]']!.size, 4);
-      expect(fields['Script 2.Input[5]']!.type, DataType.bool_.value);
-      expect(fields['Script 2.Input[5]']!.size, 1);
-
-      final compiled = compileArchivedScript(temperature, fields: fields);
-      expect(compiled.ok, isTrue, reason: compiled.refusalText);
-      // ignore: avoid_print
-      print('--- compile, restore map: ${compiled.summaryLine}');
-      expect(compiled.image, isNotNull);
-      expect(compiled.compiled!.source.bindings.single.target,
-          blockInfo(scriptTypeForIndex(0), scriptInstanceForIndex(0), 1, 0));
-    });
-
-    test('the entry compiles even when the caller passes no map at all', () {
-      final compiled = compileArchivedScript(temperature, fields: const {});
-      expect(compiled.ok, isTrue, reason: compiled.refusalText);
-      // ignore: avoid_print
-      print('--- compile, empty caller map: ${compiled.summaryLine}');
-    });
-
-    test('a row the text names but does not type is refused, never guessed', () {
-      final untyped = BackupScript.fromText(
-        5,
-        'o := @Script_5.Output[0]\n'
-        'number n = o\n',
-      );
-      final compiled = compileArchivedScript(untyped, fields: const {});
       expect(compiled.ok, isFalse);
       // ignore: avoid_print
-      print('--- untyped row: ${compiled.refusalText}');
-      expect(faultName(compiled), 'SCRIPT_COMPILE_NO_BINDING');
-      expect(compiled.refusalText, contains('Script_5.Output'));
+      print('--- akyirr slot 0, no rows on the target: ${compiled.refusalText}');
+      expect(compiled.refusal!.name, 'SCRIPT_ARCHIVE_MISSING_ROW');
+      // Named by block, field, key AND the archive's own row name - both rows, not just the first.
+      expect(compiled.refusalText, contains('Script 0.Input[0] "Target temperature"'));
+      expect(compiled.refusalText, contains('Script 0.Input[1] "P constant"'));
+    });
+
+    test('a target that still answers the rows restores through the hint', () {
+      // The shape a device answered before firmware t_0f9e4c89: the register carried `Script
+      // 0.Input[0..1]`. The hint LOCATES those fields; it does not make them.
+      final fields = scriptFieldsForLive(target(scriptRows: true));
+      final compiled = compileArchivedScript(akyirrSlotZero(), fields: fields);
+      expect(compiled.ok, isTrue, reason: compiled.refusalText);
+      // ignore: avoid_print
+      print(
+        '--- hint restore: ${compiled.image!.length} B\n'
+        'text:\n${compiled.text}'
+        '${listing(compiled.image!)}',
+      );
+      // The declarations became aliases to the two rows the target answered, key 1 included -
+      // the key the row was written to, not the field's lowest key. A declaration with no access
+      // emits no link, so the evidence is the image's input-default block, which names every
+      // declared row and its bytes.
+      final defaults = scriptDeclaredInputs(compiled.image!);
+      expect(defaults.ok, isTrue, reason: defaults.problem);
+      final bound = [for (final input in defaults.inputs) input.field]..sort();
+      expect(bound, [
+        blockInfo(scriptTypeForIndex(0), scriptInstanceForIndex(0), scriptInputField, 0),
+        blockInfo(scriptTypeForIndex(0), scriptInstanceForIndex(0), scriptInputField, 1),
+      ]);
+      // The hint's text names the fields by number AND key, so the row it binds is the row it
+      // means: a conversion that dropped the key would bind key 0 twice. Key 0 is the field
+      // itself (no subscript), key 1 is written out.
+      expect(
+        compiled.text,
+        contains('Target_temperature := @${scriptTypeForIndex(0)}.$scriptInputField '),
+      );
+      expect(
+        compiled.text,
+        contains('P_constant := @${scriptTypeForIndex(0)}.$scriptInputField[1]'),
+      );
     });
   });
 }

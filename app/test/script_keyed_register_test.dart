@@ -15,7 +15,6 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/backup.dart';
-import 'package:tamuapp/core/backup_script.dart';
 import 'package:tamuapp/core/name_fold.dart';
 import 'package:tamuapp/core/script_compiler.dart';
 import 'package:tamuapp/core/script_disassembler.dart';
@@ -76,60 +75,17 @@ Map<String, ScriptFieldBinding> deviceFields() => scriptFieldsFromSites([
     fieldName: 'Lux',
     meta: ValueInfo(type: DataType.number.value, size: 4),
   ),
-  ...scriptRowSites(1, [
-    (
-      field: scriptOutputField,
-      key: 0,
-      fieldName: 'Output',
-      type: DataType.matrix.value,
-      size: 28,
-      readOnly: true,
-    ),
-    (
-      field: scriptOutputField,
-      key: 1,
-      fieldName: 'Output',
-      type: DataType.matrix.value,
-      size: 28,
-      readOnly: true,
-    ),
-  ]),
-  ...scriptRowSites(2, [
-    (
-      field: scriptInputField,
-      key: 0,
-      fieldName: 'Input',
-      type: DataType.integer.value,
-      size: 4,
-      readOnly: false,
-    ),
-    (
-      field: scriptInputField,
-      key: 2,
-      fieldName: 'Input',
-      type: DataType.bool_.value,
-      size: 1,
-      readOnly: false,
-    ),
-    (
-      field: scriptInputField,
-      key: 5,
-      fieldName: 'Input',
-      type: DataType.bool_.value,
-      size: 1,
-      readOnly: false,
-    ),
-  ]),
-  ...scriptRowSites(4, [
-    (
-      field: scriptInputField,
-      key: 0,
-      fieldName: 'Input',
-      type: DataType.enum_.value,
-      size: 1,
-      readOnly: false,
-    ),
-  ]),
+  // ONE byte, one key: the cell-span case a script's own input row used to demonstrate is a
+  // property of `ScrCellSpan`, not of a script row (card t_537d3062 removed the rows).
+  (
+    blockType: leftEyeType,
+    instance: 1,
+    blockName: 'Left Eye',
+    field: 11,
+    key: 0,
+    fieldName: 'Field 11',
+    meta: ValueInfo(type: DataType.bool_.value, size: 1),
+  ),
 ]);
 
 /// Compiles with the optimiser off, so the listing quoted in the handoff is the lowering itself
@@ -273,52 +229,10 @@ void main() {
     });
   });
 
-  group("a script's own rows in the field map", () {
-    test('the five cross-script links of the rig compile', () {
-      // Slot 4 (Emote selector) reading the eye block's two output matrices, and slot 7's writes
-      // into slot 2's inputs plus slot 4's `Emote`: the wiring ScriptRewrite.md calls gap 3.
-      final text =
-          'lidL := @Script_1.Output[0]\n'
-          'lidR := @Script_1.Output[1]\n'
-          'force := @Script_2.Input[2]\n'
-          'periodic := @Script_2.Input[5]\n'
-          '@Script_4.Input[0] = 2\n'
-          '@Script_2.Input[5] = true\n'
-          'number lift = 0\n'
-          'bool flag = false\n'
-          'lift = lidL[0]\n'
-          'lift = lidR[1]\n'
-          'flag = force\n'
-          'flag = periodic\n';
-      final compiled = compilePlain(text);
-      expect(compiled.ok, isTrue, reason: compiled.diagnostics.map((d) => d.text).join('\n'));
-      final body = compiled.compiled!;
-      final targets = [for (final b in body.source.bindings) b.target];
-      expect(targets, contains(blockInfo(scriptTypeForIndex(1), 1, scriptOutputField, 0)));
-      expect(targets, contains(blockInfo(scriptTypeForIndex(1), 1, scriptOutputField, 1)));
-      expect(targets, contains(blockInfo(scriptTypeForIndex(2), 2, scriptInputField, 2)));
-      expect(targets, contains(blockInfo(scriptTypeForIndex(2), 2, scriptInputField, 5)));
-      expect(targets, contains(blockInfo(scriptTypeForIndex(4), 4, scriptInputField, 0)));
-      // ignore: avoid_print
-      print(
-        '--- five cross-script links, ${body.image.length} B\n'
-        'links: ${[for (var i = 0; i < body.source.bindings.length; i++) '$i:${body.source.bindings[i].target.toRadixString(16)}/${body.source.bindings[i].length}B'].join(' ')}\n'
-        '${listing(body.image)}',
-      );
-    });
-
-    test('an output row is read-only: writing one is refused by kind', () {
-      final outcome = compileScriptDocument(
-        '@Script_1.Output[0] = 1\n',
-        fields: deviceFields(),
-      );
-      expect(outcome.ok, isFalse);
-      expect(outcome.refusal!.name, 'SCRIPT_COMPILE_READ_ONLY_BINDING');
-    });
-
-    test('an input row is one cell even at one byte, by ScrCellSpan', () {
+  group("a keyed row's cell span", () {
+    test('a one-byte keyed row is one cell, by ScrCellSpan', () {
       final compiled = compilePlain(
-        'force := @Script_2.Input[2]\n'
+        'force := @Left_Eye.Field_11[0]\n'
         'index flag = 0\n'
         'flag = force\n',
       );
@@ -326,55 +240,6 @@ void main() {
       final link = compiled.compiled!.source.bindings.single;
       expect(link.length, 1, reason: 'the link keeps the row byte length');
       expect(link.cells, 1, reason: '(1 + 3) ~/ 4 is the firmware ScrCellSpan');
-    });
-
-    test('the archive entry states the rows a target has not loaded', () {
-      // Slot 4's `Emote` and slot 2's `Periodic blink`, from the archive's own declarations: the
-      // device cannot answer for a slot it has not loaded, and a restore compiles before the load.
-      final scripts = [
-        const BackupScript(
-          slot: 4,
-          functionName: 'Emote selector',
-          properties: ['Load on boot'],
-          inputs: [
-            BackupScriptValue(name: 'Emote', type: 'Enum', size: 1),
-          ],
-          outputs: [],
-          variables: [],
-          constants: [],
-          lines: [],
-        ),
-        const BackupScript(
-          slot: 2,
-          functionName: 'Lid timer',
-          properties: ['Load on boot'],
-          inputs: [
-            BackupScriptValue(name: 'Blink delay', type: 'Index', size: 4),
-            BackupScriptValue(name: 'Movement time', type: 'Index', size: 4),
-            BackupScriptValue(name: 'Force close', type: 'Bool', size: 1),
-          ],
-          outputs: [],
-          variables: [],
-          constants: [],
-          lines: [],
-        ),
-      ];
-      final fields = scriptFieldsFromSites(archivedScriptRowSites(scripts));
-      expect(
-        fields['Script 4.Input[0]']!.target,
-        blockInfo(scriptTypeForIndex(4), 4, scriptInputField, 0),
-      );
-      expect(fields['Script 4.Input[0]']!.size, 1);
-      expect(
-        fields['Script 2.Input[2]']!.target,
-        blockInfo(scriptTypeForIndex(2), 2, scriptInputField, 2),
-      );
-      final compiled = compileScriptText(
-        '@Script_4.Input[0] = 2\n',
-        fields: fields,
-        optimize: false,
-      );
-      expect(compiled.ok, isTrue, reason: compiled.diagnostics.map((d) => d.text).join('\n'));
     });
 
     test('the name is the slot the register addresses, and folds like any other', () {

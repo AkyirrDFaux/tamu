@@ -130,9 +130,10 @@ void main() {
   test(
     'an archive entry the compile cannot express is refused by name, and writes nothing',
     () async {
-      // A declared input with no binding record: the archive's per-script form carries the
-      // declaration's name/type/size but never the block field it mirrors, so the compile refuses
-      // it (`SCRIPT_COMPILE_NO_BINDING`, item = the declaration index).
+      // A declared input of a PRE-TEXT entry whose row the target has no field for: the row is a
+      // hint at the field it was written to (`Script 1.Input[0]`), and with no such field on the
+      // target the entry is refused as a MISSING ROW naming the block, field, key and the
+      // archive's own row name (card t_537d3062, item 4) - never bound to a guessed field.
       final script = BackupScript(
         slot: 1,
         functionName: 'Fan curve',
@@ -152,8 +153,8 @@ void main() {
       final item = plan.items.single;
       expect(item.ready, isFalse);
       expect(item.compiledScript, isNull);
-      expect(item.issue, contains('SCRIPT_COMPILE_NO_BINDING'));
-      expect(item.issue, contains('item 0'));
+      expect(item.issue, contains('SCRIPT_ARCHIVE_MISSING_ROW'));
+      expect(item.issue, contains('Script 1.Input[0]'));
       expect(item.issue, contains('"lux"'));
       expect(item.selected, isFalse, reason: 'an unplaceable row cannot be ticked');
 
@@ -171,13 +172,13 @@ void main() {
       expect(core.files, isEmpty);
       expect(result.written, 0);
       expect(result.failed, 1);
-      // Refused BY NAME, with the compile's item - not a count and not an old-format fallback.
+      // Refused BY NAME: the row, the field it was written to and the archive's own row name.
       expect(
         result.reasons.single.code,
         allOf(
-          contains('SCRIPT_COMPILE_NO_BINDING'),
-          contains('SCRIPT_REFUSE_BINDING'),
-          contains('item 0'),
+          contains('SCRIPT_ARCHIVE_MISSING_ROW'),
+          contains('Script 1.Input[0]'),
+          contains('"lux"'),
         ),
       );
       expect(
