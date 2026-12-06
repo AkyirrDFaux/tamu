@@ -178,6 +178,9 @@ void main() {
       // Not one register request: the name is a FILE.
       expect(c.calls, isEmpty);
       final written = storage.files['.DN_34']!;
+      // ignore: avoid_print
+      print('--- .DN_34 (${written.length} B, table hash 0x${_hex32(hash)}): '
+          '${_hex(written)}');
       expect(written.sublist(0, 4), u32(hash));
       expect(written.length, 4 + 3 * 16); // the block + two table entries
       expect(String.fromCharCodes(written.sublist(4, 11)), 'Renamed');
@@ -253,8 +256,16 @@ void main() {
       globalIndex: 0,
       storage: storage,
     );
+    // ignore: avoid_print
+    print('--- stale .DN_00: ${read.fault}');
     expect(read.names, isNull);
     expect(read.fault, contains('was written for table 0x11223344'));
     expect(read.fault, contains('this table is'));
   });
 }
+
+String _hex(List<int> bytes) =>
+    [for (final b in bytes) b.toRadixString(16).padLeft(2, '0')].join(' ');
+
+String _hex32(int v) =>
+    (v & 0xFFFFFFFF).toRadixString(16).toUpperCase().padLeft(8, '0');
