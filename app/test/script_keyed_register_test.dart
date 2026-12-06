@@ -151,7 +151,7 @@ void main() {
     test('a literal key is that key\'s own address', () {
       final compiled = compilePlain(
         'px := @Left_Eye.Field_10[4]\n'
-        'px = 0.5\n',
+        'px = 1\n',
       );
       expect(compiled.ok, isTrue, reason: compiled.diagnostics.map((d) => d.text).join('\n'));
       final body = compiled.compiled!;
@@ -184,17 +184,17 @@ void main() {
       final viaConst = compilePlain(
         'const index NOTIFY_KEY = 4\n'
         'px := @Left_Eye.Field_10[NOTIFY_KEY]\n'
-        'px = 0.5\n',
+        'px = 1\n',
       );
       expect(viaConst.ok, isTrue, reason: viaConst.diagnostics.map((d) => d.text).join('\n'));
       final viaSum = compilePlain(
         'px := @Left_Eye.Field_10[2 + 2]\n'
-        'px = 0.5\n',
+        'px = 1\n',
       );
       expect(viaSum.ok, isTrue, reason: viaSum.diagnostics.map((d) => d.text).join('\n'));
       final literal = compilePlain(
         'px := @Left_Eye.Field_10[4]\n'
-        'px = 0.5\n',
+        'px = 1\n',
       );
       final want = literal.compiled!.source.bindings.single.target;
       expect(viaConst.compiled!.source.bindings.single.target, want);
@@ -207,7 +207,7 @@ void main() {
     test('a key the field does not have is refused BY KIND, naming key and field', () {
       final outcome = compileScriptDocument(
         'px := @Left_Eye.Field_10[9]\n'
-        'px = 0.5\n',
+        'px = 1\n',
         fields: deviceFields(),
       );
       expect(outcome.ok, isFalse);
@@ -241,7 +241,7 @@ void main() {
       final outcome = compileScriptDocument(
         'index i\n'
         'px := @Left_Eye.Field_10[i]\n'
-        'px = 0.5\n',
+        'px = 1\n',
         fields: deviceFields(),
       );
       expect(outcome.ok, isFalse);
@@ -265,7 +265,7 @@ void main() {
     test('the key survives the printer, so an edited line keeps its address', () {
       final parse = parseScriptText(
         'px := @Left_Eye.Field_10[2 + 2]\n'
-        'px = 0.5\n',
+        'px = 1\n',
       );
       expect(parse.ok, isTrue, reason: parse.report);
       final printed = printScript(parse.program!);
