@@ -3017,7 +3017,10 @@ Map<String, ScriptFieldBinding> scriptFieldsFromSites(
         site.field,
         site.key,
       ),
-      name: site.fieldName,
+      name: scriptNameIsSynthetic(site.fieldName) ||
+              !scriptAddressNameWritable(site.fieldName)
+          ? ''
+          : site.fieldName,
       type: site.meta.type,
       size: site.meta.size,
       readOnly: site.meta.readOnly,

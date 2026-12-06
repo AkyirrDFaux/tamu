@@ -315,7 +315,9 @@ void main() {
       ).compiled!;
       final block = ScriptDescription.read(compiled.image)!;
       expect(block.fieldAliases[blockInfo(6, 2, 5)]?.name, 'count');
-      expect(block.fieldAliases[blockInfo(6, 2, 5)]?.atLabel, '@block6.2.Count');
+      // The record carries the setup's own block and field names, so a view prints an address the
+      // language can read back; a numerically written reference is recorded by those names.
+      expect(block.fieldAliases[blockInfo(6, 2, 5)]?.atLabel, '@Panel.Count');
     });
   });
 }

@@ -618,13 +618,53 @@ List<({String name, ScriptType type})> scriptStructFields(
   return const [];
 }
 
-/// The `Block.Field` a register reference at [at] writes (`@`, then a block name, a `.` and a field
-/// name), or null when the tokens spell none.
+/// The `Block.Field` an address at [at] writes, in the language's one form: `@`, then a block
+/// component, a field component and an optional key. Each component may be a name or a number
+/// (`@LeftEye.Pupil.Size`, `@LeftEye.10.4`, `@Fan[0].Value`, `@0.1.5.4`), so this reads the tokens
+/// the way the parser does rather than assuming two identifiers - a named block with a numeric
+/// field must still resolve to the field it names.
 String? _registerText(List<ScriptToken> tokens, int at) {
   if (at >= tokens.length || !tokens[at].isSymbol('@')) return null;
-  if (at + 3 >= tokens.length) return null;
-  if (tokens[at + 1].kind != ScriptTokenKind.identifier) return null;
-  if (!tokens[at + 2].isSymbol('.')) return null;
-  if (tokens[at + 3].kind != ScriptTokenKind.identifier) return null;
-  return '${tokens[at + 1].text}.${tokens[at + 3].text}';
+  final components = <String>[];
+  var i = at + 1;
+  while (i < tokens.length && components.length < 2) {
+    final token = tokens[i];
+    if (token.kind != ScriptTokenKind.identifier &&
+        token.kind != ScriptTokenKind.decimal) {
+      break;
+    }
+    final part = StringBuffer(token.text);
+    i++;
+    // A bracket run after a component is the component's own: the INSTANCE of `Fan[0]` when it
+    // follows the block, the KEY of `Pupil[3]` when it follows the field. Only the block's is part
+    // of the block's text - a key is a second lookup under the field whose type this answers, and
+    // the field is what the setup states either way.
+    if (i < tokens.length && tokens[i].isSymbol('[')) {
+      final start = i;
+      var depth = 0;
+      while (i < tokens.length) {
+        if (tokens[i].isSymbol('[')) depth++;
+        if (tokens[i].isSymbol(']')) {
+          depth--;
+          i++;
+          if (depth == 0) break;
+          continue;
+        }
+        i++;
+      }
+      if (components.isEmpty) {
+        part.write(tokens.sublist(start, i).map((t) => t.text).join());
+      }
+    }
+    components.add(part.toString());
+    if (i < tokens.length && tokens[i].isSymbol('.')) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  // Two components are the address a declared name links (`Block.Field`); a third names a key of
+  // that field, which does not change which field the setup states for the name.
+  if (components.length < 2) return null;
+  return components.join('.');
 }

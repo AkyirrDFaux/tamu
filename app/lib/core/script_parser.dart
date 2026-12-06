@@ -221,29 +221,31 @@ class _ScriptParser {
     );
   }
 
-  /// `register = "@" IDENT "." IDENT | "@" NUMBER "." NUMBER` (`Script Language.md:89`), with an
-  /// optional key naming one entry of a multi-key field: `"[" expression "]"` (card t_579e5b5e) or
-  /// `"." IDENT`, the dictionary entry's own NAME (card t_74c7dd6f).
+  /// `register = "@" block "." field ( "." key )?` (owner, 2026-12-06).
+  ///
+  /// Three routes to one address, and any component may take either route independently:
+  ///  * a block's own NAME - `@LeftEye.Pupil.Size`, `@LeftEye.5.Size`;
+  ///  * a static block written `Type[instance]` - `@Fan[0].Value`, `@Fan[0].5.4`;
+  ///  * numbers - `@type.instance.field.key` (`@0.1.5.4`), or the older `@type.field` (`@12.2`).
+  ///
+  /// A field and a key may each be a name or a number: `@LeftEye.Pupil.Size`, `@LeftEye.10.4`,
+  /// `@0.1.Value`. A component that starts with a digit is an INDEX and anything else is a NAME,
+  /// so the two routes cannot be confused - and a name that begins with a numeral is therefore
+  /// unrepresentable, refused where names are loaded rather than reinterpreted here.
   ///
   /// The lexical pass reads `12.2` as one decimal, because a decimal's fraction is part of the
-  /// number (`Script Language.md:7`); the two indices are therefore one token here, and the parser
-  /// splits it at the point rather than teaching the lexical pass a second number shape.
-  ///
-  /// The key is an EXPRESSION and not a number: `Script Language.md:117`'s "a subscript's index is
-  /// a number written in the text" is the rule for a container element, whose index the compile
-  /// unrolls; a register key is different in kind, because the key becomes part of the address the
-  /// link carries and the compile - which holds the device's block metadata - is what resolves it.
-  /// A key it cannot resolve to a whole number is refused by name there, never guessed here.
-  ///
-  /// A dictionary NAME is only resolvable when the field's dict type is known, which is the
-  /// compile's business too: the parser records the name and the compile maps it to the key index.
+  /// number (`Script Language.md:7`). That is why a numeric field-and-key pair (`@LeftEye.10.4`)
+  /// arrives as one token and is split at the point here, exactly as the older `@12.2` was. A
+  /// single decimal directly after `@` is that older `type.field` form; a decimal followed by `.`
+  /// is the numeric `type.instance` block of the new form.
   ScriptFieldRef _field(_Line cursor) {
     final at = cursor.peek();
     if (at == null || !at.isSymbol('@')) {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         at ?? _lineEnd(cursor),
-        'a field is written `@Block.Field` or `@12.2` (Script Language.md:89)',
+        'a field is written `@Block.Field`, `@Type[0].Field` or `@type.instance.field.key` '
+        '(Script Language.md:89)',
       );
     }
     cursor.take();
@@ -252,46 +254,65 @@ class _ScriptParser {
       _fail(
         ScriptDiagnostics.unexpectedToken,
         _lineEnd(cursor),
-        '`@` names a field: `@Block.Field` or `@12.2` (Script Language.md:89)',
+        '`@` names a field: `@Block.Field`, `@Type[0].Field` or `@type.instance.field.key` '
+        '(Script Language.md:89)',
       );
     }
     if (first.kind == ScriptTokenKind.identifier) {
       cursor.take();
+      final instance = _blockInstance(cursor);
       _expectSymbol(
         cursor,
         '.',
         '`.` between the block and the field (Script Language.md:89)',
       );
-      final field = _name(cursor, 'the field\'s name');
-      final dictName = _fieldDictName(cursor);
-      if (dictName != null) {
-        return ScriptFieldRef.named(
-          at.line,
-          at.column,
-          first.text,
-          field.text,
-          dictName: dictName,
-        );
-      }
-      final key = _fieldKey(cursor);
-      return ScriptFieldRef.named(
+      final written = _fieldAndKey(cursor);
+      // `Type[instance]` names a STATIC block by its type; a block's own name carries no instance
+      // in the text, because the instance is part of the name's identity in the setup.
+      return ScriptFieldRef.addressed(
         at.line,
         at.column,
-        first.text,
-        field.text,
-        key: key?.$1,
-        keySource: key?.$2,
+        block: instance == null ? first.text : null,
+        typeName: instance == null ? null : first.text,
+        instance: instance,
+        field: written.field,
+        fieldIndex: written.index,
+        key: written.key,
+        keySource: written.keySource,
+        dictName: written.dictName,
+        keyIndex: written.keyIndex,
       );
     }
     if (first.kind == ScriptTokenKind.decimal && first.text.contains('.')) {
       cursor.take();
       final point = first.text.indexOf('.');
+      final type = int.tryParse(first.text.substring(0, point));
+      final second = int.tryParse(first.text.substring(point + 1));
+      final next = cursor.peek();
+      if (next != null && next.isSymbol('.')) {
+        // `type.instance` followed by the field component: the four-number form.
+        cursor.take();
+        final written = _fieldAndKey(cursor);
+        return ScriptFieldRef.addressed(
+          at.line,
+          at.column,
+          blockType: type,
+          instance: second,
+          field: written.field,
+          fieldIndex: written.index,
+          key: written.key,
+          keySource: written.keySource,
+          dictName: written.dictName,
+          keyIndex: written.keyIndex,
+        );
+      }
+      // The older `@type.field`, optionally with a `[key]`.
       final key = _fieldKey(cursor);
       return ScriptFieldRef.numbered(
         at.line,
         at.column,
-        int.parse(first.text.substring(0, point)),
-        int.parse(first.text.substring(point + 1)),
+        type,
+        second,
         key: key?.$1,
         keySource: key?.$2,
       );
@@ -299,39 +320,198 @@ class _ScriptParser {
     _fail(
       ScriptDiagnostics.unexpectedToken,
       first,
-      'a field is written `@Block.Field` or `@12.2` (Script Language.md:89)',
+      'a field is written `@Block.Field`, `@Type[0].Field` or `@type.instance.field.key` '
+      '(Script Language.md:89)',
     );
   }
 
-  /// `"." IDENT` after a field's name: the NAME of one dictionary entry (`@Block.Field.Size`, card
-  /// t_74c7dd6f). Null when the reference names no entry by name.
+  /// `"[" whole-number "]"` after a block's name: a static block's instance (`@Fan[0].Value`).
+  /// Null when the block is named with no instance.
+  int? _blockInstance(_Line cursor) {
+    final open = cursor.peek();
+    if (open == null || !open.isSymbol('[')) return null;
+    cursor.take();
+    final token = cursor.peek();
+    final value = token == null ? null : scriptWholeIntValue(token);
+    if (token == null || value == null) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        token ?? _lineEnd(cursor),
+        'a static block is written `Type[instance]`, and the instance is a whole number '
+        '(Script Language.md:89)',
+      );
+    }
+    cursor.take();
+    _expectSymbol(
+      cursor,
+      ']',
+      '`]` after the block instance (Script Language.md:89)',
+    );
+    return value;
+  }
+
+  /// The field component, and the key the text may write after it.
   ///
-  /// A name is only meaningful where an index would be, so the two spellings are alternatives: a
-  /// reference that names an entry and then writes `[...]` says two different keys for one address
-  /// and is refused here rather than resolved to whichever one the compile happened to read.
-  String? _fieldDictName(_Line cursor) {
-    final dot = cursor.peek();
-    if (dot == null || !dot.isSymbol('.')) return null;
-    cursor.take();
-    final nameToken = cursor.peek();
-    if (nameToken == null || nameToken.kind != ScriptTokenKind.identifier) {
+  /// A field and a key are each a NAME or a NUMBER, independently: `Pupil.Size`, `10.4`,
+  /// `Pupil.4`, `10.Size`. A numeric field and a numeric key that the lexical pass read as one
+  /// decimal (`10.4`) are split at the point.
+  ({
+    String? field,
+    int? index,
+    ScriptExpression? key,
+    String? keySource,
+    int? keyIndex,
+    String? dictName,
+  })
+  _fieldAndKey(_Line cursor) {
+    final token = cursor.peek();
+    if (token == null) {
       _fail(
         ScriptDiagnostics.unexpectedToken,
-        nameToken ?? _lineEnd(cursor),
-        'a dictionary entry is named by its name after the field, as `@Block.Field.Size`',
+        _lineEnd(cursor),
+        '`.` is followed by the field\'s name or index (Script Language.md:89)',
       );
     }
-    cursor.take();
+    if (token.kind == ScriptTokenKind.identifier) {
+      cursor.take();
+      final key = _keyAfter(cursor);
+      return (
+        field: token.text,
+        index: null,
+        key: key.key,
+        keySource: key.keySource,
+        keyIndex: key.keyIndex,
+        dictName: key.dictName,
+      );
+    }
+    if (token.kind == ScriptTokenKind.decimal) {
+      cursor.take();
+      if (token.text.contains('.')) {
+        final point = token.text.indexOf('.');
+        final field = int.tryParse(token.text.substring(0, point));
+        final key = int.tryParse(token.text.substring(point + 1));
+        final next = cursor.peek();
+        if (next != null && (next.isSymbol('.') || next.isSymbol('['))) {
+          _fail(
+            ScriptDiagnostics.unexpectedToken,
+            next,
+            '`${token.text}` is the field `$field` and the key `$key` already, so the '
+            'reference takes no further component',
+          );
+        }
+        return (
+          field: null,
+          index: field,
+          key: null,
+          keySource: null,
+          keyIndex: key,
+          dictName: null,
+        );
+      }
+      final field = scriptWholeIntValue(token);
+      final key = _keyAfter(cursor);
+      return (
+        field: null,
+        index: field,
+        key: key.key,
+        keySource: key.keySource,
+        keyIndex: key.keyIndex,
+        dictName: key.dictName,
+      );
+    }
+    _fail(
+      ScriptDiagnostics.unexpectedToken,
+      token,
+      'a field is a name or a whole number (Script Language.md:89)',
+    );
+  }
+
+  /// The key a field may name after it: `[expression]`, `.Name` (a dictionary entry) or `.4`
+  /// (the key's index). Nothing when the reference names the field itself.
+  ({
+    ScriptExpression? key,
+    String? keySource,
+    int? keyIndex,
+    String? dictName,
+  })
+  _keyAfter(_Line cursor) {
     final next = cursor.peek();
-    if (next != null && next.isSymbol('[')) {
-      _fail(
-        ScriptDiagnostics.unexpectedToken,
-        next,
-        '`@Block.Field.${nameToken.text}` names one dictionary entry by its name, so it takes no '
-        'key: a reference names either the entry\'s name or its index, never both',
+    if (next == null) {
+      return (
+        key: null,
+        keySource: null,
+        keyIndex: null,
+        dictName: null,
       );
     }
-    return nameToken.text;
+    if (next.isSymbol('[')) {
+      final key = _fieldKey(cursor);
+      return (
+        key: key?.$1,
+        keySource: key?.$2,
+        keyIndex: null,
+        dictName: null,
+      );
+    }
+    if (!next.isSymbol('.')) {
+      return (
+        key: null,
+        keySource: null,
+        keyIndex: null,
+        dictName: null,
+      );
+    }
+    cursor.take();
+    final component = cursor.peek();
+    if (component == null) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        _lineEnd(cursor),
+        '`.` after a field is followed by the key\'s name or index (Script Language.md:89)',
+      );
+    }
+    if (component.kind == ScriptTokenKind.identifier) {
+      cursor.take();
+      final after = cursor.peek();
+      if (after != null && after.isSymbol('[')) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          after,
+          '`@Block.Field.${component.text}` names one dictionary entry by its name, so it takes '
+          'no key: a reference names either the entry\'s name or its index, never both',
+        );
+      }
+      return (
+        key: null,
+        keySource: null,
+        keyIndex: null,
+        dictName: component.text,
+      );
+    }
+    if (component.kind == ScriptTokenKind.decimal &&
+        !component.text.contains('.')) {
+      cursor.take();
+      final value = scriptWholeIntValue(component);
+      final after = cursor.peek();
+      if (after != null && (after.isSymbol('.') || after.isSymbol('['))) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          after,
+          'the key is the last component of a field reference (Script Language.md:89)',
+        );
+      }
+      return (
+        key: null,
+        keySource: null,
+        keyIndex: value,
+        dictName: null,
+      );
+    }
+    _fail(
+      ScriptDiagnostics.unexpectedToken,
+      component,
+      'a key is a name or a whole number (Script Language.md:89)',
+    );
   }
 
   /// `key = "[" expression "]"`: the key a register reference names, with the text it was written

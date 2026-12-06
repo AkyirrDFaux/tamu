@@ -805,9 +805,18 @@ class _Synthesis {
   String _atLabel(int blockInfo, ScriptDescriptionEntry? entry) {
     final type = (blockInfo >> 22) & 0x3FF;
     final field = (blockInfo >> 8) & 0xFF;
-    final base = (entry == null || entry.blockName.isEmpty || entry.fieldName.isEmpty)
-        ? '@$type.$field'
-        : '@${writeScriptName(entry.blockName)}.${writeScriptName(entry.fieldName)}';
+    // A record whose field name is a walk LABEL (`Field 7`) states no name: the language cannot
+    // write it as a name (a name never is a number in disguise, owner 2026-12-06), so the address
+    // is written numerically and the record is reproduced from its own bytes on the way back.
+    final named =
+        entry != null &&
+        entry.blockName.isNotEmpty &&
+        entry.fieldName.isNotEmpty &&
+        scriptAddressNameWritable(entry.fieldName) &&
+        !scriptNameIsSynthetic(entry.fieldName);
+    final base = named
+        ? '@${writeScriptName(entry.blockName)}.${writeScriptName(entry.fieldName)}'
+        : '@$type.$field';
     final key = blockInfo & 0xFF;
     if (key == 0) return base;
     final dictType = dictTypes[blockInfo & ~0xFF];

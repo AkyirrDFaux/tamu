@@ -385,20 +385,18 @@ ScriptWriter scriptWriterOf(ScriptWriterSource source) {
 /// what the text says; an entry written by index keeps the index. The two are different identities
 /// (the doc comment on the library says why).
 ScriptWrittenField _fieldOf(ScriptFieldRef ref) {
-  if (ref.byNumber) {
-    return ScriptWrittenField(
-      block: '${ref.blockIndex}',
-      field: '${ref.fieldIndex}',
-      keyName: ref.dictName,
-      key: _keyIndexOf(ref.key),
-      blockIsNumber: true,
-    );
-  }
+  final blockName = ref.block;
+  final typeName = ref.typeName;
   return ScriptWrittenField(
-    block: foldScriptName(ref.block!),
-    field: foldScriptName(ref.field!),
+    block: blockName != null
+        ? foldScriptName(blockName)
+        : typeName != null
+        ? '${writeScriptName(typeName)}[${ref.instance}]'
+        : '${ref.blockType}${ref.instance == null ? '' : '.${ref.instance}'}',
+    field: ref.field != null ? foldScriptName(ref.field!) : '${ref.fieldIndex}',
     keyName: ref.dictName == null ? null : foldScriptName(ref.dictName!),
-    key: _keyIndexOf(ref.key),
+    key: ref.keyIndex ?? _keyIndexOf(ref.key),
+    blockIsNumber: blockName == null && typeName == null,
   );
 }
 

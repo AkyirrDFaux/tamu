@@ -58,11 +58,23 @@ class PickedField {
       ? '${block.name} · $name'
       : '${block.name} · $name [$key]';
 
-  /// The name a script writes for this field: `@Block.Field`, every space in either stored name
-  /// written `_` by the one normaliser (`core/name_fold.dart`), so a name this picker offers and a
-  /// reference the text holds cannot disagree. The label above stays the stored spelling.
-  String get scriptName =>
-      '@${writeScriptName(block.name)}.${writeScriptName(name)}';
+  /// The address a script writes for this field, in the language's one form: names when the setup
+  /// states them, numbers where it does not, and the key as a third dotted component.
+  ///
+  /// A walk's `Field 7` is a label, not a name ("never a name that is a number in disguise"): such
+  /// a field is offered as `@Block.7`, and a block with no name as `@type.instance.field`. The label
+  /// above stays the stored spelling, so the list still reads as the Register shows it.
+  String get scriptName {
+    final blockNamed = block.name.isNotEmpty;
+    final fieldNamed =
+        scriptAddressNameWritable(name) && !scriptNameIsSynthetic(name);
+    final blockPart = blockNamed
+        ? writeScriptName(block.name)
+        : '${block.type}.${block.inst}';
+    final fieldPart = fieldNamed ? writeScriptName(name) : '$field';
+    final keyPart = key == 0 ? '' : '.$key';
+    return '@$blockPart.$fieldPart$keyPart';
+  }
 
   /// This field as a binding the draft carries (`ScriptDraftValue.binding`): its `BlockInfo`, its
   /// label and the metadata the record must state.
@@ -180,6 +192,13 @@ class _BlockInfoDialogState extends State<_BlockInfoDialog> {
         _fields = [];
         _field = null;
         _nameRefusal = clash.text;
+      });
+      return;
+    } on ScriptNameStartsWithDigit catch (refused) {
+      setState(() {
+        _fields = [];
+        _field = null;
+        _nameRefusal = refused.text;
       });
       return;
     }

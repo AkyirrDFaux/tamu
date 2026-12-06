@@ -106,7 +106,7 @@ void main() {
   group('a key of a multi-key field', () {
     test('a literal key is that key\'s own address', () {
       final compiled = compilePlain(
-        'px := @Left_Eye.Field_10[4]\n'
+        'px := @Left_Eye.10[4]\n'
         'px = 1\n',
       );
       expect(compiled.ok, isTrue, reason: compiled.diagnostics.map((d) => d.text).join('\n'));
@@ -120,13 +120,13 @@ void main() {
       expect(link.cells, 1);
       final listingText = listing(body.image);
       // ignore: avoid_print
-      print('--- @Left_Eye.Field_10[4] write, ${body.image.length} B\n$listingText');
+      print('--- @Left_Eye.10[4] write, ${body.image.length} B\n$listingText');
       expect(listingText, contains('WriteField'));
     });
 
     test('a literal past +-32767 is still a key: the Q16 pool is for values, not keys', () {
       final compiled = compilePlain(
-        'px := @Left_Eye.Field_10[5]\n'
+        'px := @Left_Eye.10[5]\n'
         'px = 1\n',
       );
       expect(compiled.ok, isTrue);
@@ -139,17 +139,17 @@ void main() {
     test('a computed key resolves through a const and through literal arithmetic', () {
       final viaConst = compilePlain(
         'const index NOTIFY_KEY = 4\n'
-        'px := @Left_Eye.Field_10[NOTIFY_KEY]\n'
+        'px := @Left_Eye.10[NOTIFY_KEY]\n'
         'px = 1\n',
       );
       expect(viaConst.ok, isTrue, reason: viaConst.diagnostics.map((d) => d.text).join('\n'));
       final viaSum = compilePlain(
-        'px := @Left_Eye.Field_10[2 + 2]\n'
+        'px := @Left_Eye.10[2 + 2]\n'
         'px = 1\n',
       );
       expect(viaSum.ok, isTrue, reason: viaSum.diagnostics.map((d) => d.text).join('\n'));
       final literal = compilePlain(
-        'px := @Left_Eye.Field_10[4]\n'
+        'px := @Left_Eye.10[4]\n'
         'px = 1\n',
       );
       final want = literal.compiled!.source.bindings.single.target;
@@ -162,7 +162,7 @@ void main() {
 
     test('a key the field does not have is refused BY KIND, naming key and field', () {
       final outcome = compileScriptDocument(
-        'px := @Left_Eye.Field_10[9]\n'
+        'px := @Left_Eye.10[9]\n'
         'px = 1\n',
         fields: deviceFields(),
       );
@@ -173,7 +173,7 @@ void main() {
       expect(refusal.name, ScriptCompileFault.missingKey.name);
       expect(refusal.name, 'SCRIPT_COMPILE_NO_KEY');
       expect(refusal.message, contains('key 9'));
-      expect(refusal.message, contains('@Left_Eye.Field_10'));
+      expect(refusal.message, contains('@Left_Eye.10'));
       expect(refusal.message, contains('0, 4, 5'));
       expect(refusal.line, 1);
     });
@@ -196,7 +196,7 @@ void main() {
     test('a key the compile cannot fold has no address, and is refused by name', () {
       final outcome = compileScriptDocument(
         'index i\n'
-        'px := @Left_Eye.Field_10[i]\n'
+        'px := @Left_Eye.10[i]\n'
         'px = 1\n',
         fields: deviceFields(),
       );
@@ -208,7 +208,7 @@ void main() {
     });
 
     test('an inline store writes the key too', () {
-      final compiled = compilePlain('@Left_Eye.Field_10[4] = 1.0\n');
+      final compiled = compilePlain('@Left_Eye.10[4] = 1.0\n');
       expect(compiled.ok, isTrue, reason: compiled.diagnostics.map((d) => d.text).join('\n'));
       expect(
         compiled.compiled!.source.bindings.single.target,
@@ -220,19 +220,19 @@ void main() {
 
     test('the key survives the printer, so an edited line keeps its address', () {
       final parse = parseScriptText(
-        'px := @Left_Eye.Field_10[2 + 2]\n'
+        'px := @Left_Eye.10[2 + 2]\n'
         'px = 1\n',
       );
       expect(parse.ok, isTrue, reason: parse.report);
       final printed = printScript(parse.program!);
-      expect(printed, contains('px := @Left_Eye.Field_10[2 + 2]'));
+      expect(printed, contains('px := @Left_Eye.10[2 + 2]'));
     });
   });
 
   group("a keyed row's cell span", () {
     test('a one-byte keyed row is one cell, by ScrCellSpan', () {
       final compiled = compilePlain(
-        'force := @Left_Eye.Field_11[0]\n'
+        'force := @Left_Eye.11[0]\n'
         'index flag = 0\n'
         'flag = force\n',
       );

@@ -25,6 +25,7 @@ import 'block_registry.dart';
 import 'device_identity.dart';
 import 'diagnostics.dart';
 import 'hex_bytes.dart';
+import 'name_fold.dart';
 import 'protocol.dart';
 import 'register_client.dart';
 import 'request_channel.dart';
@@ -229,7 +230,11 @@ Future<DeviceWalk?> walkDeviceBlocks(RegisterClient reg) async {
             VisitedField(
               field: field,
               key: key,
-              fieldName: 'Field $field',
+              // No name: the names live in the block's `.DN_` file (the app's own), and a label
+              // like `Field 7` is not one ("never a name that is a number in disguise", owner
+              // 2026-12-06). A view still prints `Field 7` for a nameless row; the script address
+              // language writes `@Block.7` instead.
+              fieldName: '',
               keyName: 'Key $key',
               meta: read.meta,
               value: read.value,
@@ -293,7 +298,7 @@ Future<DeviceWalk?> walkDeviceBlocks(RegisterClient reg) async {
           VisitedField(
             field: field,
             key: key,
-            fieldName: info?.name ?? 'Field $field',
+            fieldName: info?.name ?? '',
             keyName: 'Key $key',
             meta: read.meta,
             info: info,
@@ -328,6 +333,14 @@ Future<DeviceWalk?> walkDeviceBlocks(RegisterClient reg) async {
 /// Kept as a comment, not code, so the next reader knows the Register no longer answers this: a
 /// `Script.<slot>` count reads 0 and its field reads fail.
 
+/// The label a view/archive shows for a walked field whose setup states no name.
+///
+/// The walk itself carries `''` (a label is not a name), but an archive entry and a restore report
+/// still print the row as `Field 7`, exactly as they did before names became the script address
+/// language's business - so the display string is made HERE, where it cannot be written as a name.
+String visitedFieldLabel(VisitedField f) =>
+    f.fieldName.isEmpty ? 'Field ${f.field}' : f.fieldName;
+
 /// Capture side of the shared walk: a walked block as the semantic backup model.
 ///
 /// Only PERSISTENT state is archived (Docs/Services/Register.md "System + Static Memory Blocks":
@@ -351,7 +364,7 @@ BackupBlock backupBlockFromVisited(VisitedBlock b) => BackupBlock(
     for (final f in b.fields)
       if (f.meta.persistent || b.isDynamic)
         BackupEntry(
-          field: f.fieldName,
+          field: visitedFieldLabel(f),
           fieldIndex: f.field,
           key: f.keyName,
           keyIndex: f.key,
@@ -379,7 +392,7 @@ LiveBlock liveBlockFromVisited(VisitedBlock b) => LiveBlock(
       LiveEntry(
         field: f.field,
         key: f.key,
-        fieldName: f.fieldName,
+        fieldName: visitedFieldLabel(f),
         keyName: f.keyName,
         meta: f.meta,
         info: f.info,

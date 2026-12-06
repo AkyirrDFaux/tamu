@@ -286,6 +286,78 @@ class _Ctx {
   final _Scope scope;
 }
 
+/// The integer key a block's `(type, instance)` pair is indexed by: the high 16 bits of a
+/// `BlockInfo`, with the field and key bytes cleared.
+int blockKey(int type, int instance) => (type << 6) | instance;
+
+/// One block the metadata states: its address, the names the setup gives it, and every row the
+/// table holds, by field and then by key.
+///
+/// The compile's `fields` map is flat - one spelling per field and per key - so the resolver
+/// rebuilds the block/field/key structure from each binding's own `BlockInfo` and takes the names
+/// from the map's `Block.Field` spellings. Nothing is invented: a field the setup names nowhere has
+/// no name, which is why a number is its only address.
+class _BlockView {
+  _BlockView(this.type, this.instance);
+
+  final int type;
+  final int instance;
+
+  /// The names the setup states for this block (normally one).
+  final Set<String> names = <String>{};
+
+  /// Every field index the block holds, with the names the setup gave it (empty when unnamed).
+  final Map<int, Set<String>> fieldNames = <int, Set<String>>{};
+
+  /// Folded field name -> the field indexes it names (more than one is an ambiguity).
+  final Map<String, Set<int>> fieldIndexesByName = <String, Set<int>>{};
+
+  /// field -> key -> the binding at that address.
+  final Map<int, Map<int, ScriptFieldBinding>> rows =
+      <int, Map<int, ScriptFieldBinding>>{};
+
+  /// A dynamic block's rows are a table: every field/key is its own row, so a key always exists.
+  bool get dynamic => isDynamicType(type) || isScriptType(type);
+
+  /// The block's own name, when the setup states one.
+  String get name => names.isEmpty ? '' : (names.toList()..sort()).first;
+
+  /// The type word the register address prints for the block (`PWM`, `LED Display`).
+  String get typeName => blockTypeLabel(type);
+
+  /// The block as a refusal names it: its own name, else `Type[instance]` (the dynamic range by
+  /// its global index, because one bank word would not name it).
+  String get describe {
+    if (name.isNotEmpty) return '"$name"';
+    final index = dynamic ? globalIndexFor(type, instance) : instance;
+    return '${blockTypeLabel(type)}[$index]';
+  }
+
+  /// The lowest key the field holds: an unkeyed reference to a multi-key field reads that one -
+  /// the field is one record and its keys are that record's cells.
+  int lowestKey(int field) {
+    final keys = rows[field]!.keys.toList()..sort();
+    return keys.first;
+  }
+
+  /// The field's stored name, when the setup gives one.
+  String fieldName(int field) {
+    final names = fieldNames[field];
+    return names == null || names.isEmpty ? '' : (names.toList()..sort()).first;
+  }
+
+  /// `"Pupil" (f5), "Iris" (f6)` - or `f5, f6` for a block that names none.
+  String fieldListText() {
+    final fields = rows.keys.toList()..sort();
+    return fields
+        .map((field) {
+          final name = fieldName(field);
+          return name.isEmpty ? 'f$field' : '"$name" (f$field)';
+        })
+        .join(', ');
+  }
+}
+
 /// The language front end a text compile lowers: the tree, the resolved device fields and the
 /// header properties, plus the plan the compiler's cell allocation and emission read.
 ///
@@ -302,16 +374,80 @@ class _ProgramFrontEnd {
   final Map<String, ScriptFieldBinding> fields;
   final int properties;
 
-  /// The written field keys grouped by the name they fold to (`foldScriptName`): the comparison
-  /// `Register.md` states for names. One key in a group is the field a reference names; two are an
-  /// ambiguity the reference is refused for, never resolved to a pick.
-  late final Map<String, List<String>> fieldKeysByFold = () {
-    final out = <String, List<String>>{};
-    for (final key in fields.keys) {
-      out.putIfAbsent(foldScriptName(key), () => <String>[]).add(key);
+  /// Every block the metadata states, by the `(type, instance)` pair its `BlockInfo` carries.
+  ///
+  /// Built once from the flat `fields` map: each binding's own `BlockInfo` states the address, and
+  /// the map's `Block.Field` spellings state the names. A block or field with no name spelling has
+  /// no name - the resolver never invents one, which is why a number is the only address for it.
+  late final Map<int, _BlockView> blocks = () {
+    final out = <int, _BlockView>{};
+    for (final entry in fields.entries) {
+      final target = entry.value.target;
+      final type = blockInfoType(target);
+      final instance = blockInfoInstance(target);
+      final field = blockInfoField(target);
+      final key = blockInfoKey(target);
+      final block = out.putIfAbsent(
+        blockKey(type, instance),
+        () => _BlockView(type, instance),
+      );
+      block.rows.putIfAbsent(field, () => <int, ScriptFieldBinding>{})[key] =
+          entry.value;
+      final spelling = entry.key;
+      if (spelling.startsWith('@')) continue;
+      final base = spelling.endsWith(']')
+          ? spelling.substring(0, spelling.lastIndexOf('['))
+          : spelling;
+      final dot = base.indexOf('.');
+      if (dot <= 0) continue;
+      final blockName = base.substring(0, dot);
+      final fieldName = base.substring(dot + 1);
+      // The block's name stands even when the field's does not: a walk names a block and labels an
+      // unnamed field `Field 7`, and only the LABEL is skipped. A name that begins with a numeral
+      // cannot be written at all, so it is skipped too (the store refuses it where names are made).
+      if (scriptAddressNameWritable(blockName)) block.names.add(blockName);
+      if (scriptAddressNameWritable(fieldName) &&
+          !scriptNameIsSynthetic(fieldName)) {
+        block.fieldNames.putIfAbsent(field, () => <String>{}).add(fieldName);
+        block.fieldIndexesByName
+            .putIfAbsent(foldScriptName(fieldName), () => <int>{})
+            .add(field);
+      }
     }
-    for (final keys in out.values) {
-      keys.sort();
+    return out;
+  }();
+
+  /// The blocks a written block NAME can mean. Two entries is an ambiguity the reference is
+  /// refused for, never resolved to a pick.
+  late final Map<String, List<_BlockView>> blocksByName = () {
+    final out = <String, List<_BlockView>>{};
+    for (final block in blocks.values) {
+      for (final name in block.names) {
+        out.putIfAbsent(foldScriptName(name), () => <_BlockView>[]).add(block);
+      }
+    }
+    for (final list in out.values) {
+      list.sort((a, b) => blockKey(a.type, a.instance) - blockKey(b.type, b.instance));
+    }
+    return out;
+  }();
+
+  /// The static blocks a written `Type[instance]` can name: the block type's own name, the same
+  /// word the register address prints (`blockTypeLabel`), folded the one way.
+  ///
+  /// A dynamic block is deliberately absent: it is a table of its own and the text names it by
+  /// the name its setup gives it, never by `Dynamic[n]` - one bank word would not say which of
+  /// the four dynamic banks the instance belongs to.
+  late final Map<String, List<_BlockView>> blocksByTypeName = () {
+    final out = <String, List<_BlockView>>{};
+    for (final block in blocks.values) {
+      if (block.dynamic) continue;
+      out
+          .putIfAbsent(foldScriptName(block.typeName), () => <_BlockView>[])
+          .add(block);
+    }
+    for (final list in out.values) {
+      list.sort((a, b) => a.instance - b.instance);
     }
     return out;
   }();
@@ -755,13 +891,42 @@ class _ProgramFrontEnd {
       field: field,
       name: alias.name,
       cells: cells,
-      fieldName: alias.field.byNumber
-          ? field.name
-          : foldScriptName(alias.field.field!),
-      blockName: alias.field.byNumber
-          ? ''
-          : foldScriptName(alias.field.block!),
+      fieldName: _recordFieldName(alias.field, field),
+      blockName: _recordBlockName(alias.field, field),
     );
+  }
+
+  /// The field name an alias record states for [ref]'s field: the written name, or the one the
+  /// setup states for that field, or empty when it has none.
+  ///
+  /// A walk's `Field 7` label is not a name, so a numerically addressed field records the name the
+  /// metadata gives it. A caller that reproduces an image (the decompiler) states the record's own
+  /// name on the binding; that is its metadata, not a label this compile made.
+  String _recordFieldName(ScriptFieldRef ref, ScriptFieldBinding field) {
+    final written = ref.field;
+    if (written != null) return foldScriptName(written);
+    final block = blocks[blockKey(
+      blockInfoType(field.target),
+      blockInfoInstance(field.target),
+    )];
+    final stored = block?.fieldName(blockInfoField(field.target)) ?? '';
+    return stored.isNotEmpty ? stored : field.name;
+  }
+
+  /// The block name an alias record states: the written name, or the one the setup states for the
+  /// block, or empty when it states none.
+  ///
+  /// A record that carries the setup's own name reads back as `@Block.Field`, which is the address
+  /// a person can edit; a block the setup names nowhere records the empty name and a view prints
+  /// the structural `block<type>.<instance>`.
+  String _recordBlockName(ScriptFieldRef ref, ScriptFieldBinding field) {
+    final written = ref.block;
+    if (written != null) return foldScriptName(written);
+    final block = blocks[blockKey(
+      blockInfoType(field.target),
+      blockInfoInstance(field.target),
+    )];
+    return block?.name ?? '';
   }
 
   /// The link index for [field]'s byte range [offset, offset + length): created
@@ -933,116 +1098,64 @@ class _ProgramFrontEnd {
       field: field,
       name: '',
       cells: cells,
-      fieldName: store.field.byNumber
-          ? field.name
-          : foldScriptName(store.field.field!),
-      blockName: store.field.byNumber
-          ? ''
-          : foldScriptName(store.field.block!),
+      fieldName: _recordFieldName(store.field, field),
+      blockName: _recordBlockName(store.field, field),
     );
   }
 
   /// The device field [ref] names, or the named refusal when the metadata holds none.
   ///
-  /// A written name is compared by `foldScriptName`: every `_` is the space the stored name holds,
-  /// and nothing is collapsed, so `Lux_value` names a stored `Lux value` while `a__b` names only a
-  /// stored `a  b` (`Register.md`, names of blocks and fields). Two keys that fold alike are an
-  /// ambiguity and the reference is refused, naming both. A number is the block type's index and
-  /// the field's index inside the field's `BlockInfo` word, which the app resolves exactly as it
-  /// resolves a name (`Script Language.md:91`); a multi-key field resolves to its lowest key,
-  /// because the field is one record and its keys are that record's cells.
+  /// Every route ends at one `BlockInfo`: a block's own name and a static `Type[instance]` are
+  /// compared by `foldScriptName` (every `_` is the space the stored name holds, nothing collapsed
+  /// - `Register.md`, names of blocks and fields); the numbers are read as the levels of the word
+  /// (`type.instance.field.key`). The routes can be mixed per component, so the block and the
+  /// field resolve independently and each refusal names the component that failed AND what the
+  /// metadata does hold.
   ///
-  /// A KEYED reference (`@Block.Field[k]`) names one key of that record. The field is resolved
-  /// first, exactly as above - so a field the device does not have is still refused by
-  /// [ScriptCompileFault.unresolvedBinding] and an ambiguous name by
-  /// [ScriptCompileFault.ambiguousName] - and the key is then a second lookup in the same table
-  /// (`Name[key]`, built by `scriptFieldsFromSites`). The key's own `BlockInfo` carries the key
-  /// byte, so the access that follows is an ordinary link: one address, one length, one type.
+  /// A KEYED reference names one key of that record. The field is resolved first, exactly as
+  /// above, and the key is then a second lookup in the field's own rows. The key's `BlockInfo`
+  /// carries the key byte, so the access that follows is an ordinary link: one address, one
+  /// length, one type.
   ScriptFieldBinding _resolveField(ScriptFieldRef ref, int line, String what) {
-    ScriptFieldBinding? found;
-    // The stored name a keyed reference is looked up under, once the field itself resolved.
-    String? storedName;
-    if (ref.byNumber) {
-      for (final candidate in fields.values) {
-        final info = candidate.target;
-        if (((info >> 22) & 0x3FF) != ref.blockIndex) continue;
-        if (((info >> 8) & 0xFF) != ref.fieldIndex) continue;
-        if (found == null || (info & 0xFF) < (found.target & 0xFF)) {
-          found = candidate;
-        }
-      }
-    } else {
-      final keys = fieldKeysByFold[foldScriptName(ref.text)];
-      if (keys != null && keys.length > 1) {
-        throw ScriptCompileRefused(
-          ScriptCompileFault.ambiguousName,
-          line,
-          '$what, ${ref.atText}, names two stored fields, "${keys[0]}" and "${keys[1]}", which '
-          'become one written name when every underscore stands for a space (Register.md, names '
-          'of blocks and fields): the reference is refused rather than resolved to a pick',
-        );
-      }
-      if (keys != null) {
-        storedName = keys.single;
-        found = fields[storedName];
+    final candidates = _resolveBlocks(ref, line, what);
+    _BlockView? block;
+    int? field;
+    for (final candidate in candidates) {
+      final resolved = _fieldIndexIn(candidate, ref, line, what);
+      if (resolved != null) {
+        block = candidate;
+        field = resolved;
+        break;
       }
     }
-    if (found == null) {
+    if (block == null || field == null) {
+      final viewed = candidates.first;
+      final named = ref.field;
+      final why = viewed.names.isEmpty
+          ? 'the setup states no name for it, so only its number addresses it'
+          : 'a field the register does not hold is not an address, so the reference is refused '
+                'rather than guessed';
       throw ScriptCompileRefused(
         ScriptCompileFault.unresolvedBinding,
         line,
         // A keyed reference is named with its key: the field AND the key are what a reader has
-        // to change, and a report that says only `@Script_2.Input` leaves the key to guesswork
-        // (card t_537d3062, item 3).
-        '$what, ${ref.writtenAt}, is not in the device metadata the compile was given: it cannot '
-        'be resolved to a guessed BlockInfo (Script Language.md:83)',
+        // to change, and a report that says only the field leaves the key to guesswork (card
+        // t_537d3062, item 3).
+        '$what, ${ref.writtenAt}, names '
+        '${named == null ? 'field ${ref.fieldIndex}' : 'the field "$named"'} of '
+        '${viewed.describe}, and that block holds ${viewed.fieldListText()} '
+        '(Script Language.md:83): $why',
       );
     }
-    if (!ref.keyed) return found;
-    return _resolveKey(ref, line, what, storedName, found);
-  }
-
-  /// The binding of the key a keyed [ref] names, from the same table [field] resolved in.
-  ///
-  /// `what` and the field's own spelling are in every refusal, so a sentence names the field AND
-  /// the key it refused. The three outcomes are distinct by kind - a field that holds one value
-  /// cannot be keyed at all ([ScriptCompileFault.keyOnSingleValue]), a key the field does not have
-  /// is [ScriptCompileFault.missingKey], and a key the compile cannot resolve to a whole number is
-  /// [ScriptCompileFault.malformedSource] - because each is repaired differently.
-  ///
-  /// The key is either an INDEX (`@Block.Field[k]`) or a dictionary entry's NAME
-  /// (`@Block.Field.Size`, card t_74c7dd6f). A name is resolved through the field's own dict type
-  /// ([_dictKeyIndexOfName]) to the key index, and from there the path is the index's own: one
-  /// lookup in the same table, whose binding carries that key's address, byte length and type. Two
-  /// more kinds exist for the name, because both are the TEXT's mistake rather than the device's:
-  /// [ScriptCompileFault.missingKeyName] for a name the dictionary does not declare, and
-  /// [ScriptCompileFault.nameOnNonDictionary] for a name on a field that is not a dictionary.
-  ScriptFieldBinding _resolveKey(
-    ScriptFieldRef ref,
-    int line,
-    String what,
-    String? storedName,
-    ScriptFieldBinding field,
-  ) {
-    final base = ref.text;
-    final name = storedName ?? base;
-    final key = ref.dictName == null
-        ? _keyOf(ref.key!, line, ref)
-        : _dictKeyIndexOfName(ref, line, what, field.target & ~0xFF);
-    // The table's own key for one field's one key (`scriptFieldsFromSites`): the STORED name for a
-    // named reference (`Left Eye.Field 10[4]`), `@T.F[key]` for a numeric one - the numeric form
-    // carries the `@` there, so the lookup adds it rather than searching for a spelling the table
-    // never holds.
-    final keyedPrefix = ref.byNumber ? '@$base[' : '$name[';
-    final binding = fields['$keyedPrefix$key]'];
-    if (binding != null) return binding;
-    // Which of the three: does ANY key of the field stand in the table? A field with keys has
-    // `Name[key]` entries; a field that holds one value has none, because a subscript on it is
-    // never a key.
-    final anyKey = fields.keys.any(
-      (k) => k.startsWith(keyedPrefix) && k.endsWith(']'),
-    );
-    if (!anyKey) {
+    final rows = block.rows[field]!;
+    if (!ref.keyed) return rows[block.lowestKey(field)]!;
+    // The key is resolved FIRST, so a name on a field that is not a dictionary is refused by that
+    // kind rather than as "this field holds one value": the two are repaired differently.
+    final key = _keyIndexOf(ref, line, what, block, field);
+    // A static field that holds one row has ONE value. A key SELECTION on it (`[k]` or a
+    // dictionary name) names nothing and is refused; a numeric key COMPONENT is the address' own
+    // last level (`type.instance.field.key`), so it must be that row's key or the key is missing.
+    if (!block.dynamic && rows.length == 1 && ref.keyIndex == null) {
       throw ScriptCompileRefused(
         ScriptCompileFault.keyOnSingleValue,
         line,
@@ -1051,15 +1164,9 @@ class _ProgramFrontEnd {
         'as the field itself',
       );
     }
-    final keys = <int>[];
-    for (final k in fields.keys) {
-      if (!k.startsWith(keyedPrefix) || !k.endsWith(']')) {
-        continue;
-      }
-      final parsed = int.tryParse(k.substring(k.lastIndexOf('[') + 1, k.length - 1));
-      if (parsed != null) keys.add(parsed);
-    }
-    keys.sort();
+    final binding = rows[key];
+    if (binding != null) return binding;
+    final keys = rows.keys.toList()..sort();
     throw ScriptCompileRefused(
       ScriptCompileFault.missingKey,
       line,
@@ -1067,6 +1174,181 @@ class _ProgramFrontEnd {
       '${keys.length} key(s) (${keys.join(', ')}): a key the register does not hold is not an '
       'address, so the reference is refused',
     );
+  }
+
+  /// Every block the reference's BLOCK component can name, in the order a refusal lists them.
+  ///
+  /// Four spellings, one answer: a name, a static `Type[instance]`, `type.instance` and the older
+  /// two-number `@type.field` (which names no instance, so it stands for every instance of the
+  /// type and the field decides which one - the compatible reading of the older form).
+  List<_BlockView> _resolveBlocks(ScriptFieldRef ref, int line, String what) {
+    final name = ref.block;
+    if (name != null) {
+      final matches = blocksByName[foldScriptName(name)] ?? const <_BlockView>[];
+      if (matches.length > 1) {
+        throw ScriptCompileRefused(
+          ScriptCompileFault.ambiguousName,
+          line,
+          '$what, ${ref.writtenAt}, names ${matches.length} blocks, '
+          '${matches.map((b) => b.describe).join(', ')}, which become one written name when '
+          'every underscore stands for a space (Register.md, names of blocks and fields): the '
+          'reference is refused rather than resolved to a pick',
+        );
+      }
+      if (matches.isEmpty) {
+        throw ScriptCompileRefused(
+          ScriptCompileFault.unresolvedBinding,
+          line,
+          '$what, ${ref.writtenAt}, names the block "$name", and the device metadata '
+          'the compile was given has no block of that name: it states ${_blockListText()} '
+          '(Script Language.md:83)',
+        );
+      }
+      return matches;
+    }
+    final typeName = ref.typeName;
+    if (typeName != null) {
+      final matches =
+          blocksByTypeName[foldScriptName(typeName)] ?? const <_BlockView>[];
+      if (matches.isEmpty) {
+        throw ScriptCompileRefused(
+          ScriptCompileFault.unresolvedBinding,
+          line,
+          '$what, ${ref.writtenAt}, names the block type "$typeName", and the '
+          'device metadata states no static block of that type: it states ${_typeListText()} '
+          '(Script Language.md:83)',
+        );
+      }
+      final instance = ref.instance;
+      final exact = matches
+          .where((block) => block.instance == instance)
+          .toList(growable: false);
+      if (exact.isEmpty) {
+        final instances = (matches.map((b) => b.instance).toList()..sort()).join(', ');
+        throw ScriptCompileRefused(
+          ScriptCompileFault.unresolvedBinding,
+          line,
+          '$what, ${ref.writtenAt}, names instance $instance of the block type '
+          '"$typeName", and that type has instance(s) $instances (Script Language.md:83)',
+        );
+      }
+      return exact;
+    }
+    final type = ref.blockType!;
+    final instance = ref.instance;
+    if (instance != null) {
+      final block = blocks[blockKey(type, instance)];
+      if (block == null) {
+        final ofType =
+            blocks.values.where((b) => b.type == type).toList()
+              ..sort((a, b) => a.instance - b.instance);
+        final text = ofType.isEmpty
+            ? 'the metadata states no block of type $type, only ${_typeListText()}'
+            : 'type $type has instance(s) '
+                  '${ofType.map((b) => b.instance).join(', ')}';
+        throw ScriptCompileRefused(
+          ScriptCompileFault.unresolvedBinding,
+          line,
+          '$what, ${ref.writtenAt}, names block type $type instance $instance, and '
+          '$text (Script Language.md:83)',
+        );
+      }
+      return [block];
+    }
+    final ofType =
+        blocks.values.where((b) => b.type == type).toList()
+          ..sort((a, b) => a.instance - b.instance);
+    if (ofType.isEmpty) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.unresolvedBinding,
+        line,
+        '$what, ${ref.writtenAt}, names block type $type, and the device metadata '
+        'the compile was given states ${_typeListText()} (Script Language.md:83)',
+      );
+    }
+    return ofType;
+  }
+
+  /// The field index [ref] names inside [block], or null when the block does not hold it.
+  ///
+  /// A written name is compared after the one fold; two stored names of that block that fold alike
+  /// are an ambiguity, refused naming both. A number is the field byte of the `BlockInfo`.
+  int? _fieldIndexIn(
+    _BlockView block,
+    ScriptFieldRef ref,
+    int line,
+    String what,
+  ) {
+    final name = ref.field;
+    if (name != null) {
+      final folded = foldScriptName(name);
+      final indexes = block.fieldIndexesByName[folded] ?? const <int>{};
+      if (indexes.length > 1) {
+        final names = <String>[
+          for (final index in (indexes.toList()..sort())) ...block.fieldNames[index]!,
+        ];
+        final prefix = block.name.isNotEmpty
+            ? block.name
+            : '${block.typeName}[${block.instance}]';
+        throw ScriptCompileRefused(
+          ScriptCompileFault.ambiguousName,
+          line,
+          '$what, ${ref.atText}, names two stored fields, "$prefix.${names[0]}" and '
+          '"$prefix.${names[1]}", which become one written name when every underscore stands for '
+          'a space (Register.md, names of blocks and fields): the reference is refused rather '
+          'than resolved to a pick',
+        );
+      }
+      if (indexes.isEmpty) return null;
+      return indexes.single;
+    }
+    final index = ref.fieldIndex!;
+    return block.rows.containsKey(index) ? index : null;
+  }
+
+  /// The key index [ref] names for [field] of [block]: a dictionary entry's name through the
+  /// field's dict type, a dotted number, or the bracketed expression the compile can fold.
+  int _keyIndexOf(
+    ScriptFieldRef ref,
+    int line,
+    String what,
+    _BlockView block,
+    int field,
+  ) {
+    final named = ref.dictName;
+    if (named != null) {
+      return _dictKeyIndexOfName(
+        ref,
+        line,
+        what,
+        makeBlockInfo(block.type, block.instance, field, 0),
+      );
+    }
+    final number = ref.keyIndex;
+    if (number != null) return number;
+    return _keyOf(ref.key!, line, ref);
+  }
+
+  /// How a refusal lists the blocks the metadata holds: `"Left Eye" (Dynamic[1]), PWM[0]`.
+  String _blockListText() {
+    final blocks = this.blocks.values.toList()
+      ..sort((a, b) => blockKey(a.type, a.instance) - blockKey(b.type, b.instance));
+    if (blocks.isEmpty) return 'no blocks at all';
+    return blocks.map((block) => block.describe).join(', ');
+  }
+
+  /// How a refusal lists the static blocks the metadata holds: `PWM[0] ("Fan1"), PWM[1] ("Fan2")`.
+  String _typeListText() {
+    final blocks = this.blocks.values.where((b) => !b.dynamic).toList()
+      ..sort((a, b) => blockKey(a.type, a.instance) - blockKey(b.type, b.instance));
+    if (blocks.isEmpty) return 'no static blocks';
+    return blocks
+        .map(
+          (block) => block.name.isEmpty
+              ? '${block.typeName}[${block.instance}]'
+              : '${block.typeName}[${block.instance}] ("${block.name}")',
+        )
+        .join(', ');
   }
 
   /// The key index a dictionary entry's NAME stands for in the field [fieldAddress] of the table.
@@ -1226,46 +1508,13 @@ class _ProgramFrontEnd {
     data.addAll(_constantWords(constant.type, constant.value, constant.line));
   }
 
+  /// A constant's data words. `constant-value = "-"? literal | bracketed`
+  /// (`Script Language.md:17`) admits no struct literal, and the parser's `_constantValue` is the
+  /// only producer of a constant's value, so a bracketed literal is the only compound reaching
+  /// here - `{x: 1, y: 2}` is refused as `SCRIPT_PARSE_UNEXPECTED_TOKEN` before the compile.
   List<int> _constantWords(ScriptType type, ScriptExpression value, int line) {
     final cells = cellsOfType(type, line);
     if (cells == 1) return [_wordOf(type, value, line)];
-    if (value is ScriptStructLiteral) {
-      final struct = type.kind == ScriptTypeKind.named
-          ? structs[type.name]
-          : null;
-      if (struct == null) {
-        malformed(
-          line,
-          'braces fill a struct literal, and a ${type.text} constant is no struct '
-          '(Script Language.md:121-124)',
-        );
-      }
-      final byName = <String, ScriptFieldInit>{
-        for (final field in value.fields) field.name: field,
-      };
-      if (byName.length != value.fields.length) {
-        malformed(line, 'the literal names a struct field twice');
-      }
-      final words = <int>[];
-      for (final field in struct.fields) {
-        final init = byName.remove(field.name);
-        if (init == null) {
-          malformed(
-            line,
-            '${type.text} states ${struct.fields.length} field(s) and this literal leaves out '
-            '"${field.name}" (Script Language.md:122,124)',
-          );
-        }
-        words.add(_wordOf(field.type, init.value, line));
-      }
-      if (byName.isNotEmpty) {
-        malformed(
-          line,
-          '${type.text} has no field "${byName.keys.first}" (Script Language.md:124)',
-        );
-      }
-      return words;
-    }
     if (value is! ScriptBracket) {
       malformed(
         line,

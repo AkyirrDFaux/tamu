@@ -32,18 +32,18 @@ void main() {
         ),
     ]);
     final literal = compileScriptText(
-      'px := @Left_Eye.Field_10[4]\npx = 1\n',
+      'px := @Left_Eye.10[4]\npx = 1\n',
       fields: fields,
       optimize: false,
     );
     final computed = compileScriptText(
-      'const index NOTIFY = 4\npx := @Left_Eye.Field_10[NOTIFY]\npx = 1\n',
+      'const index NOTIFY = 4\npx := @Left_Eye.10[NOTIFY]\npx = 1\n',
       fields: fields,
       optimize: false,
     );
     final owner = compileScriptText(
-      'px := @Left_Eye.Field_10[4]\n'
-      'num := @Left_Eye.Field_10[5]\n'
+      'px := @Left_Eye.10[4]\n'
+      'num := @Left_Eye.10[5]\n'
       'px = 1\n'
       'num = 0.5\n',
       fields: fields,

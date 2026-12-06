@@ -295,8 +295,12 @@ void _tokenize(
     }
     if (char == '.' &&
         at + 1 < line.length &&
-        _isDigit(line[at + 1])) {
+        _isDigit(line[at + 1]) &&
+        !_followsAddressComponent(tokens)) {
       // `Script Language.md:7`: "a point takes a digit on both sides", so `.5` is not a number.
+      // A point that follows a NAME or a NUMBER is the address form's separator instead
+      // (`@LeftEye.10`, `@0.1.5.4`, owner 2026-12-06), so it is a symbol there and the parser
+      // decides what the component after it means.
       diagnostics.add(
         ScriptDiagnostic(
           name: ScriptDiagnostics.malformedNumber,
@@ -455,6 +459,16 @@ int _number(
 
 bool _isDigit(String char) =>
     char.codeUnitAt(0) >= 0x30 && char.codeUnitAt(0) <= 0x39;
+
+/// Whether the line's last token can be an address component, so a point after it is the address
+/// form's own separator (`@LeftEye.10`, `@PWM[0].9`) rather than a malformed number's point (`.5`).
+bool _followsAddressComponent(List<ScriptToken> tokens) {
+  if (tokens.isEmpty) return false;
+  final last = tokens.last;
+  return last.kind == ScriptTokenKind.identifier ||
+      last.kind == ScriptTokenKind.decimal ||
+      last.isSymbol(']');
+}
 
 bool _isHexDigit(String char) {
   final code = char.codeUnitAt(0);

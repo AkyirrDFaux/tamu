@@ -103,7 +103,11 @@ void main() {
       final dyn = walked.firstWhere((b) => b.isDynamic);
       expect(dyn.type, 0x3F0);
       expect(dyn.name, 'Panel');
-      expect(dyn.fields.single.fieldName, 'Field 0');
+      // The walk carries NO name for a row the setup names nowhere: `Field 0` is a label, and a
+      // label is not a name (owner, 2026-12-06). `visitedFieldLabel` makes the display string where
+      // an archive or a report needs it.
+      expect(dyn.fields.single.fieldName, '');
+      expect(visitedFieldLabel(dyn.fields.single), 'Field 0');
       expect(dyn.fields.single.keyName, 'Key 0');
       expect(dyn.fields.single.value, numberToBytes(7));
     },

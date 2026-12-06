@@ -24,6 +24,51 @@ String foldScriptName(String written) => written.replaceAll('_', ' ');
 /// field: `foldScriptName(writeScriptName('Lux value')) == 'Lux value'`.
 String writeScriptName(String stored) => stored.replaceAll(' ', '_');
 
+/// Whether [name] can be written as a name component of a register address.
+///
+/// A component that starts with a numeral is an INDEX and anything else is a NAME (owner,
+/// 2026-12-06): that is what makes the two routes of `@Block.Field` unambiguous, so a name may not
+/// begin with a digit. The rule covers the block, the field and the key alike.
+bool scriptAddressNameWritable(String name) =>
+    name.isNotEmpty && !_startsWithDigit(name);
+
+/// Whether [name] is a label the app made for an unnamed field or key of a walk: `Field 7`,
+/// `Key 3`.
+///
+/// Such a label is not a name - "a field has a name or it has a number, never a name that is a
+/// number in disguise" (owner, 2026-12-06) - so the script address language never resolves it:
+/// `@LeftEye.Field_7` does not exist, and `@LeftEye.7` is how that field is written.
+bool scriptNameIsSynthetic(String name) => _syntheticName.hasMatch(name);
+
+final RegExp _syntheticName = RegExp(r'^(Field|Key) [0-9]+$');
+
+/// A stored name that begins with a numeral, refused where names are loaded.
+///
+/// The script language cannot spell it - a component starting with a digit is an index - so the
+/// setup has to rename it; resolving it as a number instead would be a silent reinterpretation.
+class ScriptNameStartsWithDigit implements Exception {
+  const ScriptNameStartsWithDigit(this.name, {this.where = 'the setup'});
+
+  /// The offending stored name, as stored.
+  final String name;
+
+  /// What states the name, for the sentence.
+  final String where;
+
+  String get text =>
+      'the stored name "$name" in $where begins with a numeral: a component of a register '
+      'address that starts with a digit is an index, so the name cannot be written and must be '
+      'renamed';
+
+  @override
+  String toString() => 'ScriptNameStartsWithDigit: $text';
+}
+
+bool _startsWithDigit(String name) {
+  final code = name.codeUnitAt(0);
+  return code >= 0x30 && code <= 0x39;
+}
+
 /// Two stored names a script cannot tell apart: one written name would stand for both.
 ///
 /// Raised where the table is built (`scriptNameTable`), which is where the fix is easy: the names
@@ -89,6 +134,13 @@ Map<String, T> scriptNameTable<T>(Iterable<ScriptNameEntry<T>> entries) {
   final out = <String, T>{};
   final source = <String, String>{};
   for (final entry in entries) {
+    // A name never begins with a numeral: a component of an address that does is an index, so the
+    // stored name has to be renamed before a script can write it (owner, 2026-12-06).
+    for (final name in [entry.block, entry.field]) {
+      if (name.isNotEmpty && !scriptAddressNameWritable(name)) {
+        throw ScriptNameStartsWithDigit(name);
+      }
+    }
     final key = writeScriptName(entry.stored);
     final first = source[key];
     if (first != null) {

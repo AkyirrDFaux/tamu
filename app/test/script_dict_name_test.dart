@@ -4,6 +4,10 @@
 /// not be looped over... Additionally keys in some fields (dictionaries) are already named,
 /// therefore we could address them as @LeftEye.Field_3.Size"*.
 ///
+/// The new address form (card `t_e35cff41`) writes the field by its NAME when the setup states
+/// one, so these fields are named `Pupil` (2), `Iris` (3) and `Lid` (10) and the texts below say
+/// `@Left_Eye.Lid.Colour_1`; `Field_10` is a walk label, not a name, and no longer compiles.
+///
 ///  * the name resolves through the field's own dict type to the key index, and from there to that
 ///    key's own `BlockInfo` - the same address the numeric key already gives, never the field's
 ///    base;
@@ -43,10 +47,10 @@ int blockInfo(int type, int instance, int field, [int key = 0]) =>
 /// The device the compile is given, with the keys the akyirr archive actually holds
 /// (`akyirr_setup.zip`, `1_Tamu_v2.0A.json`, blocks `Left Eye` = `Dynamic[1]`):
 ///
-///  * `Field 2` is a GEOMETRY dict (key 0 marker) and holds key 3 (a 28-byte matrix), key 4
+///  * `Pupil` (field 2) is a GEOMETRY dict (key 0 marker) and holds key 3 (a 28-byte matrix), key 4
 ///    (`Size`, a Number) and key 5 (`Fade`);
-///  * `Field 3` is a TEXTURE dict and holds key 3 (`Size`, a Number);
-///  * `Field 10` is a TEXTURE dict and holds key 1 (`Type`, an Enum) and key 4 (`Colour 1`);
+///  * `Iris` (field 3) is a TEXTURE dict and holds key 3 (`Size`, a Number);
+///  * `Lid` (field 10) is a TEXTURE dict and holds key 1 (`Type`, an Enum) and key 4 (`Colour 1`);
 ///  * `Panel.Lux` is one value: not a dictionary at all.
 ///
 /// `Size` is key 4 on the geometry field and key 3 on the texture ones - the index moves with the
@@ -72,7 +76,12 @@ Map<String, ScriptFieldBinding> dictFields() => scriptFieldsFromSites([
       blockName: 'Left Eye',
       field: row.field,
       key: row.key,
-      fieldName: 'Field ${row.field}',
+      fieldName: switch (row.field) {
+        2 => 'Pupil',
+        3 => 'Iris',
+        10 => 'Lid',
+        _ => 'Field ${row.field}',
+      },
       meta: ValueInfo(type: row.type.value, size: row.size),
     ),
   (
@@ -86,7 +95,7 @@ Map<String, ScriptFieldBinding> dictFields() => scriptFieldsFromSites([
   ),
 ]);
 
-/// The same device without Field 3's key-0 marker: the field's keys are there but nothing states
+/// The same device without Iris's key-0 marker: the field's keys are there but nothing states
 /// which dictionary they belong to, so a NAME cannot be resolved - only an index.
 Map<String, ScriptFieldBinding> unmarkedDictFields() => scriptFieldsFromSites([
   for (final row in [
@@ -99,7 +108,7 @@ Map<String, ScriptFieldBinding> unmarkedDictFields() => scriptFieldsFromSites([
       blockName: 'Left Eye',
       field: 3,
       key: row.key,
-      fieldName: 'Field 3',
+      fieldName: 'Iris',
       meta: ValueInfo(type: row.type.value, size: row.size),
     ),
 ]);
@@ -128,7 +137,7 @@ void main() {
   group('a dictionary entry addressed by name', () {
     test('the name resolves through the field dict type to that key own address', () {
       // Geometry: `Size` is key 4. The field's base address is key 0, the dict marker.
-      final compiled = compilePlain('@Left_Eye.Field_2.Size = 9.0\n');
+      final compiled = compilePlain('@Left_Eye.Pupil.Size = 9.0\n');
       expect(
         compiled.ok,
         isTrue,
@@ -138,7 +147,7 @@ void main() {
       final link = body.source.bindings.single;
       // ignore: avoid_print
       print(
-        '--- @Left_Eye.Field_2.Size = 9.0 -> ${body.image.length} B\n'
+        '--- @Left_Eye.Pupil.Size = 9.0 -> ${body.image.length} B\n'
         '${listing(body.image)}\n'
         '    link  target 0x${link.target.toRadixString(16).padLeft(8, '0')} '
         'offset ${link.offset} length ${link.length} '
@@ -151,8 +160,8 @@ void main() {
 
     test('the same word is two different keys, one per dictionary', () {
       // Texture: `Size` is key 3. Same source word, different index - the index is the dict's.
-      final geometry = compilePlain('@Left_Eye.Field_2.Size = 9.0\n');
-      final texture = compilePlain('@Left_Eye.Field_3.Size = 9.0\n');
+      final geometry = compilePlain('@Left_Eye.Pupil.Size = 9.0\n');
+      final texture = compilePlain('@Left_Eye.Iris.Size = 9.0\n');
       expect(
         texture.ok,
         isTrue,
@@ -177,7 +186,7 @@ void main() {
 
     test('a name with an underscore folds to the stored name', () {
       // The dictionary stores `Colour 1`; a script writes `Colour_1` (the one fold, t_0e299b2c).
-      final compiled = compilePlain('@Left_Eye.Field_10.Colour_1 = 0xFF00FF00\n');
+      final compiled = compilePlain('@Left_Eye.Lid.Colour_1 = 0xFF00FF00\n');
       expect(
         compiled.ok,
         isTrue,
@@ -186,7 +195,7 @@ void main() {
       final body = compiled.compiled!;
       // ignore: avoid_print
       print(
-        '--- @Left_Eye.Field_10.Colour_1 = 0xFF00FF00 -> ${body.image.length} B\n'
+        '--- @Left_Eye.Lid.Colour_1 = 0xFF00FF00 -> ${body.image.length} B\n'
         '${listing(body.image)}',
       );
       expect(
@@ -196,8 +205,8 @@ void main() {
     });
 
     test('a bare index still works and compiles to the identical image', () {
-      final byName = compilePlain('@Left_Eye.Field_2.Size = 9.0\n');
-      final byIndex = compilePlain('@Left_Eye.Field_2[4] = 9.0\n');
+      final byName = compilePlain('@Left_Eye.Pupil.Size = 9.0\n');
+      final byIndex = compilePlain('@Left_Eye.Pupil[4] = 9.0\n');
       expect(byName.ok, isTrue);
       expect(byIndex.ok, isTrue);
       expect(byName.compiled!.image, byIndex.compiled!.image);
@@ -211,7 +220,7 @@ void main() {
       // `Fade` is a GEOMETRY key (5); a Texture dict has no such entry. The refusal names the field
       // and the name, says the keys are named, and lists NO index - a typo must be visible.
       final outcome = compileScriptDocument(
-        '@Left_Eye.Field_10.Fade = 1.0\n',
+        '@Left_Eye.Lid.Fade = 1.0\n',
         fields: dictFields(),
       );
       expect(outcome.ok, isFalse);
@@ -220,7 +229,7 @@ void main() {
       print('--- unknown entry name: ${refusal.text}');
       expect(refusal.name, 'SCRIPT_COMPILE_NO_KEY_NAME');
       expect(refusal.name, ScriptCompileFault.missingKeyName.name);
-      expect(refusal.message, contains('@Left_Eye.Field_10.Fade'));
+      expect(refusal.message, contains('@Left_Eye.Lid.Fade'));
       expect(refusal.message, contains('"Fade"'));
       expect(refusal.message, contains('named'));
       // Nothing is listed: not the keys the field holds, not a suggestion.
@@ -230,10 +239,10 @@ void main() {
     });
 
     test('a name the dictionary HAS but this field does not hold names the key', () {
-      // `Colour 2` is a real Texture name (key 5) and Field 10 holds keys 0, 1 and 4: the name is
+      // `Colour 2` is a real Texture name (key 5) and Lid (field 10) holds keys 0, 1 and 4: the name is
       // right and the ADDRESS is missing, so the refusal is the missing-key kind.
       final outcome = compileScriptDocument(
-        '@Left_Eye.Field_10.Colour_2 = 0xFF00FF00\n',
+        '@Left_Eye.Lid.Colour_2 = 0xFF00FF00\n',
         fields: dictFields(),
       );
       expect(outcome.ok, isFalse);
@@ -245,19 +254,19 @@ void main() {
       expect(refusal.message, contains('(0, 1, 4)'));
     });
 
-    test('the card example on this rig: Field 10 is a Texture dict with no Size row', () {
-      // The card writes `@Left_Eye.Field_10.Size`. Measured against the akyirr archive's own rows,
-      // Field 10 holds keys 0 (the Texture marker), 1 (Type) and 4 (Colour 1) - so the NAME
+    test('the card example on this rig: Lid is a Texture dict with no Size row', () {
+      // The card's name route is `@LeftEye.Field_10.Size` on a setup that names the field; here the
+      // Lid (field 10) holds keys 0 (the Texture marker), 1 (Type) and 4 (Colour 1) - so the NAME
       // resolves (Texture `Size` is key 3) and the ADDRESS is what the field lacks. The compile
       // says exactly that, and does not invent a row.
       final outcome = compileScriptDocument(
-        '@Left_Eye.Field_10.Size = 9.0\n',
+        '@Left_Eye.Lid.Size = 9.0\n',
         fields: dictFields(),
       );
       expect(outcome.ok, isFalse);
       final refusal = outcome.refusal!;
       // ignore: avoid_print
-      print('--- @Left_Eye.Field_10.Size on this archive: ${refusal.text}');
+      print('--- @Left_Eye.Lid.Size on this archive: ${refusal.text}');
       expect(refusal.name, 'SCRIPT_COMPILE_NO_KEY');
       expect(refusal.message, contains('key 3'));
       expect(refusal.message, contains('(0, 1, 4)'));
@@ -281,7 +290,7 @@ void main() {
 
     test('without a dict marker the field states no names, and the name is refused', () {
       final outcome = compileScriptDocument(
-        '@Left_Eye.Field_3.Size = 9.0\n',
+        '@Left_Eye.Iris.Size = 9.0\n',
         fields: unmarkedDictFields(),
       );
       expect(outcome.ok, isFalse);
@@ -291,7 +300,7 @@ void main() {
       expect(refusal.name, 'SCRIPT_COMPILE_NAME_NOT_DICTIONARY');
       // The index still resolves, because a key needs no dictionary - only a name does.
       final byIndex = compileScriptText(
-        '@Left_Eye.Field_3[3] = 9.0\n',
+        '@Left_Eye.Iris[3] = 9.0\n',
         fields: unmarkedDictFields(),
         optimize: false,
       );
@@ -300,7 +309,7 @@ void main() {
 
     test('the dictionary marker has no value, and its name is refused', () {
       final outcome = compileScriptDocument(
-        '@Left_Eye.Field_2.Dictionary = 1.0\n',
+        '@Left_Eye.Pupil.Dictionary = 1.0\n',
         fields: dictFields(),
       );
       expect(outcome.ok, isFalse);
@@ -312,14 +321,14 @@ void main() {
 
     test('the name survives the printer, so an edited line keeps its access', () {
       final parse = parseScriptText(
-        'px := @Left_Eye.Field_10.Colour_1\n'
+        'px := @Left_Eye.Lid.Colour_1\n'
         'px = 0xFF00FF00\n',
       );
       expect(parse.ok, isTrue, reason: parse.report);
       final printed = printScript(parse.program!);
       // ignore: avoid_print
       print('--- printed:\n$printed');
-      expect(printed, contains('px := @Left_Eye.Field_10.Colour_1'));
+      expect(printed, contains('px := @Left_Eye.Lid.Colour_1'));
       // The printed text compiles to the same access.
       final reparsed = compilePlain(printed);
       expect(
@@ -337,7 +346,7 @@ void main() {
       // The editor edits the SYMBOLIC projection: an atom exists only when the text at its
       // line/column equals the written source, so a name the projection needed to normalise would
       // lose its atom and the row would stop being editable in place.
-      const text = '@Left_Eye.Field_10.Colour_1 = 0xFF00FF00\n';
+      const text = '@Left_Eye.Lid.Colour_1 = 0xFF00FF00\n';
       final document = ScriptSymbolicDocument.parse(text);
       final atoms = [
         for (final atom in document.atoms)
@@ -346,12 +355,12 @@ void main() {
       // ignore: avoid_print
       print('--- field atoms: $atoms; reassembled == source: '
           '${symbolicRoundTrip(document) == text}');
-      expect(atoms, ['@Left_Eye.Field_10.Colour_1']);
+      expect(atoms, ['@Left_Eye.Lid.Colour_1']);
       expect(symbolicRoundTrip(document), text);
     });
 
     test('an inline name and a key cannot be written for one address', () {
-      final parse = parseScriptText('@Left_Eye.Field_10.Colour_1[4] = 0xFF00FF00\n');
+      final parse = parseScriptText('@Left_Eye.Lid.Colour_1[4] = 0xFF00FF00\n');
       expect(parse.ok, isFalse);
       // ignore: avoid_print
       print('--- name and index together: ${parse.report}');
@@ -360,7 +369,7 @@ void main() {
   });
 
   group('the decompiler writes a keyed access by name', () {
-    const text = '@Left_Eye.Field_10.Colour_1 = 0xFF00FF00\n';
+    const text = '@Left_Eye.Lid.Colour_1 = 0xFF00FF00\n';
     List<int> body() {
       final compiled = compilePlain(text);
       expect(compiled.ok, isTrue);
@@ -378,8 +387,8 @@ void main() {
         '${result.summaryLine}',
       );
       expect(result.offered, isTrue, reason: result.summaryLine);
-      expect(result.text, contains('@Left_Eye.Field_10.Colour_1'));
-      expect(result.text, isNot(contains('Field_10[')));
+      expect(result.text, contains('@Left_Eye.Lid.Colour_1'));
+      expect(result.text, isNot(contains('Lid[')));
       expect(sha256Hex(image), result.bodySha256);
       expect(sha256Hex(image), result.reportedSha256);
     });
@@ -393,7 +402,7 @@ void main() {
         '${result.summaryLine}',
       );
       expect(result.offered, isTrue, reason: result.summaryLine);
-      expect(result.text, contains('@Left_Eye.Field_10[4]'));
+      expect(result.text, contains('@Left_Eye.Lid[4]'));
       expect(sha256Hex(image), result.reportedSha256);
     });
   });
