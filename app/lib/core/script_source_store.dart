@@ -294,6 +294,24 @@ class ScriptSourceStore {
   ScriptSourceRecord? lookup(String device, String fileName) =>
       _records[_key(device, fileName)];
 
+  /// Every source [device] has, keyed by the file name it describes (`SCR_010`).
+  ///
+  /// A writer map over a setup needs the OTHER scripts' texts, not one source by name: whether two
+  /// scripts write one field is a fact about the set (`script_write_conflicts.dart`), and the texts
+  /// are what the app keeps here. A record for another device is not this setup's and is not
+  /// returned. A record this load could not decode is absent, exactly as [lookup] treats it.
+  Map<String, ScriptSourceRecord> recordsFor(String device) {
+    final prefix = '$device|';
+    final out = <String, ScriptSourceRecord>{};
+    for (final entry in _records.entries) {
+      if (!entry.key.startsWith(prefix)) continue;
+      final name = _fileNameOfKey(entry.key);
+      if (name == null) continue;
+      out[name.toUpperCase()] = entry.value;
+    }
+    return out;
+  }
+
   /// Records [record] as the source [fileName] was written from on [device], and persists it.
   Future<void> put(
     String device,

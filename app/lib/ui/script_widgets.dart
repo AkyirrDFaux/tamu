@@ -13,6 +13,7 @@ import 'package:flutter/services.dart';
 import '../core/script_client.dart';
 import '../core/script_fault.dart';
 import '../core/script_file.dart';
+import '../core/script_write_conflicts.dart';
 import '../core/types.dart';
 import '../core/notice.dart';
 import 'formatters.dart';
@@ -552,5 +553,84 @@ class _ScriptInputControlState extends State<ScriptInputControl> {
     final t = widget.entry.meta.dataType;
     if (t == DataType.enum_ || t == DataType.bool_) return [index & 0xFF];
     return numberToBytes(index.toDouble());
+  }
+}
+
+/// The setup's possible field conflicts, as advice the owner reads and decides about.
+///
+/// Akyirr's rule (2026-12-06): the app **warns** when two scripts write one field and never
+/// prevents it. Nothing on this widget is a control: there is no "fix", no refusal and no disabled
+/// action, because the owner decides - the row states the field, the scripts and the line in each,
+/// in the map's own sentence ([ScriptWriteConflict.text]).
+///
+/// It is here, in the shared layer, because two pages show the same thing: the Scripts page, over
+/// every loaded script (the whole picture without opening nine scripts), and the editor, over the
+/// conflicts the open script is part of (its `others` are the scripts it may collide with).
+class ScriptConflictList extends StatelessWidget {
+  const ScriptConflictList({
+    super.key,
+    required this.conflicts,
+    required this.scanned,
+    this.unmapped = const [],
+    this.showWhenClean = false,
+  });
+
+  /// The fields two or more scripts write, from [buildScriptWriterMap].
+  final List<ScriptWriteConflict> conflicts;
+
+  /// How many scripts the map read, so "no conflict" can say what it covered.
+  final int scanned;
+
+  /// The scripts whose text did not parse: the map does not cover them, and it says so instead of
+  /// claiming the setup is clean.
+  final List<ScriptWriter> unmapped;
+
+  /// Whether the widget is drawn when nothing conflicts.
+  ///
+  /// The Scripts page draws it (a clean setup then says what it checked); the editor does not - a
+  /// card whose only content is "nothing" is noise in a page that already has nine of them.
+  final bool showWhenClean;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    if (conflicts.isEmpty && !showWhenClean) {
+      return const SizedBox.shrink();
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ScriptCardHeading(
+          'Possible conflicts',
+          icon: Icons.warning_amber_outlined,
+          count: conflicts.isEmpty ? null : '${conflicts.length}',
+        ),
+        const SizedBox(height: Spacing.sm),
+        if (conflicts.isEmpty)
+          Text(
+            'No two of the $scanned scripts write the same field.',
+            style: theme.textTheme.bodySmall,
+          )
+        else
+          Text(
+            'Two scripts write the same field. Nothing is blocked: each file still compiles and '
+            'the upload still proceeds - this list is advice, so the owner can look and decide.',
+            style: theme.textTheme.bodySmall,
+          ),
+        for (final conflict in conflicts)
+          Padding(
+            padding: const EdgeInsets.only(top: Spacing.sm),
+            child: Text(conflict.text, style: theme.textTheme.bodySmall),
+          ),
+        for (final writer in unmapped)
+          Padding(
+            padding: const EdgeInsets.only(top: Spacing.sm),
+            child: Text(
+              '${writer.label} is not in the map: ${writer.unmapped}',
+              style: theme.textTheme.bodySmall?.copyWith(color: kTextMuted),
+            ),
+          ),
+      ],
+    );
   }
 }

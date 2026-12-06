@@ -36,6 +36,7 @@ import '../core/script_scope.dart';
 import '../core/script_source_store.dart';
 import '../core/script_symbolic.dart';
 import '../core/script_write.dart';
+import '../core/script_write_conflicts.dart';
 import '../core/storage_client.dart';
 import '../core/types.dart';
 import '../core/notice.dart';
@@ -157,6 +158,14 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
 
   /// The text compile runs when typing pauses, not on every keystroke.
   Timer? _documentDebounce;
+
+  /// The setup's possible conflicts this document is part of: another script writes a field this
+  /// text writes too (Akyirr, 2026-12-06 - a warning, never a prevention). Read from the sources
+  /// the app holds for this device, and named with the other script's slot, name and line.
+  List<ScriptWriteConflict> _writeConflicts = const [];
+
+  /// How many scripts the map read, so "no conflict" can say what it checked.
+  int _writeScanned = 0;
 
   /// The setup the completion reads: the loaded device's block list, and each field's type where
   /// the device states it. Empty until the read lands, and empty for a device that answers none -
@@ -786,6 +795,52 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
       _textRefusal = compile.ok ? null : compile.refusalText;
     });
     _textController.setDiagnostics(placed, highlight: spans);
+    // The writer map is a fact about the SETUP, not about this text alone, so it is read beside
+    // the compile and never part of it: the compile and the upload do not consult it, and a
+    // conflict cannot refuse the save (Akyirr, 2026-12-06). It runs after the setState above, so
+    // the pane's own diagnostics never wait for a file read.
+    unawaited(_scanWriteConflicts(text));
+  }
+
+  /// Reads the setup's writer map and keeps the conflicts THIS script is part of.
+  ///
+  /// The other scripts are the sources the app holds for this device (`ScriptSourceStore.
+  /// recordsFor`) - the same store the editor opens its own document from - so the map needs no
+  /// device read. A script the app holds no text for is in the map as unmapped and is reported,
+  /// never treated as a script with no writes.
+  Future<void> _scanWriteConflicts(String text) async {
+    try {
+      await _sourceStore.load();
+      final records = _sourceStore.recordsFor(_deviceKey);
+      final mine = _fileName.toUpperCase();
+      // The slot this document runs in: the caller's for a loaded script, otherwise the one its
+      // own record states (a body's Properties word carries its slot), and the file id last.
+      final own = records[mine];
+      final slot = widget.slot ?? (own == null || own.slot < 0 ? widget.fileId : own.slot);
+      final map = buildScriptWriterMap([
+        // The document as it stands in the pane, so a typed store is compared before it is saved.
+        ScriptWriterSource(slot: slot, name: widget.name, text: text),
+        for (final entry in records.entries)
+          if (entry.key != mine)
+            ScriptWriterSource(
+              slot: entry.value.slot >= 0
+                  ? entry.value.slot
+                  : (scriptFileId(entry.key) ?? -1),
+              name: entry.value.functionName.isEmpty
+                  ? entry.key
+                  : entry.value.functionName,
+              text: entry.value.text,
+            ),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _writeConflicts = map.conflictsOf(slot);
+        _writeScanned = map.writers.where((w) => w.mapped).length;
+      });
+    } catch (_) {
+      // A scan that cannot read the store leaves the last answer alone: this is advice, and an
+      // advice card that cannot be built says nothing rather than claiming the script is alone.
+    }
   }
 
   /// Selects a diagnostic's span in the pane, so the row a reader taps and the underline are the
@@ -1341,6 +1396,15 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         if (!widget.loaded) _storedNotice(),
         if (_textSourced) _textSourceNotice(),
         _textCard(draft),
+        // Two scripts writing one field is advice, not a refusal: the card names the other script
+        // and its line and nothing on this page is disabled by it (Akyirr, 2026-12-06).
+        if (_writeConflicts.isNotEmpty)
+          _editorCard([
+            ScriptConflictList(
+              conflicts: _writeConflicts,
+              scanned: _writeScanned,
+            ),
+          ]),
         _functionCard(draft),
         // The declaration and instruction cards describe a DRAFT. A script opened from its record
         // has a document instead, so those cards would be empty and would offer edits the save

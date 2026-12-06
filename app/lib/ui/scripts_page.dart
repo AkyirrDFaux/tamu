@@ -17,6 +17,7 @@ import '../core/script_fault.dart';
 import '../core/script_file.dart';
 import '../core/script_source_store.dart';
 import '../core/script_write.dart';
+import '../core/script_write_conflicts.dart';
 import '../core/storage_client.dart';
 import '../core/notice.dart';
 import 'dialogs.dart';
@@ -146,6 +147,12 @@ class _ScriptsPageState extends State<ScriptsPage>
   FileTableRead? _table;
   int _revision = 0;
 
+  /// The setup's writer map: which field each loaded script writes, and the fields two of them
+  /// write (Akyirr, 2026-12-06: a warning, never a prevention). Read from the sources the app
+  /// holds for this device (`script_write_conflicts.dart`), beside the loaded list rather than
+  /// inside a script's editor, so the whole picture is visible without opening nine scripts.
+  ScriptWriterMap? _writers;
+
   /// What the page is reading, named and counted: the slot map, then one entry per loaded slot
   /// (with the file read's fragment count under it), or the stored table's fragments.
   final WaitController _wait = WaitController();
@@ -202,6 +209,7 @@ class _ScriptsPageState extends State<ScriptsPage>
         _error = null;
         _loaded = const [];
         _table = null;
+        _writers = null;
       });
       return;
     }
@@ -266,11 +274,13 @@ class _ScriptsPageState extends State<ScriptsPage>
         setState(() {
           _loaded = const [];
           _error = null;
+          _writers = null;
         });
         return;
       }
       setState(() {
         _loaded = const [];
+        _writers = null;
         _error =
             'The device did not answer the slot map request (Script CID 0), so '
             'its loaded slots are unknown. This is not "no scripts loaded".';
@@ -351,12 +361,32 @@ class _ScriptsPageState extends State<ScriptsPage>
         ),
       );
     }
+    final writers = await _writerMapFor(list);
     if (!mounted) return;
     setState(() {
       _loaded = list;
       _error = null;
+      _writers = writers;
       _revision++;
     });
+  }
+
+  /// The writer map over the loaded scripts, read from the sources the app holds for this device.
+  ///
+  /// Every loaded script is a source, even one the app has no text for: that is a script the map
+  /// cannot see, and it is reported as such (`ScriptWriter.unmapped`) rather than left out, so a
+  /// clean list never means more than it checked. Nothing here touches the device.
+  Future<ScriptWriterMap> _writerMapFor(List<_LoadedScript> loaded) async {
+    await _sourceStore.load();
+    final records = _sourceStore.recordsFor(_deviceKey);
+    return buildScriptWriterMap([
+      for (final script in loaded)
+        ScriptWriterSource(
+          slot: script.slot,
+          name: script.name,
+          text: records[script.fileName]?.text ?? '',
+        ),
+    ]);
   }
 
   Future<void> _loadAvailable() async {
@@ -668,11 +698,38 @@ class _ScriptsPageState extends State<ScriptsPage>
         details: 'Switch to "Available" and load a stored SCR_XXX file.',
       );
     }
+    final writers = _writers;
+    // One script cannot conflict with itself, so the section appears once there is a set to
+    // compare - and then it ALWAYS appears, empty or not: "no conflict" has to say what it
+    // checked (the scripts whose text the app holds), not merely be absent.
+    //
+    // It is the list's FIRST ITEM rather than a band above the list, so a setup with nine
+    // conflicts scrolls as one thing: the section is a full-width column of wrapping sentences,
+    // and nothing here is a fixed width or a side-by-side pane, so the same layout serves a
+    // 360-wide portrait screen and a wide landscape one.
+    final warning = writers == null || _loaded.length < 2
+        ? null
+        : Card(
+            margin: Insets.cardGap,
+            child: Padding(
+              padding: Insets.cardBody,
+              child: ScriptConflictList(
+                conflicts: writers.conflicts,
+                scanned: writers.writers.where((w) => w.mapped).length,
+                unmapped: writers.unmapped,
+                showWhenClean: true,
+              ),
+            ),
+          );
+    final lead = warning == null ? 0 : 1;
     return ListView.separated(
       padding: Insets.row,
-      itemCount: _loaded.length,
+      itemCount: _loaded.length + lead,
       separatorBuilder: (context, index) => const SizedBox(height: Spacing.md),
-      itemBuilder: (context, i) => _buildLoadedCard(_loaded[i]),
+      itemBuilder: (context, i) {
+        if (lead == 1 && i == 0) return warning!;
+        return _buildLoadedCard(_loaded[i - lead]);
+      },
     );
   }
 

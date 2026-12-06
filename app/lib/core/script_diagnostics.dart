@@ -192,4 +192,16 @@ abstract final class ScriptDiagnostics {
   /// that states results carries every one of them on every path." The document names no code for
   /// a `return` whose count disagrees with the result list.
   static const returnCount = 'SCRIPT_COMPILE_RETURN_COUNT';
+
+  // --- the setup-level warning (app-side) -------------------------------------------------------
+
+  /// Two scripts of one setup write the same field.
+  ///
+  /// This is not a compile diagnostic: no single script can see it, the compile is never given
+  /// another script, and nothing is refused (Akyirr, 2026-12-06: "only thing that could happen is
+  /// the app warning you that there is a possible conflict between two scripts writing to a same
+  /// field... but no prevention"). The warning is advice with the facts in it
+  /// (`script_write_conflicts.dart`), shown by the Scripts page and by the editor of a script the
+  /// conflict names.
+  static const writeConflict = 'SCRIPT_WRITE_CONFLICT';
 }
