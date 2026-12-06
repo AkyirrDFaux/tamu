@@ -282,10 +282,11 @@ void main() {
       expect(result.ok, isTrue, reason: result.refusalText);
       final listing = stream(result);
       debugPrint('struct literal argument listing: ${listing.join(' | ')}');
-      // The literal needs no cell of its own: x then y reach the stack in declaration order, and
-      // the one `Call` pops them into the callee's frame.
-      expect(listing.sublist(0, 2), ['PushConst 0', 'PushConst 1']);
-      expect(listing[2], startsWith('Call '));
+      // The literal needs no cell of its own: the call site pushes take's frame base (the `PullN`
+      // index, `Script.md:174`) and then x and y in declaration order, and the one `Call` pops
+      // all three into the callee's frame.
+      expect(listing.sublist(0, 3), ['PushImm 1', 'PushConst 0', 'PushConst 1']);
+      expect(listing[3], startsWith('Call '));
       expect(listing.where((line) => line.startsWith('Call ')), hasLength(1));
       expect(result.compiled!.source.constants, [65536, 131072]);
     });

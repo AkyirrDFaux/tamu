@@ -493,9 +493,10 @@ class _Effect {
 
 /// The stack depth before each instruction, or null where it is not derivable.
 ///
-/// Entry is depth 0 and a local function's body enters with its `in_count` arguments already on
-/// the stack - the count the description block carries, because the body states none
-/// (`Script.md:50`, `:291`). A join takes the depth the first path through gives it; a second path
+/// Entry is depth 0 and a local function's body enters with its `in_count` words already on the
+/// stack - the count the description block carries, which for a parameter-taking body is the
+/// frame base under the argument words (the `PullN` prologue consumes both). A join takes the
+/// depth the first path through gives it; a second path
 /// with a different depth is a program this decoder will not pretend to understand, and its
 /// instructions keep whatever the first path said. Nothing here is read back from a device: it is
 /// an abstract walk over the instruction list.
@@ -791,8 +792,9 @@ class _Reconstructor {
     return lines;
   }
 
-  /// A function body starts with its arguments already on the stack (`Script.md:145`), so the
-  /// first statement that reads them names them `arg0`, `arg1`, ... rather than `?`.
+  /// A function body starts with the words its caller pushed already on the stack (`Script.md:50`;
+  /// a `PullN` prologue's index included), so the first statement that reads them names them
+  /// `arg0`, `arg1`, ... rather than `?`.
   void _seedArguments(int index) {
     if (index == 0 || _stack.isNotEmpty) return;
     final record = _entries[index];

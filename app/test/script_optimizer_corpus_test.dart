@@ -27,10 +27,13 @@
 ///   H  `b = f() + f()`                                  a call whose result is re-read
 ///   I  `c = a / b`                                       a value whose divisor may be zero
 ///
-/// `f` is `(number r) fn f(): return 2`, declared in every program. The call shape deliberately uses a
-/// parameterless function: the corpus is a gate on the optimiser, and a parameter-passing call is
-/// currently a compile defect of its own (recorded on the card), which would fault in BOTH images
-/// and make the case vacuous instead of evidence.
+/// `f` is `(number r) fn f(): return 2`, declared in every program. The call shape is
+/// parameterless because H is about a call whose RESULT is re-read, not about argument passing;
+/// a parameter-passing call's stack shape (the frame base as `PullN`'s index, the argument words
+/// above it) is covered end to end by `script_call_parameter_vm_test.dart`. That defect is fixed:
+/// the callee used to push the frame base after the arguments, so `PullN` read the first argument
+/// as the index and every parameter call faulted in BOTH images - which is exactly the shape a
+/// differential cannot see, and why the fix has its own running test rather than a corpus form.
 ///
 /// # The bound
 ///

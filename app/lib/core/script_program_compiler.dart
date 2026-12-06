@@ -1639,9 +1639,11 @@ class _ProgramEmitter {
     }
     final inCount = front.functions[function].inCount;
     if (inCount > 0) {
-      // The arguments are on the stack in push order, the first deepest (`Script.md:50`); the
-      // parameters' cells are contiguous from the frame base, so one `PullN` lands them there.
-      _pushLiteral(base);
+      // `PullN` reads the index as the deepest word it pops (`Script.md:174`), and the call site
+      // put the frame base there with the argument words above it - so the base is the index and
+      // the parameters' cells are contiguous from it. One `PullN` lands them, and the callee
+      // pushes nothing of its own: a push here would sit ABOVE the arguments and become the value
+      // the interpreter copies while the first argument became the index.
       _emit('PullN', literalParameter: inCount);
     }
     _results = declaration.results;
@@ -3286,8 +3288,15 @@ class _ProgramEmitter {
     }
   }
 
-  /// Pushes the arguments left to right and emits the `Call` (`Script.md:50`), returning the
-  /// words the callee leaves.
+  /// Pushes the callee's frame base, then the arguments left to right, and emits the `Call`
+  /// (`Script.md:50`), returning the words the callee leaves.
+  ///
+  /// The order is `PullN`'s, not a choice: the callee's prologue pulls its parameters out of
+  /// consecutive cells starting at the index, and that index is "the deepest word it pops"
+  /// (`Script.md:174`, `ScriptInterp.h` `ScrOpPullN`). The caller has already pushed the argument
+  /// words, so the only way the base can be deepest is for the call site to push it FIRST and the
+  /// arguments on top of it. Pushing it at the callee (after the arguments) made the first
+  /// argument the index and every parameter call faulted `OPERAND`.
   int _call(ScriptCall call, _Ctx ctx) {
     final function = front.functionIndex[call.callee.name];
     if (function == null) {
@@ -3300,6 +3309,9 @@ class _ProgramEmitter {
         '"${declaration.name}" takes ${declaration.parameters.length} parameter(s) and this '
         'call passes ${call.arguments.length}',
       );
+    }
+    if (front.functions[function].inCount > 0) {
+      _pushLiteral(compiler._frameBase[function]!);
     }
     for (var at = 0; at < declaration.parameters.length; at++) {
       _argument(call.arguments[at], declaration.parameters[at].type, ctx);

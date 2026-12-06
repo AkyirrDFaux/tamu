@@ -362,7 +362,9 @@ class ScriptCompiledFunction {
   /// Instruction index of the body's first instruction: what a `Call` carries.
   final int entry;
 
-  /// Words the caller pushes before the call.
+  /// Words the caller pushes before the call. For a text-compiled body that takes parameters this
+  /// is one more than the parameter words: the callee's frame base is pushed first and is the
+  /// `PullN` index (`Script.md:174`).
   final int inCount;
 
   /// Words the body leaves on the stack for the caller.
@@ -723,7 +725,7 @@ class _Compiler {
         ScriptCompiledFunction(
           name: functions[f].name,
           entry: _bodyStart[f]!,
-          inCount: functions[f].inCount,
+          inCount: _entryWords(f),
           outCount: functions[f].outCount,
         ),
     ];
@@ -2350,6 +2352,16 @@ class _Compiler {
 
   // -- proofs ----------------------------------------------------------------------------------
 
+  /// The words a call site pushes before the call: the argument words, plus - under the text
+  /// front end's calling convention - the callee's frame base beneath them, which its `PullN`
+  /// reads as the index (`Script.md:174`). The line model's bodies take their arguments straight
+  /// off the stack and push nothing of their own, so its count stays the argument word count.
+  int _entryWords(int function) {
+    final inCount = functions[function].inCount;
+    if (inCount == 0 || program == null) return inCount;
+    return inCount + 1;
+  }
+
   _StackProofResult _prove(
     List<ScriptSourceInstruction> instructions,
     int mainEnd,
@@ -2380,7 +2392,7 @@ class _Compiler {
         );
       }
       effects[i] = _Effect(
-        functions[f].inCount,
+        _entryWords(f),
         functions[f].outCount,
       );
     }
@@ -2394,7 +2406,7 @@ class _Compiler {
       final end = i + 1 < _laidOut.length
           ? _bodyStart[_laidOut[i + 1]]!
           : instructions.length;
-      bodies[_recordOf[f]! + 1] = (start, end, functions[f].inCount);
+      bodies[_recordOf[f]! + 1] = (start, end, _entryWords(f));
     }
 
     final names = <int, String>{

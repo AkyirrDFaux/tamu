@@ -61,8 +61,10 @@ void main() {
       expect(result.report!.frames, hasLength(2));
     });
 
-    // The argument position: the literal needs no cell of its own, so each field's value is
-    // pushed in declaration order and one `Call` pops them into the callee's frame.
+    // The argument position: the literal needs no cell of its own, so the call site pushes the
+    // callee's frame base - the index `PullN` reads as the DEEPEST word it pops (`Script.md:174`)
+    // - and then each field's value in declaration order above it; the callee's `PullN` lands
+    // both cells in its frame.
     test('an argument position lowers, and both functions are laid out', () {
       final result = compile(
         '$head'
@@ -72,19 +74,19 @@ void main() {
       );
       expect(result.ok, isTrue, reason: result.refusalText);
       expect(stream(result), [
-        'Call 5', // x: one() pushes 1
+        'PushImm 1', // take's frame base: the PullN index, deepest
+        'Call 6', // x: one() pushes 1
         'PushConst 0', // y: 2 in Q16.16 is pooled
-        'Call 7', // take(...)
+        'Call 8', // take(...)
         'Store 0',
         'Halt 0',
         'PushConst 1', // one's body
         'Return 0',
-        'PushImm 1', // take's frame base
-        'PullN 2', // the literal's two cells into the frame
+        'PullN 2', // the base and the literal's two cells into the frame
         'Push 1', // p.x
         'Return 0',
       ]);
-      expect(bodies(result), ['one@5', 'take@7']);
+      expect(bodies(result), ['one@6', 'take@8']);
     });
 
     // The order the literal is written in carries no meaning (`Script Language.md:122`): the

@@ -260,10 +260,14 @@ void main() {
       final compiled = _compile(text).compiled!;
       final stream = _stream(compiled);
       expect(compiled.functions.single.name, 'add');
-      expect(compiled.functions.single.inCount, 2);
+      // Words the caller pushes: add's frame base (the `PullN` index) and the two argument words.
+      expect(compiled.functions.single.inCount, 3);
       expect(compiled.functions.single.outCount, 1);
       final entry = compiled.functions.single.entry;
+      // `PullN` reads its index as the DEEPEST word it pops (`Script.md:174`), so the call site
+      // pushes the frame base FIRST and the arguments above it; the callee just pulls.
       expect(stream.sublist(0, entry), [
+        'PushImm 3',
         'Push 0',
         'Push 1',
         'Call $entry',
@@ -271,12 +275,12 @@ void main() {
         'Halt 0',
       ]);
       expect(stream.sublist(entry, entry + 4), [
-        'PushImm 3',
         'PullN 2',
         'Push 3',
         'Push 4',
+        'Add 2',
       ]);
-      expect(stream.sublist(entry + 4), ['Add 2', 'Return 0']);
+      expect(stream.sublist(entry + 4), ['Return 0']);
     });
 
     test('a `-` in a results list drops that word and keeps the count', () {
@@ -502,12 +506,14 @@ void main() {
       final result = _compile(text);
       expect(result.ok, isTrue, reason: result.diagnostics.join('\n'));
       final compiled = result.compiled!;
-      expect(compiled.functions.single.inCount, 2);
+      expect(compiled.functions.single.inCount, 3);
       expect(compiled.functions.single.outCount, 2);
       final stream = _stream(compiled);
       final call = stream.indexWhere((line) => line.startsWith('Call '));
-      // The argument is the source's two cells; the call leaves two, stored descending.
-      expect(stream.sublist(call - 2, call + 3), [
+      // The call site pushes the frame base (the `PullN` index, `Script.md:174`) and then the
+      // source's two cells; the call leaves two results, stored descending.
+      expect(stream.sublist(call - 3, call + 3), [
+        'PushImm 4',
         'Push 0',
         'Push 1',
         'Call ${compiled.functions.single.entry}',

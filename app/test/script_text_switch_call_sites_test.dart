@@ -111,13 +111,13 @@ void main() {
       );
       expect(result.ok, isTrue, reason: result.refusalText);
       expect(stream(result), [
+        'PushImm 1', // f's frame base: the PullN index, pushed before the argument
         'PushImm 0', // f(0): the argument, then the call
-        'Call 6',
+        'Call 7',
         'Store 0', // n
         'Halt 0',
         'PushConst 0', // one's body
         'Return 0',
-        'PushImm 1', // f's frame base
         'PullN 1', // mode into the frame
         'Push 1', // the selector
         'Store 2', // its own cell
@@ -125,13 +125,13 @@ void main() {
         'PushImm 0', // case 0
         'Equal 0',
         'If 17', // no match: the default body
-        'Call 4', // one()
+        'Call 5', // one()
         'Return 0',
         'Jump 19', // the arm ends here; no fall-through
         'PushImm 0', // default: return 0
         'Return 0',
       ]);
-      expect(bodies(result), ['one@4', 'f@6']);
+      expect(bodies(result), ['one@5', 'f@7']);
     });
 
     // The selector is evaluated once and stored, however many cases compare it (`:160`): one

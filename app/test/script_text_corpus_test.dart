@@ -132,8 +132,9 @@ const List<_Case> _cases = [
         'number y\n'
         'number z\n'
         'z = add(x, y)\n',
-    why: 'the compiled callee pulls its arguments into its frame (`PullN`), because a parameter '
-        'is a cell the body may read twice; the hand case adds the two pushed words directly',
+    why: 'the call site pushes the frame base (the index `PullN` reads as the deepest word) under '
+        'the arguments and the compiled callee pulls them all into its frame, because a parameter '
+        'is a cell the body may read twice; the hand case pushes the two words and adds them',
   ),
   _Case(
     'access_scalar',
@@ -386,8 +387,9 @@ void main() {
           expect(code, '3: Store cell 2 / Halt');
           expect(difference, 2);
         case 'call_two_args':
-          // The callee pulls its parameters into its frame; the hand case adds them in place.
-          expect(code, '5: PushImm imm 3 / Add count 2');
+          // The call site pushes the frame base under the arguments and the callee pulls them in;
+          // the hand case pushes the two words and adds them in place.
+          expect(code, '0: PushImm imm 3 / Push cell 0');
           expect(difference, 2);
         default:
           fail('no expectation for ${c.name}');
