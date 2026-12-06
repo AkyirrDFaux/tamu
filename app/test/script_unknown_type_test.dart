@@ -173,7 +173,9 @@ void main() {
       );
       expect(compiled.ok, isTrue, reason: compiled.refusalText);
       // ignore: avoid_print
-      print('--- fn bump(unknown p) -> unknown\n${listing(compiled.compiled!.image)}');
+      print(
+        '--- (unknown r) fn bump(unknown p):\n${listing(compiled.compiled!.image)}',
+      );
       final result = runScriptImage(compiled.compiled!.image, ticks: 8);
       expect(
         result.faultCode,
