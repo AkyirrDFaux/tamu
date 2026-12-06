@@ -244,24 +244,69 @@ void main() {
       expect(faultName(refused), 'SCRIPT_COMPILE_UINT32_RANGE');
     });
 
-    test('the operators it has are + and %, and each is pinned', () {
-      for (final source in [
-        'duty = duty + 1',
-        'duty = duty % 10',
+    test('+ and - are the arithmetic, both defined to wrap modulo 2^32', () {
+      // `Core/Services/ScriptInterp.h:441-442` computes Add/Subtract as
+      // `(uint32_t)((int32_t)Acc +/- (int32_t)X)`: 32-bit twos complement, which IS unsigned
+      // add/subtract modulo 2^32. So the wrap is the stated definition, not a silent one, and it
+      // is pinned at both ends of the range (card t_537d3062, G3).
+      for (final (source, initial, expected) in [
+        ('duty = duty + 1', '40', 41),
+        ('duty = duty + 1', '4294967295', 0),
+        ('duty = duty - 1', '40', 39),
+        ('duty = duty - 1', '0', 4294967295),
       ]) {
         final compiled = compilePlain(
           'duty := @Fan2.Duty\n'
-          'duty = 40\n'
+          'duty = $initial\n'
           '$source\n',
         );
-        expect(compiled.ok, isTrue, reason: '$source: ${compiled.refusalText}');
+        expect(compiled.ok, isTrue, reason: '$source from $initial: ${compiled.refusalText}');
         // ignore: avoid_print
-        print('--- $source\n${listing(compiled.image!)}');
+        print('--- $source (from $initial)\n${listing(compiled.image!)}');
+        final duty = fanDuty();
+        final result = runScriptImage(
+          compiled.image!,
+          fields: {duty.blockInfo: duty},
+          ticks: 8,
+        );
+        expect(result.faultCode, ScriptVmFault.none,
+            reason: 'faulted at instruction ${result.faultIp}');
+        expect(
+          result.fields[duty.blockInfo]!.single & 0xFFFFFFFF,
+          expected,
+          reason: '$source from $initial',
+        );
+        // ignore: avoid_print
+        print(
+          '--- $source from $initial stored the word 0x'
+          '${(result.fields[duty.blockInfo]!.single & 0xFFFFFFFF).toRadixString(16)} '
+          '(expected $expected)',
+        );
       }
-      // `-` wraps below zero, so it is REFUSED rather than defined to wrap; `*` and `/` are
-      // Q16.16 and would reinterpret the word.
+    });
+
+    test('% is refused between two uint32 values, naming the signed remainder', () {
+      // The dividend is ≥ 2^31 on purpose: at 40 the defect cannot exist. Host VM measurement of
+      // the refused lowering (signed `Modulo`, `ScriptInterp.h:401-416`): 3000000001 % 10 stored
+      // 0xFFFFFFFB (-5) where the unsigned remainder is 1, and % 7 stored -6 where it is 5.
+      final compiled = compilePlain(
+        'duty := @Fan2.Duty\n'
+        'duty = 3000000001\n'
+        'duty = duty % 10\n',
+      );
+      expect(compiled.ok, isFalse, reason: '`%` compiled');
+      // ignore: avoid_print
+      print('--- duty % 10 at 3000000001: ${compiled.refusalText}');
+      expect(faultName(compiled), 'SCRIPT_COMPILE_UINT32_RANGE');
+      expect(compiled.refusalText, contains('SIGNED'));
+      expect(compiled.refusalText, contains('3000000001'));
+      expect(compiled.refusalText, contains('-5'));
+    });
+
+    test('*, / and unary - are refused, and each names why', () {
+      // `*` and `/` are Q16.16 and would reinterpret the word; unary `-` is a negative value,
+      // which the type has no representation for.
       for (final (source, kind) in [
-        ('duty = duty - 1', 'SCRIPT_COMPILE_UINT32_RANGE'),
         ('duty = duty * 2', 'SCRIPT_COMPILE_UINT32_MIX'),
         ('duty = duty / 2', 'SCRIPT_COMPILE_UINT32_MIX'),
         ('duty = -duty', 'SCRIPT_COMPILE_UINT32_RANGE'),
@@ -278,20 +323,27 @@ void main() {
       }
     });
 
-    test('a mixed expression refuses with the conversion named', () {
-      final compiled = compilePlain(
-        'number n = 1\n'
-        'duty := @Fan2.Duty\n'
-        'duty = duty + n\n',
-      );
-      expect(compiled.ok, isFalse);
-      // ignore: avoid_print
-      print('--- duty + n: ${compiled.refusalText}');
-      expect(faultName(compiled), 'SCRIPT_COMPILE_UINT32_MIX');
-      expect(compiled.refusalText, contains('`uint32`'));
-      expect(compiled.refusalText, contains('`number`'));
-      expect(compiled.refusalText, contains('NumberToInt'));
-      expect(compiled.refusalText, contains('IntToNumber'));
+    test('a mixed expression refuses with the conversion named, for each other type', () {
+      // The body names `number`, `index`, `bool` and `colour`; one measurement each, so the
+      // enumeration is pinned rather than assumed.
+      for (final (declaration, expression, conversion) in [
+        ('number n = 1\n', 'duty = duty + n', 'NumberToInt'),
+        ('index i = 1\n', 'duty = duty + i', 'IntToNumber'),
+        ('bool b = true\n', 'duty = duty + b', 'ToBool'),
+        ('colour c = 0xFF000000\n', 'duty = duty + c', 'NumberToInt'),
+      ]) {
+        final compiled = compilePlain(
+          '$declaration'
+          'duty := @Fan2.Duty\n'
+          '$expression\n',
+        );
+        expect(compiled.ok, isFalse, reason: '$expression compiled');
+        // ignore: avoid_print
+        print('--- $expression: ${compiled.refusalText}');
+        expect(faultName(compiled), 'SCRIPT_COMPILE_UINT32_MIX');
+        expect(compiled.refusalText, contains('`uint32`'));
+        expect(compiled.refusalText, contains(conversion));
+      }
     });
 
     test('a uint32 is not a condition', () {
@@ -307,26 +359,26 @@ void main() {
       expect(compiled.refusalText, contains('uint32'));
     });
 
-    test('equality covers the whole range; an ordering past the signed top refuses', () {
+    test('equality is exact over the whole range; every ordering refuses', () {
+      // The runtime value is what the comparison reads, and it can be ≥ 2^31 whatever the
+      // literal is, so no literal bound makes ordering exact: the VM's comparison is signed 32-bit
+      // (`ScrOpLess`, `ScriptInterp.h:608`).
       final equal = compilePlain(
         'duty := @Fan2.Duty\n'
         'bool full = duty == 4294967295\n',
       );
       expect(equal.ok, isTrue, reason: equal.refusalText);
-      final ordered = compilePlain(
-        'duty := @Fan2.Duty\n'
-        'bool below = duty < 4294967295\n',
-      );
-      expect(ordered.ok, isFalse);
-      // ignore: avoid_print
-      print('--- duty < 4294967295: ${ordered.refusalText}');
-      expect(faultName(ordered), 'SCRIPT_COMPILE_UINT32_RANGE');
-      expect(ordered.refusalText, contains('2147483647'));
-      final inRange = compilePlain(
-        'duty := @Fan2.Duty\n'
-        'bool low = duty < 100\n',
-      );
-      expect(inRange.ok, isTrue, reason: inRange.refusalText);
+      for (final op in ['<', '<=', '>', '>=']) {
+        final ordered = compilePlain(
+          'duty := @Fan2.Duty\n'
+          'bool result = duty $op 100\n',
+        );
+        expect(ordered.ok, isFalse, reason: '`$op` compiled');
+        // ignore: avoid_print
+        print('--- duty $op 100: ${ordered.refusalText}');
+        expect(faultName(ordered), 'SCRIPT_COMPILE_UINT32_RANGE');
+        expect(ordered.refusalText, contains('signed'));
+      }
     });
   });
 

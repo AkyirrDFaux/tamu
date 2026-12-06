@@ -1468,15 +1468,6 @@ DataType _programDataType(ScriptType type) => switch (type.kind) {
 /// The top of a `uint32` cell: one raw 32-bit unsigned word (card t_537d3062, G3).
 const int scriptUint32Max = 0xFFFFFFFF;
 
-/// The top of the range the VM's comparisons ORDER, which is the signed reading of a cell.
-///
-/// `ScrOpLess` and its three siblings cast both operands to `int32_t`
-/// (`Core/Services/ScriptInterp.h:608`), so a `uint32` above 2147483647 compares as negative.
-/// Equality is exact over the whole unsigned range; an ORDERING against a literal above this is
-/// refused, because the literal's value is known and the instruction cannot order it (card
-/// t_537d3062, G3).
-const int scriptUint32OrderMax = 0x7FFFFFFF;
-
 /// The word a `uint32` literal names, or a [ScriptCompileFault.uint32Range] refusal naming the
 /// value it cannot hold.
 ///
@@ -2387,33 +2378,31 @@ class _ProgramEmitter {
     ScriptCompileFault.uint32Mix,
     expression.line,
     '`${expression.opText}` mixes `uint32` with `${_representationName(other)}`: a `uint32` cell '
-    'holds a raw 32-bit unsigned word and a `${_representationName(other)}` holds its own '
+    'holds a raw 32-bit unsigned word and '
+    "${other == DataType.integer ? 'an' : 'a'} `${_representationName(other)}` holds its own "
     'representation, and no expression converts between them (the conversion would be '
     '${other == DataType.number || other == DataType.colour ? '`NumberToInt`/`IntToNumber`' : other == DataType.bool_ ? '`ToBool`' : '`IntToNumber`'}). '
     'Write both operands as `uint32` - a `uint32` variable or a literal in 0..4294967295',
   );
 
-  /// An ORDERING against a literal above 2147483647 is refused: the VM compares cells as signed
-  /// 32-bit (`ScrOpLess`, `Core/Services/ScriptInterp.h:608`), so such a literal would order as a
-  /// negative number. Equality is exact over the whole unsigned range and is not refused (card
-  /// t_537d3062, G3).
+  /// An ORDERING between `uint32` values is refused: the VM compares cells as signed 32-bit
+  /// (`ScrOpLess`, `Core/Services/ScriptInterp.h:608`), so any value at or above 2147483648 orders
+  /// as negative - and a variable's value is not known at compile time, so no literal bound makes
+  /// the comparison exact. Equality compares the raw words and is exact over 0..4294967295, so it
+  /// is the comparison the type has (card t_537d3062, G3).
   void _checkUint32Ordering(ScriptBinary expression) {
     if (expression.op == ScriptBinaryOp.equal ||
         expression.op == ScriptBinaryOp.notEqual) {
       return;
     }
-    for (final side in [expression.left, expression.right]) {
-      if (side is! ScriptLiteral) continue;
-      final value = side.number;
-      if (value == null || value <= scriptUint32OrderMax) continue;
-      throw ScriptCompileRefused(
-        ScriptCompileFault.uint32Range,
-        expression.line,
-        'the literal ${side.source} is above 2147483647, and `${expression.opText}` orders a '
-        '`uint32` with the VM\'s signed 32-bit comparison, so it would read as negative: compare '
-        'it with `==`/`!=`, which are exact over 0..4294967295, or order it below 2147483648',
-      );
-    }
+    throw ScriptCompileRefused(
+      ScriptCompileFault.uint32Range,
+      expression.line,
+      '`${expression.opText}` between `uint32` values is refused: the VM orders cells with a '
+      'signed 32-bit comparison, so a value at or above 2147483648 reads as negative - '
+      '4294967295 would order below 0. `==` and `!=` compare the raw words and are exact over '
+      '0..4294967295 (Script Language.md "Types")',
+    );
   }
 
   // -- values ---------------------------------------------------------------------------------
@@ -2545,19 +2534,33 @@ class _ProgramEmitter {
             ScriptCompileFault.uint32Mix,
             expression.line,
             '`${expression.opText}` between `uint32` values is refused: `Multiply` and `Divide` '
-            'are Q16.16, so they would reinterpret the raw 32-bit word. `+` and `%` are the '
-            'arithmetic a `uint32` has (Script Language.md "Types")',
+            'are Q16.16, so they would reinterpret the raw 32-bit word. `+` and `-` are the '
+            'arithmetic a `uint32` has, both defined to wrap modulo 2^32 (Script Language.md '
+            '"Types")',
           );
         }
         // The fixed-point words read Q16.16 (`Script.md:121-122`).
         representation = DataType.number;
       case ScriptBinaryOp.modulo:
-        // `%` is the VM's `Modulo`: the remainder of the two cells' own 32-bit words, so two
-        // `index` operands keep their representation and anything else is Q16.16
-        // (`Script.md:113`; the remainder of two Q16.16 words is the Q16.16 remainder). Two
-        // `uint32` operands keep the type, and the remainder is below the divisor (card
-        // t_537d3062, G3).
-        representation = uint32 ?? _arithmeticRepresentation(expression, ctx, want);
+        // `%` is the VM's `Modulo`: the SIGNED 32-bit remainder of the two cells as integers
+        // (`Core/Services/ScriptInterp.h:35`, `:401-416`), so two `index` operands keep their
+        // representation and anything else is Q16.16 (`Script.md:113`; the remainder of two
+        // Q16.16 words is the Q16.16 remainder). It is refused between two `uint32` values: for a
+        // dividend at or above 2147483648 the signed remainder is not the unsigned one - a
+        // `uint32` holding 3000000001 stored -5 for `% 10` and -6 for `% 7`, silently - so the
+        // operator would be wrong for half the type's range (card t_537d3062, G3).
+        if (uint32 != null) {
+          throw ScriptCompileRefused(
+            ScriptCompileFault.uint32Range,
+            expression.line,
+            '`%` between `uint32` values is refused: `Modulo` is the SIGNED 32-bit remainder of '
+            'the two cells, so above 2147483647 it is not the unsigned remainder - a `uint32` '
+            'holding 3000000001 stores 0xFFFFFFFB (-5) for `% 10` and -6 for `% 7`, with no fault. '
+            '`+` and `-` are the arithmetic a `uint32` has, both defined to wrap modulo 2^32 '
+            '(Script Language.md "Types")',
+          );
+        }
+        representation = _arithmeticRepresentation(expression, ctx, want);
       case ScriptBinaryOp.add:
       case ScriptBinaryOp.subtract:
         representation = uint32 ?? _arithmeticRepresentation(expression, ctx, want);
@@ -2600,13 +2603,19 @@ class _ProgramEmitter {
     into.add(expression);
   }
 
-  /// The representation a `+`/`-`/`%` over a `uint32` operand must use, or null when neither
-  /// operand is a `uint32`.
+  /// The representation a `+`, `-`, `%`, `*` or `/` over a `uint32` operand must use, or null when
+  /// neither operand is a `uint32`.
   ///
-  /// The rules are the type's own (card t_537d3062, G3): `+` is the 32-bit add and `%` the raw
-  /// remainder, so both are allowed with a whole literal or another `uint32`; `-` is refused
-  /// outright because it can fall below zero, which a `uint32` has no value for; and a `number`,
-  /// `index`, `bool` or `colour` operand is refused with the conversion named.
+  /// The rules are the type's own (card t_537d3062, G3), and the line between them is what the VM
+  /// computes in 32-bit twos complement, which is the unsigned operation itself, and what it reads
+  /// as signed:
+  ///
+  ///  * `+` and `-` are ALLOWED and defined to wrap modulo 2^32 - `ScriptInterp.h:441-442` computes
+  ///    `(uint32_t)((int32_t)Acc +/- (int32_t)X)`, which is unsigned add/subtract mod 2^32, so
+  ///    4294967295 + 1 stores 0 and 0 - 1 stores 0xFFFFFFFF. Each is pinned by a test.
+  ///  * `%` is refused (the VM's `Modulo` is the signed remainder), and `*`/`/` are refused
+  ///    (Q16.16); the switch in [_binaryValue] states each.
+  ///  * an `number`, `index`, `bool` or `colour` operand is refused with the conversion named.
   DataType? _uint32Arithmetic(ScriptBinary expression, _Ctx ctx) {
     final left = _representationOf(expression.left, ctx);
     final right = _representationOf(expression.right, ctx);
@@ -2614,14 +2623,6 @@ class _ProgramEmitter {
     final other = left == DataType.uint32 ? right : left;
     if (other != null && other != DataType.uint32) {
       _refuseMix(expression, other);
-    }
-    if (expression.op == ScriptBinaryOp.subtract) {
-      throw ScriptCompileRefused(
-        ScriptCompileFault.uint32Range,
-        expression.line,
-        '`-` between `uint32` values is refused: the result can fall below zero, and a `uint32` '
-        'cell holds 0 to 4294967295, so it would wrap. `+` and `%` are the operators it has',
-      );
     }
     return DataType.uint32;
   }

@@ -928,13 +928,35 @@ class _Analyzer {
       return;
     }
     switch (binary.op) {
+      // `+` and `-` are the arithmetic a `uint32` has: the VM computes them in 32-bit twos
+      // complement (`ScriptInterp.h:441-442`), which is unsigned add/subtract modulo 2^32, so
+      // the result is the type's own value - no check is needed.
+      case ScriptBinaryOp.add:
       case ScriptBinaryOp.subtract:
+      case ScriptBinaryOp.equal:
+      case ScriptBinaryOp.notEqual:
+        break;
+      case ScriptBinaryOp.modulo:
         _error(
           ScriptDiagnostics.uint32Range,
           binary.line,
           binary.column,
-          '`-` between `uint32` values is refused: the result can fall below zero, and a `uint32` '
-          'cell holds 0 to 4294967295, so it would wrap. `+` and `%` are the operators it has '
+          '`%` between `uint32` values is refused: `Modulo` is the SIGNED 32-bit remainder of '
+          'the two cells, so above 2147483647 it is not the unsigned remainder - a `uint32` '
+          'holding 3000000001 stores 0xFFFFFFFB (-5) for `% 10` and -6 for `% 7`, with no '
+          'fault. `+` and `-` are the arithmetic a `uint32` has (card t_537d3062)',
+        );
+      case ScriptBinaryOp.less:
+      case ScriptBinaryOp.lessEqual:
+      case ScriptBinaryOp.greater:
+      case ScriptBinaryOp.greaterEqual:
+        _error(
+          ScriptDiagnostics.uint32Range,
+          binary.line,
+          binary.column,
+          '`${binary.opText}` between `uint32` values is refused: the VM orders cells with a '
+          'signed 32-bit comparison, so a value at or above 2147483648 reads as negative. `==` '
+          'and `!=` compare the raw words and are exact over 0..4294967295 '
           '(card t_537d3062)',
         );
       case ScriptBinaryOp.multiply:
@@ -944,7 +966,7 @@ class _Analyzer {
           binary.line,
           binary.column,
           '`${binary.opText}` between `uint32` values is refused: `Multiply` and `Divide` are '
-          'Q16.16, so they would reinterpret the raw 32-bit word. `+` and `%` are the arithmetic '
+          'Q16.16, so they would reinterpret the raw 32-bit word. `+` and `-` are the arithmetic '
           'a `uint32` has (card t_537d3062)',
         );
       default:
