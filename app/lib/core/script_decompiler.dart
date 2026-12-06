@@ -32,20 +32,34 @@
 ///     table's `BlockInfo`/length is the address. An alias the block names becomes `name :=
 ///     @Block.Field`; a record with an empty name becomes the inline store the language writes for
 ///     it (`@Block.Field = value`), so the block comes back byte for byte.
-///  2. **Cells and constants** - the cell space becomes `number`/`vector<n>` declarations at the
-///     offsets the body uses (`c0`, `c1`, `c2` for a 7-cell run, ...), and every data word becomes
-///     a `const number` in the data section's own order, so a `PushConst` names the same word at
-///     the same offset. A run of cells a container access covers is ONE `vector<n>` declaration,
-///     never seven scalars.
-///  3. **Straight-line code** - one statement per instruction cluster, postfix to infix, stores and
-///     loads as assignments.
-///  4. **Branches** - an `If` whose body ends in a `Jump` past its target is `if (...) : ... else:
-///     ...`; an `If` whose target follows its body is `if (...) : ...`. A `While` whose exit is its
-///     target and whose last instructions are the compiler's own `Yield`/`Jump` back edge is a
-///     `while (...) :` loop.
-///  5. **What cannot be recovered is not invented** - an instruction the language cannot state
+///  2. **Names** - the image states cells and data words by index, so a name is the reader's.
+///     Three sources, in order of authority ([_Synthesis._planNames]): the description block's own
+///     `cell`/`constant` records (the author's name, when the body carries one); the role the
+///     instruction stream gives the value (a bound on a field, the level a field is set to, the
+///     step of a counter, the cell a loop assigns from a field and compares with it); and an index
+///     last, only when nothing else applies. `k0`/`c0` are the last resort, never the default.
+///  3. **Types** - back-propagated from the outputs (Owner ruling, 2026-12-06): a cell assigned
+///     from a field takes the field's own `ValueInfo` type when the caller supplies the register
+///     metadata ([decompileScriptBody]'s `fieldTypes`), a cell read through a conversion is an
+///     `index`, and a value nothing types is declared `unknown` - never a guessed `number`. A
+///     constant is always `number`, because a data word IS a Q16.16 number (`Script.md`, data
+///     section). Where the language does not accept `unknown` yet, the plain `number` is written
+///     and [ScriptDecompile.notes] says so.
+///  4. **Declarations carry their initial value** - `unknown previousLux = 0`, not `number c0`
+///     followed by `c0 = 0`.
+///  5. **Flow as written** - a block ends by dedent, so a trailing `Halt` is not written as `end`;
+///     a `While` that is a `for` in the source (a counter initialised to a literal, tested at the
+///     header, stepped at the back edge) comes back as `for`; an `else` arm that opens with an
+///     `If` ending where its parent ends is one `else if`.
+///  6. **What cannot be recovered is not invented** - an instruction the language cannot state
 ///     (`CallLib`, `WaitUntil`, `Transform`, `Copy`, a local function's body) names the offset and
 ///     offers no text. So does an image whose round trip does not hold.
+///
+/// **A readable form is a candidate, not a promise.** The readable text is measured first; when it
+/// does not reproduce the body the plain text (the pre-2026-12-06 shape: `number c0` + `c0 = 0`, a
+/// trailing `end`, the jump-shaped loop) is measured, and [ScriptDecompile.notes] names the first
+/// instruction that differed. The gate never moves: no text is offered that compiles to other
+/// bytes.
 library;
 
 import 'script_compiler.dart';
@@ -55,6 +69,7 @@ import 'script_description.dart';
 import 'script_disassembler.dart';
 import 'script_draft.dart' show ScriptFieldBinding;
 import 'script_emitter.dart' show ScriptEmitRefused;
+import 'script_lexer.dart' show scriptTypeNamed;
 import 'sha256.dart';
 import 'types.dart' show DataType;
 
@@ -310,9 +325,16 @@ class ScriptDecompile {
 /// metadata supplies it, and then a keyed access is written by the entry's NAME
 /// (`@Block.Field.Size`, card t_74c7dd6f) instead of by its index. Without it the index is written:
 /// still exact, because a key is part of the address, but not the spelling the contract prefers.
+///
+/// [fieldTypes] is the second fact the image does not carry: a field's own `ValueInfo` data type
+/// (`DataType.value`), by the same field address. A cell assigned from that field then takes the
+/// field's type, which is the back-propagation the Owner ruling of 2026-12-06 asks for ("for types
+/// our best guess comes from the bindings"). Without it a value nothing else types is declared
+/// `unknown` rather than guessed as `number`.
 ScriptDecompile decompileScriptBody(
   List<int> image, {
   Map<int, int> dictTypes = const {},
+  Map<int, int> fieldTypes = const {},
 }) {
   final bodySha256 = sha256Hex(image);
   ScriptDecompile refused(String name, String message,
@@ -386,75 +408,189 @@ ScriptDecompile decompileScriptBody(
     );
   }
 
-  final synthesis = _Synthesis(
-    disassembly: disassembly,
-    description: description,
-    dictTypes: dictTypes,
-  );
-  final built = synthesis.run();
-  if (built.refusal != null) {
-    return refused(
-      built.refusal!.name,
-      built.refusal!.message,
-      instruction: built.refusal!.instruction,
-      byteOffset: built.refusal!.byteOffset,
+  // The forms the document is written in, most readable first. Each is measured; the first that
+  // reproduces the body is the text, and every earlier one that failed is named in `notes` with
+  // the instruction where it diverged. `unknown` is only offered when the parser accepts the type.
+  final acceptsUnknown = scriptTypeNamed('unknown', const {}) != null;
+  final forms = <_Form>[
+    if (acceptsUnknown)
+      const _Form(readable: true, spellUnknown: true, label: 'the readable form'),
+    _Form(
+      readable: true,
+      spellUnknown: false,
+      label: acceptsUnknown
+          ? 'the readable form, spelling an unknown value as number'
+          : 'the readable form',
+    ),
+    const _Form(readable: false, spellUnknown: false, label: 'the plain form'),
+  ];
+  final properties = header.properties;
+  final demoted = <String>[];
+  ScriptDecompileRefusal? firstRefusal;
+  for (final form in forms) {
+    final synthesis = _Synthesis(
+      disassembly: disassembly,
+      description: description,
+      readable: form.readable,
+      spellUnknown: form.spellUnknown,
+      dictTypes: dictTypes,
+      fieldTypes: fieldTypes,
+    );
+    final built = synthesis.run();
+    if (built.refusal != null) {
+      firstRefusal ??= ScriptDecompileRefusal(
+        name: built.refusal!.name,
+        message: built.refusal!.message,
+        instruction: built.refusal!.instruction,
+        byteOffset: built.refusal!.byteOffset,
+      );
+      demoted.add(
+        '${form.label} cannot be built - ${built.refusal!.message}'
+        '${built.refusal!.instruction == null ? '' : ' (instruction '
+                  '${built.refusal!.instruction})'} - so this text is the plain form',
+      );
+      continue;
+    }
+    final text = built.text!;
+    final lowering = verifyScriptRoundTrip(
+      image: image,
+      text: text,
+      fields: synthesis.fields,
+      properties: properties,
+    );
+    final optimized = verifyScriptRoundTrip(
+      image: image,
+      text: text,
+      fields: synthesis.fields,
+      properties: properties,
+      optimize: true,
+    );
+    final ScriptDecompileDoor? door;
+    if (lowering.matches) {
+      door = ScriptDecompileDoor.lowering;
+    } else if (optimized.matches) {
+      door = ScriptDecompileDoor.optimized;
+    } else {
+      door = null;
+    }
+    if (door == null) {
+      demoted.add(_demotion(form, lowering, optimized, disassembly));
+      continue;
+    }
+    return ScriptDecompile(
+      bodyLength: image.length,
+      bodySha256: bodySha256,
+      text: text,
+      reproducedBy: door,
+      reportedSha256: door == ScriptDecompileDoor.lowering
+          ? lowering.compiledSha256
+          : optimized.compiledSha256,
+      optimizedSha256: optimized.matches ? null : optimized.compiledSha256,
+      notes: [...built.notes, ...demoted],
     );
   }
-  final text = built.text!;
-  final properties = header.properties;
-
+  if (firstRefusal != null && demoted.isEmpty) {
+    return refused(
+      firstRefusal.name,
+      firstRefusal.message,
+      instruction: firstRefusal.instruction,
+      byteOffset: firstRefusal.byteOffset,
+    );
+  }
+  // Nothing reproduced the body. The verdict names the first divergent instruction of the plain
+  // form - the form with the fewest choices in it, so the divergence is the body's own shape.
+  final plainSynthesis = _Synthesis(
+    disassembly: disassembly,
+    description: description,
+    readable: false,
+    spellUnknown: false,
+    dictTypes: dictTypes,
+    fieldTypes: fieldTypes,
+  );
+  final plain = plainSynthesis.run();
+  if (plain.refusal != null) {
+    return refused(
+      plain.refusal!.name,
+      plain.refusal!.message,
+      instruction: plain.refusal!.instruction,
+      byteOffset: plain.refusal!.byteOffset,
+    );
+  }
   final lowering = verifyScriptRoundTrip(
     image: image,
-    text: text,
-    fields: synthesis.fields,
+    text: plain.text!,
+    fields: plainSynthesis.fields,
     properties: properties,
   );
   final optimized = verifyScriptRoundTrip(
     image: image,
-    text: text,
-    fields: synthesis.fields,
+    text: plain.text!,
+    fields: plainSynthesis.fields,
     properties: properties,
     optimize: true,
   );
-  final ScriptDecompileDoor? door;
-  if (lowering.matches) {
-    door = ScriptDecompileDoor.lowering;
-  } else if (optimized.matches) {
-    door = ScriptDecompileDoor.optimized;
-  } else {
-    door = null;
-  }
-  if (door == null) {
-    final diverged = lowering.firstDivergence ?? optimized.firstDivergence;
-    final at = diverged ?? 0;
-    final instruction = at < disassembly.instructions.length
-        ? disassembly.instructions[at]
-        : null;
-    final why = lowering.refusalText ?? optimized.refusalText;
-    return refused(
-      ScriptDecompileRefusal.roundTrip,
-      diverged == null && why != null
-          ? 'the text the body was read as does not compile: $why'
-          : 'the text the body was read as compiles to a different image, first differing at '
-                'instruction $at'
-                '${instruction == null ? '' : ' (${instruction.mnemonic} '
-                          '${instruction.parameterText})'}'
-                '${why == null ? '' : '; the lowering says $why'}',
-      instruction: instruction?.index,
-      byteOffset: instruction?.byteOffset,
-    );
-  }
-  return ScriptDecompile(
-    bodyLength: image.length,
-    bodySha256: bodySha256,
-    text: text,
-    reproducedBy: door,
-    reportedSha256: door == ScriptDecompileDoor.lowering
-        ? lowering.compiledSha256
-        : optimized.compiledSha256,
-    optimizedSha256: optimized.matches ? null : optimized.compiledSha256,
-    notes: built.notes,
+  final diverged = lowering.firstDivergence ?? optimized.firstDivergence;
+  final at = diverged ?? 0;
+  final instruction = at < disassembly.instructions.length
+      ? disassembly.instructions[at]
+      : null;
+  final why = lowering.refusalText ?? optimized.refusalText;
+  return refused(
+    ScriptDecompileRefusal.roundTrip,
+    diverged == null && why != null
+        ? 'the text the body was read as does not compile: $why'
+        : 'the text the body was read as compiles to a different image, first differing at '
+              'instruction $at'
+              '${instruction == null ? '' : ' (${instruction.mnemonic} '
+                        '${instruction.parameterText})'}'
+              '${why == null ? '' : '; the lowering says $why'}',
+    instruction: instruction?.index,
+    byteOffset: instruction?.byteOffset,
   );
+}
+
+/// One sentence saying what a form that did not reproduce the body lost, and where.
+String _demotion(
+  _Form form,
+  ScriptRoundTrip lowering,
+  ScriptRoundTrip optimized,
+  ScriptDisassembly disassembly,
+) {
+  final diverged = lowering.firstDivergence ?? optimized.firstDivergence;
+  final why = lowering.refusalText ?? optimized.refusalText;
+  final String where;
+  if (diverged == null) {
+    where = why == null ? 'it compiled' : 'it does not compile ($why)';
+  } else {
+    final instruction = diverged < disassembly.instructions.length
+        ? disassembly.instructions[diverged]
+        : null;
+    where = 'instruction $diverged'
+        '${instruction == null ? '' : ' (${instruction.mnemonic}'
+                  '${instruction.parameterText.isEmpty ? '' : ' ${instruction.parameterText}'})'}';
+  }
+  return '${form.label} does not reproduce the body - it differs first at $where - so this '
+      'text is the plain form';
+}
+
+/// One way of writing the recovered document: the readable grammar of the language, or the plain
+/// instruction-per-statement shape. See the library note on why both are measured.
+class _Form {
+  const _Form({
+    required this.readable,
+    required this.spellUnknown,
+    required this.label,
+  });
+
+  /// Dedent blocks, `for`, `else if`, declarations with their initial value, no trailing `end`.
+  final bool readable;
+
+  /// Declare a value whose type the stream does not fix as `unknown` (`Script Language.md`, card
+  /// t_e3198576) rather than `number`.
+  final bool spellUnknown;
+
+  /// How the form is named in a demotion note.
+  final String label;
 }
 
 // ---------------------------------------------------------------------------
@@ -462,17 +598,26 @@ ScriptDecompile decompileScriptBody(
 // ---------------------------------------------------------------------------
 
 /// One body cell or a run of them: the declaration the text states for it.
+///
+/// [name] and [type] are assigned by the planning pass ([_Synthesis._planNames],
+/// [_Synthesis._planTypes]); `c$base`/`number` are only what stands there before planning runs.
 class _Slot {
-  const _Slot(this.base, this.cells);
+  _Slot(this.base, this.cells)
+    : name = 'c$base',
+      type = cells > 1 ? 'vector<$cells>' : 'number';
 
   final int base;
   final int cells;
 
+  /// The name the declaration and every reference states.
+  String name;
+
+  /// The type the declaration states: `vector<n>` for a run, else a scalar type word.
+  String type;
+
   bool get isContainer => cells > 1;
 
-  String get name => 'c$base';
-
-  String typed() => isContainer ? 'vector<$cells> $name' : 'number $name';
+  String typed() => isContainer ? 'vector<$cells> $name' : '$type $name';
 }
 
 /// One link, as the description block and the binding part state it.
@@ -578,8 +723,10 @@ class _Open {
   /// Index the block closes at (exclusive).
   final int end;
 
-  /// For an `if`: the `Jump` that ends the then arm and skips the else arm.
-  final int? jumpAt;
+  /// For an `if`: the `Jump` that ends the then arm and skips the else arm. A first `if` that
+  /// becomes the parent's `else if` hands its own arm's `Jump` to the parent block, so the field is
+  /// the one piece of an open block the walk adjusts.
+  int? jumpAt;
 
   /// For a loop: the `Jump` at the back edge.
   final int? backEdge;
@@ -592,11 +739,26 @@ class _Synthesis {
   _Synthesis({
     required this.disassembly,
     required this.description,
+    this.readable = true,
+    this.spellUnknown = false,
     this.dictTypes = const {},
+    this.fieldTypes = const {},
   });
 
   final ScriptDisassembly disassembly;
   final ScriptDescription? description;
+
+  /// True when the text is written the way the language is written: dedent blocks, `for`, `else
+  /// if`, a declaration carrying its initial value, and no trailing `end`.
+  final bool readable;
+
+  /// True when a value whose type the stream does not fix is declared `unknown` rather than
+  /// `number`.
+  final bool spellUnknown;
+
+  /// A field's `ValueInfo` data type by field address, when the caller has the register metadata:
+  /// a cell assigned from that field takes the field's own type.
+  final Map<int, int> fieldTypes;
 
   /// The dict type of each dictionary field, by its field address (a `BlockInfo` with the key byte
   /// cleared), when the caller knows it (`@Block.Field.Size`, card t_74c7dd6f).
@@ -636,11 +798,45 @@ class _Synthesis {
   /// The `While` shapes, by the `While` instruction's index.
   final Map<int, _WhileShape> whileShapes = {};
 
+  /// The `for` shapes the readable form writes, by the `While` instruction's index.
+  final Map<int, _ForShape> forShapes = {};
+
+  /// For an `If` that opens an `else` arm: the `If` whose arm it is, so the two are one `else if`.
+  final Map<int, int> elseIfOf = {};
+
+  /// The `Jump` indices that end a then arm whose else arm opens an `else if`: the walk writes no
+  /// `else:` line there, because the nested `If` writes `else if (...)` itself.
+  final Set<int> collapsedJumps = {};
+
+  /// The slot bases a `for` header declares, so they are not declared at the top as well.
+  final Set<int> forCounters = {};
+
+  /// The stack slot base a `for`'s step assignment stores to, by the `Store` instruction index.
+  final Map<int, int> forStepStore = {};
+
+  /// The value each slot is declared with, by slot base: a store the body makes in its prologue,
+  /// written as the declaration's initialiser instead of a statement of its own.
+  final Map<int, String> slotInit = {};
+
+  /// The first instruction the walk states: the instructions before it were folded into the
+  /// declarations.
+  int _start = 0;
+
+  /// The `for` headers the walk has written, innermost last: each cannot be completed until the
+  /// assignment that steps its counter is reached.
+  final List<_ForPending> _pendingFors = [];
+
   _Built run() {
     final refusal = _prepare();
     if (refusal != null) return _Built(refusal: refusal);
     _planSlots();
     _planControl();
+    _planForShapes();
+    _planElseIf();
+    _planCellNames();
+    _planConstantNames();
+    _planTypes();
+    _planPrologue();
     _emitDeclarations();
     final built = _walk();
     if (built != null) return _Built(refusal: built);
@@ -981,14 +1177,475 @@ class _Synthesis {
     }
   }
 
+  // -- names, types, flow -------------------------------------------------------------------
+
+  /// Names every slot from the role the instruction stream gives it.
+  ///
+  /// Authority first: the description block's own `cell` records are the author's names, and a
+  /// body that carries them is named exactly as it was written. Otherwise the role decides, and a
+  /// bare index is the last resort - `c0` says nothing, while `previousLux` says the cell a loop
+  /// assigns from `lux` and compares with it.
+  void _planCellNames() {
+    final recorded = <int, String>{};
+    final names = description?.cellNames;
+    if (names != null) {
+      for (final entry in names.entries) {
+        if (_writableName(entry.value)) recorded[entry.key] = entry.value;
+      }
+    }
+    for (final slot in slots) {
+      final fromBlock = recorded[slot.base];
+      final facts = _SlotUse.read(this, slot);
+      slotUse[slot.base] = facts;
+      if (fromBlock != null) {
+        slot.name = _unique(fromBlock, 'c${slot.base}');
+        continue;
+      }
+      if (forCounters.contains(slot.base)) {
+        // A counter the `for` header declares: the loop's own index, named for that role.
+        slot.name = _unique('loopIndex', 'c${slot.base}');
+        continue;
+      }
+      slot.name = _unique(_slotRole(slot, facts), 'c${slot.base}');
+    }
+  }
+
+  /// What each slot's stores say about it, by slot base: the reading the names come from, kept so
+  /// the constant names can ask the same question (is this cell's arithmetic stepped?).
+  final Map<int, _SlotUse> slotUse = {};
+
+  /// The role-derived name of one slot, from [_SlotUse]'s reading of its stores.
+  String _slotRole(_Slot slot, _SlotUse facts) {
+    if (slot.isContainer) {
+      // A run is filled by one container access, not by a store of a single field: the read move
+      // that covers the whole run is what names it.
+      for (final move in moves.values) {
+        if (move.read != null &&
+            move.cellBase == slot.base &&
+            move.cells == slot.cells) {
+          return '${move.read!.written}Value';
+        }
+      }
+      final alias = facts.alias;
+      if (alias != null) return '${alias}Value';
+      return 'value${slot.base}';
+    }
+    final alias = facts.alias;
+    if (alias != null) {
+      // A cell a loop fills from a field and compares with that same field holds the earlier
+      // reading: `lux == previousLux` is what `ReadField; Push cell; Equal` states.
+      return facts.comparesWithAlias ? 'previous${_capitalised(alias)}' : '${alias}Value';
+    }
+    if (facts.elementOf != null) {
+      final owner = slotOf[facts.elementOf!]?.name ?? 'c${facts.elementOf}';
+      return '${owner}Element${facts.element}';
+    }
+    final scaled = facts.scaledSource;
+    if (scaled != null) return '${scaled}Term';
+    // A counter that is zeroed, stepped by a constant and tested against another constant is a run
+    // of consecutive passes; one that is only stepped is still a count.
+    if (facts.selfStep && facts.zeroed && facts.comparedWithConstant) {
+      return 'passStreak';
+    }
+    if (facts.selfStep) return 'stepCount';
+    // A value the body adds another cell to each pass is a running total, unless it is also
+    // bounded by a constant - then it is a position the loop steps and tests.
+    if (facts.selfCell) {
+      return facts.comparedWithConstant ? 'phase' : 'runningTotal';
+    }
+    if (facts.onlySignedConstants && facts.constantStore && facts.negatedStore) {
+      return 'direction';
+    }
+    return 'value${slot.base}';
+  }
+
+  /// Names every data word, from the same authority: the description block's `constant` records,
+  /// then the role, then an index.
+  ///
+  /// The role is the one a reader would give the word from the line it stands in: the bound a
+  /// value is compared against (`luxCeiling`, `luxFloor`), the level a field is set to
+  /// (`brightnessHigh`/`brightnessLow`, ordered by value), the step a counter adds
+  /// (`passStreakStep`), or the factor an expression scales by (`driftScale`).
+  void _planConstantNames() {
+    final recorded = description?.constantNames ?? const <int, String>{};
+    final byWord = <int, String>{};
+    // The words pushed straight into one field, so a set of levels can be ordered by value.
+    final storedInto = <int, List<int>>{};
+    final instructions = disassembly.instructions;
+    for (var i = 0; i < instructions.length; i++) {
+      final instruction = instructions[i];
+      if (instruction.mnemonic != 'PushConst') continue;
+      final word = instruction.resolved;
+      if (word == null) continue;
+      if (byWord.containsKey(word)) continue;
+      final next = _skipForward(instructions, i + 1);
+      if (next >= instructions.length) continue;
+      // `-K` is the same constant stated with a sign, so a `Negate` between the word and its
+      // consumer does not hide the role: `x <= -K` still bounds x.
+      var consumerAt = next;
+      if (instructions[consumerAt].mnemonic == 'Negate') {
+        consumerAt = _skipForward(instructions, consumerAt + 1);
+        if (consumerAt >= instructions.length) continue;
+      }
+      final consumer = instructions[consumerAt].mnemonic;
+      final below = _valueBelow(this, i);
+      final belowName = below == null ? null : _valueLabel(this, below);
+      switch (consumer) {
+        case 'Less':
+        case 'LessOrEqual':
+          if (belowName != null) byWord[word] = '${belowName}Ceiling';
+          break;
+        case 'Greater':
+        case 'GreaterOrEqual':
+          if (belowName != null) byWord[word] = '${belowName}Floor';
+          break;
+        case 'Equal':
+        case 'NotEqual':
+          if (belowName != null) byWord[word] = '${belowName}Match';
+          break;
+        case 'WriteField':
+          final link = links[_accessLink(instructions[consumerAt].parameterWord)];
+          if (link != null) {
+            storedInto.putIfAbsent(link.index, () => []).add(word);
+            // Classified, with no role of its own yet: the field's levels are named below, as a
+            // set, because which one is "high" is a fact about the whole set.
+            byWord[word] = '';
+          }
+          break;
+        case 'Add':
+        case 'Subtract':
+          // `x = x + K` / `x = x - K`: the constant is the cell's own step.
+          final after = _skipForward(instructions, consumerAt + 1);
+          final target = after < instructions.length &&
+                  instructions[after].mnemonic == 'Store'
+              ? instructions[after].resolved
+              : null;
+          if (below != null && below.cell != null && target == below.cell) {
+            byWord[word] = '${_valueLabel(this, below)}Step';
+          }
+          break;
+        case 'Multiply':
+        case 'Divide':
+          if (belowName != null) byWord[word] = '${_withoutElement(belowName)}Scale';
+          break;
+        case 'Store':
+          // The constant IS the value the store writes, so the cell it lands in names it: a step
+          // when that cell adds a constant to itself, a level when it is simply set to it.
+          final target = instructions[consumerAt].resolved;
+          if (target != null) {
+            final stepped = slotUse[target]?.selfStep ?? false;
+            byWord[word] =
+                '${_cellRef(target)}${stepped ? 'Step' : 'Level'}';
+          }
+          break;
+        case 'Push':
+        case 'ReadField':
+          // `K * value`: the constant is the multiplier, and the value above it is the subject.
+          final then = _skipForward(instructions, consumerAt + 1);
+          final above = _valueOf(this, next);
+          final aboveName = above == null ? null : _valueLabel(this, above);
+          if (aboveName != null &&
+              then < instructions.length &&
+              (instructions[then].mnemonic == 'Multiply' ||
+                  instructions[then].mnemonic == 'Divide')) {
+            byWord[word] = '${_withoutElement(aboveName)}Scale';
+          }
+          break;
+      }
+    }
+    // A set of levels one field is set to is ordered by value: the largest is the high end.
+    for (final entry in storedInto.entries) {
+      final link = links[entry.key];
+      if (link == null) continue;
+      final words = entry.value.toSet().toList()
+        ..sort(
+          (a, b) => disassembly.dataWords[b]
+              .toSigned(32)
+              .compareTo(disassembly.dataWords[a].toSigned(32)),
+        );
+      final field = _fieldShort(link);
+      for (var i = 0; i < words.length; i++) {
+        final name = switch (words.length) {
+          1 => '${field}Value',
+          2 => i == 0 ? '${field}High' : '${field}Low',
+          3 => i == 0
+              ? '${field}High'
+              : i == 1
+              ? '${field}Mid'
+              : '${field}Low',
+          _ => i == 0
+              ? '${field}High'
+              : i == words.length - 1
+              ? '${field}Low'
+              : '${field}Value$i',
+        };
+        byWord[words[i]] = name;
+      }
+    }
+    for (var word = 0; word < disassembly.dataWords.length; word++) {
+      final fromBlock = recorded[word];
+      final role = byWord[word];
+      constName[word] = _unique(
+        fromBlock != null && _writableName(fromBlock) ? fromBlock : '',
+        role == null || role.isEmpty ? 'constant$word' : role,
+      );
+    }
+  }
+
+  /// Declares each value with the type the outputs give it, and says `unknown` where they give
+  /// none - the Owner ruling of 2026-12-06: a wrong type is worse than a stated unknown.
+  void _planTypes() {
+    final untyped = <String>[];
+    final types = _cellTypes();
+    for (final slot in slots) {
+      if (slot.isContainer) {
+        slot.type = 'vector<${slot.cells}>';
+        continue;
+      }
+      final known = types[slot.base];
+      if (known != null) {
+        slot.type = known;
+        continue;
+      }
+      slot.type = spellUnknown ? 'unknown' : 'number';
+      if (!spellUnknown) untyped.add(slot.name);
+    }
+    if (untyped.isNotEmpty) {
+      notes.add(
+        'the stream does not fix the type of ${untyped.join(', ')}, and the language does not '
+        'accept `unknown` yet (Script Language.md:25, card t_e3198576), so the declaration states '
+        '`number` - the cells are raw either way, so the bytes are the same',
+      );
+    }
+  }
+
+  /// The type the instruction stream fixes for a cell, or null when it fixes none.
+  ///
+  /// Two facts, both from the body itself: a cell read through `IntToNumber` into a comparison
+  /// with a `number` is an `index` (the conversion exists only because it is one), and a cell
+  /// assigned from a field takes the field's `ValueInfo` type when the caller supplied the
+  /// register metadata. A cell compared with a value of known type takes that type too.
+  Map<int, String> _cellTypes() {
+    final out = <int, String>{};
+    final instructions = disassembly.instructions;
+    for (var i = 0; i + 1 < instructions.length; i++) {
+      if (instructions[i].mnemonic == 'Push' &&
+          instructions[i + 1].mnemonic == 'IntToNumber') {
+        final cell = instructions[i].resolved;
+        if (cell != null) out[cell] = 'index';
+      }
+    }
+    for (var i = 1; i < instructions.length; i++) {
+      if (instructions[i].mnemonic != 'Store') continue;
+      final cell = instructions[i].resolved;
+      if (cell == null) continue;
+      final from = _skipBack(instructions, i - 1);
+      if (from < 0 || instructions[from].mnemonic != 'ReadField') continue;
+      final link = links[_accessLink(instructions[from].parameterWord)];
+      if (link == null) continue;
+      final word = _scriptTypeWord(fieldTypes[link.blockInfo & ~0xFF]);
+      if (word != null) out[cell] = word;
+    }
+    // A comparison with a value of known type fixes the other side: `==` and the orderings take
+    // two operands of one representation (`Script Language.md:114`).
+    const comparisons = {
+      'Equal',
+      'NotEqual',
+      'Less',
+      'LessOrEqual',
+      'Greater',
+      'GreaterOrEqual',
+    };
+    for (var i = 2; i < instructions.length; i++) {
+      if (!comparisons.contains(instructions[i].mnemonic)) continue;
+      final right = _valueBelow(this, i);
+      final left = _leftOperand(this, i);
+      if (right == null || left == null) continue;
+      final rightType = _valueType(this, right, out);
+      final leftType = _valueType(this, left, out);
+      if (rightType != null && left.cell != null) out.putIfAbsent(left.cell!, () => rightType);
+      if (leftType != null && right.cell != null) out.putIfAbsent(right.cell!, () => leftType);
+    }
+    return out;
+  }
+
+  /// Folds the body's own opening stores into the declarations they initialise.
+  ///
+  /// `PushImm 0; Store 0` at the top of a body is a declaration's initial value, not a statement:
+  /// the source wrote `number prev = 0`. The run stops at the first instruction that is not
+  /// `push literal; store next slot`, so nothing is moved past code that must run first.
+  void _planPrologue() {
+    if (!readable) return;
+    final instructions = disassembly.instructions;
+    var i = 0;
+    for (final slot in slots) {
+      if (slot.isContainer || forCounters.contains(slot.base)) break;
+      if (i + 1 >= instructions.length) break;
+      final push = instructions[i];
+      if (push.mnemonic != 'PushImm' && push.mnemonic != 'PushConst') break;
+      final store = instructions[i + 1];
+      if (store.mnemonic != 'Store' || store.resolved != slot.base) break;
+      slotInit[slot.base] = _literalText(push);
+      i += 2;
+    }
+    _start = i;
+  }
+
+  /// Finds the loops the source wrote as `for`, so the counter's jumps are not transcribed.
+  ///
+  /// A `for` lowers to a counter assignment, a `While` over a test of that counter, then a step
+  /// assignment at the back edge (`script_program_compiler.dart`'s `_forIndex`). The header
+  /// declares the counter, so the recovered text can only state the loop that way when the
+  /// counter's cell is the last one the body has: suppressing its top-level declaration then
+  /// leaves every other cell where the body put it.
+  void _planForShapes() {
+    if (!readable) return;
+    final instructions = disassembly.instructions;
+    final cells = disassembly.header.localCellCount;
+    for (final entry in whileShapes.entries) {
+      final whileAt = entry.key;
+      final shape = entry.value;
+      // The counter's assignment is before the loop's own header - the `While`'s target - and the
+      // condition between the two is a test of the counter (`_forIndex`: assign, header, test,
+      // `While`, body, step, `Jump header`).
+      final header = shape.header;
+      if (header < 2 || header >= instructions.length || whileAt < 2) continue;
+      final initStore = instructions[header - 1];
+      final initPush = instructions[header - 2];
+      if (initStore.mnemonic != 'Store') continue;
+      final counter = initStore.resolved;
+      if (counter == null) continue;
+      if (initPush.mnemonic != 'PushImm' && initPush.mnemonic != 'PushConst') continue;
+      if (instructions[header].mnemonic != 'Push' ||
+          instructions[header].resolved != counter) {
+        continue;
+      }
+      final stepStore = shape.backEdge - 2;
+      if (stepStore <= whileAt || stepStore >= instructions.length) continue;
+      if (instructions[stepStore].mnemonic != 'Store' ||
+          instructions[stepStore].resolved != counter) {
+        continue;
+      }
+      final slot = slotOf[counter];
+      if (slot == null || slot.isContainer || slot.base != cells - 1) {
+        notes.add(
+          'the loop at instruction $whileAt is a `for` in the source, and its counter is not the '
+          'body\'s last cell, so it is written `while` with the step as its last statement',
+        );
+        continue;
+      }
+      forShapes[whileAt] = _ForShape(
+        counter: counter,
+        initText: _literalText(initPush),
+        stepStore: stepStore,
+      );
+      forCounters.add(slot.base);
+      forStepStore[stepStore] = slot.base;
+    }
+  }
+
+  /// Folds an `else` arm that opens with an `If` ending where the parent ends into one
+  /// `else if`, so the source's construct is not reconstructed as a nested `else: if`.
+  void _planElseIf() {
+    if (!readable) return;
+    for (final entry in ifShapes.entries) {
+      final shape = entry.value;
+      final jumpAt = shape.jumpAt;
+      if (jumpAt == null) continue;
+      for (var k = jumpAt + 1; k < shape.end; k++) {
+        final inner = ifShapes[k];
+        if (inner == null) continue;
+        if (inner.end == shape.end && _pureExpression(jumpAt + 1, k)) {
+          elseIfOf[k] = entry.key;
+          collapsedJumps.add(jumpAt);
+        }
+        break;
+      }
+    }
+  }
+
+  /// True when instructions [from] to [to) only push and combine values: no statement is among
+  /// them, so an `If` at [to] is the first statement of what follows.
+  bool _pureExpression(int from, int to) {
+    const values = {
+      'Push',
+      'PushImm',
+      'PushConst',
+      'ReadField',
+      'Add',
+      'Subtract',
+      'Multiply',
+      'Divide',
+      'Modulo',
+      'Minimum',
+      'Maximum',
+      'Power',
+      'Equal',
+      'NotEqual',
+      'Less',
+      'LessOrEqual',
+      'Greater',
+      'GreaterOrEqual',
+      'Absolute',
+      'Negate',
+      'Not',
+      'And',
+      'Or',
+      'Select',
+      'Limit',
+      'IntToNumber',
+      'NumberToInt',
+      'ToBool',
+    };
+    final instructions = disassembly.instructions;
+    for (var i = from; i < to && i < instructions.length; i++) {
+      if (!values.contains(instructions[i].mnemonic)) return false;
+    }
+    return true;
+  }
+
+  /// The name a data word is declared under.
+  String constNameOf(int word) => constName[word] ?? 'constant$word';
+
+  /// The text a `PushImm`/`PushConst` states: the literal, or the constant's own name.
+  String _literalText(ScriptInstruction instruction) {
+    if (instruction.mnemonic == 'PushConst') {
+      final word = instruction.resolved;
+      if (word != null) return constNameOf(word);
+    }
+    return '${instruction.resolved ?? 0}';
+  }
+
+  /// A name that states something, de-duplicated against the names already taken. The numeric
+  /// suffix is the last resort, because two things that share a role still have to differ.
+  String _unique(String preferred, String fallback) {
+    var name = preferred.isEmpty ? fallback : preferred;
+    if (!_writableName(name)) name = fallback;
+    if (_used.add(name)) return name;
+    for (var n = 2; ; n++) {
+      final candidate = '$name$n';
+      if (_used.add(candidate)) return candidate;
+    }
+  }
+
+  final Set<String> _used = {};
+
+  /// The name each data word is declared under, by data-word offset.
+  final Map<int, String> constName = {};
+
   // -- text ---------------------------------------------------------------------------------
 
   void _emitDeclarations() {
     for (var i = 0; i < disassembly.dataWords.length; i++) {
-      lines.add(_Line(0, 'const number k$i = ${_q16(disassembly.dataWords[i])}'));
+      // A data word IS a Q16.16 number (`Script.md`, data section), so a constant is `number`
+      // whatever the body does with it: `const number` states the word the `PushConst` names.
+      lines.add(_Line(0, 'const number ${constNameOf(i)} = ${_q16(disassembly.dataWords[i])}'));
     }
     for (final slot in slots) {
-      lines.add(_Line(0, slot.typed()));
+      // A `for` header declares its own counter, at the place the body allocated it.
+      if (forCounters.contains(slot.base)) continue;
+      final init = slotInit[slot.base];
+      lines.add(_Line(0, init == null ? slot.typed() : '${slot.typed()} = $init'));
     }
     for (final link in links.values) {
       if (link.name != null) lines.add(_Line(0, '${link.name} := ${link.at}'));
@@ -1029,12 +1686,19 @@ class _Synthesis {
 
   _BuildRefusal? _walk() {
     final instructions = disassembly.instructions;
-    var index = 0;
+    var index = _start;
     while (index < instructions.length) {
       _resume = index + 1;
       final refusal = _step(index, instructions[index]);
       if (refusal != null) return refusal;
       index = _resume;
+    }
+    if (_pendingFors.isNotEmpty) {
+      return _BuildRefusal(
+        ScriptDecompileRefusal.roundTrip,
+        'a `for` header the walk wrote never reached the assignment that steps its counter, so the '
+        'loop cannot be stated as a `for`',
+      );
     }
     if (open.isNotEmpty) {
       final at = open.last;
@@ -1064,8 +1728,11 @@ class _Synthesis {
     _closeBlocks(index);
     final block = open.isEmpty ? null : open.last;
     if (block != null && block.jumpAt != null && index == block.jumpAt) {
-      // The `Jump` that ends the then arm: the else arm follows at the if's own indentation.
-      lines.add(_Line(open.length - 1, 'else:'));
+      // The `Jump` that ends the then arm: the else arm follows at the if's own indentation -
+      // unless the arm opens an `If`, which writes the whole `else if` itself.
+      if (!collapsedJumps.contains(index)) {
+        lines.add(_Line(open.length - 1, 'else:'));
+      }
       return null;
     }
     if (block != null && block.kind == _OpenKind.loop) {
@@ -1085,7 +1752,24 @@ class _Synthesis {
         'labels, so this shape is not reconstructed',
       );
     }
-    return _expr(index, instruction);
+    final refusal = _expr(index, instruction);
+    if (refusal != null) return refusal;
+    if (_pendingFors.isNotEmpty && index == _pendingFors.last.stepStore) {
+      _captureForStep(_pendingFors.removeLast());
+    }
+    return null;
+  }
+
+  /// Moves the step statement a `for` already wrote into the header's third clause.
+  void _captureForStep(_ForPending pending) {
+    if (lines.isEmpty) return;
+    final step = lines.removeLast();
+    final header = lines[pending.headerLine];
+    lines[pending.headerLine] = _Line(
+      header.indent,
+      'for (index ${_cellRef(pending.counter)} = ${pending.init}, ${pending.condition}, '
+          '${step.text}):',
+    );
   }
 
   void _closeBlocks(int at) {
@@ -1162,7 +1846,7 @@ class _Synthesis {
         if (offset == null || offset < 0 || offset >= disassembly.dataWords.length) {
           return _refuseAt(index, 'a `PushConst` past the data section');
         }
-        stack.add(_Value('k$offset'));
+        stack.add(_Value(constNameOf(offset)));
         return null;
       case 'Store':
         final cell = instruction.resolved;
@@ -1244,6 +1928,9 @@ class _Synthesis {
         _line('delay(${instruction.resolved ?? 0})');
         return null;
       case 'Halt':
+        // The program simply ends: a block is indentation, so a trailing `end` states nothing the
+        // body does not already say (`Script Language.md:3-5,144`).
+        if (readable && index == disassembly.instructions.length - 1) return null;
         _line('end');
         return null;
       case 'Log':
@@ -1360,6 +2047,14 @@ class _Synthesis {
       return _refuseAt(index, 'an `If` whose target is not forward inside the body');
     }
     final condition = _pop();
+    if (elseIfOf.containsKey(index) && open.isNotEmpty) {
+      // `else if (cond):` - the arm is one construct, so no block is opened: the parent's own
+      // block is the arm's, and it closes where the parent does.
+      lines.add(_Line(open.length - 1, 'else if (${_conditionText(condition)}):'));
+      open.last.jumpAt = shape.jumpAt;
+      stack.clear();
+      return null;
+    }
     _line('if (${_conditionText(condition)}):');
     open.add(
       _Open.ifThen(end: shape.end, jumpAt: shape.jumpAt),
@@ -1378,6 +2073,32 @@ class _Synthesis {
       );
     }
     final condition = _pop();
+    final forShape = forShapes[index];
+    if (forShape != null) {
+      // The counter's assignment is the statement just written; the `for` header states it.
+      final counter = _cellRef(forShape.counter);
+      final expected = '$counter = ${forShape.initText}';
+      if (lines.isEmpty || lines.last.text != expected) {
+        return _refuseAt(
+          index,
+          'a `for` whose counter assignment is not the statement before its loop',
+        );
+      }
+      lines.removeLast();
+      final indent = open.length;
+      lines.add(_Line(indent, '@for@'));
+      final headerLine = lines.length - 1;
+      open.add(_Open.whileLoop(end: shape.end, backEdge: shape.backEdge));
+      _pendingFors.add(_ForPending(
+        headerLine: headerLine,
+        counter: forShape.counter,
+        init: forShape.initText,
+        condition: _conditionText(condition),
+        stepStore: forShape.stepStore,
+      ));
+      stack.clear();
+      return null;
+    }
     _line('while (${_conditionText(condition)}):');
     open.add(_Open.whileLoop(end: shape.end, backEdge: shape.backEdge));
     stack.clear();
@@ -1413,6 +2134,471 @@ class _WhileShape {
   final int backEdge;
   final int end;
 }
+
+/// A loop the source wrote as `for`, and what its header states.
+///
+/// `for (index i = 0, i < n, i = i + 1)` lowers to the counter's assignment, a `While` over a test
+/// of that counter and a step assignment at the back edge (`script_program_compiler.dart`'s
+/// `_forIndex`), so the three parts are all in the body - only the header's spelling is not.
+class _ForShape {
+  const _ForShape({
+    required this.counter,
+    required this.initText,
+    required this.stepStore,
+  });
+
+  /// The cell the counter occupies; no top-level declaration states it, because the header does.
+  final int counter;
+
+  /// The counter's starting value, as the header's first clause writes it.
+  final String initText;
+
+  /// The `Store` instruction that ends the step assignment at the back edge.
+  final int stepStore;
+}
+
+/// A `for` header the walk has written but cannot complete until the step is reached.
+class _ForPending {
+  const _ForPending({
+    required this.headerLine,
+    required this.counter,
+    required this.init,
+    required this.condition,
+    required this.stepStore,
+  });
+
+  /// Index of the placeholder line in [_Synthesis.lines].
+  final int headerLine;
+
+  final int counter;
+  final String init;
+  final String condition;
+  final int stepStore;
+}
+
+/// One value a single instruction pushes, when it pushes one on its own: a cell, a field read, a
+/// constant word or an immediate. Enough to name the subject of a comparison or a product.
+class _SimpleValue {
+  const _SimpleValue({
+    this.cell,
+    this.alias,
+    this.constWord,
+    this.literal,
+    this.negated = false,
+  });
+
+  final int? cell;
+  final String? alias;
+  final int? constWord;
+  final String? literal;
+
+  /// True when the value is the negation of what [constWord] names.
+  final bool negated;
+}
+
+/// What a slot's stores say about it. One reading, and the role names are derived from it.
+class _SlotUse {
+  _SlotUse();
+
+  /// The alias every store of the slot reads, when that is the only thing they read.
+  String? alias;
+
+  /// True when the slot is also compared with a fresh read of that same alias: it holds the
+  /// earlier reading.
+  bool comparesWithAlias = false;
+
+  /// The container cell the slot is a copy of, when every store copies one element.
+  int? elementOf;
+  int element = 0;
+
+  /// True when the slot is stored from itself plus a constant.
+  bool selfStep = false;
+
+  /// True when the slot is stored from itself plus another cell.
+  bool selfCell = false;
+
+  /// True when a store writes a constant zero.
+  bool zeroed = false;
+
+  /// True when every store writes a constant or the negation of one.
+  bool onlySignedConstants = true;
+
+  /// True when some store writes a constant, and true when one writes its negation: a cell whose
+  /// values are a constant and its opposite is the direction of a stepped value.
+  bool constantStore = false;
+  bool negatedStore = false;
+
+  /// True when one operand of a comparison the slot takes part in is a constant: a stepped value
+  /// that is tested against a constant is a position, not a running total.
+  bool comparedWithConstant = false;
+
+  /// The cell a store scales by a constant (`x = K * y`), when one does.
+  String? scaledSource;
+
+  static _SlotUse read(_Synthesis s, _Slot slot) {
+    final use = _SlotUse();
+    final instructions = s.disassembly.instructions;
+    final from = slot.base;
+    final to = slot.base + slot.cells;
+    final aliases = <String>{};
+    final shapes = <String>{};
+    for (var i = 0; i < instructions.length; i++) {
+      final instruction = instructions[i];
+      if (instruction.mnemonic != 'Store') continue;
+      final cell = instruction.resolved;
+      if (cell == null || cell < from || cell >= to) continue;
+      final value = _valueBelow(s, i);
+      if (value == null) {
+        shapes.add('other');
+        use.onlySignedConstants = false;
+        continue;
+      }
+      if (value.alias != null) {
+        aliases.add(value.alias!);
+        shapes.add('alias');
+        use.onlySignedConstants = false;
+        continue;
+      }
+      if (value.constWord != null || value.literal != null) {
+        shapes.add(value.literal == '0' || value.literal == '-0' ? 'zero' : 'const');
+        if (value.literal == '0') use.zeroed = true;
+        use.constantStore = true;
+        if (value.negated || (value.literal?.startsWith('-') ?? false)) {
+          use.negatedStore = true;
+        }
+        continue;
+      }
+      if (value.cell != null) {
+        final other = s.slotOf[value.cell!];
+        if (other != null && other.name == slot.name) {
+          // A value the slot already holds: `x = K * x` is a scale, not a copy.
+          use.scaledSource = slot.name;
+          shapes.add('self');
+          continue;
+        }
+        if (other != null && other.isContainer) {
+          use.elementOf = other.base;
+          use.element = value.cell! - other.base;
+          shapes.add('element');
+          use.onlySignedConstants = false;
+          continue;
+        }
+        shapes.add('cell');
+        use.onlySignedConstants = false;
+        continue;
+      }
+      shapes.add('other');
+      use.onlySignedConstants = false;
+    }
+    // `x = x + K` / `x = x + y`: the slot's own read is the first operand.
+    for (var i = 2; i < instructions.length; i++) {
+      final instruction = instructions[i];
+      if (instruction.mnemonic != 'Add' && instruction.mnemonic != 'Subtract') continue;
+      final right = _valueBelow(s, i);
+      final left = _leftOperand(s, i);
+      if (right == null || left == null || left.cell == null) continue;
+      if (left.cell! < from || left.cell! >= to) continue;
+      if (right.cell != null) {
+        use.selfCell = true;
+      } else if (right.constWord != null || right.literal != null) {
+        use.selfStep = true;
+      }
+    }
+    // `x = K * y` / `x = y * K`: a value scaled by a constant is named for what it scales.
+    for (var i = 2; i < instructions.length; i++) {
+      final instruction = instructions[i];
+      if (instruction.mnemonic != 'Store') continue;
+      final cell = instruction.resolved;
+      if (cell == null || cell < from || cell >= to) continue;
+      final product = _skipBack(instructions, i - 1);
+      if (product < 0) continue;
+      final op = instructions[product].mnemonic;
+      if (op != 'Multiply' && op != 'Divide') continue;
+      final right = _valueBelow(s, product);
+      final left = _leftOperand(s, product);
+      final factor = right?.constWord != null || right?.literal != null ? left : right;
+      if (factor == null || factor.cell == null) continue;
+      use.scaledSource = s._cellRef(factor.cell!);
+    }
+    if (aliases.length == 1) use.alias = aliases.single;
+    if (!shapes.contains('alias')) use.alias = null;
+    if (use.alias != null) {
+      final alias = use.alias!;
+      use.comparesWithAlias = _comparedWith(s, slot, alias);
+    }
+    use.comparedWithConstant = _comparesWithConstant(s, slot);
+    return use;
+  }
+
+  /// True when the slot is one operand of a comparison against a constant.
+  static bool _comparesWithConstant(_Synthesis s, _Slot slot) {
+    final instructions = s.disassembly.instructions;
+    const comparisons = {
+      'Equal',
+      'NotEqual',
+      'Less',
+      'LessOrEqual',
+      'Greater',
+      'GreaterOrEqual',
+    };
+    for (var i = 0; i < instructions.length; i++) {
+      if (!comparisons.contains(instructions[i].mnemonic)) continue;
+      final right = _valueBelow(s, i);
+      final left = _leftOperand(s, i);
+      if (right == null || left == null) continue;
+      final leftIsSlot = left.cell != null &&
+          left.cell! >= slot.base &&
+          left.cell! < slot.base + slot.cells;
+      final rightIsSlot = right.cell != null &&
+          right.cell! >= slot.base &&
+          right.cell! < slot.base + slot.cells;
+      if (!leftIsSlot && !rightIsSlot) continue;
+      final other = leftIsSlot ? right : left;
+      if (other.constWord != null || other.literal != null) return true;
+    }
+    return false;
+  }
+
+  /// True when the slot is one operand of `==`/`!=` against a read of [alias].
+  static bool _comparedWith(_Synthesis s, _Slot slot, String alias) {
+    final instructions = s.disassembly.instructions;
+    const equalities = {'Equal', 'NotEqual'};
+    for (var i = 0; i < instructions.length; i++) {
+      if (!equalities.contains(instructions[i].mnemonic)) continue;
+      final right = _valueBelow(s, i);
+      final left = _leftOperand(s, i);
+      if (right == null || left == null) continue;
+      final leftIsSlot = left.cell != null &&
+          left.cell! >= slot.base &&
+          left.cell! < slot.base + slot.cells;
+      final rightIsSlot = right.cell != null &&
+          right.cell! >= slot.base &&
+          right.cell! < slot.base + slot.cells;
+      if (leftIsSlot && right.alias == alias) return true;
+      if (rightIsSlot && left.alias == alias) return true;
+    }
+    return false;
+  }
+}
+
+/// The value instruction [at] pushes, when it pushes one of the simple shapes ([_SimpleValue]).
+_SimpleValue? _valueOf(_Synthesis s, int at) {
+  final instructions = s.disassembly.instructions;
+  var i = at;
+  if (i < 0 || i >= instructions.length) return null;
+  final instruction = instructions[i];
+  switch (instruction.mnemonic) {
+    case 'Push':
+      final cell = instruction.resolved;
+      return cell == null ? null : _SimpleValue(cell: cell);
+    case 'ReadField':
+      final link = s.links[(instruction.parameterWord >> 8) & 0xFF];
+      if (link == null || (instruction.parameterWord & 0xFF) != 1) return null;
+      return _SimpleValue(alias: link.written);
+    case 'PushConst':
+      final word = instruction.resolved;
+      return word == null ? null : _SimpleValue(constWord: word);
+    case 'PushImm':
+      return _SimpleValue(literal: '${instruction.resolved ?? 0}');
+    case 'Negate':
+      final inner = _valueOf(s, _skipBack(instructions, i - 1));
+      if (inner == null) return null;
+      if (inner.literal != null) {
+        final body = inner.literal!;
+        return _SimpleValue(
+          literal: body.startsWith('-') ? body.substring(1) : '-$body',
+        );
+      }
+      if (inner.constWord != null) {
+        return _SimpleValue(constWord: inner.constWord, negated: !inner.negated);
+      }
+      return null;
+  }
+  return null;
+}
+
+/// The value ending at instruction [end]: the simple value the operand's own instructions start
+/// from, so `Push cell; IntToNumber` is the cell and `Push a; Push b; Add` is `a`.
+_SimpleValue? _operandValue(_Synthesis s, int end) {
+  if (end < 0) return null;
+  return _valueOf(s, _operandStart(s.disassembly.instructions, end));
+}
+
+/// The value pushed immediately before instruction [at].
+_SimpleValue? _valueBelow(_Synthesis s, int at) => _operandValue(s, at - 1);
+
+/// The first operand of the operator at [op].
+_SimpleValue? _leftOperand(_Synthesis s, int op) => _operandValue(
+  s,
+  _operandStart(s.disassembly.instructions, op - 1) - 1,
+);
+
+/// The instruction index the expression ending at [end] starts at.
+///
+/// Walks back until the instructions read so far consume exactly what they produce, and keeps
+/// going while it is standing on a conversion, because a conversion is part of the operand it
+/// widens rather than an operand of its own.
+int _operandStart(List<ScriptInstruction> instructions, int end) {
+  var need = 0;
+  var i = end;
+  while (i >= 0) {
+    final instruction = instructions[i];
+    need += _consumed(instruction) - _produced(instruction.mnemonic);
+    if (need <= 0 && !_conversion(instruction.mnemonic)) return i;
+    i--;
+  }
+  return 0;
+}
+
+/// Values instruction [instruction] takes from the stack.
+int _consumed(ScriptInstruction instruction) {
+  switch (instruction.mnemonic) {
+    case 'Push':
+    case 'PushImm':
+    case 'PushConst':
+    case 'ReadField':
+      return 0;
+    case 'Absolute':
+    case 'Negate':
+    case 'Not':
+    case 'IntToNumber':
+    case 'NumberToInt':
+    case 'ToBool':
+      return 1;
+    case 'Add':
+    case 'Subtract':
+    case 'Multiply':
+    case 'Divide':
+    case 'Modulo':
+    case 'Minimum':
+    case 'Maximum':
+    case 'And':
+    case 'Or':
+    case 'Select':
+    case 'Limit':
+      return instruction.resolved ?? 2;
+    case 'Power':
+      return 2;
+  }
+  return 0;
+}
+
+/// Values instruction [mnemonic] leaves on the stack: one, for the operations above.
+int _produced(String mnemonic) {
+  switch (mnemonic) {
+    case 'Push':
+    case 'PushImm':
+    case 'PushConst':
+    case 'ReadField':
+    case 'Absolute':
+    case 'Negate':
+    case 'Not':
+    case 'IntToNumber':
+    case 'NumberToInt':
+    case 'ToBool':
+    case 'Add':
+    case 'Subtract':
+    case 'Multiply':
+    case 'Divide':
+    case 'Modulo':
+    case 'Minimum':
+    case 'Maximum':
+    case 'Power':
+    case 'And':
+    case 'Or':
+    case 'Select':
+    case 'Limit':
+      return 1;
+  }
+  return 0;
+}
+
+/// How a [_SimpleValue] is written in the recovered text: a cell's name, the alias, or the
+/// constant's name.
+String? _valueLabel(_Synthesis s, _SimpleValue value) {
+  if (value.cell != null) return s._cellRef(value.cell!);
+  if (value.alias != null) return value.alias;
+  if (value.constWord != null) return s.constNameOf(value.constWord!);
+  return value.literal;
+}
+
+/// The known type of a [_SimpleValue], from the cells typed so far.
+String? _valueType(_Synthesis s, _SimpleValue value, Map<int, String> known) {
+  if (value.cell != null) return known[value.cell!];
+  if (value.alias != null) {
+    for (final link in s.links.values) {
+      if (link.written == value.alias) {
+        return _scriptTypeWord(s.fieldTypes[link.blockInfo & ~0xFF]);
+      }
+    }
+  }
+  return null;
+}
+
+/// The instruction index [i] lands on after skipping the conversions the compiler inserts, which
+/// state no source text of their own.
+int _skipForward(List<ScriptInstruction> instructions, int i) {
+  while (i < instructions.length && _conversion(instructions[i].mnemonic)) {
+    i++;
+  }
+  return i;
+}
+
+/// The instruction index [i] lands on going back past the conversions.
+int _skipBack(List<ScriptInstruction> instructions, int i) {
+  while (i >= 0 && _conversion(instructions[i].mnemonic)) {
+    i--;
+  }
+  return i;
+}
+
+bool _conversion(String mnemonic) =>
+    mnemonic == 'IntToNumber' || mnemonic == 'NumberToInt' || mnemonic == 'ToBool';
+
+/// The written type a field's `ValueInfo` data type stands for, or null when it stands for none
+/// the language can declare on one cell.
+String? _scriptTypeWord(int? dataType) {
+  if (dataType == null) return null;
+  switch (DataType.fromValue(dataType)) {
+    case DataType.number:
+      return 'number';
+    case DataType.integer:
+      return 'index';
+    case DataType.bool_:
+      return 'bool';
+    case DataType.colour:
+      return 'colour';
+    case DataType.uint32:
+      return 'uint32';
+    default:
+      return null;
+  }
+}
+
+/// [name] without a trailing `Element<n>`: a factor derived from a container's elements is named
+/// for the container, not for the one element the first site happened to use.
+String _withoutElement(String name) {
+  final match = RegExp(r'Element\d+$').firstMatch(name);
+  return match == null ? name : name.substring(0, match.start);
+}
+
+/// The field's own name in lower camel case, for a name built out of it (`brightnessHigh`).
+String _fieldShort(_Link link) {
+  final at = link.at;
+  final dot = at.lastIndexOf('.');
+  var name = dot < 0 ? at : at.substring(dot + 1);
+  if (name.startsWith('@')) name = name.substring(1);
+  if (!_writableName(name)) name = 'field${(link.blockInfo >> 8) & 0xFF}';
+  return name[0].toLowerCase() + name.substring(1);
+}
+
+/// True when [name] can be written as an identifier (`Script Language.md:7`).
+bool _writableName(String name) =>
+    name.isNotEmpty && RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(name) && name != '_';
+
+/// [name] with its first letter upper-cased, for the middle of a compound name.
+String _capitalised(String name) =>
+    name.isEmpty ? name : name[0].toUpperCase() + name.substring(1);
 
 /// One container move: a multi-cell read into a run, or a run written to a field.
 class _ContainerMove {
