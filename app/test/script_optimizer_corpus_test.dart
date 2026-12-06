@@ -14,7 +14,7 @@
 ///
 /// # The alphabet
 ///
-/// Eight statements, each a whole script-language statement (some are a compound statement, which
+/// Nine statements, each a whole script-language statement (some are a compound statement, which
 /// is why the statement count and the line count differ):
 ///
 ///   A  `a = a + 1`                                     self-reference
@@ -44,7 +44,8 @@
 ///
 /// That is 2-4 statement slots, 1066 programs, 3 cell initialisations each, both images: 6,396
 /// executions of a handful of instructions each, no device and no build. The zero initialisation
-/// makes `I`'s divisor zero, so a third of those runs compare a fault and the log it wrote.
+/// makes `I`'s divisor zero, so the 256 runs of a program containing `I` with that initialisation
+/// compare a fault and the log it wrote.
 ///
 /// # Cells are observable, so the one accepted difference is NAMED
 ///
@@ -52,14 +53,15 @@
 /// hide a wrong value. The one difference the optimiser is allowed to make is the dead-cell caveat
 /// (`t_749998e7`): `Store c; Push c` may be replaced by the value already on the stack, so c keeps
 /// its previous value instead of the one the store wrote. This corpus excludes exactly the cells
-/// whose `Store` the optimised image NO LONGER HAS - that is the store the value-forwarding
-/// peephole removed - computed structurally from the two instruction streams, never from the cell
-/// values being compared. Every other cell is compared exactly, including one whose store is still
-/// there but whose value was computed wrongly: that is what keeps the `a = a + 1; b = a + 1` CSE
-/// defect visible (b's store survives; only its value changes). If a rewrite removed a store whose
-/// value the program later READS, the read's wrong value would show up in the stack or in another
-/// cell, which are compared in full - so the exclusion can only hide a dump nothing in the program
-/// reads. The excluded set is printed per program when it is non-empty.
+/// whose executed `Store` the optimised run NO LONGER PERFORMS - the store the value-forwarding
+/// peephole or dead-store elimination removed - computed from the two runs' executed instructions,
+/// never from the cell values being compared. Every other cell is compared exactly, including one
+/// whose store is still there but whose value was computed wrongly: that is what keeps the
+/// `a = a + 1; b = a + 1` CSE defect visible (b's store survives; only its value changes). If a
+/// rewrite removed a store whose value the program later READS, the read's wrong value would show
+/// up in the stack or in another cell, which are compared in full - so the exclusion can only hide
+/// a dump nothing in the program reads. The excluded set is counted and its first twenty
+/// differences printed with the program that produced them.
 library;
 
 import 'package:flutter/foundation.dart' show listEquals;
@@ -367,7 +369,7 @@ void main() {
   });
 
   test('the host VM agrees with the cell-space reading of a plain body', () {
-    // A smoke test of the model against a body whose every instruction is exercised: a sum, a
+    // A smoke test of the model's branch, loop, arithmetic and cell-space reading: a sum, a
     // self-reference, a comparison branch and a loop. If the Dart model were wrong about, say,
     // signed comparison or the loop's Yield, this would show before the differential's meaning
     // was trusted.
