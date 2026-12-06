@@ -981,12 +981,12 @@ echo "### native register-read tests (a row with no bytes is unreadable, not a t
 build_run "registerread" "register_read_test.cpp"
 echo
 
-# t_4d44fe39: the dynamic block's three files, v2. The name leaves the table and the descriptor;
+# t_4d44fe39: the dynamic block's three files. The name leaves the table and the descriptor;
 # `.DN_` carries the names positionally for the APP (the firmware never reads it), and all three
 # files carry the table's hash - CRC-32 over the entry bytes (FieldKey u16, MemoryOffset u16,
 # ValueInfo u32) - so a set from another revision of the table is DETECTED instead of being read at
-# shifted offsets. The real Save/LoadDynamicBlockFiles run here over the real StorageBlockFS on a
-# fake NOR flash:
+# shifted offsets. The hash IS the version: no version word, no length word. The real
+# Save/LoadDynamicBlockFiles run here over the real StorageBlockFS on a fake NOR flash:
 #   * a two-entry block writes `.DT_`/`.DV_` (both printed byte for byte) and the hash matches an
 #     INDEPENDENT bitwise CRC-32 over the same entry bytes - the same hash a `.DN_` built to the
 #     documented layout carries (the worked example: all three, one hash);
@@ -995,13 +995,13 @@ echo
 #     first save's `.DV_` put back) is REFUSED by name: the block loads with the current table, its
 #     persistent space is zeroed, the firmware's own line says `DV refused (another table's)`, and
 #     the block still takes writes and saves;
-#   * a v1 `.DT_`/`.DV_` pair (name in the table, raw value bytes, no hash) loads as before, reports
-#     version 1 (its first u16 is the name's first two characters), and its FIRST SAVE writes v2 -
-#     the name gone from the table, both files carrying the new table's hash;
+#   * a v1 `.DT_`/`.DV_` pair (name in the table, raw value bytes, no hash) is not this format: it
+#     does not load, the refusal is in the log, and neither file is rewritten by the load - the app
+#     rebuilds the table when the setup is next written (the rebuilt save writes the hashed form);
 #   * removing the block removes `.DT_`, `.DV_` and the app's `.DN_`.
 # -Wno-unused-function: the header's file helpers are static and a TU that drives them all is not
 # the point here - a few (the cleanup walk) are reachable only from the register service.
-echo "### native dynamic-file tests (DT/DV/DN v2, the table hash, v1 migration, a foreign DV)"
+echo "### native dynamic-file tests (DT/DV/DN layouts, the table hash, a foreign DV, a v1 pair)"
 build_run "dynamicfiles" "dynamic_files_test.cpp" -DUSE_DYNAMIC_BLOCKS -DSTORAGE_FLASH_SIZE=8192 -DSTORAGE_BLOCK_SIZE=256 -Wno-unused-function
 echo
 

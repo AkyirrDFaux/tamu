@@ -46,19 +46,16 @@ static DynamicBlockDescriptor *CreateDynamicBlock(uint16_t Index)
 // being misread at shifted offsets.
 //
 //   .DT_<hex2> - the table (firmware):
-//     version     u16   = 2
 //     entryCount  u16
 //     tableHash   u32   CRC-32 of the entry bytes below
 //     entries     entryCount * 8 B: FieldKey u16 | MemoryOffset u16 | ValueInfo u32
 //
 //   .DV_<hex2> - the persistent value space (firmware):
-//     version     u16   = 2
 //     tableHash   u32   the table's hash
-//     byteLen     u32   the number of value bytes that follow
-//     bytes       byteLen B, indexed by the table's MemoryOffsets
+//     bytes       the rest of the file, indexed by the table's MemoryOffsets - the file's own
+//                 length is the length; a header alone carries no values
 //
 //   .DN_<hex2> - the names (the APP's file: the firmware never reads it and never keeps it in RAM):
-//     version     u16   = 2
 //     tableHash   u32   the table's hash
 //     names       (entryCount + 1) * 16 B, positional and NUL-padded, in table order:
 //                 [0] the block's name, then [i + 1] the name of table entry i (a field's name, or
@@ -68,21 +65,17 @@ static DynamicBlockDescriptor *CreateDynamicBlock(uint16_t Index)
 //   `Field k Key n` labels instead of names and says why. That check is the app's - the firmware
 //   never opens `.DN_`.
 //
-// VERSION 1 (migration). A v1 block has no hash and no version word:
-//   .DT_: Name (16 B) | entryCount u16 | 2 reserved bytes | entries (8 B each)
-//   .DV_: the raw persistent bytes, no header at all.
-// Such a table IS version 1 - the first u16 of the file is the first two characters of its name,
-// printable ASCII, never 2 - and it loads exactly as it always did. On the FIRST SAVE of that block
-// the firmware writes v2; a load never rewrites anything in place. After that save the block has no
-// name in its table any more (a v1 name is not carried into v2), so the app reads names from `.DN_`
-// and falls back to its positional labels until a `.DN_` carrying the new table's hash is written.
-#define DYNAMIC_FILE_VERSION    2
-#define DYNAMIC_VERSION_V1      1
-#define DYNAMIC_TABLE_HEADER    (2 + 2 + 4) // version | entryCount | tableHash
-#define DYNAMIC_VALUES_HEADER   (2 + 4 + 4) // version | tableHash | byteLen
-#define DYNAMIC_NAMES_HEADER    (2 + 4)     // version | tableHash
+// THE HASH IS THE VERSION (owner, 2026-12-06: "The hash is a version" - and then "It doesn't
+// matter that it's incompatible, only keep the hash, no length, no version"). There is no version
+// word and no length word in any of the three: the hash says which revision of the table the file
+// is, and a DV's own length says how many value bytes it carries. A file that does not begin with
+// a table's hash is not this format at all: a v1 `.DT_` (which began with a 16-byte name and a
+// count) does not load. It is left untouched on the flash - the slot is spared by the orphan
+// cleanup - and the app rebuilds that table when the setup is next written.
+#define DYNAMIC_TABLE_HEADER    (2 + 4)     // entryCount | tableHash
+#define DYNAMIC_VALUES_HEADER   (4)         // tableHash; the rest of the file is values
+#define DYNAMIC_NAMES_HEADER    (4)         // tableHash
 #define DYNAMIC_ENTRY_SIZE      (2 + 2 + 4) // FieldKey | MemoryOffset | ValueInfo
-#define DYNAMIC_V1_TABLE_HEADER (BLOCK_NAME_LEN + 2 + 2)
 
 static_assert(sizeof(ValueInfo) == 4, "a table entry is 8 bytes: FieldKey u16 + MemoryOffset u16 + ValueInfo u32");
 
@@ -207,7 +200,6 @@ static bool SaveDynamicBlockFiles(const DynamicBlockDescriptor &Block, uint16_t 
     DynamicTableName(Idx, Tn);
     DynamicValuesName(Idx, Vn);
     uint8_t Buf[MEMORY_BACKUP_CAP];
-    const uint16_t Version = DYNAMIC_FILE_VERSION;
     const uint32_t TableHash = DynamicTableHash(Block);
 
     // The value space FIRST: the table is the block's existence marker and the commit point. A
@@ -217,10 +209,7 @@ static bool SaveDynamicBlockFiles(const DynamicBlockDescriptor &Block, uint16_t 
     {
         if ((uint32_t)DYNAMIC_VALUES_HEADER + Block.PersistentLen > sizeof(Buf))
             return false;
-        const uint32_t ByteLen = Block.PersistentLen;
-        memcpy(Buf, &Version, 2);
-        memcpy(Buf + 2, &TableHash, 4);
-        memcpy(Buf + 6, &ByteLen, 4);
+        memcpy(Buf, &TableHash, 4);
         memcpy(Buf + DYNAMIC_VALUES_HEADER, Block.PersistentData, Block.PersistentLen);
         if (!WriteBackupFile(Vn, Buf, (uint16_t)(DYNAMIC_VALUES_HEADER + Block.PersistentLen)))
             return false;
@@ -233,9 +222,8 @@ static bool SaveDynamicBlockFiles(const DynamicBlockDescriptor &Block, uint16_t 
     // Build the DT (table) and commit it last.
     if ((uint32_t)DYNAMIC_TABLE_HEADER + (uint32_t)Block.EntryCount * DYNAMIC_ENTRY_SIZE > sizeof(Buf))
         return false;
-    memcpy(Buf, &Version, 2);
-    memcpy(Buf + 2, &Block.EntryCount, 2);
-    memcpy(Buf + 4, &TableHash, 4);
+    memcpy(Buf, &Block.EntryCount, 2);
+    memcpy(Buf + 2, &TableHash, 4);
     uint16_t Cursor = DYNAMIC_TABLE_HEADER;
     for (uint16_t i = 0; i < Block.EntryCount; i++)
     {
@@ -253,16 +241,13 @@ static bool SaveDynamicBlockFiles(const DynamicBlockDescriptor &Block, uint16_t 
 // The values belong to THIS table only when the value space says so (its tableHash is the table's).
 // A DV from another revision is NOT applied: a shifted offset would write one field's bytes into
 // another. The persistent space is zeroed instead, the block stays usable, and the refusal is
-// reported with both hashes. `TableVersion2` is the table's own version (v1 has no header and no
-// hash, so its value space is raw bytes - a v2 value space in front of a v1 table is a torn
-// migration and is refused the same way). A DV that is merely SHORT (a power cut inside its write,
-// or a table that has since grown) keeps its overlap and zero-fills the tail, as it always did.
+// reported with the reason. A DV that is merely SHORT (a power cut inside its write, or a table
+// that has since grown) keeps its overlap and zero-fills the tail, as it always did: its own
+// length is the length.
 static void ApplyDynamicValues(const uint8_t *Vbuf, uint16_t Vlen, uint16_t PNeeded,
-                               uint32_t TableHash, bool TableVersion2, uint16_t Idx,
-                               uint8_t *Persistent)
+                               uint32_t TableHash, uint16_t Idx, uint8_t *Persistent)
 {
     uint16_t Copy = 0;
-    uint16_t Src = 0; // where the value bytes start in the file
     bool Refused = false;
     const char *Why = "";
 
@@ -270,40 +255,15 @@ static void ApplyDynamicValues(const uint8_t *Vbuf, uint16_t Vlen, uint16_t PNee
     {
         Copy = 0; // nothing saved for this block: the persistent space keeps its zeros
     }
-    else if (!TableVersion2)
-    {
-        uint16_t Version = 0;
-        uint32_t ByteLen = 0;
-        if (Vlen >= DYNAMIC_VALUES_HEADER)
-        {
-            memcpy(&Version, Vbuf, 2);
-            memcpy(&ByteLen, Vbuf + 6, 4);
-        }
-        if (Version == DYNAMIC_FILE_VERSION &&
-            (uint32_t)DYNAMIC_VALUES_HEADER + ByteLen == Vlen)
-        {
-            Refused = true;
-            Why = "a v2 value space beside a v1 table";
-        }
-        else
-        {
-            Copy = (Vlen < PNeeded) ? Vlen : PNeeded; // v1: raw bytes
-        }
-    }
     else
     {
-        uint16_t Version = 0;
-        uint32_t Hash = 0, ByteLen = 0;
+        uint32_t Hash = 0;
         if (Vlen >= DYNAMIC_VALUES_HEADER)
-        {
-            memcpy(&Version, Vbuf, 2);
-            memcpy(&Hash, Vbuf + 2, 4);
-            memcpy(&ByteLen, Vbuf + 6, 4);
-        }
-        if (Vlen < DYNAMIC_VALUES_HEADER || Version != DYNAMIC_FILE_VERSION)
+            memcpy(&Hash, Vbuf, 4);
+        if (Vlen < DYNAMIC_VALUES_HEADER)
         {
             Refused = true;
-            Why = "not a v2 value space";
+            Why = "shorter than its hash";
         }
         else if (Hash != TableHash)
         {
@@ -313,11 +273,9 @@ static void ApplyDynamicValues(const uint8_t *Vbuf, uint16_t Vlen, uint16_t PNee
         else
         {
             // The table owns these values. A short file (torn write, or a table that grew) keeps
-            // the bytes it has; byteLen never claims more than the file carries.
+            // the bytes it has; the file's own length is the length.
             uint32_t Have = (uint32_t)Vlen - DYNAMIC_VALUES_HEADER;
-            if (ByteLen > Have) ByteLen = Have;
-            Copy = (ByteLen < PNeeded) ? (uint16_t)ByteLen : PNeeded;
-            Src = DYNAMIC_VALUES_HEADER;
+            Copy = (Have < PNeeded) ? (uint16_t)Have : PNeeded;
         }
     }
 
@@ -327,12 +285,14 @@ static void ApplyDynamicValues(const uint8_t *Vbuf, uint16_t Vlen, uint16_t PNee
         Copy = 0;
     }
     if (Copy)
-        memcpy(Persistent, Vbuf + Src, Copy);
+        memcpy(Persistent, Vbuf + DYNAMIC_VALUES_HEADER, Copy);
 }
 
 // Loads one block from its DT+DV files into `b` (fresh). Returns false when no DT file
-// exists (an empty/tombstone slot). The persistent space is restored; the volatile
-// space is zero-filled (its values are not persisted). A v1 file pair loads as it always did.
+// exists (an empty/tombstone slot), and false for a DT that is not this format at all - a file
+// whose shape is not `entryCount | tableHash | entries` is left untouched on the flash (the
+// caller spares the slot) rather than guessed at. The persistent space is restored when its DV
+// carries this table's hash; the volatile space is zero-filled (its values are not persisted).
 static bool LoadDynamicBlockFiles(DynamicBlockDescriptor &Block, uint16_t Idx)
 {
     char Tn[8], Vn[8];
@@ -344,39 +304,29 @@ static bool LoadDynamicBlockFiles(DynamicBlockDescriptor &Block, uint16_t Idx)
         return false;
     uint16_t Vlen = ReadBackupFile(Vn, Vbuf, sizeof(Vbuf));
 
-    // The table's version decides how BOTH files are read: a v1 table has no version word (its
-    // first u16 is the first two characters of its name, printable ASCII, never 2) and its value
-    // space is raw bytes; a v2 table states its version, its entry count and its hash.
-    bool Version2 = false;
+    // The table states its own shape and identity: entryCount u16 | tableHash u32 | entries. The
+    // shape must account for the whole file, or this is not a table of this format (a v1 table
+    // began with a 16-byte name, so its first u16 is two printable name characters and its length
+    // is name + count + entries - never this shape).
     uint16_t EntryCount = 0;
-    uint16_t Cursor = 0;
     uint32_t StoredHash = 0;
-    if (Tlen >= DYNAMIC_TABLE_HEADER)
+    if (Tlen < DYNAMIC_TABLE_HEADER)
     {
-        uint16_t Version;
-        uint16_t Count;
-        memcpy(&Version, Tbuf, 2);
-        memcpy(&Count, Tbuf + 2, 2);
-        if (Version == DYNAMIC_FILE_VERSION &&
-            (uint32_t)DYNAMIC_TABLE_HEADER + (uint32_t)Count * DYNAMIC_ENTRY_SIZE == Tlen)
-        {
-            Version2 = true;
-            EntryCount = Count;
-            Cursor = DYNAMIC_TABLE_HEADER;
-            memcpy(&StoredHash, Tbuf + 4, 4);
-        }
+        DeviceLog("STORAGE", "recall: slot %d DT is not a hashed table (%u B), not loaded", (int)Idx, (unsigned)Tlen);
+        return false;
     }
-    if (!Version2)
+    memcpy(&EntryCount, Tbuf, 2);
+    memcpy(&StoredHash, Tbuf + 2, 4);
+    if ((uint32_t)DYNAMIC_TABLE_HEADER + (uint32_t)EntryCount * DYNAMIC_ENTRY_SIZE != Tlen)
     {
-        if (Tlen < DYNAMIC_V1_TABLE_HEADER) return false;
-        memcpy(&EntryCount, Tbuf + BLOCK_NAME_LEN, 2);
-        Cursor = DYNAMIC_V1_TABLE_HEADER; // the v1 name is dropped: names live in `.DN_`
-        if ((uint32_t)Cursor + (uint32_t)EntryCount * DYNAMIC_ENTRY_SIZE > Tlen) return false;
+        DeviceLog("STORAGE", "recall: slot %d DT is not a hashed table (%u B), not loaded", (int)Idx, (unsigned)Tlen);
+        return false;
     }
     if (EntryCount && !Block.EnsureTable(EntryCount)) return false;
 
     // The stored MemoryOffset is the file's source of truth (Docs "Dynamic Block Table");
     // each space's size follows from it.
+    uint16_t Cursor = DYNAMIC_TABLE_HEADER;
     uint16_t PNeeded = 0, VNeeded = 0;
     for (uint16_t i = 0; i < EntryCount; i++)
     {
@@ -391,9 +341,8 @@ static bool LoadDynamicBlockFiles(DynamicBlockDescriptor &Block, uint16_t Idx)
     }
     Block.EntryCount = EntryCount;
 
-    // A v2 table vouches for its own entries. One that does not match its hash is a torn or
+    // A table vouches for its own entries. One that does not match its hash is a torn or
     // corrupt file: it is refused (the caller keeps the files, ProtectDynamicSlot), never applied.
-    if (Version2)
     {
         const uint32_t Computed = DynamicTableHash(Block);
         if (Computed != StoredHash)
@@ -418,7 +367,7 @@ static bool LoadDynamicBlockFiles(DynamicBlockDescriptor &Block, uint16_t Idx)
         if (!Block.PersistentData) return false;
         Block.PersistentAllocated = Block.PersistentLen = PNeeded;
         memset(Block.PersistentData, 0, PNeeded);
-        ApplyDynamicValues(Vbuf, Vlen, PNeeded, StoredHash, Version2, Idx, Block.PersistentData);
+        ApplyDynamicValues(Vbuf, Vlen, PNeeded, StoredHash, Idx, Block.PersistentData);
     }
     Block.Present = true;
     return true;

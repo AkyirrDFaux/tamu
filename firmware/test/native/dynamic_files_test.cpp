@@ -1,4 +1,4 @@
-// Host-side test for the dynamic block's three files, v2 (card t_4d44fe39).
+// Host-side test for the dynamic block's three files (card t_4d44fe39).
 //
 // The names leave the block table: `.DT_` is the table alone, a `.DN_` carries the names for the
 // APP (the firmware never reads it), and all three files carry the table's hash (CRC-32 over the
@@ -20,8 +20,9 @@
 //   C. a value space from an OLDER table revision (a real one: the block was saved, edited and
 //      saved again, and the first save's .DV_ is put back) is REFUSED: the block loads and stays
 //      usable, its persistent space is zeroed, and the line says why;
-//   D. a v1 file pair (name in the table, raw .DV_, no hash) loads exactly as before, reports
-//      version 1 (its first u16 is the name's first two characters), and its FIRST SAVE writes v2;
+//   D. a v1 file pair (name in the table, raw .DV_, no hash) is NOT this format: it does not load,
+//      it is refused by name, nothing is rewritten on the load, and the app rebuilds that table
+//      when the setup is next written (shown: the rebuilt block's save writes the hashed form);
 //   E. a block's removal takes all three files with it.
 #include <cstdint>
 #include <cstdio>
@@ -98,14 +99,12 @@ static uint16_t EntryBytes(const DynamicBlockDescriptor &Block, uint8_t *Out)
     return Pos;
 }
 
-// The APP's `.DN_` file, built here to the documented layout: version u16 | tableHash u32, then
+// The APP's `.DN_` file, built here to the documented layout: tableHash u32, then
 // (entryCount + 1) * 16 B positional names - [0] the block's, then one per table entry.
 static uint16_t BuildNamesFile(uint8_t *Out, uint16_t EntryCount, uint32_t TableHash,
                                const char *const *Names)
 {
-    const uint16_t Version = DYNAMIC_FILE_VERSION;
-    memcpy(Out, &Version, 2);
-    memcpy(Out + 2, &TableHash, 4);
+    memcpy(Out, &TableHash, 4);
     uint16_t Pos = DYNAMIC_NAMES_HEADER;
     for (uint16_t i = 0; i <= EntryCount; i++)
     {
@@ -186,7 +185,7 @@ int main()
                 (unsigned)STORAGE_BLOCK_SIZE);
 
     // ---------------- A. the three layouts, with a worked example ----------------
-    std::printf("\n--- A. a two-entry block saved as v2: DT, DV, and the app's DN ---\n");
+    std::printf("\n--- A. a two-entry block saved: DT, DV, and the app's DN ---\n");
     DynamicBlockDescriptor *Block = BuildBlock(Slot);
     CHECK(Block != nullptr);
     if (!Block) return 1;
@@ -206,28 +205,21 @@ int main()
     ShowBytes(".DT_02", DtBuf, DtLen);
     ShowBytes(".DV_02", DvBuf, DvLen);
 
-    // .DT_: version 2 | entryCount 2 | tableHash | 2 entries of 8 B = 24 B.
+    // .DT_: entryCount 2 | tableHash | 2 entries of 8 B = 22 B.
     CHECK_EQ(DtLen, DYNAMIC_TABLE_HEADER + 2 * DYNAMIC_ENTRY_SIZE);
-    uint16_t DtVersion = 0, DtCount = 0;
+    uint16_t DtCount = 0;
     uint32_t DtHash = 0;
-    memcpy(&DtVersion, DtBuf, 2);
-    memcpy(&DtCount, DtBuf + 2, 2);
-    memcpy(&DtHash, DtBuf + 4, 4);
-    CHECK_EQ(DtVersion, DYNAMIC_FILE_VERSION);
+    memcpy(&DtCount, DtBuf, 2);
+    memcpy(&DtHash, DtBuf + 2, 4);
     CHECK_EQ(DtCount, 2);
     CHECK_EQ(DtHash, Hash);
     CHECK_EQ(DtHash, (uint32_t)RefCrc32(DtBuf + DYNAMIC_TABLE_HEADER, 2 * DYNAMIC_ENTRY_SIZE));
 
-    // .DV_: version 2 | tableHash | byteLen | bytes - the SAME hash as the table's.
+    // .DV_: tableHash | bytes - the SAME hash as the table's, and the file's length is the length.
     CHECK_EQ(DvLen, DYNAMIC_VALUES_HEADER + Block->PersistentLen);
-    uint16_t DvVersion = 0;
-    uint32_t DvHash = 0, DvByteLen = 0;
-    memcpy(&DvVersion, DvBuf, 2);
-    memcpy(&DvHash, DvBuf + 2, 4);
-    memcpy(&DvByteLen, DvBuf + 6, 4);
-    CHECK_EQ(DvVersion, DYNAMIC_FILE_VERSION);
+    uint32_t DvHash = 0;
+    memcpy(&DvHash, DvBuf, 4);
     CHECK_EQ(DvHash, Hash); // the value space states which table it belongs to
-    CHECK_EQ(DvByteLen, Block->PersistentLen);
     CHECK_EQ(memcmp(DvBuf + DYNAMIC_VALUES_HEADER, Block->PersistentData, Block->PersistentLen), 0);
 
     // .DN_: the app's file - same hash, positional names, 16 B each.
@@ -236,11 +228,8 @@ int main()
     uint16_t DnLen = BuildNamesFile(DnBuf, 2, Hash, Names);
     ShowBytes(".DN_02 (the app's file, built to the documented layout)", DnBuf, DnLen);
     CHECK_EQ(DnLen, DYNAMIC_NAMES_HEADER + 3 * BLOCK_NAME_LEN);
-    uint16_t DnVersion = 0;
     uint32_t DnHash = 0;
-    memcpy(&DnVersion, DnBuf, 2);
-    memcpy(&DnHash, DnBuf + 2, 4);
-    CHECK_EQ(DnVersion, DYNAMIC_FILE_VERSION);
+    memcpy(&DnHash, DnBuf, 4);
     CHECK_EQ(DnHash, Hash);                                        // the same hash in all three
     CHECK_EQ(memcmp(DnBuf + DYNAMIC_NAMES_HEADER, "Env Sensor", 10), 0); // [0] is the block's name
     CHECK_EQ(DnBuf[DYNAMIC_NAMES_HEADER + BLOCK_NAME_LEN - 1], 0);       // NUL padded
@@ -248,7 +237,7 @@ int main()
     // which is exactly what the app compares to fall back to `Field k Key n` labels.
     CHECK(BuildNamesFile(DnBuf, 2, Hash ^ 1u, Names) == DnLen);
     uint32_t OtherDnHash = 0;
-    memcpy(&OtherDnHash, DnBuf + 2, 4);
+    memcpy(&OtherDnHash, DnBuf, 4);
     CHECK(OtherDnHash != Hash);
 
     // ---------------- B. it loads back - the round trip ----------------
@@ -291,17 +280,17 @@ int main()
     CHECK_EQ(Refused.GetKeyValue<uint16_t>(3, 0, DataType::Enum, 0), 0x4321);
     Refused.Release();
 
-    // ---------------- D. a v1 pair loads, and the first save writes v2 ----------------
+    // ---------------- D. a v1 pair (a name in the table, no hash) is not this format ----------
     std::printf("\n--- D. a v1 .DT_/.DV_ pair (name in the table, no hash) ---\n");
     {
         uint8_t V1Table[64];
         memset(V1Table, 0, sizeof(V1Table));
         memcpy(V1Table, "Legacy", 6); // Name, 16 B NUL-padded
         const uint16_t Count = 2;
-        memcpy(V1Table + BLOCK_NAME_LEN, &Count, 2);
         const uint16_t Reserved = 0;
-        memcpy(V1Table + BLOCK_NAME_LEN + 2, &Reserved, 2);
-        uint16_t Pos = DYNAMIC_V1_TABLE_HEADER;
+        uint16_t Pos = BLOCK_NAME_LEN;
+        memcpy(V1Table + Pos, &Count, 2); Pos += 2;
+        memcpy(V1Table + Pos, &Reserved, 2); Pos += 2;
         const uint16_t Fk1 = MakeFieldKey(1, 0), Off1 = 0;
         const ValueInfo Info1 = EnumPersistent;
         const uint16_t Fk2 = MakeFieldKey(2, 0), Off2 = 4;
@@ -310,54 +299,63 @@ int main()
         memcpy(V1Table + Pos + 4, &Info1, 4); Pos += DYNAMIC_ENTRY_SIZE;
         memcpy(V1Table + Pos, &Fk2, 2); memcpy(V1Table + Pos + 2, &Off2, 2);
         memcpy(V1Table + Pos + 4, &Info2, 4); Pos += DYNAMIC_ENTRY_SIZE;
-        ShowBytes("v1 .DT_02", V1Table, Pos);
+        ShowBytes("v1 .DT_02 (name | count | reserved | entries)", V1Table, Pos);
 
         const uint8_t V1Values[8] = { 0x09, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC, 0xDD };
         ShowBytes("v1 .DV_02 (raw bytes, no header)", V1Values, sizeof(V1Values));
         CHECK(WriteFileNamed(Slot, 'T', V1Table, Pos));
         CHECK(WriteFileNamed(Slot, 'V', V1Values, sizeof(V1Values)));
 
-        // A v1 file REPORTS version 1: there is no version word, and its first u16 is 'L','e'.
+        // The first u16 of a v1 table is the first two characters of its name - 'L','e' - and its
+        // length is name + count + entries: neither matches `entryCount | tableHash | entries`.
         uint16_t FirstWord = 0;
         memcpy(&FirstWord, V1Table, 2);
-        std::printf("  v1 reports version 1 by construction: first u16 = 0x%04X ('%c%c'), never 2\n",
-                    (unsigned)FirstWord, V1Table[0], V1Table[1]);
-        CHECK(FirstWord != DYNAMIC_FILE_VERSION);
+        std::printf("  v1 first u16 = 0x%04X ('%c%c'), and %u B is not 6 + n*8\n",
+                    (unsigned)FirstWord, V1Table[0], V1Table[1], (unsigned)Pos);
+        CHECK((uint32_t)DYNAMIC_TABLE_HEADER + (uint32_t)FirstWord * DYNAMIC_ENTRY_SIZE != Pos);
 
-        DynamicBlockDescriptor Migrated;
-        CHECK(LoadDynamicBlockFiles(Migrated, Slot));
-        CHECK(Migrated.Present);
-        CHECK_EQ(Migrated.EntryCount, 2);
-        CHECK_EQ(Migrated.GetKeyValue<uint8_t>(1, 0, DataType::Enum, 0), 9);
-        CHECK_EQ(Migrated.GetKeyValue<uint32_t>(2, 0, DataType::Colour, 0), 0xDDCCBBAAu);
+        // So it does not load, and it is refused by name rather than guessed at.
+        LogCount = 0;
+        DynamicBlockDescriptor Old;
+        CHECK(!LoadDynamicBlockFiles(Old, Slot));
+        CHECK(LogCount >= 1);
+        CHECK(strstr(LogLines[0], "not a hashed table") != nullptr);
+        // The load rewrote NOTHING: both files are byte-identical to what was written above.
+        uint8_t Before[256];
+        uint16_t BeforeLen = ReadFileNamed(Slot, 'T', Before, sizeof(Before));
+        CHECK_EQ(BeforeLen, Pos);
+        CHECK_EQ(memcmp(Before, V1Table, Pos), 0);
+        BeforeLen = ReadFileNamed(Slot, 'V', Before, sizeof(Before));
+        CHECK_EQ(BeforeLen, sizeof(V1Values));
+        CHECK_EQ(memcmp(Before, V1Values, sizeof(V1Values)), 0);
 
-        // The first save of that block writes v2 - and nothing was rewritten on the load above.
-        CHECK(SaveDynamicBlockFiles(Migrated, Slot));
+        // The app rebuilds that table when the setup is next written: the rebuilt block's first
+        // save replaces both files with the hash-carrying form (and the v1 name does not survive).
+        DynamicBlockDescriptor Rebuilt;
+        const uint8_t REnum = 7;
+        const uint32_t RColour = 0x11223344u;
+        CHECK(Rebuilt.SetEntry(1, 0, &REnum, 1, EnumPersistent));
+        CHECK(Rebuilt.SetEntry(2, 0, &RColour, 4, ColourPersistent));
+        CHECK(SaveDynamicBlockFiles(Rebuilt, Slot));
         uint8_t After[256];
         uint16_t AfterLen = ReadFileNamed(Slot, 'T', After, sizeof(After));
-        ShowBytes("first save -> .DT_02 (v2)", After, AfterLen);
+        ShowBytes("rebuild -> .DT_02 (hashed)", After, AfterLen);
         CHECK_EQ(AfterLen, DYNAMIC_TABLE_HEADER + 2 * DYNAMIC_ENTRY_SIZE);
-        uint16_t Version = 0, Entries = 0;
+        uint16_t Entries = 0;
         uint32_t Hash2 = 0;
-        memcpy(&Version, After, 2);
-        memcpy(&Entries, After + 2, 2);
-        memcpy(&Hash2, After + 4, 4);
-        CHECK_EQ(Version, DYNAMIC_FILE_VERSION);
+        memcpy(&Entries, After, 2);
+        memcpy(&Hash2, After + 2, 4);
         CHECK_EQ(Entries, 2);
         CHECK_EQ(Hash2, (uint32_t)RefCrc32(After + DYNAMIC_TABLE_HEADER, 2 * DYNAMIC_ENTRY_SIZE));
         CHECK(!ContainsBytes(After, AfterLen, "Legacy", 6)); // the name left the table
         uint16_t AfterDvLen = ReadFileNamed(Slot, 'V', After, sizeof(After));
-        ShowBytes("first save -> .DV_02 (v2)", After, AfterDvLen);
-        CHECK_EQ(AfterDvLen, DYNAMIC_VALUES_HEADER + Migrated.PersistentLen);
-        uint32_t SavedHash = 0, SavedLen = 0;
-        memcpy(&Version, After, 2);
-        memcpy(&SavedHash, After + 2, 4);
-        memcpy(&SavedLen, After + 6, 4);
-        CHECK_EQ(Version, DYNAMIC_FILE_VERSION);
+        ShowBytes("rebuild -> .DV_02 (hashed)", After, AfterDvLen);
+        CHECK_EQ(AfterDvLen, DYNAMIC_VALUES_HEADER + Rebuilt.PersistentLen);
+        uint32_t SavedHash = 0;
+        memcpy(&SavedHash, After, 4);
         CHECK_EQ(SavedHash, Hash2);
-        CHECK_EQ(SavedLen, Migrated.PersistentLen);
-        CHECK_EQ(memcmp(After + DYNAMIC_VALUES_HEADER, Migrated.PersistentData, Migrated.PersistentLen), 0);
-        Migrated.Release();
+        CHECK_EQ(memcmp(After + DYNAMIC_VALUES_HEADER, Rebuilt.PersistentData, Rebuilt.PersistentLen), 0);
+        Rebuilt.Release();
     }
 
     // ---------------- E. a removed block takes all three files with it ----------------

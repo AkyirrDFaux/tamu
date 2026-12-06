@@ -510,17 +510,19 @@ Open:
 
 ## Open work
 
-- **Dynamic block files v2 - firmware done 2026-12-06 (kanban t_4d44fe39); the app's half is open.**
-  The name left the block table and the RAM descriptor: `.DT_` is now `version u16 | entryCount u16
-  | tableHash u32 | entries`, `.DV_` is `version u16 | tableHash u32 | byteLen u32 | bytes`, and a
-  new `.DN_` file carries the names positionally for the app alone (`version u16 | tableHash u32`,
-  then `(entryCount + 1) * 16` B: the block's name, then one per entry). The hash is CRC-32 over the
-  table's entry bytes, so a value space or names file from another table revision is detected: a
-  mismatched `.DV_` is refused (persistent space zeroed, block kept, `STORAGE` line) and a mismatched
-  `.DN_` is the app's own check (labels fall back to `Field k Key n`). A v1 `.DT_`/`.DV_` pair
-  (name in the table, raw values) still loads; the first save writes v2. **Open (app lane):** the
-  Register service view must read a block's name from `.DN_` (Get Name/Set Name and the field-`0xFF`
-  name write now answer FLAG_FAIL), and the `.DT_`/`.DV_` readers must decode v2 beside v1.
+- **Dynamic block files - firmware done 2026-12-06 (kanban t_4d44fe39); the app's half is open.**
+  The name left the block table and the RAM descriptor: `.DT_` is now `entryCount u16 | tableHash
+  u32 | entries`, `.DV_` is `tableHash u32 | bytes` (the file's own length is the length), and a
+  new `.DN_` file carries the names positionally for the app alone (`tableHash u32`, then
+  `(entryCount + 1) * 16` B: the block's name, then one per entry). The hash is CRC-32 over the
+  table's entry bytes and IS the version - no version word, no length word. It detects a shared
+  set: a mismatched `.DV_` is refused (persistent space zeroed, block kept, `STORAGE` line) and a
+  mismatched `.DN_` is the app's own check (labels fall back to `Field k Key n`). A v1
+  `.DT_`/`.DV_` pair (a 16-byte name in the table, headerless values) is not this format: it does
+  not load, its files stay on the flash, and the app rebuilds that table when the setup is next
+  written. **Open (app lane):** the Register service view must read a block's name from `.DN_` (Get
+  Name/Set Name and the field-`0xFF` name write now answer FLAG_FAIL), and the `.DT_`/`.DV_`
+  readers must decode this layout (a file that does not carry the table's hash is not this format).
   Docs/Services/Register.md still specifies the v1 table - see Issues.md.
 
 - **Packaged images with a manifest — tooling done 2026-11-12 (kanban t_676cffeb); the flashers do
