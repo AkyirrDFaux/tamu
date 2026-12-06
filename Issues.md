@@ -3007,3 +3007,22 @@ same script written either way is the same bytes. Two consequences the owner sho
   (the parent's to apply, with Akyirr's approval): add the keyed form to `register` at `:89`, state
   that the key is resolved at compile time, and say at `:94` that the struct view is one way to
   read a multi-key field rather than the only spelling.
+- **The language document has no spelling for a dictionary entry's NAME, and the app now has one**
+  (2026-12-06, card `t_74c7dd6f`). The owner's ruling, verbatim: *"A key can shift in some cases,
+  therefore it should not be looped over... Additionally keys in some fields (dictionaries) are
+  already named, therefore we could address them as @LeftEye.Field_3.Size"*. A dictionary field's
+  keys are named (`renderDictKeyName`), so the text compile now accepts `@Block.Field.Size` beside
+  `@Block.Field[k]`: the name is folded once (`Colour_1` names `Colour 1`) and resolved through the
+  field's own dict type - its key-0 marker, `Geometry` 0x101 or `Texture` 0x102 - to the key index,
+  and from there to that key's own `BlockInfo`, which is the path the index already takes. A bare
+  index still works and the two spellings compile to identical bytes. Two refusals stand beside it:
+  `SCRIPT_COMPILE_NO_KEY_NAME` (the dictionary has no such name; the message names the field and the
+  name and lists no index, so a typo stays visible) and `SCRIPT_COMPILE_NAME_NOT_DICTIONARY` (a name
+  on a field whose rows state no dict type). The decompiler writes a keyed access by its NAME when
+  the caller supplies the field's dict type (`decompileScriptBody(dictTypes:)`) and by its index
+  when it cannot, both round-tripping byte for byte. Proposed document change (the parent's to
+  apply, with Akyirr's approval): extend `register` at `:89` to allow one entry after the field -
+  `register = "@" IDENT "." IDENT ( "." IDENT | "[" expression "]" )?` - and add a paragraph to
+  `Aliases`: "A dictionary field's entries are named, and the name is the contract:
+  `@Block.Field.Size` names that entry, while the key index is an implementation detail that may
+  move between setups, so a script states the name."

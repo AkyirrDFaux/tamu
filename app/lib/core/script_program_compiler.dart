@@ -985,7 +985,7 @@ class _ProgramFrontEnd {
       );
     }
     if (!ref.keyed) return found;
-    return _resolveKey(ref, line, what, storedName);
+    return _resolveKey(ref, line, what, storedName, found);
   }
 
   /// The binding of the key a keyed [ref] names, from the same table [field] resolved in.
@@ -995,15 +995,26 @@ class _ProgramFrontEnd {
   /// cannot be keyed at all ([ScriptCompileFault.keyOnSingleValue]), a key the field does not have
   /// is [ScriptCompileFault.missingKey], and a key the compile cannot resolve to a whole number is
   /// [ScriptCompileFault.malformedSource] - because each is repaired differently.
+  ///
+  /// The key is either an INDEX (`@Block.Field[k]`) or a dictionary entry's NAME
+  /// (`@Block.Field.Size`, card t_74c7dd6f). A name is resolved through the field's own dict type
+  /// ([_dictKeyIndexOfName]) to the key index, and from there the path is the index's own: one
+  /// lookup in the same table, whose binding carries that key's address, byte length and type. Two
+  /// more kinds exist for the name, because both are the TEXT's mistake rather than the device's:
+  /// [ScriptCompileFault.missingKeyName] for a name the dictionary does not declare, and
+  /// [ScriptCompileFault.nameOnNonDictionary] for a name on a field that is not a dictionary.
   ScriptFieldBinding _resolveKey(
     ScriptFieldRef ref,
     int line,
     String what,
     String? storedName,
+    ScriptFieldBinding field,
   ) {
-    final key = _keyOf(ref.key!, line, ref);
     final base = ref.text;
     final name = storedName ?? base;
+    final key = ref.dictName == null
+        ? _keyOf(ref.key!, line, ref)
+        : _dictKeyIndexOfName(ref, line, what, field.target & ~0xFF);
     final keyed = '${ref.byNumber ? base : name}[$key]';
     final binding = fields[keyed];
     if (binding != null) return binding;
@@ -1038,6 +1049,78 @@ class _ProgramFrontEnd {
       '${keys.length} key(s) (${keys.join(', ')}): a key the register does not hold is not an '
       'address, so the reference is refused',
     );
+  }
+
+  /// The key index a dictionary entry's NAME stands for in the field [fieldAddress] of the table.
+  ///
+  /// The dictionary's own type is the field's, and the app reads it the way every dictionary view
+  /// does: the key-0 marker row's `ValueInfo.type` (`Core/Render`'s `Geometry`/`Texture`; the
+  /// register's own editor classifies a field by that row too). A field with no such marker is not
+  /// a dictionary, and a name on it is refused by [ScriptCompileFault.nameOnNonDictionary] rather
+  /// than folded into "missing key": there are no entry names to resolve at all.
+  ///
+  /// The name is compared with the dictionary's DECLARED names after the one fold (`Colour_1` is
+  /// `Colour 1`), never after an index arithmetic: a dictionary key can move between setups, and
+  /// the name is the part of the address that does not.
+  int _dictKeyIndexOfName(
+    ScriptFieldRef ref,
+    int line,
+    String what,
+    int fieldAddress,
+  ) {
+    final dictType = _dictTypeOf(fieldAddress);
+    if (dictType == null) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.nameOnNonDictionary,
+        line,
+        '$what, ${ref.writtenAt}, names an entry of ${ref.atText}, which is not a dictionary: a '
+        'field names its entries only when its keys are named, and this one holds its key(s) with '
+        'no dict type, so the name is refused rather than read as an index',
+      );
+    }
+    final name = ref.dictName!;
+    final key = renderDictKeyIndexOf(dictType, name);
+    if (key == null) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.missingKeyName,
+        line,
+        '$what, ${ref.writtenAt}, names the entry "$name" of ${ref.atText}, and that field has '
+        'named keys: "${foldScriptName(name)}" is not one of its dictionary names, so the '
+        'reference is refused rather than indexed to a guessed key',
+      );
+    }
+    // A dictionary marker is a row with no value: it names the field's dictionary, it is not an
+    // entry a script can read or write.
+    if (key == 0) {
+      throw ScriptCompileRefused(
+        ScriptCompileFault.bindingType,
+        line,
+        '$what, ${ref.writtenAt}, names the dictionary marker of ${ref.atText}, whose row has no '
+        'value: it states the field dict type and holds nothing to write (Register.md, '
+        'dictionary fields)',
+      );
+    }
+    return key;
+  }
+
+  /// The dict type of the field at [fieldAddress] (a `BlockInfo` with the key byte cleared), or null
+  /// when the field's rows state none.
+  ///
+  /// Every keyed row of the field is in the table as `Name[key]` with that key's own `BlockInfo`, and
+  /// a dictionary field's key 0 is the marker whose type IS the dictionary's (`Geometry` 0x101,
+  /// `Texture` 0x102). Key 0 decides when it is present, because that is the app's own rule for
+  /// classifying a dynamic field; a read that answered keys but not the marker falls back to the
+  /// dict type among them.
+  int? _dictTypeOf(int fieldAddress) {
+    int? fallback;
+    int zeroed = 0;
+    for (final binding in fields.values) {
+      if ((binding.target & ~0xFF) != fieldAddress) continue;
+      if (!isRenderDictType(binding.type)) continue;
+      if ((binding.target & 0xFF) == 0) zeroed = binding.type;
+      fallback ??= binding.type;
+    }
+    return zeroed != 0 ? zeroed : fallback;
   }
 
   /// The whole number a key expression names, resolved at compile time.
