@@ -513,8 +513,10 @@ inline bool ScriptService::Load(uint16_t FileId, uint16_t Slot) {
         Script->Name[6] = '\0';
     }
 
-    // Force the key byte to 0 and enforce read-only on outputs/constants.
-    for (uint8_t i = 0; i < Script->OutCount; i++)   Script->OutMeta[i].Flags |= ValueReadOnly;
+    // A constant's row carries ValueReadOnly in its descriptor. No store path consults it (a store
+    // to a constant is already a compile error), so it is metadata and nothing more. The output
+    // rows carried the same bit until 2026-12-06 and no longer do (owner: no preventions of this
+    // kind - a script publishes its own output row, and the row is plain writable RAM).
     for (uint8_t i = 0; i < Script->ConstCount; i++) Script->ConstMeta[i].Flags |= ValueReadOnly;
 
     Script->Active = true;
