@@ -1377,8 +1377,12 @@ class _Synthesis {
       // neither what the text writes nor what the round-trip compile looks up: a reference
       // resolves through the block's rows, and those are read off each binding's own `BlockInfo`
       // (the key byte included). What it must be is DISTINCT per key, so every key the body links
-      // keeps its own binding in this map.
-      fields['@$type.$field.$key'] = binding;
+      // keeps its own binding in this map. The INSTANCE is part of the spelling for exactly that
+      // reason: two blocks of one type both hold a field 7, and `@1008.7.0` would keep only the
+      // last block's row - the other block's dictionary then had no key-0 marker and the recompile
+      // refused a name the text had just written (card t_be68669e).
+      final instance = (link.blockInfo >> 16) & 0x3F;
+      fields['@$type.$instance.$field.$key'] = binding;
     }
     // A dictionary field's key 0 is the marker that STATES the field's dict type, and the text this
     // synthesis writes names entries by NAME when the type is known (`_atLabel`) - so the map the
@@ -1387,6 +1391,7 @@ class _Synthesis {
     for (final dict in dictTypes.entries) {
       if (!isRenderDictType(dict.value)) continue;
       final type = (dict.key >> 22) & 0x3FF;
+      final instance = (dict.key >> 16) & 0x3F;
       final field = (dict.key >> 8) & 0xFF;
       final marker = ScriptFieldBinding(
         target: dict.key,
@@ -1395,8 +1400,9 @@ class _Synthesis {
         size: 0,
       );
       // Added under the DOTTED key-0 address, so a body that links that key itself keeps its own
-      // binding (the map gains no second spelling of the same address).
-      fields.putIfAbsent('@$type.$field.0', () => marker);
+      // binding (the map gains no second spelling of the same address). The instance is part of it
+      // for the same reason as above: `@1008.7.0` named both eyes' field 7.
+      fields.putIfAbsent('@$type.$instance.$field.0', () => marker);
     }
   }
 
@@ -2700,8 +2706,18 @@ class _Synthesis {
           return _refuseAt(index, 'a `PushConst` past the data section');
         }
         // A `PushConst` names a data word, and every data word is a declared `const number` at the
-        // top of the text.
-        stack.add(_Value(constNameOf(offset)));
+        // top of the text. That spelling is only readable from the TOP LEVEL: a function body sees
+        // its parameters and its own locals and nothing else (the compile refuses an outer name
+        // there), so inside a function the word is written as its own literal - which the compile
+        // interns to the same pool word, because the declarations above have already put every
+        // data word in the pool in data-section order.
+        stack.add(
+          _Value(
+            _currentSpan == null
+                ? constNameOf(offset)
+                : _q16(disassembly.dataWords[offset]),
+          ),
+        );
         return null;
       case 'Store':
         final cell = instruction.resolved;
