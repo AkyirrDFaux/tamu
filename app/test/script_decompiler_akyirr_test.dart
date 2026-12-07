@@ -111,6 +111,9 @@ ScriptDecompile measure(String source) {
     reason: compiled.errors.map((e) => e.text).join('\n'),
   );
   final image = compiled.compiled!.image;
+  // The record is evidence in its own right: the row these bodies address has NO name, so the
+  // description block states an empty field name, and the reader must take it (an empty name is a
+  // state the writer produces, not a broken payload). A refusal here would leave `text` null.
   final description = ScriptDescription.read(image);
   // ignore: avoid_print
   print(
