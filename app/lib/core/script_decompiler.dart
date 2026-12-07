@@ -912,7 +912,7 @@ class _Link {
   /// `gyro[1]` reads the link at byte 4, and writing `gyro` for it would state the whole vector
   /// where the body moves one cell.
   String get element =>
-      fieldCells > 1 ? '${written}[${offset ~/ 4}]' : written;
+      fieldCells > 1 ? '$written[${offset ~/ 4}]' : written;
 }
 
 /// A build that could not be completed: the named refusal and where it is.
@@ -943,8 +943,6 @@ class _Value {
     this.text, {
     this.prec = _primary,
     this.cell,
-    this.link,
-    this.elementOffset,
     this.colourBytes,
   });
 
@@ -957,13 +955,6 @@ class _Value {
 
   /// The cell index this value is, when it is one cell of the body.
   final int? cell;
-
-  /// The field link this value is one element of, when it is an element read: the caller's
-  /// argument list groups element reads of one field back into the container they came from.
-  final _Link? link;
-
-  /// The element of [link] this value reads, when it is an element read.
-  final int? elementOffset;
 
   /// The four bytes of a colour this walk is building, when it is one in progress: `BytePut` writes
   /// one byte of a cell per instruction (`Script.md:180`), and `colour(r, g, b, a)` is the only
@@ -1917,6 +1908,16 @@ class _Synthesis {
       final cell = instructions[before].resolved;
       if (cell != null) out.putIfAbsent(cell, () => 'bool');
     }
+    // A cell pushed straight into `Not` is a `bool`: `!x` takes a `bool` and the compile inserts
+    // `ToBool` when the operand is not one (`_condition`), so an adjacent `Push; Not` states that
+    // the cell already holds a `bool` - `Push c; Not` is the whole of `!c`.
+    for (var i = 1; i < instructions.length; i++) {
+      if (instructions[i].mnemonic != 'Not') continue;
+      final before = _skipBack(instructions, i - 1);
+      if (before < 0 || instructions[before].mnemonic != 'Push') continue;
+      final cell = instructions[before].resolved;
+      if (cell != null) out.putIfAbsent(cell, () => 'bool');
+    }
     // A cell stored straight from another cell holds the same value, so it takes that cell's type:
     // `Push a; Store b` is `b = a` with no conversion between, and a `bool` copied through it stays
     // a `bool` (the compile inserts `IntToNumber` only when the two types differ, so an adjacent
@@ -2464,7 +2465,7 @@ class _Synthesis {
     }
     final words = span.inCount;
     if (stack.length < words) {
-      return _refuseAt(index, 'a `Call` to "${span.name}" whose ${words} argument word(s) are not '
+      return _refuseAt(index, 'a `Call` to "${span.name}" whose $words argument word(s) are not '
           'on the stack');
     }
     final values = _popMany(words);

@@ -27,6 +27,8 @@ import 'package:tamuapp/core/script_draft.dart' show ScriptFieldBinding;
 import 'package:tamuapp/core/sha256.dart';
 import 'package:tamuapp/core/types.dart';
 
+import 'support/akyirr_setup.dart' as setup;
+
 /// `Dynamic[1]`, `Dynamic[2]` in the archive's words.
 final int leftEyeType = dynamicTypeForIndex(1);
 final int rightEyeType = dynamicTypeForIndex(2);
@@ -196,6 +198,104 @@ void main() {
       expect(result.text, contains('@Subscriptions.4'));
       expect(result.text, contains('@Right_Eye.3.Colour_1'));
       expect(result.text, isNot(contains('[')));
+    });
+  });
+
+  // The whole set, not one feature at a time: eight documents the rig really runs, compiled from
+  // their own source and read back. Each one is a pair of facts - the body's length and sha256, and
+  // the text recompiling to that same pair - because a body that comes back as *some* text is not
+  // the claim the card makes.
+  //
+  // The set needed a local call (`Call`/`PullN`/`Copy`/`Return` over the description block's
+  // `localFunction` records), `time()`, `colour(r, g, b, a)` and a `bool` cell whose only evidence
+  // is `Push; Not` - each one found by a body that would not come back without it.
+  group('every document of the akyirr set comes back and recompiles', () {
+    const expected = <int, (String, int, String)>{
+      0: (
+        'Temperature regulation',
+        324,
+        'c5c66103fb529e10a205f0e829cc3d51ee4eb499645f0eaddc9c3ca038e2e967',
+      ),
+      1: (
+        'Eye movement',
+        658,
+        '930cf46ea5f1140692e171dfe3b49ec3e3bc6411390256c8f7ef14589b6f25e8',
+      ),
+      2: (
+        'Lid timer',
+        2186,
+        '3aec91805211787936391fe3701a9a87407eac7b24068821da555744af1c279a',
+      ),
+      3: (
+        'Brightness regulation',
+        1444,
+        'a4e60dbd932d6c33a4304d412ca631c342f50b7f433d78542b5746fa51533c38',
+      ),
+      4: (
+        'Emote selector',
+        4727,
+        '3e60b23a70f272e726b2824609735ba950d7427f60310a4f8f2ddb474b9bdc4f',
+      ),
+      5: (
+        'Style selector',
+        355,
+        '714c0f6168d81819c8b36995dc14b9fbd5de13b107c25833e28c7a36a47acf45',
+      ),
+      6: (
+        'Notification LED',
+        999,
+        '10749bb732c954628a82ff62a09310fd4971ba6752ae5a4280d04525ea8a143d',
+      ),
+      7: (
+        'Lid blink switch',
+        1008,
+        'eb62d52e85b65abf6d52046e9af654e7207ea08df1f157dbb9c35ba0f36b2691',
+      ),
+    };
+
+    test('eight of eight, length and sha256, before and after', () {
+      final fields = setup.akyirrFields();
+      final scripts = setup.akyirrScripts();
+      expect(scripts.map((s) => s.slot).toList(), [0, 1, 2, 3, 4, 5, 6, 7]);
+      for (final script in scripts) {
+        final properties = 0x8 | (script.slot << 8);
+        final compiled = compileScriptText(
+          script.text,
+          fields: fields,
+          optimize: false,
+          properties: properties,
+        );
+        expect(compiled.errors, isEmpty, reason: 'slot ${script.slot}');
+        final image = compiled.compiled!.image;
+        final want = expected[script.slot]!;
+        expect(script.function, want.$1);
+        expect(image.length, want.$2, reason: 'slot ${script.slot} length');
+        expect(sha256Hex(image), want.$3, reason: 'slot ${script.slot} sha256');
+
+        final result = decompileScriptBody(
+          image,
+          dictTypes: setup.akyirrDictTypes(),
+          fieldTypes: setup.akyirrFieldTypes(),
+        );
+        expect(
+          result.offered,
+          isTrue,
+          reason: 'slot ${script.slot}: ${result.refusal?.text}',
+        );
+        expect(result.reportedSha256, want.$3);
+
+        final again = compileScriptText(
+          result.text!,
+          fields: fields,
+          optimize: false,
+          properties: properties,
+        );
+        expect(again.errors, isEmpty, reason: 'slot ${script.slot} recompile');
+        expect(again.compiled!.image.length, want.$2,
+            reason: 'slot ${script.slot} recompiled length');
+        expect(sha256Hex(again.compiled!.image), want.$3,
+            reason: 'slot ${script.slot} recompiled sha256');
+      }
     });
   });
 }
