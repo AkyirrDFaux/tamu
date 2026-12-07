@@ -803,6 +803,8 @@ class _Link {
     required this.name,
     required this.at,
     required this.written,
+    required this.offset,
+    required this.fieldCells,
   });
 
   /// The link index an access operand's high byte carries.
@@ -813,6 +815,15 @@ class _Link {
 
   /// Cells the field spans.
   final int cells;
+
+  /// The cells the whole field holds, from the alias record: a one-cell link into a six-cell
+  /// field is an element access, and [cells] (the link's own length) cannot tell the two apart.
+  final int fieldCells;
+
+  /// Byte offset into the field's value: 4 per cell. An element access is a link of its own
+  /// (`_elementLink` in `script_program_compiler.dart`), so this is the only place the element
+  /// index survives - the description record names the field, never the cell.
+  final int offset;
 
   /// The alias name the description block records, or null when the record's name is empty.
   final String? name;
@@ -826,6 +837,15 @@ class _Link {
   /// True when the field is written inline (`@Block.Field = value`), because its record has no
   /// name.
   bool get inline => name == null;
+
+  /// The text a one-cell access to this link is written as: the alias name, subscripted by the
+  /// element the link's own byte offset names when the field holds more than one cell.
+  ///
+  /// A container's element is a link of its own (`_elementLink`), so the offset is the element:
+  /// `gyro[1]` reads the link at byte 4, and writing `gyro` for it would state the whole vector
+  /// where the body moves one cell.
+  String get element =>
+      fieldCells > 1 ? '${written}[${offset ~/ 4}]' : written;
 }
 
 /// A build that could not be completed: the named refusal and where it is.
@@ -1080,6 +1100,16 @@ class _Synthesis {
         }
       }
     }
+    // The field's whole byte span, from every link into it. An element access is a link of four
+    // bytes at the element's own offset (`_elementLink`), so taking the binding's size from one
+    // link states FOUR bytes for a six-cell field read one cell at a time - and the recompile then
+    // holds `gyro` as one cell and refuses `gyro[0]`. The span is also what keeps a one-byte row
+    // (`bool`, `Enum`) at one byte, which `cells * 4` would not.
+    final span = <int, int>{};
+    for (final link in disassembly.links) {
+      final end = link.offset + link.length;
+      if (end > (span[link.blockInfo] ?? 0)) span[link.blockInfo] = end;
+    }
     for (final link in disassembly.links) {
       final entry = byBlockInfo[link.blockInfo];
       final cells = link.cells;
@@ -1092,6 +1122,8 @@ class _Synthesis {
         name: name,
         at: at,
         written: name ?? at,
+        offset: link.offset,
+        fieldCells: entry?.length ?? cells,
       );
       final binding = ScriptFieldBinding(
         target: link.blockInfo,
@@ -1108,10 +1140,10 @@ class _Synthesis {
         type: fieldTypes[link.blockInfo] ??
             fieldTypes[link.blockInfo & ~0xFF] ??
             DataType.number.value,
-        // The link's own BYTE length, not `cells * 4`: a one-byte row (`bool`, `Enum`) links one
-        // byte, and a map that states four makes the round-trip compile write a link record the
-        // body does not have.
-        size: link.length,
+        // The field's whole BYTE span, summed from all its links: a one-byte row (`bool`, `Enum`)
+        // stays one byte, and a six-cell field read one element at a time is six cells rather than
+        // the four bytes of the one link that created the binding.
+        size: span[link.blockInfo] ?? link.length,
       );
       final type = (link.blockInfo >> 22) & 0x3FF;
       final field = (link.blockInfo >> 8) & 0xFF;
@@ -1855,8 +1887,26 @@ class _Synthesis {
       final init = slotInit[slot.base];
       lines.add(_Line(0, init == null ? slot.typed() : '${slot.typed()} = $init'));
     }
+    // One declaration per field, in the description block's own order: the block lists the aliases
+    // in the order the text declares them, and the round trip compares bytes, so that order is
+    // part of what has to be restated. One declaration per FIELD as well - an element read is a
+    // link of its own (`_elementLink`), so a field read at three offsets would otherwise be
+    // declared three times, and the second declaration is 'the container is not a single value'.
+    final declared = <String>{};
+    final block = description;
+    if (block != null && block.isVerified) {
+      for (final entry in block.entries) {
+        if (entry.kind != ScriptDescriptionKind.alias) continue;
+        if (entry.name.isEmpty) continue;
+        if (!declared.add(entry.name)) continue;
+        lines.add(_Line(0, '${entry.name} := ${_atLabel(entry.index, entry)}'));
+      }
+      return;
+    }
     for (final link in links.values) {
-      if (link.name != null) lines.add(_Line(0, '${link.name} := ${link.at}'));
+      if (link.name == null) continue;
+      if (!declared.add(link.name!)) continue;
+      lines.add(_Line(0, '${link.name} := ${link.at}'));
     }
   }
 
@@ -2311,7 +2361,7 @@ class _Synthesis {
         'a $cells-cell read of ${link.at} that is not stored into a $cells-cell run',
       );
     }
-    stack.add(_Value(link.written));
+    stack.add(_Value(link.element));
     return null;
   }
 
@@ -2328,7 +2378,7 @@ class _Synthesis {
       );
     }
     final value = _pop();
-    _line('${link.inline ? link.at : link.written} = ${value.text}');
+    _line('${link.inline ? link.at : link.element} = ${value.text}');
     return null;
   }
 
