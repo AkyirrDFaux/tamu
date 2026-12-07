@@ -73,6 +73,161 @@ import 'script_lexer.dart' show scriptTypeNamed;
 import 'sha256.dart';
 import 'types.dart' show DataType;
 
+/// Whether the synthesis states [mnemonic] from the instruction stream: the one table that says
+/// what the reader can write, and the reasons for everything it cannot.
+///
+/// `Script.md` "Instruction Set" is the opcode list and `Script Language.md` is the source grammar;
+/// this map is the join of the two, one entry per opcode of the ISA:
+///
+///  * `''` - the language states it, and this synthesis writes it back ([scriptOpcodeStated]).
+///  * a sentence - the language cannot state it, and the sentence says why. A refusal quotes it
+///    instead of claiming "the language states no source form" for an instruction that has one.
+///
+/// An opcode the language DOES state but this reader does not reconstruct yet is not a reason and
+/// not a form: it is [scriptOpcodePending], which names the language's own spelling so the refusal
+/// says what is missing instead of blaming the language.
+const Map<String, String> scriptOpcodeForms = {
+  // Math: the operators and the builtins the grammar states.
+  'Modulo': '',
+  'Minimum': '',
+  'Maximum': '',
+  'Absolute': '',
+  'Limit': '',
+  'Add': '',
+  'Subtract': '',
+  'Multiply': '',
+  'Divide': '',
+  'Power': '',
+  'Negate': '',
+  'Transform':
+      'the language has no transform constructor: the text compile states a transform as the '
+      'product of two `matrix<r, r+1>` in the product\'s own cell arithmetic and never emits '
+      '`Transform` (`script_program_compiler.dart` `_matrixProduct`), so a body carrying it was '
+      'not compiled from a text',
+  'MinV':
+      'the language states `min` of two `vector<n>` one `Minimum` per element '
+      '(`script_program_compiler.dart` `_vectorElementwise`), and the text compile never emits '
+      '`MinV`',
+  'MaxV':
+      'the language states `max` of two `vector<n>` one `Maximum` per element '
+      '(`script_program_compiler.dart` `_vectorElementwise`), and the text compile never emits '
+      '`MaxV`',
+  // Logic.
+  'Select': '',
+  'And': '',
+  'Or': '',
+  'Xor':
+      'the language has no exclusive-or: its operators are `&&`, `||` and `!` on `bool` '
+      '(Script Language.md:105-120), and `!=` on two `bool` cells is the nearest thing it states',
+  'Not': '',
+  'Equal': '',
+  'NotEqual': '',
+  'Less': '',
+  'LessOrEqual': '',
+  'Greater': '',
+  'GreaterOrEqual': '',
+  // Flow.
+  'If': '',
+  'While': '',
+  'Jump': '',
+  'Halt': '',
+  'CallLib':
+      'a library function is outside the language (Script Language.md:225: "A constant file and a '
+      'function library are outside the language for now"), so no text names one',
+  'WaitUntil':
+      'the language states no wait-for-condition: a pass ends with `yield` or `delay(ms)`, and a '
+      'condition is a branch (Script Language.md:152,195-196)',
+  'Yield': '',
+  // Time.
+  'Delay': '',
+  'GetTime': '',
+  // Service.
+  'Log': '',
+  'ReadField': '',
+  'WriteField': '',
+  'Nop':
+      'the language has no empty statement: every statement it states lowers to an instruction of '
+      'its own (Script Language.md:145-152), so nothing compiles to `Nop`',
+  'ReadFieldForeign':
+      'the language addresses the local register only (Script Language.md:27,96), so a field of '
+      'another device has no spelling',
+  'WriteFieldForeign':
+      'the language addresses the local register only (Script Language.md:27,96), so a field of '
+      'another device has no spelling',
+  'LoadScript':
+      'the language states no script management: its statements are the ones Script '
+      'Language.md:145-152 lists, and a load is none of them',
+  'UnloadScript':
+      'the language states no script management: its statements are the ones Script '
+      'Language.md:145-152 lists, and an unload is none of them',
+  'Start':
+      'the language states no script management: its statements are the ones Script '
+      'Language.md:145-152 lists, and a start is none of them',
+  'Stop':
+      'the language states no script management: its statements are the ones Script '
+      'Language.md:145-152 lists, and a stop is none of them',
+  'Pause':
+      'the language states no script management: its statements are the ones Script '
+      'Language.md:145-152 lists, and a pause is none of them',
+  'Resume':
+      'the language states no script management: its statements are the ones Script '
+      'Language.md:145-152 lists, and a resume is none of them',
+  'Error':
+      'the language states no error report: `log(code)` writes one log entry and is the only '
+      'reporting builtin it has (Script Language.md:197)',
+  'ReportInfo':
+      'the language states no information report: `log(code)` writes one log entry and is the only '
+      'reporting builtin it has (Script Language.md:197)',
+  // Stack and store.
+  'Drop': '',
+  'Push': '',
+  'Store': '',
+  'PushConst': '',
+  'PushImm': '',
+  // Conversion.
+  'IntToNumber': '',
+  'NumberToInt': '',
+  'ToBool': '',
+  'ByteGet':
+      'the language has no byte access on a cell: a colour is one value whose channels are built '
+      'by `colour(r, g, b, a)` (Script Language.md:79, and `_colour` in '
+      '`script_program_compiler.dart`), and no construct reads one byte back out',
+};
+
+/// The opcodes the language states and this synthesis does not reconstruct yet, each with the
+/// language's own spelling for it.
+///
+/// This is a work list, not a verdict: the refusal names the form the text WOULD have written, so
+/// no reader is told the language has no spelling for a line it can write.
+const Map<String, String> scriptOpcodePending = {
+  'AddV': '`a + b` on two `vector<n>`',
+  'SubV': '`a - b` on two `vector<n>`',
+  'MulV': '`a .* b` on two containers of one shape',
+  'DivV': '`a ./ b` on two containers of one shape',
+  'Copy': '`a = b` on two values of one container shape',
+  'CopyFromConst': 'a bracketed literal, `[a, b, ...]` or `[[a, b], [c, d]]`',
+  'PushN': 'a container value written where one is read',
+  'PullN': 'a function\'s parameters, from its `(results) fn name(parameters):` header',
+  'Call': '`f(arguments)` and `(a, b) = f(arguments)`',
+  'Return': '`return ...` and the end of a function body',
+  'BytePut': '`colour(r, g, b, a)`',
+};
+
+/// True when [mnemonic] is stated by a form this synthesis writes.
+bool scriptOpcodeStated(String mnemonic) => scriptOpcodeForms[mnemonic] == '';
+
+/// What a refusal says about [mnemonic]: the language's own spelling when this reader has none
+/// yet, and otherwise why the language cannot state it at all.
+String scriptOpcodeSentence(String mnemonic) {
+  final pending = scriptOpcodePending[mnemonic];
+  if (pending != null) {
+    return 'the language states this as $pending, and this reader does not reconstruct it yet';
+  }
+  final why = scriptOpcodeForms[mnemonic];
+  if (why == null) return 'the instruction table states no such opcode';
+  return why;
+}
+
 /// Which compile reproduced the body.
 enum ScriptDecompileDoor {
   /// The text's own lowering (`optimize: false`): the program the text states.
@@ -140,6 +295,7 @@ class ScriptRoundTrip {
     this.bodySha256 = '',
     this.firstDivergence,
     this.refusalText,
+    this.compiled,
   });
 
   /// True when the compile produced the body's own bytes: the same length and the same sha256.
@@ -156,6 +312,10 @@ class ScriptRoundTrip {
 
   /// Why the text did not compile at all, when it did not.
   final String? refusalText;
+
+  /// The image the text compiled to, when it compiled and differed: the bytes
+  /// [firstDivergence] was read from.
+  final List<int>? compiled;
 }
 
 /// Verifies one candidate text against a body: parse, lower, prove, emit, and compare.
@@ -221,6 +381,7 @@ ScriptRoundTrip verifyScriptRoundTrip({
     compiledSha256: gotSha256,
     bodySha256: bodySha256,
     firstDivergence: firstDivergingInstruction(image, got),
+    compiled: got,
   );
 }
 
@@ -255,6 +416,12 @@ int? firstDivergingInstruction(List<int> want, List<int> got) {
   if (a.length != b.length) return n;
   return null;
 }
+
+/// DEBUG probe: the last candidate text the synthesis built (removed before handover).
+String lastCandidateText = '';
+
+/// DEBUG probe: the image the last candidate compiled to (removed before handover).
+List<int>? lastCandidateImage;
 
 /// A body read back: the text, the verdict that it reproduces the body, and what the optimising
 /// door would write instead.
@@ -457,6 +624,7 @@ ScriptDecompile decompileScriptBody(
       continue;
     }
     final text = built.text!;
+    lastCandidateText = text;
     final lowering = verifyScriptRoundTrip(
       image: image,
       text: text,
@@ -479,6 +647,7 @@ ScriptDecompile decompileScriptBody(
       door = null;
     }
     if (door == null) {
+      lastCandidateImage = lowering.compiled ?? optimized.compiled;
       demoted.add(_demotion(form, lowering, optimized, disassembly));
       continue;
     }
@@ -868,8 +1037,9 @@ class _Synthesis {
       final at = disassembly.instructions[index];
       return _BuildRefusal(
         ScriptDecompileRefusal.unsupported,
-        'the language states no source form for ${at.mnemonic} '
-        '${at.parameterText.isEmpty ? '' : '(${at.parameterText}) '}'.trimRight(),
+        '${at.mnemonic} '
+        '${at.parameterText.isEmpty ? '' : '(${at.parameterText}) '}'
+        '${scriptOpcodeSentence(at.mnemonic)}',
         instruction: at.index,
         byteOffset: at.byteOffset,
       );
@@ -878,49 +1048,10 @@ class _Synthesis {
     return null;
   }
 
-  /// The first instruction whose mnemonic the synthesis does not lower, or null.
+  /// The first instruction whose mnemonic this synthesis does not write, or null.
   int? _firstUnsupported() {
-    const supported = {
-      'Push',
-      'PushImm',
-      'PushConst',
-      'Store',
-      'ReadField',
-      'WriteField',
-      'Add',
-      'Subtract',
-      'Multiply',
-      'Divide',
-      'Minimum',
-      'Maximum',
-      'Power',
-      'Equal',
-      'NotEqual',
-      'Less',
-      'LessOrEqual',
-      'Greater',
-      'GreaterOrEqual',
-      'Absolute',
-      'Negate',
-      'Not',
-      'And',
-      'Or',
-      'Select',
-      'Limit',
-      'If',
-      'While',
-      'Jump',
-      'Yield',
-      'Delay',
-      'Halt',
-      'Log',
-      'IntToNumber',
-      'NumberToInt',
-      'ToBool',
-    };
     for (var i = 0; i < disassembly.instructions.length; i++) {
-      final mnemonic = disassembly.instructions[i].mnemonic;
-      if (!supported.contains(mnemonic)) return i;
+      if (!scriptOpcodeStated(disassembly.instructions[i].mnemonic)) return i;
     }
     return null;
   }
@@ -1477,6 +1608,16 @@ class _Synthesis {
         final cell = instructions[i].resolved;
         if (cell != null) out[cell] = 'index';
       }
+      // `time()` is an `index` (`Script Language.md:195`), and the compile widens it only at a
+      // numeric site (`_coerce(DataType.integer, want, ...)`): a cell stored straight from
+      // `GetTime` - no conversion between - holds the count itself.
+      if (instructions[i].mnemonic == 'GetTime') {
+        final next = _skipForward(instructions, i + 1);
+        if (next < instructions.length && instructions[next].mnemonic == 'Store') {
+          final cell = instructions[next].resolved;
+          if (cell != null) out.putIfAbsent(cell, () => 'index');
+        }
+      }
     }
     for (var i = 1; i < instructions.length; i++) {
       if (instructions[i].mnemonic != 'Store') continue;
@@ -1494,6 +1635,16 @@ class _Synthesis {
         fieldTypes[link.blockInfo] ?? fieldTypes[link.blockInfo & ~0xFF],
       );
       if (word != null) out[cell] = word;
+    }
+    // A cell that IS a branch's condition is a `bool`: `Script Language.md:146` makes a condition
+    // a `bool`, and `if (changed):` is `Push changed; If`, with no comparison in between.
+    for (var i = 1; i < instructions.length; i++) {
+      final mnemonic = instructions[i].mnemonic;
+      if (mnemonic != 'If' && mnemonic != 'While') continue;
+      final before = _skipBack(instructions, i - 1);
+      if (before < 0 || instructions[before].mnemonic != 'Push') continue;
+      final cell = instructions[before].resolved;
+      if (cell != null) out.putIfAbsent(cell, () => 'bool');
     }
     // A comparison with a value of known type fixes the other side: `==` and the orderings take
     // two operands of one representation (`Script Language.md:122`).
@@ -1645,6 +1796,7 @@ class _Synthesis {
       'IntToNumber',
       'NumberToInt',
       'ToBool',
+      'GetTime',
     };
     final instructions = disassembly.instructions;
     for (var i = from; i < to && i < instructions.length; i++) {
@@ -1930,7 +2082,8 @@ class _Synthesis {
         return _callNary(index, instruction, instruction.mnemonic == 'Minimum' ? 'min' : 'max');
       case 'Modulo':
         // `%` is the remainder of two cells (`Script.md:113`), and the language spells it `%`.
-        return _nary(index, instruction, '%', _multiplicative);
+        // Its parameter word carries no count: the arity is the table's own (`Script.md:182`).
+        return _naryCount(index, '%', _multiplicative, 2);
       case 'Power':
         return _binaryCall(index, 'pow');
       case 'Equal':
@@ -1959,14 +2112,36 @@ class _Synthesis {
         // make the compile insert the same instruction.
         return null;
       case 'Select':
-        return _callNary(index, instruction, 'select');
+        // `Script.md:131`: condition, value for true, value for false - three operands, and the
+        // parameter word carries no count.
+        return _callNaryCount(index, 'select', 3);
       case 'Limit':
-        return _callNary(index, instruction, 'limit');
+        // `Script.md:117`: value, minimum, maximum - three operands, no count in the parameter.
+        return _callNaryCount(index, 'limit', 3);
+      case 'GetTime':
+        // `Script Language.md:195`: the millisecond counter as an `index`. The type is the site's
+        // business (`_cellTypes` types a cell stored from it `index`), and the `IntToNumber` the
+        // compile inserts at a numeric site is a conversion, which states no text.
+        stack.add(_Value('time()'));
+        return null;
+      case 'Drop':
+        // A value the author throws away: a member call's result (`v.sum()` as a statement), or a
+        // discarded position of a result list (`Script Language.md:179-182`). The expression's own
+        // text is the statement.
+        final dropped = _pop();
+        if (dropped.text != '?') _line(dropped.text);
+        return null;
       case 'ReadField':
         return _readField(index, instruction);
       case 'WriteField':
         return _writeField(index, instruction);
       case 'If':
+        // A value-producing `If` is a `&&`/`||` operand, not a statement: the compiler states
+        // both as branches that leave one 0-or-1 value (`Script Language.md:120`), and
+        // [_branchValue] is the inverse of that lowering.
+        final branch = _branchValue(index);
+        if (branch.refusal != null) return branch.refusal;
+        if (branch.stated) return null;
         return _if(index, instruction);
       case 'While':
         return _while(index, instruction);
@@ -1987,7 +2162,7 @@ class _Synthesis {
         _line('log(${value.text})');
         return null;
     }
-    return _refuseAt(index, 'the language states no source form for ${instruction.mnemonic}');
+    return _refuseAt(index, scriptOpcodeSentence(instruction.mnemonic));
   }
 
   _BuildRefusal? _nary(
@@ -1997,10 +2172,16 @@ class _Synthesis {
     int prec,
   ) {
     final count = instruction.resolved ?? 0;
-    if (count < 2) return _refuseAt(index, '${instruction.mnemonic} $count');
+    return _naryCount(index, operator, prec, count);
+  }
+
+  /// One infix operator over a FIXED number of operands, for an instruction whose parameter word
+  /// carries no count (`Modulo`, `Script.md:182`).
+  _BuildRefusal? _naryCount(int index, String operator, int prec, int count) {
+    if (count < 2) return _refuseAt(index, '$operator $count');
     final values = _popMany(count);
     if (values.length != count) {
-      return _refuseAt(index, '${instruction.mnemonic} lacks its operands');
+      return _refuseAt(index, '$operator lacks its operands');
     }
     final parts = [for (final value in values) value.wrapped(prec + 1).text];
     stack.add(_Value(parts.join(' $operator '), prec: prec));
@@ -2041,6 +2222,13 @@ class _Synthesis {
 
   _BuildRefusal? _callNary(int index, ScriptInstruction instruction, String name) {
     final count = instruction.resolved ?? 0;
+    return _callNaryCount(index, name, count);
+  }
+
+  /// A call-shaped instruction of a FIXED arity: `Limit`, `Select` and the rest of the table's
+  /// rows whose parameter word carries no count (`Script.md:182`: only the operations whose fold
+  /// is well defined take their count from it).
+  _BuildRefusal? _callNaryCount(int index, String name, int count) {
     final values = _popMany(count);
     if (values.length != count) {
       return _refuseAt(index, '$name lacks its operands');
@@ -2087,6 +2275,110 @@ class _Synthesis {
     }
     final value = _pop();
     _line('${link.inline ? link.at : link.written} = ${value.text}');
+    return null;
+  }
+
+  /// The inverse of the compiler's `&&`/`||` lowering, when the `If` at [index] is one of those
+  /// branches rather than a statement: the value it leaves on the stack, or null when this `If` is
+  /// an ordinary statement.
+  ///
+  /// `_and` (`script_program_compiler.dart`) emits `condition(left); If -> skip; condition(right);
+  /// Jump -> end; skip: PushImm 0; end:` and `_or` emits `condition(left); If -> right;
+  /// PushImm 1; Jump -> end; right: condition(right); end:`. Both leave exactly one 0-or-1 value,
+  /// which is why `a && b` is a `bool` expression and not a cell (`Script Language.md:120`). The
+  /// pattern is exact, so an `If` that does not match is left to [_if] and written as a statement.
+  /// What a value-producing branch did: the value is on the stack ([stated]) or this `If` is a
+  /// statement after all, and a refusal when the branch matched and its operand could not be read.
+  ({bool stated, _BuildRefusal? refusal}) _branchValue(int index) {
+    const no = (stated: false, refusal: null);
+    final instructions = disassembly.instructions;
+    final target = instructions[index].resolved;
+    if (target == null) return no;
+    // `||`: the then arm is the literal `true` and a jump past the right operand.
+    if (index + 2 < instructions.length &&
+        instructions[index + 1].mnemonic == 'PushImm' &&
+        instructions[index + 1].resolved == 1 &&
+        instructions[index + 2].mnemonic == 'Jump') {
+      final end = instructions[index + 2].resolved;
+      if (end != null && end > index + 3 && target == index + 3) {
+        return _logicalValue(
+          index,
+          from: index + 3,
+          to: end,
+          operator: '||',
+          precedence: _or,
+        );
+      }
+    }
+    // `&&`: the else side is the literal `false` after the right operand's own jump.
+    if (target - 1 > index + 1 &&
+        target < instructions.length &&
+        instructions[target].mnemonic == 'PushImm' &&
+        instructions[target].resolved == 0 &&
+        instructions[target - 1].mnemonic == 'Jump' &&
+        (instructions[target - 1].resolved ?? -1) > target) {
+      return _logicalValue(
+        index,
+        from: index + 1,
+        to: target - 1,
+        operator: '&&',
+        precedence: _and,
+      );
+    }
+    return no;
+  }
+
+  /// Evaluates the right operand of a `&&`/`||` branch and combines it with the condition already
+  /// on the stack.
+  ///
+  /// The condition is the stack's top value, so a span that is not one value leaves the walk where
+  /// it was and the `If` becomes a statement ([_if]).
+  ({bool stated, _BuildRefusal? refusal}) _logicalValue(
+    int index, {
+    required int from,
+    required int to,
+    required String operator,
+    required int precedence,
+  }) {
+    final left = stack.isEmpty ? null : stack.last;
+    if (left == null) return (stated: false, refusal: null);
+    final outerStack = List<_Value>.of(stack)..removeLast();
+    final outerLines = lines.length;
+    stack.clear();
+    final refusal = _expressionRange(from, to);
+    final right = stack.length == 1 ? stack.single : null;
+    stack
+      ..clear()
+      ..addAll(outerStack);
+    if (refusal != null || right == null) {
+      // Not this shape: put the walk back and let the `If` be a statement.
+      while (lines.length > outerLines) {
+        lines.removeLast();
+      }
+      stack.add(left);
+      return (stated: false, refusal: null);
+    }
+    stack.add(
+      _Value(
+        '${left.wrapped(precedence).text} $operator ${right.wrapped(precedence + 1).text}',
+        prec: precedence,
+      ),
+    );
+    _resume = to;
+    return (stated: true, refusal: null);
+  }
+
+  /// Runs the expression instructions in `[from, to)` onto the stack; a refusal when one of them is
+  /// not an expression.
+  _BuildRefusal? _expressionRange(int from, int to) {
+    final instructions = disassembly.instructions;
+    var i = from;
+    while (i < to) {
+      _resume = i + 1;
+      final refusal = _expr(i, instructions[i]);
+      if (refusal != null) return refusal;
+      i = _resume;
+    }
     return null;
   }
 
@@ -2523,9 +2815,19 @@ int _consumed(ScriptInstruction instruction) {
     case 'Maximum':
     case 'And':
     case 'Or':
-    case 'Select':
-    case 'Limit':
       return instruction.resolved ?? 2;
+    case 'Select':
+      return 3;
+    case 'Limit':
+      return 3;
+    case 'Transform':
+      return 6;
+    case 'ByteGet':
+      return 2;
+    case 'BytePut':
+      return 3;
+    case 'Drop':
+      return 1;
     case 'Power':
       return 2;
   }
@@ -2545,6 +2847,7 @@ int _produced(String mnemonic) {
     case 'IntToNumber':
     case 'NumberToInt':
     case 'ToBool':
+    case 'GetTime':
     case 'Add':
     case 'Subtract':
     case 'Multiply':
