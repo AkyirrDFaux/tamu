@@ -10,7 +10,7 @@ The data types used across the protocol, with their enum value and encoding. A t
 | `Index`        | 0x05  | A 32bit signed integer.                                                  |
 | `Number`       | 0x06  | A signed 16.16 fixed point value.                                        |
 | `Vector`       | 0x01nn | A 1D array of `Number`, templated as `Vector<N>`: `0x0100 \| n`, n = the element count, 1..255. The field is n x 4 bytes, with no prefix. |
-| `Matrix`       | 0x02rc | A 2D array of `Number`, templated as `Matrix<N,M>`: `0x0200 \| (r-1) << 4 \| (c-1)`, rows and cols 1..16, and `0x02FF` is 16 x 16. The field is r x c x 4 bytes, with no prefix: a 2x3 field is 24 B, not 28. A **field** holds at most 63 cells (252 B) because `Size` is one byte, so a shape above that is a legal type no field can carry (`BadShape`). |
+| `Matrix`       | 0x02rc | A 2D array of `Number`, templated as `Matrix<N,M>`: `0x0200 \| (r-1) << 4 \| (c-1)`, rows and cols 1..16, and `0x02FF` is 16 x 16. The field is r x c x 4 bytes, with no prefix: a 2x3 field is 24 B, not 28. |
 | `Colour`       | 0x09  | Four `uint8` values, RGBA.                                               |
 | `Text`         | 0x0A  | A variable-size character array.                                         |
 | `Filename`     | 0x0B  | 8 characters.                                                            |
