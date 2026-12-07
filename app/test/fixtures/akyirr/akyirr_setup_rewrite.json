@@ -1,0 +1,2574 @@
+{
+ "app": "tamuapp",
+ "format": 2,
+ "semantic": true,
+ "created": "2026-09-25T15:39:47.842892",
+ "type": "Tamu v2.0A",
+ "typeId": 1,
+ "id": 1,
+ "address": "0.1",
+ "name": "Akyirr",
+ "serial": "E4B063C820700000000000000000",
+ "blocks": [
+  {
+   "type": "System",
+   "typeIndex": 0,
+   "instance": 0,
+   "name": "System",
+   "entries": [
+    {
+     "field": "Name",
+     "fieldIndex": 6,
+     "key": "Name",
+     "keyIndex": 255,
+     "type": "String",
+     "flags": [
+      "Persistent"
+     ],
+     "value": "Akyirr",
+     "size": 10
+    },
+    {
+     "field": "NetID",
+     "fieldIndex": 7,
+     "key": "NetID",
+     "keyIndex": 0,
+     "type": "ID",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 39,
+     "size": 1
+    }
+   ]
+  },
+  {
+   "type": "LED/Button",
+   "typeIndex": 3,
+   "instance": 0,
+   "name": "LEDButton",
+   "entries": []
+  },
+  {
+   "type": "PWM output",
+   "typeIndex": 4,
+   "instance": 0,
+   "name": "Fan1",
+   "entries": [
+    {
+     "field": "Frequency",
+     "fieldIndex": 0,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Uint32",
+     "flags": [
+      "Persistent",
+      "Trigger"
+     ],
+     "unit": "Hz",
+     "value": 25000,
+     "size": 4
+    }
+   ]
+  },
+  {
+   "type": "PWM output",
+   "typeIndex": 4,
+   "instance": 1,
+   "name": "Fan2",
+   "entries": [
+    {
+     "field": "Frequency",
+     "fieldIndex": 0,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Uint32",
+     "flags": [
+      "Persistent",
+      "Trigger"
+     ],
+     "unit": "Hz",
+     "value": 25000,
+     "size": 4
+    }
+   ]
+  },
+  {
+   "type": "Accelerometer/Gyroscope",
+   "typeIndex": 5,
+   "instance": 0,
+   "name": "AccGyr",
+   "entries": [
+    {
+     "field": "Sampling Rate",
+     "fieldIndex": 0,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Enum",
+     "flags": [
+      "Persistent",
+      "Trigger"
+     ],
+     "unit": "Hz",
+     "value": "104",
+     "size": 1
+    },
+    {
+     "field": "Range Acceleration",
+     "fieldIndex": 1,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Enum",
+     "flags": [
+      "Persistent",
+      "Trigger"
+     ],
+     "value": "\u00b116 g",
+     "size": 1
+    },
+    {
+     "field": "Range Angular",
+     "fieldIndex": 2,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Enum",
+     "flags": [
+      "Persistent",
+      "Trigger"
+     ],
+     "value": "\u00b12000 dps",
+     "size": 1
+    },
+    {
+     "field": "Acceleration Filter",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.1999969482421875,
+     "size": 4
+    },
+    {
+     "field": "Angular Filter",
+     "fieldIndex": 4,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.1999969482421875,
+     "size": 4
+    }
+   ]
+  },
+  {
+   "type": "LED Display",
+   "typeIndex": 6,
+   "instance": 0,
+   "name": "LEDDisplay",
+   "entries": [
+    {
+     "field": "Offset",
+     "fieldIndex": 1,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        0.996002197265625,
+        0.087005615234375,
+        0.0
+       ],
+       [
+        -0.087005615234375,
+        0.996002197265625,
+        0.0
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Render Block Index",
+     "fieldIndex": 2,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Index",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 2,
+     "size": 4
+    },
+    {
+     "field": "Layout File Name",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Filename",
+     "flags": [
+      "Persistent",
+      "Trigger"
+     ],
+     "value": "LAY_1",
+     "size": 8
+    }
+   ]
+  },
+  {
+   "type": "LED Display",
+   "typeIndex": 6,
+   "instance": 1,
+   "name": "LEDDisplay2",
+   "entries": [
+    {
+     "field": "Offset",
+     "fieldIndex": 1,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        -0.996002197265625,
+        0.087005615234375,
+        0.0
+       ],
+       [
+        -0.087005615234375,
+        -0.996002197265625,
+        0.0
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Render Block Index",
+     "fieldIndex": 2,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Index",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 4
+    },
+    {
+     "field": "Layout File Name",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Filename",
+     "flags": [
+      "Persistent",
+      "Trigger"
+     ],
+     "value": "LAY_2",
+     "size": 8
+    }
+   ]
+  },
+  {
+   "type": "Dynamic",
+   "typeIndex": 1008,
+   "instance": 0,
+   "name": "Subscriptions",
+   "dynamic": true,
+   "entries": [
+    {
+     "field": "Field 0",
+     "fieldIndex": 0,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Number",
+     "size": 4
+    },
+    {
+     "field": "Field 1",
+     "fieldIndex": 1,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Number",
+     "size": 4
+    },
+    {
+     "field": "Field 2",
+     "fieldIndex": 2,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Number",
+     "size": 4
+    },
+    {
+     "field": "Field 3",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Number",
+     "size": 4
+    },
+    {
+     "field": "Field 4",
+     "fieldIndex": 4,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Bool",
+     "size": 1
+    },
+    {
+     "field": "Field 5",
+     "fieldIndex": 5,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Bool",
+     "size": 1
+    },
+    {
+     "field": "Field 6",
+     "fieldIndex": 6,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Bool",
+     "size": 1
+    }
+   ]
+  },
+  {
+   "type": "Dynamic",
+   "typeIndex": 1008,
+   "instance": 1,
+   "name": "Left Eye",
+   "dynamic": true,
+   "entries": [
+    {
+     "field": "Background mask",
+     "fieldIndex": 0,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Background mask",
+     "fieldIndex": 0,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 1
+    },
+    {
+     "field": "Background mask",
+     "fieldIndex": 0,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Background fill",
+     "fieldIndex": 1,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Texture dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Background fill",
+     "fieldIndex": 1,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 1
+    },
+    {
+     "field": "Background fill",
+     "fieldIndex": 1,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "r": 255,
+      "g": 255,
+      "b": 255,
+      "a": 255
+     },
+     "size": 4
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 6,
+     "size": 1
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.9914703369140625
+       ],
+       [
+        0.0,
+        1.0,
+        -0.4516754150390625
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 9.0,
+     "size": 4
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.600006103515625,
+     "size": 4
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Texture dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 2,
+     "size": 1
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.9914703369140625
+       ],
+       [
+        0.0,
+        1.0,
+        -0.4516754150390625
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 9.0,
+     "size": 4
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "r": 0,
+      "g": 242,
+      "b": 0,
+      "a": 255
+     },
+     "size": 4
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "r": 0,
+      "g": 153,
+      "b": 0,
+      "a": 255
+     },
+     "size": 4
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 8,
+     "size": 1
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.9914703369140625
+       ],
+       [
+        0.0,
+        1.0,
+        -0.4516754150390625
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Vector",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [
+      2.399993896484375,
+      5.0
+     ],
+     "size": 8
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.600006103515625,
+     "size": 4
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 8",
+     "keyIndex": 8,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.0,
+     "size": 4
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 1
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.9914703369140625
+       ],
+       [
+        0.0,
+        1.0,
+        -0.4516754150390625
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Vector",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [
+      2.399993896484375,
+      5.0
+     ],
+     "size": 8
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.600006103515625,
+     "size": 4
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 8",
+     "keyIndex": 8,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.0,
+     "size": 4
+    },
+    {
+     "field": "Pupil fill",
+     "fieldIndex": 6,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Texture dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Pupil fill",
+     "fieldIndex": 6,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 1
+    },
+    {
+     "field": "Pupil fill",
+     "fieldIndex": 6,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "r": 0,
+      "g": 0,
+      "b": 0,
+      "a": 255
+     },
+     "size": 4
+    },
+    {
+     "field": "Lid mask",
+     "fieldIndex": 7,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Lid mask",
+     "fieldIndex": 7,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 2,
+     "size": 1
+    },
+    {
+     "field": "Lid mask",
+     "fieldIndex": 7,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Lid mask",
+     "fieldIndex": 7,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        1.0,
+        -5.5
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Lid mask",
+     "fieldIndex": 7,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 4.0,
+     "size": 4
+    },
+    {
+     "field": "Lid fill",
+     "fieldIndex": 8,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Texture dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Lid fill",
+     "fieldIndex": 8,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 1
+    },
+    {
+     "field": "Lid fill",
+     "fieldIndex": 8,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "r": 0,
+      "g": 0,
+      "b": 0,
+      "a": 255
+     },
+     "size": 4
+    },
+    {
+     "field": "Pixel mask",
+     "fieldIndex": 9,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "size": 0,
+     "value": []
+    },
+    {
+     "field": "Pixel mask",
+     "fieldIndex": 9,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "size": 1,
+     "value": 3
+    },
+    {
+     "field": "Pixel mask",
+     "fieldIndex": 9,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "size": 1,
+     "value": 0
+    },
+    {
+     "field": "Pixel mask",
+     "fieldIndex": 9,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "size": 24,
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        -5.3715362548828125
+       ],
+       [
+        0.0,
+        1.0,
+        4.0469818115234375
+       ]
+      ]
+     }
+    },
+    {
+     "field": "Pixel mask",
+     "fieldIndex": 9,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "size": 4,
+     "value": 1.0
+    },
+    {
+     "field": "Pixel mask",
+     "fieldIndex": 9,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "size": 4,
+     "value": 1.0
+    },
+    {
+     "field": "Pixel mask",
+     "fieldIndex": 9,
+     "key": "Key 6",
+     "keyIndex": 6,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "size": 4,
+     "value": 1.0
+    },
+    {
+     "field": "Pixel fill",
+     "fieldIndex": 10,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Texture dict",
+     "flags": [
+      "Persistent"
+     ],
+     "size": 0,
+     "value": []
+    },
+    {
+     "field": "Pixel fill",
+     "fieldIndex": 10,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "size": 1,
+     "value": 1
+    },
+    {
+     "field": "Pixel fill",
+     "fieldIndex": 10,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "size": 4,
+     "value": {
+      "r": 0,
+      "g": 0,
+      "b": 0,
+      "a": 255
+     }
+    }
+   ]
+  },
+  {
+   "type": "Dynamic",
+   "typeIndex": 1008,
+   "instance": 2,
+   "name": "Right Eye",
+   "dynamic": true,
+   "entries": [
+    {
+     "field": "Background mask",
+     "fieldIndex": 0,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Background mask",
+     "fieldIndex": 0,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 1
+    },
+    {
+     "field": "Background mask",
+     "fieldIndex": 0,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Background fill",
+     "fieldIndex": 1,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Texture dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Background fill",
+     "fieldIndex": 1,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 1
+    },
+    {
+     "field": "Background fill",
+     "fieldIndex": 1,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "r": 255,
+      "g": 255,
+      "b": 255,
+      "a": 255
+     },
+     "size": 4
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 6,
+     "size": 1
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        -1.0085296630859375
+       ],
+       [
+        0.0,
+        1.0,
+        -0.4516754150390625
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 9.0,
+     "size": 4
+    },
+    {
+     "field": "Iris mask",
+     "fieldIndex": 2,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.600006103515625,
+     "size": 4
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Texture dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 2,
+     "size": 1
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        -1.0085296630859375
+       ],
+       [
+        0.0,
+        1.0,
+        -0.4516754150390625
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 9.0,
+     "size": 4
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "r": 0,
+      "g": 242,
+      "b": 0,
+      "a": 255
+     },
+     "size": 4
+    },
+    {
+     "field": "Iris fill",
+     "fieldIndex": 3,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "r": 0,
+      "g": 153,
+      "b": 0,
+      "a": 255
+     },
+     "size": 4
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 8,
+     "size": 1
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        -1.0085296630859375
+       ],
+       [
+        0.0,
+        1.0,
+        -0.4516754150390625
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Vector",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [
+      2.399993896484375,
+      5.0
+     ],
+     "size": 8
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.600006103515625,
+     "size": 4
+    },
+    {
+     "field": "Pupil A mask",
+     "fieldIndex": 4,
+     "key": "Key 8",
+     "keyIndex": 8,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.0,
+     "size": 4
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 1
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        -1.0085296630859375
+       ],
+       [
+        0.0,
+        1.0,
+        -0.4516754150390625
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Vector",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [
+      2.399993896484375,
+      5.0
+     ],
+     "size": 8
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.600006103515625,
+     "size": 4
+    },
+    {
+     "field": "Pupil B mask",
+     "fieldIndex": 5,
+     "key": "Key 8",
+     "keyIndex": 8,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.0,
+     "size": 4
+    },
+    {
+     "field": "Pupil fill",
+     "fieldIndex": 6,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Texture dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Pupil fill",
+     "fieldIndex": 6,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 1
+    },
+    {
+     "field": "Pupil fill",
+     "fieldIndex": 6,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "r": 0,
+      "g": 0,
+      "b": 0,
+      "a": 255
+     },
+     "size": 4
+    },
+    {
+     "field": "Lid mask",
+     "fieldIndex": 7,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Geometry dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Lid mask",
+     "fieldIndex": 7,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 2,
+     "size": 1
+    },
+    {
+     "field": "Lid mask",
+     "fieldIndex": 7,
+     "key": "Key 2",
+     "keyIndex": 2,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Lid mask",
+     "fieldIndex": 7,
+     "key": "Key 3",
+     "keyIndex": 3,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        1.0,
+        -5.5
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Lid mask",
+     "fieldIndex": 7,
+     "key": "Key 5",
+     "keyIndex": 5,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 4.0,
+     "size": 4
+    },
+    {
+     "field": "Lid fill",
+     "fieldIndex": 8,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Texture dict",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [],
+     "size": 0
+    },
+    {
+     "field": "Lid fill",
+     "fieldIndex": 8,
+     "key": "Key 1",
+     "keyIndex": 1,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1,
+     "size": 1
+    },
+    {
+     "field": "Lid fill",
+     "fieldIndex": 8,
+     "key": "Key 4",
+     "keyIndex": 4,
+     "type": "Colour",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "r": 0,
+      "g": 0,
+      "b": 0,
+      "a": 255
+     },
+     "size": 4
+    }
+   ]
+  },
+  {
+   "type": "Dynamic",
+   "typeIndex": 1008,
+   "instance": 3,
+   "name": "Controls",
+   "dynamic": true,
+   "entries": [
+    {
+     "field": "Target temperature",
+     "fieldIndex": 0,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 30.0,
+     "size": 4
+    },
+    {
+     "field": "P constant",
+     "fieldIndex": 1,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 4.0,
+     "size": 4
+    },
+    {
+     "field": "Offset",
+     "fieldIndex": 2,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Vector",
+     "flags": [
+      "Persistent"
+     ],
+     "value": [
+      1.0,
+      -0.5
+     ],
+     "size": 8
+    },
+    {
+     "field": "Sensitivity",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        1.0,
+        0.0
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "offset L",
+     "fieldIndex": 4,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        1.0,
+        0.0
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "offset R",
+     "fieldIndex": 5,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        1.0,
+        0.0
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Blink delay",
+     "fieldIndex": 6,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Index",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 10000,
+     "size": 4
+    },
+    {
+     "field": "Movement time",
+     "fieldIndex": 7,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Index",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 200,
+     "size": 4
+    },
+    {
+     "field": "Force close",
+     "fieldIndex": 8,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Bool",
+     "flags": [
+      "Persistent"
+     ],
+     "value": false,
+     "size": 1
+    },
+    {
+     "field": "Max opening",
+     "fieldIndex": 9,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 1.0,
+     "size": 4
+    },
+    {
+     "field": "Lid turn L",
+     "fieldIndex": 10,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        1.0,
+        0.0
+       ]
+      ]
+     },
+     "size": 24
+    },
+    {
+     "field": "Periodic blink",
+     "fieldIndex": 11,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Bool",
+     "flags": [
+      "Persistent"
+     ],
+     "value": true,
+     "size": 1
+    },
+    {
+     "field": "Manual mode",
+     "fieldIndex": 12,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Bool",
+     "flags": [
+      "Persistent"
+     ],
+     "value": false,
+     "size": 1
+    },
+    {
+     "field": "Manual left dark",
+     "fieldIndex": 13,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Bool",
+     "flags": [
+      "Persistent"
+     ],
+     "value": false,
+     "size": 1
+    },
+    {
+     "field": "Manual right dark",
+     "fieldIndex": 14,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Bool",
+     "flags": [
+      "Persistent"
+     ],
+     "value": false,
+     "size": 1
+    },
+    {
+     "field": "Emote",
+     "fieldIndex": 15,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Enum",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0,
+     "size": 1
+    },
+    {
+     "field": "Style index",
+     "fieldIndex": 16,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Number",
+     "flags": [
+      "Persistent"
+     ],
+     "value": 0.0,
+     "size": 4
+    },
+    {
+     "field": "Lid turn R",
+     "fieldIndex": 17,
+     "key": "Key 0",
+     "keyIndex": 0,
+     "type": "Matrix",
+     "flags": [
+      "Persistent"
+     ],
+     "value": {
+      "rows": 2,
+      "cols": 3,
+      "values": [
+       [
+        1.0,
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        1.0,
+        0.0
+       ]
+      ]
+     },
+     "size": 24
+    }
+   ]
+  }
+ ],
+ "scripts": [
+  {
+   "slot": 0,
+   "function": "Temperature regulation",
+   "properties": [
+    "Load on boot",
+    "Run on load"
+   ],
+   "text": "// Temperature regulation: the two NTC readings set the fan.\n//\n// Every 200 ms the pass averages the two sensor temperatures and writes\n// `gain * (average - target)` into Fan2's duty, held to 0..100 %. `target` and `gain` are the\n// setup's own Controls fields, so the app's controls write the register this script reads.\ntarget := @Controls.Target_temperature\ngain := @Controls.P_constant\nintake := @Subscriptions.0\nexhaust := @Subscriptions.2\n\nwhile (true):\n\tnumber average = (intake + exhaust) / 2\n\t@Fan2.Duty = limit(gain * (average - target), 0, 100)\n\tdelay(200)\n",
+   "textSha256": "ac992fbbf61ee0f598ee300c76ee1690535e8511b8a8abad28973142c9ffe6b3"
+  },
+  {
+   "slot": 1,
+   "function": "Eye movement",
+   "properties": [
+    "Load on boot",
+    "Run on load"
+   ],
+   "text": "// Eye movement: the gyroscope tilts both irises and both pupils as a pair.\n//\n// Each 30 ms pass reads the gyro's angular velocity, drops the value through the setup's\n// Sensitivity matrix (a 2x3 multiplier, not a transformation), clamps it to +-3 and offsets it by\n// the setup's Offset vector - horizontally mirrored between the eyes. Each eye's result is a\n// placement matrix, held in the setup's `offset L` / `offset R` fields for the emote selector.\n//\n// A placement is the rotation's linear part with its translation carried through it - the same\n// matrix `Transform` writes, `t' = L*t` (`ScriptExec.h`, `ExecTransform`), so the iris lands where\n// the caller asked. These placements are translations, so the rotation is the identity already in\n// the field and only the translation cells, `[0, 2]` and `[1, 2]`, change.\nconst number SENS_LIMIT = 3\n\ngyro := @AccGyr.Angular_Velocity\noffset := @Controls.Offset\nsensitivity := @Controls.Sensitivity\nleftPlace := @Controls.offset_L\nrightPlace := @Controls.offset_R\n\nwhile (true):\n\tnumber gx = 0 - gyro[0]\n\tnumber gy = 0 - gyro[1]\n\tmatrix<2, 3> s = sensitivity\n\tnumber mx = limit(s[0, 0] * gx + s[0, 1] * gy + s[0, 2] * gyro[2], 0 - SENS_LIMIT, SENS_LIMIT)\n\tnumber my = limit(s[1, 0] * gx + s[1, 1] * gy + s[1, 2] * gyro[2], 0 - SENS_LIMIT, SENS_LIMIT)\n\tnumber offX = offset[0]\n\tnumber offY = offset[1]\n\tmatrix<2, 3> p = leftPlace\n\tp[0, 2] = mx + offX\n\tp[1, 2] = my + offY\n\tleftPlace = p\n\tp[1, 2] = my + offY\n\tp[0, 2] = mx - offX\n\trightPlace = p\n\tdelay(30)\n",
+   "textSha256": "5acc4589843d7ae9ce4bf00b64b926980d85ccf548adbcd7501fe452401ac975"
+  },
+  {
+   "slot": 2,
+   "function": "Lid timer",
+   "properties": [
+    "Load on boot",
+    "Run on load"
+   ],
+   "text": "// Lid timer: the lids blink, and a forced close reaches them even with the period switched off.\n//\n// The pass keeps the lids at the rest position while nothing asks for a blink, ramps them shut\n// over `Movement time`, holds them closed while `Force close` is set and ramps them open again.\n// The rest position is the open pose scaled by `Max opening`: -4 + (1 - Max opening) * 12.\n//\n// A lid's placement is its rotation's linear part with the translation carried through it - the\n// same `t' = L*t` a `Transform` writes (`ScriptExec.h`, `ExecTransform`). The rotation is the\n// setup's own matrix (`Lid turn L` / `Lid turn R`), so no angle is re-derived here and the right\n// lid's mirrored turn is its own field rather than a negated angle.\nconst number REST_OPEN = -4\nconst number CLOSED = 6.5\nconst number OPEN_SPAN = 12\n\nblinkDelay := @Controls.Blink_delay\nmoveTime := @Controls.Movement_time\nforceClose := @Controls.Force_close\nmaxOpening := @Controls.Max_opening\nperiodic := @Controls.Periodic_blink\nturnL := @Controls.Lid_turn_L\nturnR := @Controls.Lid_turn_R\nleftLid := @Left_Eye.7.Position\nrightLid := @Right_Eye.7.Position\n\n// One placement matrix: the turn's linear part, its translation carried by the linear part.\n(matrix<2, 3> p) fn place(matrix<2, 3> rot, number tx, number ty):\n\tmatrix<2, 3> p = rot\n\tp[0, 2] = rot[0, 0] * tx + rot[0, 1] * ty\n\tp[1, 2] = rot[1, 0] * tx + rot[1, 1] * ty\n\treturn p\n\nindex t0 = 0\nindex now = 0\nnumber ty = 0\nnumber restTy = 0\nnumber p = 0\n\nwhile (true):\n\trestTy = REST_OPEN + (1 - maxOpening) * OPEN_SPAN\n\tt0 = time()\n\tnow = time()\n\t// Wait for the period, holding the rest pose; a changed rest position is written as it moves.\n\twhile (!forceClose && (!periodic || (now - t0) < blinkDelay)):\n\t\tdelay(1)\n\t\tnow = time()\n\t\tnumber wanted = REST_OPEN + (1 - maxOpening) * OPEN_SPAN\n\t\tif (wanted != ty):\n\t\t\tty = wanted\n\t\t\trestTy = wanted\n\t\t\tmatrix<2, 3> l = place(turnL, 0, ty)\n\t\t\tleftLid = l\n\t\t\tmatrix<2, 3> r = place(turnR, 0, ty)\n\t\t\trightLid = r\n\t// Close.\n\tt0 = time()\n\tnow = time()\n\twhile ((now - t0) < moveTime):\n\t\tnumber elapsed = now - t0\n\t\tp = limit(elapsed / moveTime, 0, 1)\n\t\tty = restTy + p * (CLOSED - restTy)\n\t\tmatrix<2, 3> l = place(turnL, 0, ty)\n\t\tleftLid = l\n\t\tmatrix<2, 3> r = place(turnR, 0, ty)\n\t\trightLid = r\n\t\tnow = time()\n\tty = CLOSED\n\tmatrix<2, 3> lShut = place(turnL, 0, ty)\n\tleftLid = lShut\n\tmatrix<2, 3> rShut = place(turnR, 0, ty)\n\trightLid = rShut\n\t// Hold shut while the close is forced.\n\twhile (forceClose):\n\t\tdelay(1)\n\t// Open again.\n\trestTy = REST_OPEN + (1 - maxOpening) * OPEN_SPAN\n\tt0 = time()\n\tnow = time()\n\twhile ((now - t0) < moveTime):\n\t\tnumber elapsed = now - t0\n\t\tp = limit(elapsed / moveTime, 0, 1)\n\t\tty = CLOSED + p * (restTy - CLOSED)\n\t\tmatrix<2, 3> l = place(turnL, 0, ty)\n\t\tleftLid = l\n\t\tmatrix<2, 3> r = place(turnR, 0, ty)\n\t\trightLid = r\n\t\tnow = time()\n\tty = restTy\n\tmatrix<2, 3> lRest = place(turnL, 0, ty)\n\tleftLid = lRest\n\tmatrix<2, 3> rRest = place(turnR, 0, ty)\n\trightLid = rRest\n",
+   "textSha256": "78285cca694af958022f20c1a99ea41829ac90be3d5fdc2fc4dc3a11598faff3"
+  },
+  {
+   "slot": 3,
+   "function": "Brightness regulation",
+   "properties": [
+    "Load on boot",
+    "Run on load"
+   ],
+   "text": "// Brightness regulation: each eye's own light sensor sets that panel's brightness and palette.\n//\n// Every 100 ms the pass turns each LDR reading into a duty through the measured curve\n// `7 + 93 * ((lux - 10) / 7990) ^ 0.574` (per cent, held to 7..100) and writes it to that panel's\n// Brightness. Each eye's palette is written only when the wanted mode differs from the mode last\n// written - including the first pass after a load, so a panel starts in the palette its reading\n// calls for - and an eye that reads below 0.02 lux turns dark on its own.\n//\n// A palette is four colour keys of that eye's fields (iris stop 1, iris stop 2, background,\n// pupil); every colour is built where it is written, so the text carries the colour itself.\nconst number FLOOR_PERCENT = 7\nconst number SPAN_PERCENT = 93\nconst number KNEE_LUX = 10\nconst number LUX_SPAN = 7990\nconst number CURVE = 0.57421875\nconst number DARK_LUX = 0.0200042724609375\n// The light palette's background is white. `colour(255, 255, 255, 255)` and `0xFFFFFFFF` are both\n// refused by the current compile (a negative int32 folds to a 16-bit immediate, and the word\n// 0xFFFFFFFF IS -1), so white is built from a variable channel, which packs at run time.\nconst index TYPE = 2\n\nmanual := @Controls.Manual_mode\nleftDark := @Controls.Manual_left_dark\nrightDark := @Controls.Manual_right_dark\nluxL := @Subscriptions.3\nluxR := @Subscriptions.1\nbrightL := @LEDDisplay2.Brightness\nbrightR := @LEDDisplay.Brightness\n\n() fn paintLeft(bool dark):\n\tif (dark):\n\t\t@Left_Eye.3.Colour_1 = colour(0, 140, 0, 255)\n\t\t@Left_Eye.3.Colour_2 = colour(0, 102, 0, 255)\n\t\t@Left_Eye.1.Colour_1 = colour(0, 0, 0, 255)\n\t\t@Left_Eye.6.Colour_1 = colour(179, 173, 116, 255)\n\telse:\n\t\t@Left_Eye.3.Colour_1 = colour(0, 242, 0, 255)\n\t\t@Left_Eye.3.Colour_2 = colour(0, 153, 0, 255)\n\t\tnumber white = 255\n\t\t@Left_Eye.1.Colour_1 = colour(white, white, white, white)\n\t\t@Left_Eye.6.Colour_1 = colour(0, 0, 0, 255)\n\n() fn paintRight(bool dark):\n\tif (dark):\n\t\t@Right_Eye.3.Colour_1 = colour(0, 140, 0, 255)\n\t\t@Right_Eye.3.Colour_2 = colour(0, 102, 0, 255)\n\t\t@Right_Eye.1.Colour_1 = colour(0, 0, 0, 255)\n\t\t@Right_Eye.6.Colour_1 = colour(179, 173, 116, 255)\n\telse:\n\t\t@Right_Eye.3.Colour_1 = colour(0, 242, 0, 255)\n\t\t@Right_Eye.3.Colour_2 = colour(0, 153, 0, 255)\n\t\tnumber white = 255\n\t\t@Right_Eye.1.Colour_1 = colour(white, white, white, white)\n\t\t@Right_Eye.6.Colour_1 = colour(0, 0, 0, 255)\n\n// The mode last written to each panel, and whether one has been written at all yet.\nbool modeL = false\nbool modeR = false\nbool haveL = false\nbool haveR = false\n\nwhile (true):\n\tnumber riseL = (max(luxL, KNEE_LUX) - KNEE_LUX) / LUX_SPAN\n\tbrightL = limit(FLOOR_PERCENT + SPAN_PERCENT * pow(riseL, CURVE), FLOOR_PERCENT, 100)\n\tnumber riseR = (max(luxR, KNEE_LUX) - KNEE_LUX) / LUX_SPAN\n\tbrightR = limit(FLOOR_PERCENT + SPAN_PERCENT * pow(riseR, CURVE), FLOOR_PERCENT, 100)\n\n\tbool wantL = luxL < DARK_LUX\n\tif (manual):\n\t\twantL = leftDark\n\tif (!haveL || wantL != modeL):\n\t\tpaintLeft(wantL)\n\t\tmodeL = wantL\n\t\thaveL = true\n\n\tbool wantR = luxR < DARK_LUX\n\tif (manual):\n\t\twantR = rightDark\n\tif (!haveR || wantR != modeR):\n\t\tpaintRight(wantR)\n\t\tmodeR = wantR\n\t\thaveR = true\n\tdelay(100)\n",
+   "textSha256": "ebac4eabaf32fdd3119145d758a5c326898a72b1d5ad6bbb1a806a0e4edd79a2"
+  },
+  {
+   "slot": 4,
+   "function": "Emote selector",
+   "properties": [
+    "Load on boot",
+    "Run on load"
+   ],
+   "text": "// Emote selector: the emote the register holds is written into both eyes' parts.\n//\n// Each pass follows the eye offsets the movement script publishes, and when they move - or when an\n// emote change is applied - it writes both eyes' part placements once at the end of the pass. A\n// press on either input changes the emote: the switch channel steps it `(current + 1) % 5`, the\n// core's own button returns it to Normal, and a press inside the 50 ms guard window is dropped.\n//\n// The new geometry is applied behind closed lids: the selector asks the lid timer for a blink,\n// waits until the lid reads shut (or 2 s pass), writes the emote's shapes, sizes and angles and\n// asks for a blink when the pupil CLASS changed. The geometry is the emote's, so it is written key\n// by key - one named statement per key, and both eyes take the same keys because a field cannot be\n// named once and written twice.\n//\n// The half-pixel drop the selector keeps is subtracted, never added as a negative literal: a\n// literal whose Q16.16 word is exactly -32768 is refused by the current compile.\n// A placement is the turn's linear part with the translation carried through it (`t' = L*t`, the\n// same matrix `Transform` writes). The turn is four numbers: the fixed 45 degrees of the Dead X, or\n// upright for every other emote - no angle is read back and no trig is done here.\nconst number COS45 = 0.7071067811865476\nconst number SIN45 = 0.7071067811865476\nconst number COS20 = 0.9396926207859084\nconst number SIN20 = 0.3420201433256687\nconst number EPS = 0.0500030517578125\nconst number Y_SHIFT = 0.5\nconst number OPEN_ANNOYED = 0.5800018310546875\nconst number SIZE_NORMAL_W = 2.399993896484375\nconst number SIZE_NORMAL_H = 5\nconst number SIZE_HAPPY_A = 7\nconst number SIZE_HAPPY_B = 3\nconst number SIZE_DEAD_W = 1.899993896484375\nconst number SIZE_DEAD_H = 9\nconst number FADE_PUPIL = 0.600006103515625\nconst number FADE_EMOTE = 0.399993896484375\nconst number CUT_OFFSET_HAPPY = 1.899993896484375\nconst number EMOTE_OFF_HAPPY = -1.5\nconst number HAPPY_ANGLE = 55\nconst number CLASS_HAPPY = 1\nconst number CLASS_DEAD = 2\nconst number EMOTE_COUNT = 5\nconst number GUARD_MS = 50\nconst number STATE_IDLE = 0\nconst number STATE_BLINK = 1\nconst number CLOSED_TY = 5.5\nconst number BLINK_TIMEOUT = 2000\n// The dictionary's keys, and the values the two enum keys take: a shape or an operation is a raw\n// index, so it is stated as an `index` (a number literal would store its Q16.16 low byte).\nconst index SHAPE_NONE = 0\nconst index SHAPE_RECTANGLE = 4\nconst index SHAPE_PARABOLA = 8\nconst index SHAPE_TRIANGLE = 9\nconst index OP_REPLACE = 0\nconst index OP_ADD = 1\nconst index OP_CUT = 2\n\nemote := @Controls.Emote\nadvance := @Subscriptions.5\nbutton := @LEDButton.Button_Raw_State\noffL := @Controls.offset_L\noffR := @Controls.offset_R\nforceClose := @Controls.Force_close\nmaxOpening := @Controls.Max_opening\nlidTurnL := @Controls.Lid_turn_L\nlidTurnR := @Controls.Lid_turn_R\nlidPos := @Left_Eye.7.Position\nleftIris := @Left_Eye.2.Position\nleftTexture := @Left_Eye.3.Position\nleftPupilA := @Left_Eye.4.Position\nleftPupilB := @Left_Eye.5.Position\nrightIris := @Right_Eye.2.Position\nrightTexture := @Right_Eye.3.Position\nrightPupilA := @Right_Eye.4.Position\nrightPupilB := @Right_Eye.5.Position\n\n// One placement: the turn (a, b, c, d) and the translation it carries. `base` is any 2x3\n// matrix view; its six cells are overwritten.\n(matrix<2, 3> p) fn place(matrix<2, 3> base, number a, number b, number c, number d, number tx, number ty):\n\tmatrix<2, 3> p = base\n\tp[0, 0] = a\n\tp[0, 1] = b\n\tp[0, 2] = a * tx + b * ty\n\tp[1, 0] = c\n\tp[1, 1] = d\n\tp[1, 2] = c * tx + d * ty\n\treturn p\n\n// The lid timer's forced close: the one call the old function library held, now local. A function\n// body sees no alias (a name is its own scope), so the field is written where the call stands.\n() fn forceBlink():\n\t@Controls.Force_close = true\n\nnumber e = 0\nnumber current = 0\nnumber currentClass = 0\nnumber newClass = 0\nnumber state = STATE_IDLE\nbool blinkWanted = false\nbool repaint = false\nbool fired = false\nindex advAt = time()\nindex lastAdv = advAt\nindex now = 0\nindex t0 = 0\nnumber txL = 0\nnumber tyL = 0\nnumber txR = 0\nnumber tyR = 0\nnumber lastXL = 0\nnumber lastYL = 0\nnumber lastXR = 0\nnumber lastYR = 0\nbool btnLast = false\n\n// The geometry the eye currently carries: upright until Dead asks for the X, and the offsets the\n// two pupil layers travel by.\nnumber turnCos = 1\nnumber turnSin = 0\nnumber emoteOff = 0\nnumber cutY = 0\n\nwhile (true):\n\trepaint = false\n\t// --- where the movement script put the eyes\n\tmatrix<2, 3> mL = offL\n\tmatrix<2, 3> mR = offR\n\ttxL = mL[0, 2]\n\ttyL = mL[1, 2] - Y_SHIFT\n\ttxR = mR[0, 2]\n\ttyR = mR[1, 2] - Y_SHIFT\n\tif (abs(txL - lastXL) > EPS || abs(tyL - lastYL) > EPS || abs(txR - lastXR) > EPS || abs(tyR - lastYR) > EPS):\n\t\trepaint = true\n\t\tlastXL = txL\n\t\tlastYL = tyL\n\t\tlastXR = txR\n\t\tlastYR = tyR\n\n\t// --- a press steps or resets the emote\n\te = emote\n\tfired = false\n\tif (advance):\n\t\tadvAt = time()\n\t\tif ((advAt - lastAdv) > GUARD_MS || (advAt - lastAdv) < 0):\n\t\t\te = (current + 1) % EMOTE_COUNT\n\t\t\tlastAdv = advAt\n\t\t\tfired = true\n\tbool btn = button\n\tif (btn && !btnLast):\n\t\te = 0\n\t\tfired = true\n\tbtnLast = btn\n\tif (fired):\n\t\temote = e\n\n\t// --- the class the pupil shape belongs to: 0 upright, 1 Happy's caret, 2 Dead's X\n\tnewClass = 0\n\tif (e == 1):\n\t\tnewClass = CLASS_HAPPY\n\tif (e == 2):\n\t\tnewClass = CLASS_DEAD\n\n\t// --- an emote change opens a blink and waits for the lids\n\tif (state == STATE_IDLE):\n\t\tif (e != current):\n\t\t\tif (newClass != currentClass):\n\t\t\t\tforceBlink()\n\t\t\tblinkWanted = true\n\t\t\tstate = STATE_BLINK\n\t\t\tt0 = time()\n\n\tif (state == STATE_BLINK):\n\t\tnow = time()\n\t\tmatrix<2, 3> lid = lidPos\n\t\tif (!blinkWanted || lid[1, 2] >= CLOSED_TY || (now - t0) > BLINK_TIMEOUT):\n\t\t\t// --- the lids are shut (or the wait timed out): the new geometry lands\n\t\t\temoteOff = 0\n\t\t\tcutY = 0\n\t\t\tturnCos = 1\n\t\t\tturnSin = 0\n\t\t\tif (e == 1):\n\t\t\t\temoteOff = EMOTE_OFF_HAPPY\n\t\t\t\tcutY = CUT_OFFSET_HAPPY\n\t\t\t\t@Left_Eye.4.Shape = SHAPE_TRIANGLE\n\t\t\t\t@Left_Eye.4.Operation = OP_REPLACE\n\t\t\t\t@Left_Eye.4.Size = [SIZE_HAPPY_A, SIZE_HAPPY_A]\n\t\t\t\t@Left_Eye.4.Fade = FADE_EMOTE\n\t\t\t\t@Left_Eye.4.Angles = HAPPY_ANGLE\n\t\t\t\t@Left_Eye.5.Shape = SHAPE_TRIANGLE\n\t\t\t\t@Left_Eye.5.Operation = OP_CUT\n\t\t\t\t@Left_Eye.5.Size = [SIZE_HAPPY_B, SIZE_HAPPY_B]\n\t\t\t\t@Left_Eye.5.Fade = FADE_EMOTE\n\t\t\t\t@Left_Eye.5.Angles = HAPPY_ANGLE\n\t\t\t\t@Right_Eye.4.Shape = SHAPE_TRIANGLE\n\t\t\t\t@Right_Eye.4.Operation = OP_REPLACE\n\t\t\t\t@Right_Eye.4.Size = [SIZE_HAPPY_A, SIZE_HAPPY_A]\n\t\t\t\t@Right_Eye.4.Fade = FADE_EMOTE\n\t\t\t\t@Right_Eye.4.Angles = HAPPY_ANGLE\n\t\t\t\t@Right_Eye.5.Shape = SHAPE_TRIANGLE\n\t\t\t\t@Right_Eye.5.Operation = OP_CUT\n\t\t\t\t@Right_Eye.5.Size = [SIZE_HAPPY_B, SIZE_HAPPY_B]\n\t\t\t\t@Right_Eye.5.Fade = FADE_EMOTE\n\t\t\t\t@Right_Eye.5.Angles = HAPPY_ANGLE\n\t\t\tif (e == 2):\n\t\t\t\tturnCos = COS45\n\t\t\t\tturnSin = SIN45\n\t\t\t\t@Left_Eye.4.Shape = SHAPE_RECTANGLE\n\t\t\t\t@Left_Eye.4.Operation = OP_REPLACE\n\t\t\t\t@Left_Eye.4.Size = [SIZE_DEAD_W, SIZE_DEAD_H]\n\t\t\t\t@Left_Eye.4.Fade = FADE_EMOTE\n\t\t\t\t@Left_Eye.4.Angles = 0\n\t\t\t\t@Left_Eye.5.Shape = SHAPE_RECTANGLE\n\t\t\t\t@Left_Eye.5.Operation = OP_ADD\n\t\t\t\t@Left_Eye.5.Size = [SIZE_DEAD_W, SIZE_DEAD_H]\n\t\t\t\t@Left_Eye.5.Fade = FADE_EMOTE\n\t\t\t\t@Left_Eye.5.Angles = 0\n\t\t\t\t@Right_Eye.4.Shape = SHAPE_RECTANGLE\n\t\t\t\t@Right_Eye.4.Operation = OP_REPLACE\n\t\t\t\t@Right_Eye.4.Size = [SIZE_DEAD_W, SIZE_DEAD_H]\n\t\t\t\t@Right_Eye.4.Fade = FADE_EMOTE\n\t\t\t\t@Right_Eye.4.Angles = 0\n\t\t\t\t@Right_Eye.5.Shape = SHAPE_RECTANGLE\n\t\t\t\t@Right_Eye.5.Operation = OP_ADD\n\t\t\t\t@Right_Eye.5.Size = [SIZE_DEAD_W, SIZE_DEAD_H]\n\t\t\t\t@Right_Eye.5.Fade = FADE_EMOTE\n\t\t\t\t@Right_Eye.5.Angles = 0\n\t\t\tif (e != 1 && e != 2):\n\t\t\t\t@Left_Eye.4.Shape = SHAPE_PARABOLA\n\t\t\t\t@Left_Eye.4.Operation = OP_REPLACE\n\t\t\t\t@Left_Eye.4.Size = [SIZE_NORMAL_W, SIZE_NORMAL_H]\n\t\t\t\t@Left_Eye.4.Fade = FADE_PUPIL\n\t\t\t\t@Left_Eye.4.Angles = 0\n\t\t\t\t@Left_Eye.5.Shape = SHAPE_NONE\n\t\t\t\t@Left_Eye.5.Operation = OP_ADD\n\t\t\t\t@Left_Eye.5.Size = [SIZE_NORMAL_W, SIZE_NORMAL_H]\n\t\t\t\t@Left_Eye.5.Fade = FADE_PUPIL\n\t\t\t\t@Left_Eye.5.Angles = 0\n\t\t\t\t@Right_Eye.4.Shape = SHAPE_PARABOLA\n\t\t\t\t@Right_Eye.4.Operation = OP_REPLACE\n\t\t\t\t@Right_Eye.4.Size = [SIZE_NORMAL_W, SIZE_NORMAL_H]\n\t\t\t\t@Right_Eye.4.Fade = FADE_PUPIL\n\t\t\t\t@Right_Eye.4.Angles = 0\n\t\t\t\t@Right_Eye.5.Shape = SHAPE_NONE\n\t\t\t\t@Right_Eye.5.Operation = OP_ADD\n\t\t\t\t@Right_Eye.5.Size = [SIZE_NORMAL_W, SIZE_NORMAL_H]\n\t\t\t\t@Right_Eye.5.Fade = FADE_PUPIL\n\t\t\t\t@Right_Eye.5.Angles = 0\n\n\t\t\t// --- the opening and the lid's turn, which the lid timer reads\n\t\t\tmaxOpening = 1\n\t\t\tif (e == 3 || e == 4):\n\t\t\t\tmaxOpening = OPEN_ANNOYED\n\t\t\tnumber lidCos = 1\n\t\t\tnumber lidSin = 0\n\t\t\tif (e == 4):\n\t\t\t\tlidCos = COS20\n\t\t\t\tlidSin = SIN20\n\t\t\tmatrix<2, 3> tL = lidTurnL\n\t\t\ttL[0, 0] = lidCos\n\t\t\ttL[0, 1] = lidSin\n\t\t\ttL[1, 0] = 0 - lidSin\n\t\t\ttL[1, 1] = lidCos\n\t\t\tlidTurnL = tL\n\t\t\tmatrix<2, 3> tR = lidTurnR\n\t\t\ttR[0, 0] = lidCos\n\t\t\ttR[0, 1] = 0 - lidSin\n\t\t\ttR[1, 0] = lidSin\n\t\t\ttR[1, 1] = lidCos\n\t\t\tlidTurnR = tR\n\n\t\t\t// --- a forced close of its own when the class changed, then the pass's redraw\n\t\t\tif (newClass != currentClass):\n\t\t\t\tforceBlink()\n\t\t\tif (blinkWanted):\n\t\t\t\tforceClose = false\n\t\t\tblinkWanted = false\n\t\t\tcurrentClass = newClass\n\t\t\tcurrent = e\n\t\t\tstate = STATE_IDLE\n\t\t\trepaint = true\n\n\t// --- one redraw of both eyes' placements, whichever path asked for it\n\tif (repaint):\n\t\tmatrix<2, 3> irisL = place(mL, 1, 0, 0, 1, txL, tyL)\n\t\tleftIris = irisL\n\t\tleftTexture = irisL\n\t\tnumber tyP = tyL + emoteOff\n\t\tmatrix<2, 3> pupilL = place(mL, turnCos, turnSin, 0 - turnSin, turnCos, txL, tyP)\n\t\tleftPupilA = pupilL\n\t\tmatrix<2, 3> pupilL2 = place(mL, turnCos, 0 - turnSin, turnSin, turnCos, txL, tyP + cutY)\n\t\tleftPupilB = pupilL2\n\t\tmatrix<2, 3> irisR = place(mR, 1, 0, 0, 1, txR, tyR)\n\t\trightIris = irisR\n\t\trightTexture = irisR\n\t\tmatrix<2, 3> pupilR = place(mR, turnCos, turnSin, 0 - turnSin, turnCos, txR, tyR + emoteOff)\n\t\trightPupilA = pupilR\n\t\tmatrix<2, 3> pupilR2 = place(mR, turnCos, 0 - turnSin, turnSin, turnCos, txR, tyR + emoteOff + cutY)\n\t\trightPupilB = pupilR2\n\tyield\n",
+   "textSha256": "737aaef2b49feaf73326d908fcff152adb90e895c5500833e4734368cc37ca74"
+  },
+  {
+   "slot": 5,
+   "function": "Style selector",
+   "properties": [
+    "Load on boot",
+    "Run on load"
+   ],
+   "text": "// Style selector: a press on the switch node's second channel steps the style index.\n//\n// The index is held between passes and republished to the setup's `Style index` field only when it\n// moves, plus once at load. A press inside the 50 ms guard window is dropped, and the window starts\n// when the script loads. There is no style table yet: the field is the whole output.\nconst number STYLE_COUNT = 4\nconst number GUARD_MS = 50\n\npress := @Subscriptions.6\npublished := @Controls.Style_index\n\nnumber style = 0\nbool changed = false\nindex pressAt = 0\nindex lastPress = 0\n\npublished = style\npressAt = time()\nlastPress = pressAt\n\nwhile (true):\n\tif (press):\n\t\tpressAt = time()\n\t\tif ((pressAt - lastPress) > GUARD_MS || (pressAt - lastPress) < 0):\n\t\t\tstyle = (style + 1) % STYLE_COUNT\n\t\t\tlastPress = pressAt\n\t\t\tchanged = true\n\tif (changed):\n\t\tpublished = style\n\t\tchanged = false\n\t// One iteration per pass, which is what the previous generation's back-edge Yield did.\n\tyield\n",
+   "textSha256": "901b39322d29629a965e59c71908bedff35a72fc0893982c1e4b4dfa19d51a1c"
+  },
+  {
+   "slot": 6,
+   "function": "Notification LED",
+   "properties": [
+    "Load on boot",
+    "Run on load"
+   ],
+   "text": "// Notification LED: an emote change lights the pixel at the head of the left panel for 200 ms.\n//\n// The pixel is the left panel's first LED, painted by the eye block's last texture field. The pass\n// watches the emote the selector publishes, and on a change it stamps the clock and lights the\n// pixel; 200 ms later it writes black once. While the pixel is lit it is re-written every pass from\n// the panel's own brightness, so its level does not drift with the room: the duty the panel must\n// emit is `level * 100 / (brightness * 178)`, and the byte stored is the panel's 1.8 transfer curve\n// inverted, `255 * (duty / 255) ^ (1 / 1.8)`.\n//\n// The layout is the setup's, not this script's: the archive carries `layouts` and the restore writes\n// them, so a panel's map survives a power cycle without a write from a program.\nconst number BLINK_MS = 200\nconst number NOTIFY_LEVEL = 13\nconst number NORMAL_LEVEL = 5\nconst number LAYOUT_LIMIT = 178\nconst number BYTE_MAX = 255\nconst number GAMMA_INV = 0.5555555555555556\nconst number C_DARK = 0xFF000000\n\nemote := @Controls.Emote\nbright := @LEDDisplay2.Brightness\npixel := @Left_Eye.10.Colour_1\n\nnumber shown = 0\nnumber e = 0\nbool lit = false\nindex t0 = 0\nindex now = 0\n\ne = emote\nshown = e\npixel = C_DARK\n\nwhile (true):\n\te = emote\n\tif (e != shown):\n\t\tshown = e\n\t\tlit = true\n\t\tt0 = time()\n\tif (lit):\n\t\tnow = time()\n\t\tif ((now - t0) >= BLINK_MS):\n\t\t\tlit = false\n\t\t\tpixel = C_DARK\n\tnumber br = bright\n\tif (br == 0):\n\t\tif (lit):\n\t\t\tlit = false\n\t\t\tpixel = C_DARK\n\tif (lit):\n\t\tnumber bc = limit(br, 1, 100)\n\t\tnumber lvl = NOTIFY_LEVEL\n\t\tif (e == 0):\n\t\t\tlvl = NORMAL_LEVEL\n\t\tnumber q = (lvl * 100) / (bc * LAYOUT_LIMIT)\n\t\tnumber d = BYTE_MAX * q\n\t\tnumber enc = limit(BYTE_MAX * pow(d / BYTE_MAX, GAMMA_INV), 0, BYTE_MAX)\n\t\tnumber px = colour(enc, enc, enc, 255)\n\t\tif (e == 1):\n\t\t\tpx = colour(0, enc, 0, 255)\n\t\tif (e == 4):\n\t\t\tpx = colour(enc, 0, 0, 255)\n\t\tif (e == 2):\n\t\t\tpx = colour(0, 0, enc, 255)\n\t\tif (e == 3):\n\t\t\tpx = colour(enc, enc, 0, 255)\n\t\tpixel = px\n\t// One iteration per pass, which is what the previous generation's back-edge Yield did.\n\tyield\n",
+   "textSha256": "91d37e3923ac152fc56d1070aabdfeb889dd167033342170a3c60f4f524d0ca4"
+  },
+  {
+   "slot": 7,
+   "function": "Lid blink switch",
+   "properties": [
+    "Load on boot",
+    "Run on load"
+   ],
+   "text": "// Lid blink switch: the switch node's own button turns the periodic blink off and on, and the\n// notification pixel answers each press.\n//\n// The state is adopted from the lid timer's gate when the script loads, so the two cannot start out\n// of step, and the gate is written only when the state moves; a press inside the 50 ms window is\n// dropped. While the confirmation runs it paints the same pixel the notification script owns:\n// white at WHITE_LEVEL for 100 ms, then one channel at COLOUR_LEVEL - green when the period is now\n// on, red when it is now off - up to 200 ms, then black. A flash colour therefore wins a pass in\n// which an emote blink also writes the pixel, because this script runs after that one.\nconst number WHITE_LEVEL = 5\nconst number COLOUR_LEVEL = 13\nconst number LAYOUT_LIMIT = 178\nconst number BYTE_MAX = 255\nconst number GAMMA_INV = 0.5555555555555556\nconst number STEP_MS = 100\nconst number TOTAL_MS = 200\nconst number GUARD_MS = 50\nconst number C_DARK = 0xFF000000\n\nbutton := @Subscriptions.4\nperiodic := @Controls.Periodic_blink\nbright := @LEDDisplay2.Brightness\npixel := @Left_Eye.10.Colour_1\n\nbool on = periodic\nindex now = time()\nindex pressAt = 0\nindex lastPress = now\nindex seqAt = 0\nnumber seqStep = 0\nbool seqGreen = false\nbool press = false\n\nwhile (true):\n\tpress = button\n\tif (press):\n\t\tpressAt = time()\n\t\tif ((pressAt - lastPress) > GUARD_MS || (pressAt - lastPress) < 0):\n\t\t\tlastPress = pressAt\n\t\t\ton = !on\n\t\t\tperiodic = on\n\t\t\tseqAt = pressAt\n\t\t\tseqStep = 1\n\t\t\tseqGreen = on\n\tif (seqStep != 0):\n\t\tnow = time()\n\t\tif (now - seqAt >= TOTAL_MS):\n\t\t\tpixel = C_DARK\n\t\t\tseqStep = 0\n\tif (seqStep != 0):\n\t\tif (now - seqAt >= STEP_MS):\n\t\t\tseqStep = 2\n\t\tnumber br = bright\n\t\tnumber bc = limit(br, 1, 100)\n\t\tnumber lvl = COLOUR_LEVEL\n\t\tif (seqStep == 1):\n\t\t\tlvl = WHITE_LEVEL\n\t\tnumber q = (lvl * 100) / (bc * LAYOUT_LIMIT)\n\t\tnumber d = BYTE_MAX * q\n\t\tnumber enc = limit(BYTE_MAX * pow(d / BYTE_MAX, GAMMA_INV), 0, BYTE_MAX)\n\t\tcolour px = C_DARK\n\t\tif (seqStep == 1):\n\t\t\tpx = colour(enc, enc, enc, 255)\n\t\tif (seqStep == 2):\n\t\t\tpx = colour(0, enc, 0, 255)\n\t\t\tif (!seqGreen):\n\t\t\t\tpx = colour(enc, 0, 0, 255)\n\t\tpixel = px\n\t// One iteration per pass, which is what the previous generation's back-edge Yield did.\n\tyield\n",
+   "textSha256": "08be5049dac14f4c033b6da95edf30916391c2a276f0c95559f6fd9277c417fb"
+  }
+ ],
+ "layouts": [
+  {
+   "file": "LAY_1",
+   "brightnessLimit": 178,
+   "width": 11,
+   "height": 10,
+   "leds": [
+    null,
+    null,
+    null,
+    27,
+    28,
+    47,
+    48,
+    67,
+    null,
+    null,
+    null,
+    null,
+    null,
+    10,
+    26,
+    29,
+    46,
+    49,
+    66,
+    68,
+    null,
+    null,
+    null,
+    9,
+    11,
+    25,
+    30,
+    45,
+    50,
+    65,
+    69,
+    81,
+    null,
+    0,
+    8,
+    12,
+    24,
+    31,
+    44,
+    51,
+    64,
+    70,
+    80,
+    82,
+    1,
+    7,
+    13,
+    23,
+    32,
+    43,
+    52,
+    63,
+    71,
+    79,
+    83,
+    2,
+    6,
+    14,
+    22,
+    33,
+    42,
+    53,
+    62,
+    72,
+    78,
+    84,
+    3,
+    5,
+    15,
+    21,
+    34,
+    41,
+    54,
+    61,
+    73,
+    77,
+    85,
+    null,
+    4,
+    16,
+    20,
+    35,
+    40,
+    55,
+    60,
+    74,
+    76,
+    null,
+    null,
+    null,
+    17,
+    19,
+    36,
+    39,
+    56,
+    59,
+    75,
+    null,
+    null,
+    null,
+    null,
+    null,
+    18,
+    37,
+    38,
+    57,
+    58,
+    null,
+    null,
+    null
+   ]
+  },
+  {
+   "file": "LAY_2",
+   "brightnessLimit": 178,
+   "width": 11,
+   "height": 10,
+   "leds": [
+    0,
+    null,
+    null,
+    28,
+    29,
+    48,
+    49,
+    68,
+    null,
+    null,
+    null,
+    null,
+    null,
+    11,
+    27,
+    30,
+    47,
+    50,
+    67,
+    69,
+    null,
+    null,
+    null,
+    10,
+    12,
+    26,
+    31,
+    46,
+    51,
+    66,
+    70,
+    82,
+    null,
+    1,
+    9,
+    13,
+    25,
+    32,
+    45,
+    52,
+    65,
+    71,
+    81,
+    83,
+    2,
+    8,
+    14,
+    24,
+    33,
+    44,
+    53,
+    64,
+    72,
+    80,
+    84,
+    3,
+    7,
+    15,
+    23,
+    34,
+    43,
+    54,
+    63,
+    73,
+    79,
+    85,
+    4,
+    6,
+    16,
+    22,
+    35,
+    42,
+    55,
+    62,
+    74,
+    78,
+    86,
+    null,
+    5,
+    17,
+    21,
+    36,
+    41,
+    56,
+    61,
+    75,
+    77,
+    null,
+    null,
+    null,
+    18,
+    20,
+    37,
+    40,
+    57,
+    60,
+    76,
+    null,
+    null,
+    null,
+    null,
+    null,
+    19,
+    38,
+    39,
+    58,
+    59,
+    null,
+    null,
+    null
+   ]
+  }
+ ],
+ "subscriptions": {
+  "requester": [
+   {
+    "provider": "0.2",
+    "trigger": "Delta + period",
+    "periodMs": 500,
+    "minTimeMs": 200,
+    "deadzone": 0.1999969482421875,
+    "source": {
+     "block": "Resistive measurement",
+     "typeIndex": 8,
+     "instance": 0,
+     "field": "Measured Value",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0
+    },
+    "target": {
+     "block": "Dynamic",
+     "typeIndex": 1008,
+     "instance": 0,
+     "field": "Field 0",
+     "fieldIndex": 0,
+     "key": "Key 0",
+     "keyIndex": 0
+    }
+   },
+   {
+    "provider": "0.2",
+    "trigger": "Delta + period",
+    "periodMs": 500,
+    "minTimeMs": 200,
+    "deadzone": 0.100006103515625,
+    "source": {
+     "block": "Resistive measurement",
+     "typeIndex": 8,
+     "instance": 1,
+     "field": "Measured Value",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0
+    },
+    "target": {
+     "block": "Dynamic",
+     "typeIndex": 1008,
+     "instance": 0,
+     "field": "Field 1",
+     "fieldIndex": 1,
+     "key": "Key 0",
+     "keyIndex": 0
+    }
+   },
+   {
+    "provider": "0.3",
+    "trigger": "Delta + period",
+    "periodMs": 500,
+    "minTimeMs": 200,
+    "deadzone": 0.1999969482421875,
+    "source": {
+     "block": "Resistive measurement",
+     "typeIndex": 8,
+     "instance": 0,
+     "field": "Measured Value",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0
+    },
+    "target": {
+     "block": "Dynamic",
+     "typeIndex": 1008,
+     "instance": 0,
+     "field": "Field 2",
+     "fieldIndex": 2,
+     "key": "Key 0",
+     "keyIndex": 0
+    }
+   },
+   {
+    "provider": "0.3",
+    "trigger": "Delta + period",
+    "periodMs": 500,
+    "minTimeMs": 200,
+    "deadzone": 0.100006103515625,
+    "source": {
+     "block": "Resistive measurement",
+     "typeIndex": 8,
+     "instance": 1,
+     "field": "Measured Value",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0
+    },
+    "target": {
+     "block": "Dynamic",
+     "typeIndex": 1008,
+     "instance": 0,
+     "field": "Field 3",
+     "fieldIndex": 3,
+     "key": "Key 0",
+     "keyIndex": 0
+    }
+   },
+   {
+    "provider": "0.4",
+    "trigger": "Edge rising",
+    "periodMs": 0,
+    "minTimeMs": 20,
+    "deadzone": 0.0,
+    "source": {
+     "block": "Resistive measurement",
+     "typeIndex": 8,
+     "instance": 0,
+     "field": "Short Circuit",
+     "fieldIndex": 6,
+     "key": "Key 0",
+     "keyIndex": 0
+    },
+    "target": {
+     "block": "Dynamic",
+     "typeIndex": 1008,
+     "instance": 0,
+     "field": "Field 5",
+     "fieldIndex": 5,
+     "key": "Key 0",
+     "keyIndex": 0
+    }
+   },
+   {
+    "provider": "0.4",
+    "trigger": "Edge rising",
+    "periodMs": 0,
+    "minTimeMs": 20,
+    "deadzone": 0.0,
+    "source": {
+     "block": "Resistive measurement",
+     "typeIndex": 8,
+     "instance": 1,
+     "field": "Short Circuit",
+     "fieldIndex": 6,
+     "key": "Key 0",
+     "keyIndex": 0
+    },
+    "target": {
+     "block": "Dynamic",
+     "typeIndex": 1008,
+     "instance": 0,
+     "field": "Field 6",
+     "fieldIndex": 6,
+     "key": "Key 0",
+     "keyIndex": 0
+    }
+   },
+   {
+    "provider": "0.4",
+    "trigger": "Edge rising",
+    "periodMs": 0,
+    "minTimeMs": 20,
+    "deadzone": 0.0,
+    "source": {
+     "block": "Button",
+     "typeIndex": 9,
+     "instance": 0,
+     "field": "Button Raw State",
+     "fieldIndex": 0,
+     "key": "Key 0",
+     "keyIndex": 0
+    },
+    "target": {
+     "block": "Dynamic",
+     "typeIndex": 1008,
+     "instance": 0,
+     "field": "Field 4",
+     "fieldIndex": 4,
+     "key": "Key 0",
+     "keyIndex": 0
+    }
+   }
+  ],
+  "provider": []
+ },
+ "sndb": [
+  {
+   "serial": "CDABA26400000000000000000000",
+   "address": "0.2"
+  },
+  {
+   "serial": "CDABBD6400000000000000000000",
+   "address": "0.3"
+  },
+  {
+   "serial": "CDABA06400000000000000000000",
+   "address": "0.4"
+  }
+ ],
+ "files": []
+}

@@ -188,6 +188,7 @@ const Map<String, String> scriptOpcodeForms = {
   'IntToNumber': '',
   'NumberToInt': '',
   'ToBool': '',
+  'BytePut': '',
   'ByteGet':
       'the language has no byte access on a cell: a colour is one value whose channels are built '
       'by `colour(r, g, b, a)` (Script Language.md:79, and `_colour` in '
@@ -210,7 +211,6 @@ const Map<String, String> scriptOpcodePending = {
   'PullN': 'a function\'s parameters, from its `(results) fn name(parameters):` header',
   'Call': '`f(arguments)` and `(a, b) = f(arguments)`',
   'Return': '`return ...` and the end of a function body',
-  'BytePut': '`colour(r, g, b, a)`',
 };
 
 /// True when [mnemonic] is stated by a form this synthesis writes.
@@ -852,7 +852,7 @@ class _Built {
 
 /// A value on the expression stack: its text and what kind of thing it is.
 class _Value {
-  const _Value(this.text, {this.prec = _primary, this.cell});
+  const _Value(this.text, {this.prec = _primary, this.cell, this.colourBytes});
 
   /// The expression text, without outer parentheses.
   final String text;
@@ -863,6 +863,13 @@ class _Value {
 
   /// The cell index this value is, when it is one cell of the body.
   final int? cell;
+
+  /// The four bytes of a colour this walk is building, when it is one in progress: `BytePut` writes
+  /// one byte of a cell per instruction (`Script.md:180`), and `colour(r, g, b, a)` is the only
+  /// spelling the language has for the result. A null entry is a byte not written yet; the list is
+  /// null once the colour is complete (its text is then the call) and on every other value.
+  final List<String?>? colourBytes;
+
 
   _Value wrapped(int parent) => prec < parent ? _Value('($text)') : this;
 }
@@ -2047,6 +2054,8 @@ class _Synthesis {
         if (offset == null || offset < 0 || offset >= disassembly.dataWords.length) {
           return _refuseAt(index, 'a `PushConst` past the data section');
         }
+        // A `PushConst` names a data word, and every data word is a declared `const number` at the
+        // top of the text.
         stack.add(_Value(constNameOf(offset)));
         return null;
       case 'Store':
@@ -2124,6 +2133,8 @@ class _Synthesis {
         // compile inserts at a numeric site is a conversion, which states no text.
         stack.add(_Value('time()'));
         return null;
+      case 'BytePut':
+        return _bytePut(index);
       case 'Drop':
         // A value the author throws away: a member call's result (`v.sum()` as a statement), or a
         // discarded position of a result list (`Script Language.md:179-182`). The expression's own
@@ -2197,6 +2208,49 @@ class _Synthesis {
         prec: prec,
       ),
     );
+    return null;
+  }
+
+  /// `BytePut`: "Cell, byte index and byte, pushes the edited cell" (`Script.md:180`).
+  ///
+  /// The language states a colour as `colour(r, g, b, a)` and states no byte write on a cell
+  /// (`Script Language.md:79`). The four `BytePut`s `_colourCall` emits over a zero cell are
+  /// therefore written back as the one call they came from - in the cell's own channel order, R
+  /// first - and a byte put on anything else is refused with the reason, never guessed.
+  _BuildRefusal? _bytePut(int index) {
+    final byte = _pop();
+    final at = _pop();
+    final cell = _pop();
+    final channel = int.tryParse(at.text);
+    if (channel == null || channel < 0 || channel > 3) {
+      return _refuseAt(
+        index,
+        'a `BytePut` at byte "${at.text}": `colour(r, g, b, a)` fills the four bytes of one cell '
+        '(index 0 to 3), and no statement addresses another byte',
+      );
+    }
+    final parts = cell.colourBytes ??
+        (cell.text == '0' ? List<String?>.filled(4, null) : null);
+    if (parts == null) {
+      return _refuseAt(
+        index,
+        'a `BytePut` on "${cell.text}": the language builds a colour from four channels over a '
+        'zero cell, and states no byte write on a value it already holds',
+      );
+    }
+    if (parts[channel] != null) {
+      return _refuseAt(
+        index,
+        'a second `BytePut` at byte $channel of one cell: `colour(r, g, b, a)` writes each byte '
+        'once',
+      );
+    }
+    final written = List<String?>.of(parts)..[channel] = byte.text;
+    if (written.any((part) => part == null)) {
+      stack.add(_Value('0', colourBytes: written));
+      return null;
+    }
+    stack.add(_Value('colour(${written.join(', ')})'));
     return null;
   }
 
