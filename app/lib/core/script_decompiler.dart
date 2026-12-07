@@ -2112,6 +2112,9 @@ class _Synthesis {
   String _unique(String preferred, String fallback) {
     var name = preferred.isEmpty ? fallback : preferred;
     if (!_writableName(name)) name = fallback;
+    // A name derived from a field is only a label in the text; if the derivation still cannot be
+    // written (a keyed or otherwise odd field name), a plain name is the honest one.
+    if (!_writableName(name)) name = 'constant';
     if (_used.add(name)) return name;
     for (var n = 2; ; n++) {
       final candidate = '$name$n';
@@ -2136,9 +2139,17 @@ class _Synthesis {
       // A local function's frame cells are declared inside its body, under its header.
       if (slot.inFunction) continue;
       // A `for` header declares its own counter, at the place the body allocated it.
-      if (forCounters.contains(slot.base)) continue;
+      if (forCounters.contains(slot.base)) {
+        slot.declared = true;
+        continue;
+      }
       final init = slotInit[slot.base];
       lines.add(_Line(0, init == null ? slot.typed() : '${slot.typed()} = $init'));
+      // The declaration is the run's only one: a later `Copy`/`Call` into it is an assignment.
+      // Declaring the name again inside a block would open a NEW cell there (`matrix<2, 3> l =
+      // place(...)` in a loop body) - the allocator gives a nested declaration its own cells, so
+      // the whole body would shift by one run and the call's frame base with it.
+      slot.declared = true;
     }
     // One declaration per field, in the description block's own order: the block lists the aliases
     // in the order the text declares them, and the round trip compares bytes, so that order is
@@ -2722,10 +2733,20 @@ class _Synthesis {
       case 'Store':
         final cell = instruction.resolved;
         if (cell == null) return _refuseAt(index, 'a `Store` without a cell index');
-        if (slotOf[cell] == null) {
+        final slot = slotOf[cell];
+        if (slot == null) {
           return _refuseAt(index, 'a `Store` to cell $cell, past CellCount');
         }
         final value = _pop();
+        // A run's declaration is written where the run is first filled. At the top level
+        // `_emitDeclarations` has already done it; inside a function body it has not, and a local
+        // is declared exactly where its first store lands - which is where the source put it
+        // (`number white = 255` inside the arm that needs it).
+        if (!slot.declared && slot.base == cell) {
+          slot.declared = true;
+          _line('${slot.typed()} = ${value.text}');
+          return null;
+        }
         _line('${_cellRef(cell)} = ${value.text}');
         return null;
       case 'Add':
@@ -2992,15 +3013,111 @@ class _Synthesis {
     if (link == null) {
       return _refuseAt(index, 'a field write naming link ${_accessLink(instruction.parameterWord)}');
     }
+    final target = link.inline ? link.at : link.element;
     if (cells != 1) {
+      final values = _popMany(cells);
+      if (values.length == cells) {
+        // A container value the body already names: the cells arrived as `x[0]`..`x[n-1]`.
+        final named = _argumentText(values);
+        if (named != null) {
+          _line('$target = $named');
+          return null;
+        }
+        // A written container literal: the language states it as `[a, b]`, and the compiler
+        // pushes the cells in the order the literal lists them.
+        final literal = _vectorLiteral(index, cells);
+        if (literal != null) {
+          _line('$target = $literal');
+          return null;
+        }
+      }
       return _refuseAt(
         index,
         'a $cells-cell write of ${link.at} that no run of $cells cell pushes feeds',
       );
     }
     final value = _pop();
-    _line('${link.inline ? link.at : link.element} = ${value.text}');
+    // A colour is one cell whose four bytes the compiler folds from `colour(r, g, b, a)`. Written
+    // as the number the data word spells, the value recompiles to a truncated cell (the colour
+    // site reads a decimal as `toInt()`), so a folded colour word is written back as the call.
+    final colourWord = _isColourLink(link) ? _pushedWord(index) : null;
+    if (colourWord != null) {
+      _line('$target = ${_colourCallText(colourWord)}');
+      return null;
+    }
+    _line('$target = ${value.text}');
     return null;
+  }
+
+  /// The `colour(r, g, b, a)` spelling of a colour cell's word: R is the lowest byte, then G, B, A
+  /// (`Script Language.md:79`), which is the order `_colourCall` encodes.
+  static String _colourCallText(int word) {
+    final r = word & 0xFF;
+    final g = (word >> 8) & 0xFF;
+    final b = (word >> 16) & 0xFF;
+    final a = (word >> 24) & 0xFF;
+    return 'colour($r, $g, $b, $a)';
+  }
+
+  bool _isColourLink(_Link link) =>
+      _scriptTypeWord(
+        fieldTypes[link.blockInfo] ?? fieldTypes[link.blockInfo & ~0xFF],
+      ) ==
+      'colour';
+
+  /// The raw word the push immediately before [index] leaves, when writing the `colour(...)` call
+  /// would put that word on the wire as the SAME instruction, or null otherwise.
+  ///
+  /// A `PushImm` is always one: the compiler folds a four-channel call with no conversion between.
+  /// A `PushConst` is one only when the word is outside the immediate range - the fold then pools
+  /// it, which is exactly the instruction the image carries. A word inside the range would come
+  /// back as a `PushImm`, so there the body's own constant name is the faithful spelling
+  /// (`const number C_DARK = 0`; `pixel = C_DARK` is a `PushConst`, `colour(0, 0, 0, 0)` is not).
+  int? _pushedWord(int index) {
+    final instructions = disassembly.instructions;
+    var i = index - 1;
+    while (i >= 0 && _conversion(instructions[i].mnemonic)) {
+      i--;
+    }
+    if (i < 0) return null;
+    final pushed = instructions[i];
+    if (pushed.mnemonic == 'PushImm') return pushed.resolved;
+    if (pushed.mnemonic == 'PushConst') {
+      final offset = pushed.resolved;
+      if (offset == null || offset < 0 || offset >= disassembly.dataWords.length) {
+        return null;
+      }
+      final word = disassembly.dataWords[offset].toSigned(32);
+      return word >= -32768 && word <= 32767 ? null : word;
+    }
+    return null;
+  }
+
+  /// `[a, b, ...]` when the [cells] words before [index] are literal pushes, or null when the
+  /// write's value is computed and so is not a written container literal.
+  String? _vectorLiteral(int index, int cells) {
+    final instructions = disassembly.instructions;
+    final texts = <String>[];
+    var i = index - 1;
+    while (texts.length < cells && i >= 0) {
+      if (_conversion(instructions[i].mnemonic)) {
+        i--;
+        continue;
+      }
+      final pushed = instructions[i];
+      if (pushed.mnemonic == 'PushImm') {
+        texts.add('${pushed.resolved ?? 0}');
+      } else if (pushed.mnemonic == 'PushConst') {
+        final offset = pushed.resolved;
+        if (offset == null || offset < 0 || offset >= disassembly.dataWords.length) return null;
+        texts.add(_q16(disassembly.dataWords[offset]));
+      } else {
+        return null;
+      }
+      i--;
+    }
+    if (texts.length != cells) return null;
+    return '[${texts.reversed.join(', ')}]';
   }
 
   /// The inverse of the compiler's `&&`/`||` lowering, when the `If` at [index] is one of those
@@ -3672,6 +3789,10 @@ String _fieldShort(_Link link) {
   final dot = at.lastIndexOf('.');
   var name = dot < 0 ? at : at.substring(dot + 1);
   if (name.startsWith('@')) name = name.substring(1);
+  // A keyed name is `Name[k]`: the key is an address, not part of a name that can be declared, so
+  // the derived constant names drop it (`lidPosValue5` would be a different key's name too).
+  final key = name.indexOf('[');
+  if (key >= 0) name = name.substring(0, key);
   if (!_writableName(name)) name = 'field${(link.blockInfo >> 8) & 0xFF}';
   return name[0].toLowerCase() + name.substring(1);
 }
