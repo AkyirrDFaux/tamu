@@ -989,13 +989,14 @@ class _Synthesis {
         final written =
             '$blockName.${fieldName.isEmpty ? '' : fieldName}';
         fields.putIfAbsent(written, () => binding);
-        // The text this synthesis writes for a keyed link names that key (`_atLabel`), so the map
-        // the round-trip compile resolves it against carries that key's own binding - and the base
-        // name keeps pointing at the field so an unkeyed reference is still resolvable.
-        if (key != 0) fields.putIfAbsent('$written[$key]', () => binding);
       }
-      fields['@$type.$field'] = binding;
-      if (key != 0) fields['@$type.$field[$key]'] = binding;
+      // One entry per KEY, spelled the way the language writes an address - the key as the last
+      // component (`@Right_Eye.3.4`), never as a subscript (owner, 2026-12-06). The spelling is
+      // neither what the text writes nor what the round-trip compile looks up: a reference
+      // resolves through the block's rows, and those are read off each binding's own `BlockInfo`
+      // (the key byte included). What it must be is DISTINCT per key, so every key the body links
+      // keeps its own binding in this map.
+      fields['@$type.$field.$key'] = binding;
     }
     // A dictionary field's key 0 is the marker that STATES the field's dict type, and the text this
     // synthesis writes names entries by NAME when the type is known (`_atLabel`) - so the map the
@@ -1011,7 +1012,9 @@ class _Synthesis {
         type: dict.value,
         size: 0,
       );
-      fields.putIfAbsent('@$type.$field[0]', () => marker);
+      // Added under the DOTTED key-0 address, so a body that links that key itself keeps its own
+      // binding (the map gains no second spelling of the same address).
+      fields.putIfAbsent('@$type.$field.0', () => marker);
     }
   }
 
