@@ -24,10 +24,12 @@
 /// recompile into a different script.
 ///
 /// A file with NO record at all is not a stale source - it is a body this phone did not write.
-/// [readOnlyScriptBody] decodes such a body, so the editor shows it read-only (placeholder names,
-/// real structure) or, when it genuinely cannot be decoded, [ScriptDraft.fromStoredImage] refuses
-/// it by name: a v3 body is never half-read into an editable draft, and a previous-generation body
-/// is decoded by the old parser and compiles to v3 on save.
+/// [readOnlyScriptBody] decodes such a body and asks the reverse interpreter for its text
+/// ([decompileScriptBody]): the editor shows that text read-only, or - when the interpreter
+/// refuses - the refusal by name with [ScriptReadable]'s structural rendering as the labelled
+/// fallback. A body whose parts genuinely do not decode is refused by
+/// [ScriptDraft.fromStoredImage] by name instead: a v3 body is never half-read into an editable
+/// draft, and a previous-generation body is decoded by the old parser and compiles to v3 on save.
 ///
 /// A store written by the FIRST form (the editable draft: declarations, function table and lines)
 /// still opens: [ScriptSourceStore.load] converts each such record ONCE to the document form
