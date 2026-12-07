@@ -44,6 +44,7 @@ import 'dart:typed_data';
 import 'backup_script.dart';
 import 'diagnostics.dart';
 import 'platform_caps.dart';
+import 'script_decompiler.dart' show ScriptDecompile, decompileScriptBody;
 import 'script_description.dart';
 import 'script_disassembler.dart';
 import 'script_draft.dart';
@@ -474,8 +475,10 @@ String _hex8(int value) => value.toRadixString(16).padLeft(8, '0');
 /// body does carry - its instruction stream, its links, its data words and, when the file has one,
 /// a description block - is exactly what the device runs, and it is readable.
 ///
-/// This is that view: [readable] in [ScriptReadableMode.structural] (placeholder names, real
-/// structure), plus the counts the description card prints. The editor shows it read-only.
+/// This is that view: [decompiled] is the reverse interpreter's own text for the body
+/// ([decompileScriptBody]) - offered only when recompiling it reproduces the bytes - and
+/// [readable] is the structural rendering, kept as the fallback for a body the language cannot
+/// state. The editor shows one of them read-only.
 class StoredScriptBody {
   const StoredScriptBody({
     required this.image,
@@ -483,6 +486,7 @@ class StoredScriptBody {
     required this.disassembly,
     required this.description,
     required this.readable,
+    required this.decompiled,
   });
 
   /// The file's bytes, exactly as the device served them.
@@ -498,6 +502,10 @@ class StoredScriptBody {
   final ScriptDescription? description;
 
   final ScriptReadable readable;
+
+  /// The reverse interpreter's text for this body, or the refusal that says why it has none
+  /// ([decompileScriptBody]). A structural rendering is only its fallback; see [readable].
+  final ScriptDecompile decompiled;
 
   /// `Docs/Services/Script.md` calls the block's CRC "the body hash"; the editor prints it the
   /// way the card records it - lowercase hex, eight digits.
@@ -516,7 +524,19 @@ class StoredScriptBody {
 /// try", and a length complaint from the previous format's parser would name neither the file nor
 /// the generation. Null keeps `ScriptDraft.fromStoredImage`'s own path for everything else - a
 /// previous-generation body is decoded there and compiles to v3 on save.
-StoredScriptBody? readOnlyScriptBody(List<int> image, {required String fileName}) {
+///
+/// [fieldTypes] and [dictTypes] are the one fact the body does not carry - a field's own
+/// `ValueInfo` type and a dictionary field's dict type - and the caller takes them from the live
+/// register (the same map a text compile resolves against for this device:
+/// [scriptFieldsForWalk] / [scriptFieldsForLive] through [decompilerTypeMaps]). Without them the
+/// text addresses fields by number and declares an untyped value `unknown`; it is still exact,
+/// because the round trip is the gate.
+StoredScriptBody? readOnlyScriptBody(
+  List<int> image, {
+  required String fileName,
+  Map<int, int> fieldTypes = const {},
+  Map<int, int> dictTypes = const {},
+}) {
   // A body that is not this generation's image is the old parser's business (and its refusal).
   if (ScriptDisassembler.tryReadHeader(image) == null) {
     if (!_declaresV3(image)) return null;
@@ -550,6 +570,11 @@ StoredScriptBody? readOnlyScriptBody(List<int> image, {required String fileName}
       image: image,
       disassembly: disassembly,
       allowStructure: true,
+    ),
+    decompiled: decompileScriptBody(
+      image,
+      dictTypes: dictTypes,
+      fieldTypes: fieldTypes,
     ),
   );
 }

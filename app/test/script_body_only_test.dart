@@ -12,6 +12,7 @@ library;
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/script_decompiler.dart' show ScriptDecompileRefusal;
 import 'package:tamuapp/core/script_description.dart' show scriptBodyHash;
 import 'package:tamuapp/core/script_disassembler.dart';
 import 'package:tamuapp/core/script_draft.dart';
@@ -66,6 +67,23 @@ void main() {
         body.description,
         isNull,
         reason: 'the file carries no description block',
+      );
+
+      // The body itself is read back as the language's text, and THIS one refuses: the fixture
+      // carries no description block, so the field it reads has no alias name and the language
+      // reads a field only through an alias. The refusal is named, and the structural rows are
+      // then the fallback (`script_recovered_source_view_test.dart` draws both).
+      final decompiled = body.decompiled;
+      expect(decompiled.offered, isFalse);
+      expect(decompiled.text, isNull);
+      expect(decompiled.refusal!.name, ScriptDecompileRefusal.unsupported);
+      expect(decompiled.refusal!.instruction, 5);
+      expect(
+        decompiled.refusal!.text,
+        startsWith(
+          'SCRIPT_DECOMPILE_UNSUPPORTED (instruction 5 at byte 52): the body reads @1008.0.0, '
+          'and the description block records that field with no alias name',
+        ),
       );
 
       // The rows the owner reads: the instructions' own shape, with placeholder names.

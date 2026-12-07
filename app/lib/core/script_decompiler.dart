@@ -487,6 +487,33 @@ class ScriptDecompile {
       : 'refused: ${refusal!.text}';
 }
 
+/// The two facts the image does not carry, taken from a field map built from the device's own
+/// register rows ([scriptFieldsForLive] / [scriptFieldsForWalk] - the map a text compile resolves
+/// a document against when it compiles for this device).
+///
+/// [fieldTypes] is every row's own `ValueInfo` type by its `BlockInfo`; [dictTypes] is a dictionary
+/// field's dict type by its address with the key byte cleared. A dictionary is stated by its key-0
+/// marker row (the zero-size `Geometry`/`Texture` row, `render_dict.dart`'s [isRenderDictType]),
+/// which is the same row a capture and a restore read the shape from - never a guess from the
+/// field's number.
+///
+/// The map states both written spellings of a field (`Block.Field`, `@T.F`, and the keyed
+/// `Name[k]`), so a target is seen more than once with the same binding and the result is one
+/// entry per address.
+({Map<int, int> fieldTypes, Map<int, int> dictTypes}) decompilerTypeMaps(
+  Map<String, ScriptFieldBinding> fields,
+) {
+  final fieldTypes = <int, int>{};
+  final dictTypes = <int, int>{};
+  for (final binding in fields.values) {
+    fieldTypes[binding.target] = binding.type;
+    if (binding.target & 0xFF == 0 && isRenderDictType(binding.type)) {
+      dictTypes[binding.target & ~0xFF] = binding.type;
+    }
+  }
+  return (fieldTypes: fieldTypes, dictTypes: dictTypes);
+}
+
 /// Reads [image] and returns the source text that compiles back to it, or a refusal naming why
 /// there is none.
 ///

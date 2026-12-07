@@ -3090,3 +3090,26 @@ a second copy behind it and move every offset the body carries. Such a body is r
 (`SCRIPT_DECOMPILE_UNSUPPORTED`, naming the offset and the section's length) rather than written
 with a shifted pool. Closing it means reproducing the POOL ORDER - a change to how the recovered
 text states constants, not to the literal's form.
+
+## An unnamed dynamic row is not addressable by its block's name (2026-12-07, card t_4b39a32d)
+
+`scriptFieldsFromSites` (`backup_restore.dart`) collapses every unnamed row of a block under ONE
+key (`putIfAbsent('Block.', ...)`), and spells the row's numeric key by the block TYPE
+(`@1008.7`). Every dynamic block shares type 1008, so two dynamic blocks' `@1008.7` collide and the
+first one wins. A text that addresses an unnamed dynamic row by its BLOCK NAME and number - the
+form the reverse interpreter writes when the register names no row, `@Right_Eye.7.Position` -
+therefore resolves only field 0 of that block (`that block holds f0`), so the field map the editor
+compiles against cannot recompile the text the app just recovered from the same device. Measured
+while building the body view: with the rows named (`@Right_Eye.Iris_fill.Colour_1`) the text
+round-trips; with the rows unnamed the same source is refused by the compile, although the
+decompiler's own synthesis reproduces the body. Closing it means keying the numeric spelling by
+the block's global index, or registering an unnamed row's `Block.` key per field.
+
+## A local function with no parameters does not come back (2026-12-07, card t_4b39a32d)
+
+`() fn paint(): ...` called as `paint()` is read back as a text whose recompile differs from the
+body at the `PushConst` that follows the call (`SCRIPT_DECOMPILE_ROUND_TRIP`, first differing
+instruction 6, measured with and without the register's type maps). The akyirr set never shows it -
+every local call there takes at least one parameter - so the parameter path was pinned and the
+empty-frame path was not.
+

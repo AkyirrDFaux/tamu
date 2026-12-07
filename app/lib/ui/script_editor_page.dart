@@ -21,6 +21,7 @@ import '../core/register_client.dart';
 import '../core/script_client.dart';
 import '../core/script_completion.dart';
 import '../core/script_correction.dart';
+import '../core/script_decompiler.dart' show decompilerTypeMaps;
 import '../core/script_description.dart' show scriptBodyHash;
 import '../core/script_diagnostics.dart';
 import '../core/script_document.dart';
@@ -45,6 +46,7 @@ import 'formatters.dart';
 import 'script_completion_view.dart';
 import 'script_instruction_picker.dart';
 import 'script_readable_view.dart';
+import 'script_recovered_source_view.dart';
 import 'script_symbol_picker.dart';
 import 'script_symbolic_view.dart';
 import 'script_text_editor.dart';
@@ -386,7 +388,20 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
           try {
             draft = ScriptDraft.fromStoredImage(bytes, fileName: _fileName);
           } on FormatException {
-            bodyOnly = readOnlyScriptBody(bytes, fileName: _fileName);
+            // The one fact the bytes do not carry - a field's own type and a dictionary's
+            // shape - comes from the live register, which is the same map the text compile
+            // resolves a document against when this device compiles one (`_deviceFields`, the
+            // one walk). No map means the text addresses rows by number, never a guessed type.
+            if (mounted) {
+              setState(() => _wait = WaitProgress("Reading the device's fields"));
+            }
+            final maps = decompilerTypeMaps(await _deviceFields());
+            bodyOnly = readOnlyScriptBody(
+              bytes,
+              fileName: _fileName,
+              fieldTypes: maps.fieldTypes,
+              dictTypes: maps.dictTypes,
+            );
             if (bodyOnly == null) rethrow;
           }
         }

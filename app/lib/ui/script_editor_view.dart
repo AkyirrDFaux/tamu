@@ -782,9 +782,10 @@ extension on _ScriptEditorPageState {
   /// `Script.md` (Model) makes a script's types the app's own metadata, and a v3 body carries none
   /// of it, so there is no draft to open. What the file does carry is the program the device runs,
   /// and that is what these cards show: a sentence saying what is being looked at and why it
-  /// cannot be edited, the file's own facts, and the readable reconstruction (placeholder names,
-  /// real structure). No editable card is drawn - a buffer that only looks like the source would
-  /// upload a different script on its first save.
+  /// cannot be edited, the file's own facts, and the reverse interpreter's text for the body -
+  /// or, when it refuses, the refusal by name with the structural rendering as its labelled
+  /// fallback ([ScriptRecoveredSourceView]). No editable card is drawn - a buffer that only looks
+  /// like the source would upload a different script on its first save.
   Widget _bodyOnlyBody(StoredScriptBody body) {
     final theme = Theme.of(context);
     return ListView(
@@ -823,12 +824,10 @@ extension on _ScriptEditorPageState {
             count: '${body.image.length} B',
           ),
           const SizedBox(height: Spacing.sm),
-          ScriptReadableView(
-            key: const ValueKey('body-only-readable'),
-            image: body.image,
-            // The structural view this phone could decode: the instructions' shape with the
-            // placeholder names a body no metadata names has.
-            readable: body.readable,
+          // The reverse interpreter's own text when it offered one; otherwise its refusal, with
+          // the structural rows below it as the named fallback.
+          ScriptRecoveredSourceView(
+            body: body,
             faultInstruction: _faultInstruction,
             faultLabel: _faultInstruction == null
                 ? null
