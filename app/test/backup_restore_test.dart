@@ -33,6 +33,7 @@ LiveEntry _live(
   int fieldIndex,
   DataType type, {
   int size = 4,
+  int? typeCode,
   FieldInfo? info,
   String key = 'Key 0',
   int keyIndex = 0,
@@ -41,7 +42,7 @@ LiveEntry _live(
   key: keyIndex,
   fieldName: field,
   keyName: key,
-  meta: ValueInfo(type: type.value, size: size),
+  meta: ValueInfo(type: typeCode ?? type.value, size: size),
   info: info,
 );
 
@@ -136,6 +137,39 @@ void main() {
           true,
           _entry('Placeholder', 0, 'Undefined', null, size: 0),
           _live('Placeholder', 0, DataType.number),
+        ),
+        DataType.number.value,
+      );
+    },
+  );
+
+  test(
+    'a static container row is written with the live row whole code, not the family base',
+    () {
+      // The live row the xmas restore failed on: field 1 key 0 of a static block's LED Display,
+      // a 2x3 matrix at 24 B. Its enum value is the family base, its wire code the shape.
+      const code = 0x0212;
+      expect(DataType.matrix.value, 0x0200);
+      expect(matrixTypeCode(2, 3), code);
+      final entry = _entry('Offset', 1, 'Matrix', {
+        'rows': 2,
+        'cols': 3,
+        'values': [
+          [1, 2, 3],
+          [4, 5, 6],
+        ],
+      }, size: 24);
+      final live = _live('Offset', 1, DataType.matrix, size: 24, typeCode: code);
+      expect(entryWriteType(false, entry, live), code);
+      // The bytes of that same write are the 24 B the code declares, and they are built from the
+      // live row's code ([resolveEntryBytes]) - so type and bytes cannot disagree.
+      expect(resolveEntryBytes(entry, live)?.length, 24);
+      // A static scalar is unchanged: the enum value IS its whole code.
+      expect(
+        entryWriteType(
+          false,
+          _entry('State', 0, 'Bool', true, size: 1),
+          _live('State', 0, DataType.number),
         ),
         DataType.number.value,
       );

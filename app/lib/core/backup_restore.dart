@@ -361,7 +361,12 @@ bool _isCharacterType(DataType type) =>
 /// every run: measured on the rig 2026-10-25, `Dynamic[0]` field 4 key 0 stayed a `Number` at 1 byte
 /// where the archive declares `Bool` at 1, so the emote selector's register read of it landed as
 /// `SCRIPT_ERR_TYPE` however often the archive was restored. A STATIC block's field type is the
-/// firmware's schema, so the live type is the fact there and is kept.
+/// firmware's schema, so the live row's code is the fact there and is kept - the WHOLE code, shape
+/// included (`0x0212`), never the family base the [DataType] enum states (`0x0200`): the bytes of
+/// the same write are built for the live row's shape ([resolveEntryBytes] passes
+/// `target.meta.type`), and the base over a shaped payload is a write the device refuses
+/// (measured on the rig 2026-12-07: a static 2x3 matrix row at 24 B, `0x0200` refused /
+/// `0x0212` accepted).
 ///
 /// The two exceptions are the ones [resolveEntryBytes] already makes about the BYTES, so the type
 /// and the bytes of one write can never disagree:
@@ -372,7 +377,9 @@ bool _isCharacterType(DataType type) =>
 int entryWriteType(bool isDynamic, BackupEntry entry, LiveEntry target) {
   final declared = dataTypeFromWord(entry.type);
   final live = target.meta.dataType;
-  if (!isDynamic || declared == null) return live.value;
+  // A static row, or one whose archive type word names no type: the live row's whole code is the
+  // only type that can be written, because it is the one the bytes were built for.
+  if (!isDynamic || declared == null) return target.meta.type;
   if (declared == DataType.none || declared == DataType.undefined) {
     return live.value;
   }
@@ -5526,8 +5533,9 @@ Future<RestoreReport> applyRestorePlan(
         }
         // The type the write carries is the ARCHIVE's declared one for a dynamic block's row, and
         // the live row's for a static one - see [entryWriteType] for why the live type is not a
-        // constraint on a dynamic row. It is the same choice `resolveEntryBytes` already made for
-        // the BYTES, so the two halves of one write cannot disagree.
+        // constraint on a dynamic row, and for why the live code is taken whole (a container's
+        // shape is in it). It is the same choice `resolveEntryBytes` already made for the BYTES,
+        // so the two halves of one write cannot disagree.
         final block = item.targetBlock!;
         final meta = ValueInfo(
           type: entryWriteType(block.isDynamic, item.entry!, item.targetEntry!),
