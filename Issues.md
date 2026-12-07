@@ -3069,3 +3069,24 @@ Proposed document change (the parent's to apply, with Akyirr's approval):
   refused, because the instruction orders cells as signed 32-bit. A declaration of another type is
   where a conversion happens: `uint32` into `number` is `IntToNumber`, `number` into `uint32` is
   `NumberToInt`."
+
+## A bracketed literal has to end the data section for the reader to restate it (2026-12-07, card t_e40c91fb)
+
+`CopyFromConst` is recovered (`script_decompiler.dart` `_planLiteralRuns`): `PushImm offset;
+PushImm destination; CopyFromConst n` is written as the bracketed literal the language states, its
+width from the parameter word and its shape - `vector<n>`, or `matrix<r, c>` row-major
+(`Script Language.md:136`) - from a field the run is moved whole to or from whose `ValueInfo` names
+that matrix (`0x0212`, 24 B, six cells). Without such a field the run is a flat `vector<n>`, and
+both spellings compile to the same bytes. A run the body also subscripts one cell at a time
+(`x[1] = ...`) stays a vector: a matrix is subscripted `m[row, column]` (`:134`).
+
+One body a text CAN write is still refused, by name and offset. The compile appends a literal's
+words where its statement stands (`_writeLiteralWords`: `compiler._data.addAll(words)`), while every
+other data word is a declared constant, laid out at compile start in declaration order
+(`_layoutConstants`). The reader restates those constants as `const number` declarations, so the
+literal words must be the TAIL of the data section: `vector<3> v = [7, 8, 9]` followed by
+`number a = 100000` pools a word after the literal, and a text that restated the literal would put
+a second copy behind it and move every offset the body carries. Such a body is refused
+(`SCRIPT_DECOMPILE_UNSUPPORTED`, naming the offset and the section's length) rather than written
+with a shifted pool. Closing it means reproducing the POOL ORDER - a change to how the recovered
+text states constants, not to the literal's form.

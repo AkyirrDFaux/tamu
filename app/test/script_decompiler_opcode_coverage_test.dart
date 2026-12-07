@@ -62,6 +62,16 @@ void main() {
           'the compiler emits ${missing.join(', ')} and scriptOpcodeForms says nothing about it: '
           'it needs a source form or the reason the language cannot state it',
     );
+    // A work-list entry is not a verdict: an instruction the compiler EMITS cannot be deferred,
+    // or a body it wrote comes back with "this reader does not reconstruct it yet".
+    final deferred = emitted.intersection(pending);
+    expect(
+      deferred,
+      isEmpty,
+      reason:
+          'the compiler emits ${deferred.join(', ')} and scriptOpcodePending only defers it: an '
+          'emitted opcode needs a form this reader writes, not a work-list entry',
+    );
   });
 
   test('every instruction of the ISA has a verdict ($isa)', () {

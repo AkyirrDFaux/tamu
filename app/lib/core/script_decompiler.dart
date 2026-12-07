@@ -71,7 +71,7 @@ import 'script_draft.dart' show ScriptFieldBinding;
 import 'script_emitter.dart' show ScriptEmitRefused;
 import 'script_lexer.dart' show scriptTypeNamed;
 import 'sha256.dart';
-import 'types.dart' show DataType;
+import 'types.dart' show DataType, valueShapeOfType;
 
 /// Whether the synthesis states [mnemonic] from the instruction stream: the one table that says
 /// what the reader can write, and the reasons for everything it cannot.
@@ -184,12 +184,15 @@ const Map<String, String> scriptOpcodeForms = {
   'Store': '',
   'PushConst': '',
   'PushImm': '',
-  // Containers and calls: a run of cells moved whole, and a call to a function the text declares.
-  // All four have a written form: `Copy` is `a = b` on two values of one shape, `PullN` is the
+  // Containers and calls: a run of cells moved whole, a call to a function the text declares, and
+  // a bracketed literal written into a run of the body's own cells. All five have a written form:
+  // `Copy` is `a = b` on two values of one shape, `CopyFromConst` is `a = [1, 2, 3]` (or
+  // `[[1, 2, 3], [4, 5, 6]]` for a `matrix<r, c>`), `PullN` is the
   // `(results) fn name(parameters):` header, `Call` is `f(arguments)`, and `Return` is `return ...`
-  // or the end of a body. The walk reconstructs each one (`_copy`, `_call`, `_return`) from the
-  // span [_FunctionSpan] the description block's `localFunction` records name.
+  // or the end of a body. The walk reconstructs each one (`_copy`, `_fromConst`, `_call`,
+  // `_return`) from the span [_FunctionSpan] the description block's `localFunction` records name.
   'Copy': '',
+  'CopyFromConst': '',
   'PullN': '',
   'Call': '',
   'Return': '',
@@ -214,7 +217,6 @@ const Map<String, String> scriptOpcodePending = {
   'SubV': '`a - b` on two `vector<n>`',
   'MulV': '`a .* b` on two containers of one shape',
   'DivV': '`a ./ b` on two containers of one shape',
-  'CopyFromConst': 'a bracketed literal, `[a, b, ...]` or `[[a, b], [c, d]]`',
   'PushN': 'a container value written where one is read',
 };
 
@@ -794,6 +796,12 @@ class _Slot {
   /// The type the declaration states: `vector<n>` for a run, else a scalar type word.
   String type;
 
+  /// The rows and columns a `matrix<r, c>` run holds, when the body itself says the run is one: a
+  /// field it is read from or written to whose `ValueInfo` states a matrix of this run's own
+  /// element count. Null for every other run.
+  int? matrixRows;
+  int? matrixColumns;
+
   /// True when this run is one frame cell of a local function: its declaration belongs inside the
   /// function body, not at the top of the text.
   bool inFunction = false;
@@ -804,7 +812,13 @@ class _Slot {
 
   bool get isContainer => cells > 1;
 
-  String typed() => isContainer ? 'vector<$cells> $name' : '$type $name';
+  bool get isMatrix => matrixRows != null && matrixColumns != null;
+
+  String typed() => isMatrix
+      ? 'matrix<$matrixRows, $matrixColumns> $name'
+      : isContainer
+      ? 'vector<$cells> $name'
+      : '$type $name';
 }
 
 /// One local function the description block names: the instruction span its body occupies, the
@@ -1062,6 +1076,18 @@ class _Synthesis {
   /// Instruction spans a container move covers, by first index.
   final Map<int, _ContainerMove> moves = {};
 
+  /// The bracketed literals the body writes into its own cell runs, by the first instruction of
+  /// each `PushImm offset; PushImm destination; CopyFromConst n` cluster.
+  final Map<int, _LiteralRun> literalRuns = {};
+
+  /// Why a `CopyFromConst` cluster is not written, by the `CopyFromConst` instruction's index.
+  final Map<int, String> literalProblems = {};
+
+  /// The data-section offsets a literal cluster's words occupy. Their constant declarations are
+  /// suppressed: a declared word is pooled at compile start, so restating a literal's words would
+  /// put a second copy after the literal and move every offset the body carries.
+  final Set<int> literalCovered = {};
+
   /// The instruction the walk resumes at, when a step covered a span of its own.
   int _resume = 0;
 
@@ -1124,6 +1150,7 @@ class _Synthesis {
     _planCellNames();
     _planConstantNames();
     _planTypes();
+    _planLiteralRuns();
     _planPrologue();
     _emitDeclarations();
     final built = _walk();
@@ -1478,6 +1505,16 @@ class _Synthesis {
           if (operand.mnemonic != 'PushImm' || base == null) continue;
           runs.putIfAbsent(base, () => cells);
         }
+      } else if (instruction.mnemonic == 'CopyFromConst' && i >= 2) {
+        // `PushImm offset; PushImm destination; CopyFromConst n` writes a bracketed literal into
+        // one n-cell run of the body's own cells (`_writeLiteralWords`), so the destination is a
+        // run of n even when nothing else in the body moves it whole.
+        final cells = instruction.resolved ?? 0;
+        if (cells <= 1) continue;
+        final destination = disassembly.instructions[i - 1];
+        final base = destination.resolved;
+        if (destination.mnemonic != 'PushImm' || base == null) continue;
+        runs.putIfAbsent(base, () => cells);
       }
     }
     final cells = disassembly.header.cellCount;
@@ -1835,7 +1872,7 @@ class _Synthesis {
     final types = _cellTypes();
     for (final slot in slots) {
       if (slot.isContainer) {
-        slot.type = 'vector<${slot.cells}>';
+        slot.type = _containerType(slot);
         continue;
       }
       final known = types[slot.base];
@@ -1853,6 +1890,173 @@ class _Synthesis {
         '`number` - the cells are raw either way, so the bytes are the same',
       );
     }
+  }
+
+  /// The declared type of a run, from the shape the body itself states for it.
+  ///
+  /// A run's WIDTH is its own cell count and nothing else, so `vector<n>` is always exact. Its
+  /// shape is `matrix<r, c>` when the body moves the run whole to or from a field whose `ValueInfo`
+  /// states a matrix of exactly this many elements - a 24 B `matrix<2, 3>` row (`0x0212`, six
+  /// cells) is the one fact an image can carry about a matrix. Without that fact the run is a flat
+  /// `vector<n>`, never a guess at rows and columns.
+  String _containerType(_Slot slot) {
+    // A run the body addresses one cell at a time (`x[1] = ...`) is a flat vector in the source,
+    // whatever a field it also moves to declares about rows and columns: the language subscripts a
+    // matrix as `m[row, column]` (`Script Language.md:134`), never by one index.
+    if (_runIsIndexed(slot)) return 'vector<${slot.cells}>';
+    for (final move in moves.values) {
+      if (move.cellBase != slot.base || move.cells != slot.cells) continue;
+      final link = move.read ?? move.write;
+      if (link == null) continue;
+      final dataType = fieldTypes[link.blockInfo] ?? fieldTypes[link.blockInfo & ~0xFF];
+      if (dataType == null) continue;
+      final shape = valueShapeOfType(dataType);
+      if (shape == null || !shape.matrix) continue;
+      if (shape.elements != slot.cells) continue;
+      slot.matrixRows = shape.rows;
+      slot.matrixColumns = shape.cols;
+      return 'matrix<${shape.rows}, ${shape.cols}>';
+    }
+    return 'vector<${slot.cells}>';
+  }
+
+  /// True when the body names one cell of the run on its own - a `Push` or a `Store` of a cell in
+  /// it that no container move covers - so the run is subscripted (`x[1]`) and is a flat vector.
+  bool _runIsIndexed(_Slot slot) {
+    final instructions = disassembly.instructions;
+    final inMove = <int>{};
+    for (final move in moves.values) {
+      for (var at = move.first; at <= move.last; at++) {
+        inMove.add(at);
+      }
+    }
+    for (var i = 0; i < instructions.length; i++) {
+      if (inMove.contains(i)) continue;
+      final instruction = instructions[i];
+      if (instruction.mnemonic != 'Push' && instruction.mnemonic != 'Store') continue;
+      final cell = instruction.resolved;
+      if (cell == null) continue;
+      if (cell >= slot.base && cell < slot.base + slot.cells) return true;
+    }
+    return false;
+  }
+
+  /// Plans the bracketed literals the body writes into its own cells.
+  ///
+  /// `_writeLiteralWords` (`script_program_compiler.dart`) lowers a container literal whose
+  /// destination is a body cell run - not a field alias - as `PushImm offset` (the literal's first
+  /// word in the data section), `PushImm cell` (the destination run's base) and
+  /// `CopyFromConst n`. Those three instructions ARE the source line `a = [1, 2, 3]`, so one
+  /// cluster is one statement, and the words it moves are read from the data section at the offset
+  /// the body itself carries.
+  ///
+  /// The data section is laid out by the compile in two parts: every declared constant, in
+  /// declaration order, and then the words each literal appends where its statement stands. A text
+  /// restates the constants as `const number` declarations at the top, so a literal's own words
+  /// must be exactly the TAIL of the section, in body order - otherwise the recovered text would
+  /// pool a second copy after them and every offset would move. A body whose literal words are not
+  /// that tail is refused rather than written with a shifted data section.
+  void _planLiteralRuns() {
+    final instructions = disassembly.instructions;
+    final candidates = <int, _LiteralRun>{};
+    final problems = <int, String>{};
+    for (var i = 0; i < instructions.length; i++) {
+      if (instructions[i].mnemonic != 'CopyFromConst') continue;
+      final cells = instructions[i].resolved ?? 0;
+      if (cells < 2) {
+        problems[i] = 'a $cells-cell `CopyFromConst`: the language writes a bracketed literal only '
+            'for a container of two cells or more, and it refuses a one-cell literal ('
+            '`script_program_compiler.dart` `_value`)';
+        continue;
+      }
+      if (i < 2) {
+        problems[i] = 'a `CopyFromConst` with no two addresses before it';
+        continue;
+      }
+      final offsetAt = instructions[i - 2];
+      final destinationAt = instructions[i - 1];
+      if (offsetAt.mnemonic != 'PushImm' ||
+          offsetAt.resolved == null ||
+          destinationAt.mnemonic != 'PushImm' ||
+          destinationAt.resolved == null) {
+        problems[i] = 'a `CopyFromConst` whose data offset and destination are not two immediate '
+            'addresses';
+        continue;
+      }
+      final offset = offsetAt.resolved!;
+      final base = destinationAt.resolved!;
+      if (offset < 0 || offset + cells > disassembly.dataWords.length) {
+        problems[i] =
+            'a $cells-word `CopyFromConst` at data offset $offset, and the data section holds '
+            '${disassembly.dataWords.length} word(s)';
+        continue;
+      }
+      final slot = slotOf[base];
+      if (slot == null || slot.base != base || slot.cells != cells) {
+        problems[i] =
+            'a $cells-word literal written to cell $base, which is not the start of a '
+            '$cells-cell run this body declares';
+        continue;
+      }
+      candidates[i - 2] = _LiteralRun(
+        first: i - 2,
+        last: i,
+        offset: offset,
+        cells: cells,
+        base: base,
+        text: _literalTextOf(offset, cells, slot),
+      );
+    }
+    // The literal words have to be the section's tail, in body order.
+    final ordered = candidates.values.toList()
+      ..sort((a, b) => a.first.compareTo(b.first));
+    var total = 0;
+    for (final run in ordered) {
+      total += run.cells;
+    }
+    var cursor = disassembly.dataWords.length - total;
+    final tail = cursor >= 0 &&
+        ordered.every((run) {
+          if (run.offset != cursor) return false;
+          cursor += run.cells;
+          return true;
+        });
+    if (!tail) {
+      for (final run in ordered) {
+        problems[run.last] =
+            'a ${run.cells}-word literal at data offset ${run.offset}, and the literal words are '
+            'not the last words of the ${disassembly.dataWords.length}-word data section: the '
+            'compile appends a literal where its statement stands, so a text that writes this one '
+            'pools a second copy after the constants and every offset moves';
+      }
+      candidates.clear();
+    }
+    literalRuns.addAll(candidates);
+    literalProblems.addAll(problems);
+    for (final run in candidates.values) {
+      for (var word = run.offset; word < run.offset + run.cells; word++) {
+        literalCovered.add(word);
+      }
+    }
+  }
+
+  /// The bracketed literal the words at [offset] state, in the shape the destination run declares:
+  /// a vector's elements in order, a `matrix<r, c>`'s rows one bracket each, row-major
+  /// (`Script Language.md:136`).
+  String _literalTextOf(int offset, int cells, _Slot slot) {
+    final words = [
+      for (var i = 0; i < cells; i++) _q16(disassembly.dataWords[offset + i]),
+    ];
+    final rows = slot.matrixRows;
+    final columns = slot.matrixColumns;
+    if (rows != null && columns != null && rows * columns == cells) {
+      final parts = <String>[];
+      for (var row = 0; row < rows; row++) {
+        parts.add('[${words.sublist(row * columns, (row + 1) * columns).join(', ')}]');
+      }
+      return '[${parts.join(', ')}]';
+    }
+    return '[${words.join(', ')}]';
   }
 
   /// The type the instruction stream fixes for a cell, or null when it fixes none.
@@ -1970,7 +2174,19 @@ class _Synthesis {
     final instructions = disassembly.instructions;
     var i = 0;
     for (final slot in slots) {
-      if (slot.isContainer || forCounters.contains(slot.base)) break;
+      if (forCounters.contains(slot.base)) break;
+      // A bracketed literal the body writes into this run before anything else is the
+      // declaration's initial value: `matrix<2, 3> place = [[1, 2, 3], [4, 5, 6]]`.
+      final literal = literalRuns[i];
+      if (literal != null &&
+          slot.isContainer &&
+          !slot.inFunction &&
+          literal.base == slot.base) {
+        slotInit[slot.base] = literal.text;
+        i = literal.last + 1;
+        continue;
+      }
+      if (slot.isContainer) break;
       if (i + 1 >= instructions.length) break;
       final push = instructions[i];
       if (push.mnemonic != 'PushImm' && push.mnemonic != 'PushConst') break;
@@ -2132,6 +2348,9 @@ class _Synthesis {
 
   void _emitDeclarations() {
     for (var i = 0; i < disassembly.dataWords.length; i++) {
+      // A literal's own words are pooled by the literal's statement, not by a declaration: see
+      // [_planLiteralRuns].
+      if (literalCovered.contains(i)) continue;
       // A data word IS a Q16.16 number (`Script.md`, data section), so a constant is `number`
       // whatever the body does with it: `const number` states the word the `PushConst` names.
       lines.add(_Line(0, 'const number ${constNameOf(i)} = ${_q16(disassembly.dataWords[i])}'));
@@ -2447,6 +2666,49 @@ class _Synthesis {
     } else {
       to.declared = true;
       _line('${to.typed()} = $value');
+    }
+    return null;
+  }
+
+  /// `CopyFromConst`: `PushImm offset; PushImm destination; CopyFromConst n` writes the n-word
+  /// bracketed literal at [offset] in the data section into one n-cell run of the body's own cells
+  /// (`script_program_compiler.dart` `_writeLiteralWords`).
+  ///
+  /// The destination's first literal is the run's declaration (`matrix<2, 3> place = [[1, 2, 3],
+  /// [4, 5, 6]]`), which [_planPrologue] wrote when the cluster opens the body; a later one
+  /// assigns the run.
+  _BuildRefusal? _fromConst(int index, ScriptInstruction instruction) {
+    final cells = instruction.resolved ?? 0;
+    // The two addresses the cluster pushed are folded into the statement.
+    _pop();
+    _pop();
+    if (index < 2) {
+      return _refuseAt(index, 'a `CopyFromConst` with no two addresses before it');
+    }
+    final problem = literalProblems[index];
+    if (problem != null) {
+      return _refuseAt(index, 'a `CopyFromConst` of $cells word(s): $problem');
+    }
+    final run = literalRuns[index - 2];
+    if (run == null || run.last != index) {
+      return _refuseAt(
+        index,
+        'a `CopyFromConst` of $cells word(s) that this reader planned no bracketed literal for',
+      );
+    }
+    final slot = slotOf[run.base];
+    if (slot == null || slot.base != run.base || slot.cells != run.cells) {
+      return _refuseAt(
+        index,
+        'a ${run.cells}-word literal written to cell ${run.base}, which is not the start of a '
+        '${run.cells}-cell run this body declares',
+      );
+    }
+    if (slot.declared) {
+      _line('${slot.name} = ${run.text}');
+    } else {
+      slot.declared = true;
+      _line('${slot.typed()} = ${run.text}');
     }
     return null;
   }
@@ -2830,6 +3092,8 @@ class _Synthesis {
         return null;
       case 'Copy':
         return _copy(index, instruction);
+      case 'CopyFromConst':
+        return _fromConst(index, instruction);
       case 'Call':
         return _call(index, instruction);
       case 'Return':
@@ -3805,6 +4069,37 @@ bool _writableName(String name) =>
 /// [name] with its first letter upper-cased, for the middle of a compound name.
 String _capitalised(String name) =>
     name.isEmpty ? name : name[0].toUpperCase() + name.substring(1);
+
+/// One bracketed literal a body writes into its own cells: the three instructions that state it,
+/// the data words it moves, and the text the language states it as.
+class _LiteralRun {
+  const _LiteralRun({
+    required this.first,
+    required this.last,
+    required this.offset,
+    required this.cells,
+    required this.base,
+    required this.text,
+  });
+
+  /// The first instruction: the `PushImm` that names the literal's first data word.
+  final int first;
+
+  /// The last instruction: the `CopyFromConst` itself.
+  final int last;
+
+  /// The literal's first word in the data section.
+  final int offset;
+
+  /// The words it moves: the `CopyFromConst` parameter.
+  final int cells;
+
+  /// The first cell of the body run it is written into.
+  final int base;
+
+  /// `[1, 2, 3]`, or `[[1, 2, 3], [4, 5, 6]]` for a `matrix<r, c>`.
+  final String text;
+}
 
 /// One container move: a multi-cell read into a run, or a run written to a field.
 class _ContainerMove {
