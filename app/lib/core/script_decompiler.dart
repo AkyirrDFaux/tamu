@@ -851,6 +851,10 @@ class _FunctionSpan {
   /// The runs of the frame the body allocates for itself.
   final List<_Slot> locals = [];
 
+  /// The runs the body leaves at its `Return`, in the order it pushes them: the header's result
+  /// list. Empty when the function leaves nothing.
+  final List<_Slot> results = [];
+
   bool covers(int index) => index >= start && index < end;
 
   bool holdsCell(int cell) =>
@@ -1107,7 +1111,11 @@ class _Synthesis {
   final Map<int, _FunctionSpan> functionAt = {};
 
   /// The indentation the walk's own lines start from: 0 in the main body, 1 inside a function.
-  final int _indentBase = 0;
+  int _indentBase = 0;
+
+  /// The local function whose body the walk is inside, so `Return` and a result store can name
+  /// its counts. Null in the main body.
+  _FunctionSpan? _currentSpan;
 
   /// The `for` headers the walk has written, innermost last: each cannot be completed until the
   /// assignment that steps its counter is reached.
@@ -2183,13 +2191,25 @@ class _Synthesis {
 
   _BuildRefusal? _walk() {
     final instructions = disassembly.instructions;
-    var index = _start;
-    while (index < instructions.length) {
-      _resume = index + 1;
-      final refusal = _step(index, instructions[index]);
+    // The main body comes first in the layout and ends at the first function's body entry
+    // (`_Compiler.compile`: emit main, then each function). Its `Halt` is that end.
+    final mainEnd = functionSpans.isEmpty
+        ? instructions.length
+        : functionSpans.first.start;
+    // The lines `_emitDeclarations` wrote are declarations and stay first; the main body's
+    // statements are appended after them and are moved below the `fn` lines afterwards.
+    final bodyStart = lines.length;
+    var refusal = _walkRange(_start, mainEnd);
+    if (refusal != null) return refusal;
+    // `program = declaration* statement*`: a `fn` is a declaration, so its lines come BEFORE the
+    // main body's statements even though its instructions come after them in the image.
+    final mainLines = lines.sublist(bodyStart);
+    lines.removeRange(bodyStart, lines.length);
+    for (final span in functionSpans) {
+      refusal = _walkFunction(span);
       if (refusal != null) return refusal;
-      index = _resume;
     }
+    if (mainLines.isNotEmpty) lines.addAll(mainLines);
     if (_pendingFors.isNotEmpty) {
       return _BuildRefusal(
         ScriptDecompileRefusal.roundTrip,
@@ -2218,6 +2238,342 @@ class _Synthesis {
         byteOffset: instructions.last.byteOffset,
       );
     }
+    return null;
+  }
+
+  /// Walks the instructions in `[from, to)`, one step per instruction.
+  _BuildRefusal? _walkRange(int from, int to) {
+    final instructions = disassembly.instructions;
+    var index = from;
+    while (index < to) {
+      _resume = index + 1;
+      final refusal = _step(index, instructions[index]);
+      if (refusal != null) return refusal;
+      index = _resume;
+    }
+    return null;
+  }
+
+  /// Writes one local function: its header (results and parameters), then its body's
+  /// instructions at one indentation level.
+  ///
+  /// The header is not decoration - it is the only place the text states what the frame's first
+  /// cells are, and the `PullN` the compiler emits for them. The body then declares the frame's
+  /// other runs where the body first fills them, because that is the order the compile allocates
+  /// them in.
+  _BuildRefusal? _walkFunction(_FunctionSpan span) {
+    final header = _functionHeader(span);
+    if (header.refusal != null) return header.refusal;
+    for (final slot in span.parameters) {
+      slot.declared = true;
+    }
+    for (final slot in span.locals) {
+      slot.declared = false;
+    }
+    lines.add(_Line(0, header.text!));
+    _currentSpan = span;
+    _indentBase = 1;
+    final refusal = _walkRange(span.start, span.end);
+    _indentBase = 0;
+    _currentSpan = null;
+    return refusal;
+  }
+
+  /// The declaration line a function's body hangs under: `(results) fn name(parameters):`.
+  ///
+  /// The parameters are the frame runs the prologue's `PullN` lands, in frame order; the results
+  /// are the runs the body pushes immediately before its `Return` (the compiler's `return p`
+  /// pushes a container one cell at a time, `_loadContainer`). A result that is not such a run -
+  /// a computed expression - is a shape this reader does not state yet, and says so.
+  ({String? text, _BuildRefusal? refusal}) _functionHeader(_FunctionSpan span) {
+    final instructions = disassembly.instructions;
+    span.results.clear();
+    if (span.outCount > 0) {
+      final returnAt = span.end - 1;
+      if (returnAt < 0 || instructions[returnAt].mnemonic != 'Return') {
+        return (
+          text: null,
+          refusal: _refuseAt(
+            span.start,
+            'the function "${span.name}" leaves ${span.outCount} word(s) and its body has no '
+            '`Return` to state them',
+          ),
+        );
+      }
+      final first = returnAt - span.outCount;
+      if (first < 0) {
+        return (
+          text: null,
+          refusal: _refuseAt(
+            returnAt,
+            'the function "${span.name}" leaves ${span.outCount} word(s) and its `Return` is '
+            'not fed by that many pushes',
+          ),
+        );
+      }
+      var at = first;
+      while (at < returnAt) {
+        final push = instructions[at];
+        final cell = push.resolved;
+        final slot = cell == null ? null : slotOf[cell];
+        if (push.mnemonic != 'Push' || slot == null || slot.base != cell) {
+          return (
+            text: null,
+            refusal: _refuseAt(
+              at,
+              'the value "${span.name}" returns is not a whole declared run at instruction '
+              '$at: the text states a computed result, and this reader does not reconstruct a '
+              'result expression yet',
+            ),
+          );
+        }
+        if (at + slot.cells > returnAt) {
+          return (
+            text: null,
+            refusal: _refuseAt(
+              at,
+              'the run at cell ${slot.base} of "${span.name}" crosses the end of its result '
+              'pushes',
+            ),
+          );
+        }
+        for (var k = 0; k < slot.cells; k++) {
+          if (instructions[at + k].mnemonic != 'Push' ||
+              instructions[at + k].resolved != slot.base + k) {
+            return (
+              text: null,
+              refusal: _refuseAt(
+                at + k,
+                'the run at cell ${slot.base} of "${span.name}" is not pushed whole, in cell '
+                'order, before its `Return`',
+              ),
+            );
+          }
+        }
+        span.results.add(slot);
+        at += slot.cells;
+      }
+    }
+    final parameters = span.parameters.map((slot) => slot.typed()).join(', ');
+    final results = span.results.map((slot) => slot.typed()).join(', ');
+    return (
+      text: '($results) fn ${span.name}($parameters):',
+      refusal: null,
+    );
+  }
+
+  /// The source text of one argument from the values its cells were pushed as.
+  ///
+  /// A scalar argument is one value. A container argument is only ever a NAME in the language
+  /// (`_containerSlot`), so its cells arrive as the object's own elements, `x[0]` to `x[n-1]`,
+  /// and the name is the common prefix. Anything else is refused: the language states no other
+  /// container argument.
+  String? _argumentText(List<_Value> values) {
+    if (values.length == 1) return values.single.text;
+    final first = values.first.text;
+    final match = RegExp(r'^(.*)\[0\]$').firstMatch(first);
+    if (match == null) return null;
+    final name = match.group(1)!;
+    for (var i = 1; i < values.length; i++) {
+      if (values[i].text != '$name[$i]') return null;
+    }
+    return name;
+  }
+
+  /// `Copy`: `PushImm source; PushImm destination; Copy n` copies one whole run
+  /// (`script_program_compiler.dart` `_containerAssign`), which the text states as `a = b`.
+  ///
+  /// The destination's first `Copy` inside a function declares the run (`matrix<2,3> p = rot`);
+  /// a later one assigns it. The two addresses are the instruction's own operands, because the
+  /// two pushes have already been folded into literals on the expression stack.
+  _BuildRefusal? _copy(int index, ScriptInstruction instruction) {
+    final cells = instruction.resolved ?? 0;
+    final instructions = disassembly.instructions;
+    if (index < 2 || cells < 1) {
+      return _refuseAt(index, 'a `Copy` of $cells cell(s) with no two addresses before it');
+    }
+    final source = instructions[index - 2];
+    final destination = instructions[index - 1];
+    if (source.mnemonic != 'PushImm' || destination.mnemonic != 'PushImm') {
+      return _refuseAt(index, 'a `Copy` that does not name its two runs as literals');
+    }
+    final sourceBase = source.resolved;
+    final destinationBase = destination.resolved;
+    if (sourceBase == null || destinationBase == null) {
+      return _refuseAt(index, 'a `Copy` with an unresolved run address');
+    }
+    _pop();
+    _pop();
+    final from = slotOf[sourceBase];
+    final to = slotOf[destinationBase];
+    if (from == null || to == null) {
+      return _refuseAt(index, 'a `Copy` between cells the body does not declare');
+    }
+    if (from.base != sourceBase || to.base != destinationBase) {
+      return _refuseAt(
+        index,
+        'a $cells-cell `Copy` from cell $sourceBase to $destinationBase, which does not start '
+        'the destination run',
+      );
+    }
+    if (from.cells != cells || to.cells != cells) {
+      return _refuseAt(
+        index,
+        'a `Copy` of $cells cell(s) between a ${from.cells}-cell run and a ${to.cells}-cell run: '
+        'the text copies one whole value',
+      );
+    }
+    final value = cells == 1 ? _cellRef(sourceBase) : from.name;
+    if (to.declared) {
+      _line('${to.name} = $value');
+    } else {
+      to.declared = true;
+      _line('${to.typed()} = $value');
+    }
+    return null;
+  }
+
+  /// `Call`: the caller pushed the callee's frame base, then its arguments; the callee leaves
+  /// `outCount` words. The call site's text is `f(arguments)`, and where the results go depends on
+  /// what follows the instruction (`script_program_compiler.dart` `_callStatement`/`_assign`).
+  _BuildRefusal? _call(int index, ScriptInstruction instruction) {
+    final span = functionAt[instruction.resolved];
+    if (span == null) {
+      return _refuseAt(
+        index,
+        'a `Call` to instruction ${instruction.resolved}, which no `localFunction` record names: '
+        'the text can only call a function it declares',
+      );
+    }
+    final words = span.inCount;
+    if (stack.length < words) {
+      return _refuseAt(index, 'a `Call` to "${span.name}" whose ${words} argument word(s) are not '
+          'on the stack');
+    }
+    final values = _popMany(words);
+    // The first word is the frame base the callee's `PullN` lands the parameters from, not an
+    // argument (`_call`: `_pushLiteral(compiler._frameBase[function]!)` before the arguments).
+    final argumentValues = words > 0 ? values.sublist(1) : values;
+    final arguments = <String>[];
+    var at = 0;
+    for (final parameter in span.parameters) {
+      if (at + parameter.cells > argumentValues.length) {
+        return _refuseAt(
+          index,
+          'a `Call` to "${span.name}" whose argument for "${parameter.name}" is missing',
+        );
+      }
+      final text = _argumentText(argumentValues.sublist(at, at + parameter.cells));
+      if (text == null) {
+        return _refuseAt(
+          index,
+          'an argument of "${span.name}" is not written as one value: the language passes a '
+          'container by name only (`_containerSlot`)',
+        );
+      }
+      arguments.add(text);
+      at += parameter.cells;
+    }
+    if (at != argumentValues.length) {
+      return _refuseAt(
+        index,
+        'a `Call` to "${span.name}" whose ${span.inCount} pushed word(s) do not group into its '
+        '${span.parameters.length} parameter(s)',
+      );
+    }
+    final call = '${span.name}(${arguments.join(', ')})';
+    if (span.outCount == 0) {
+      _line(call);
+      return null;
+    }
+    if (span.outCount == 1) {
+      stack.add(_Value(call));
+      return null;
+    }
+    // A run of results is stored into one destination, highest cell first (`_storeContainer`).
+    final instructions = disassembly.instructions;
+    final end = index + 1 + span.outCount;
+    if (end > instructions.length) {
+      return _refuseAt(index, 'a `Call` to "${span.name}" whose ${span.outCount} result words fall '
+          'off the body');
+    }
+    final last = instructions[index + span.outCount];
+    final base = last.resolved;
+    if (last.mnemonic != 'Store' || base == null) {
+      return _refuseAt(
+        index,
+        'a `Call` to "${span.name}" leaves ${span.outCount} words, and the instruction after '
+        'them is not the first cell of one destination run',
+      );
+    }
+    for (var k = 0; k < span.outCount; k++) {
+      final store = instructions[index + 1 + k];
+      if (store.mnemonic != 'Store' ||
+          store.resolved != base + span.outCount - 1 - k) {
+        return _refuseAt(
+          index + 1 + k,
+          'the results of "${span.name}" are not stored down one run: the text assigns a '
+          'function\'s result list in `(a, b) = f(...)` order, which this reader does not '
+          'reconstruct yet',
+        );
+      }
+    }
+    final destination = slotOf[base];
+    if (destination == null ||
+        destination.base != base ||
+        destination.cells != span.outCount) {
+      return _refuseAt(
+        index,
+        'the results of "${span.name}" land on cells that are not one '
+        '${span.outCount}-cell run',
+      );
+    }
+    _resume = end;
+    if (destination.declared) {
+      _line('${destination.name} = $call');
+    } else {
+      destination.declared = true;
+      _line('${destination.typed()} = $call');
+    }
+    return null;
+  }
+
+  /// `Return`: the end of a function body. With no results the text states nothing (the body's
+  /// end is the `Return`); with results it reads back the runs the body pushed, `return p`.
+  _BuildRefusal? _return(int index, ScriptInstruction instruction) {
+    final span = _currentSpan;
+    if (span == null) {
+      return _refuseAt(
+        index,
+        'a `Return` outside a local function: the language returns only from a `fn` body',
+      );
+    }
+    if (span.outCount == 0) return null;
+    final values = _popMany(span.outCount);
+    final results = <String>[];
+    var at = 0;
+    for (final result in span.results) {
+      if (at + result.cells > values.length) {
+        return _refuseAt(index, 'a `Return` from "${span.name}" missing one of its result runs');
+      }
+      final text = _argumentText(values.sublist(at, at + result.cells));
+      if (text == null) {
+        return _refuseAt(
+          index,
+          'the value "${span.name}" returns is not written as one value',
+        );
+      }
+      results.add(text);
+      at += result.cells;
+    }
+    if (at != values.length) {
+      return _refuseAt(
+        index,
+        'a `Return` from "${span.name}" whose ${span.outCount} word(s) do not group into its '
+        '${span.results.length} result(s)',
+      );
+    }
+    _line('return ${results.join(', ')}');
     return null;
   }
 
@@ -2431,6 +2787,15 @@ class _Synthesis {
         final dropped = _pop();
         if (dropped.text != '?') _line(dropped.text);
         return null;
+      case 'PullN':
+        // The function's first instruction: the header's parameter list IS this prologue.
+        return null;
+      case 'Copy':
+        return _copy(index, instruction);
+      case 'Call':
+        return _call(index, instruction);
+      case 'Return':
+        return _return(index, instruction);
       case 'ReadField':
         return _readField(index, instruction);
       case 'WriteField':
@@ -2453,8 +2818,9 @@ class _Synthesis {
         return null;
       case 'Halt':
         // The program simply ends: a block is indentation, so a trailing `end` states nothing the
-        // body does not already say (`Script Language.md:3-5,152`).
-        if (readable && index == disassembly.instructions.length - 1) return null;
+        // body does not already say (`Script Language.md:3-5,152`). The main body's `Halt` ends
+        // either the whole stream or, when local functions follow, the main body.
+        if (readable) return null;
         _line('end');
         return null;
       case 'Log':
