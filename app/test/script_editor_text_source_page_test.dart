@@ -17,6 +17,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tamuapp/core/device_db.dart';
 import 'package:tamuapp/core/request_channel.dart';
 import 'package:tamuapp/core/script_description.dart' show scriptBodyHash;
 import 'package:tamuapp/core/script_source_store.dart';
@@ -77,7 +78,14 @@ void main() {
   ///
   /// Run inside [WidgetTester.runAsync]: the store writes its file with real I/O, which the fake
   /// async zone a widget test runs in would never let finish.
-  Future<ScriptSourceStore> storeWithRecord(WidgetTester tester) async {
+  ///
+  /// [deviceKey] is the identity the record is filed under. A save runs when the app has read the
+  /// device's serial, so the app's real records are filed under `serial:...`; the address form is
+  /// the fallback for a device whose System block was never read.
+  Future<ScriptSourceStore> storeWithRecord(
+    WidgetTester tester, {
+    String? deviceKey,
+  }) async {
     final store = ScriptSourceStore(file: storeFile);
     final record = ScriptSourceRecord.fromText(
       _text,
@@ -88,7 +96,11 @@ void main() {
     );
     expect(record, isNotNull);
     final ready = await tester.runAsync(() async {
-      await store.put(scriptSourceDeviceKey(deviceId: 1), _fileName, record!);
+      await store.put(
+        deviceKey ?? scriptSourceDeviceKey(deviceId: 1),
+        _fileName,
+        record!,
+      );
       return store;
     });
     return ready!;
@@ -129,6 +141,44 @@ void main() {
     // document.
     expect(find.text('Instructions'), findsNothing);
     expect(find.text('Variables'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  /// The first script opened after connecting: the app's record is filed under the device's
+  /// SERIAL, and the serial identity arrives from the Register's System block a moment after the
+  /// session comes up. A load that looked the record up by the identity it knew at that instant
+  /// (`id:0.1` - the address) missed it and showed the compiled body read-only; the same action a
+  /// second later opened the editable document. Measured on the rig (xmas, /dev/ttyACM0,
+  /// 26.12.06 iteration 13) in three fresh sessions, first attempt vs the retry.
+  ///
+  /// The record is found by the BODY's hash, so both opens of a session open the same document and
+  /// the identity the app has read so far cannot decide what a script opens as.
+  testWidgets('a record filed under the serial opens before the serial is read', (
+    tester,
+  ) async {
+    // The state the load is made in: the database has no serial for this device yet.
+    expect(DeviceDatabase.instance.byId(1)?.serialNumber, isNull);
+    final store = await storeWithRecord(
+      tester,
+      deviceKey: scriptSourceDeviceKey(
+        deviceId: 1,
+        serial: 'E4B063C8205C0000000000000000',
+      ),
+    );
+    await _open(tester, store, const Size(900, 2000));
+
+    expect(device.fileSends, 1);
+    // The fault this pins: with the identity the app had read at the instant of the load, the
+    // app's own record was not found and the page showed the compiled body read-only.
+    expect(find.textContaining('shown read-only'), findsNothing);
+    expect(find.text('Source kept for this script'), findsOneWidget);
+    final editable = tester.widget<EditableText>(
+      find.descendant(
+        of: find.byType(ScriptTextEditor),
+        matching: find.byType(EditableText),
+      ),
+    );
+    expect(editable.controller.text, _text);
     expect(tester.takeException(), isNull);
   });
 

@@ -359,7 +359,18 @@ class _ScriptEditorPageState extends State<ScriptEditorPage>
         // the source it saved. A body this phone holds no source for (uploaded from a PC) is
         // SHOWN from its image, read-only, instead of being refused for lacking what it never
         // carried.
-        final record = _sourceStore.lookup(_deviceKey, _fileName);
+        //
+        // The record is asked for by the BODY's hash, not by the device key: the identity the key
+        // is built from is the serial, which the Register's System block answers a second or so
+        // AFTER the session comes up - so the first script opened after connecting used to miss
+        // its own record (it is filed under the serial) and open as a compiled body with no
+        // source, while the second open, once the serial had arrived, found the document. The
+        // hash is the fact the record and these bytes share. See [ScriptSourceStore.lookupBody].
+        final record = _sourceStore.lookupBody(
+          _fileName,
+          image: bytes,
+          deviceKey: _deviceKey,
+        );
         if (record != null) {
           // The app kept a source for this name: it is the document, unless the bytes on the
           // device are no longer the ones it compiled to (a stale source refuses by kind, never

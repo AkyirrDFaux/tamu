@@ -294,6 +294,49 @@ class ScriptSourceStore {
   ScriptSourceRecord? lookup(String device, String fileName) =>
       _records[_key(device, fileName)];
 
+  /// The saved source for [fileName] of the body [image] is - the record whose `bodyHash` is that
+  /// body's own hash, whoever it was filed under.
+  ///
+  /// The BODY is the key here, not the identity. A record is filed under whatever the app knew
+  /// when it wrote it ([scriptSourceDeviceKey]): the serial once the Register's System block has
+  /// answered, the bus address before that. Both name the same device - and the serial identity
+  /// arrives a second or so after connecting, from a request that is still in flight when a script
+  /// is opened, so a load that looked the record up by identity opened the first script of a
+  /// session as a compiled body with no source and found the document on the second try.
+  /// [scriptBodyHash] is the identity-free fact both the record and the bytes carry (it is the
+  /// hash `Script.md` makes the description block's authority), so a load that has the bytes in
+  /// hand asks by it and a record filed under either form answers. Nothing is guessed: a record
+  /// whose hash is not this body's is not returned, so a stale source can still never open.
+  ///
+  /// [deviceKey], when given, is preferred over a matching record of another device: two devices
+  /// can hold the same bytes under the same file name, and the document written by THIS one is the
+  /// one to open.
+  ScriptSourceRecord? lookupBody(
+    String fileName, {
+    required List<int> image,
+    String? deviceKey,
+  }) {
+    final int hash;
+    try {
+      hash = scriptBodyHash(image);
+    } on ScriptImageRefused {
+      // A body that is not this generation's image carries no description block, so no record
+      // describes it: a record is only written for a body the app compiled.
+      return null;
+    }
+    final name = fileName.toUpperCase();
+    final suffix = '|$name';
+    final own = deviceKey == null ? null : _key(deviceKey, fileName);
+    ScriptSourceRecord? any;
+    for (final entry in _records.entries) {
+      if (!entry.key.endsWith(suffix)) continue;
+      if (entry.value.bodyHash != hash) continue;
+      if (own != null && entry.key == own) return entry.value;
+      any ??= entry.value;
+    }
+    return any;
+  }
+
   /// Every source [device] has, keyed by the file name it describes (`SCR_010`).
   ///
   /// A writer map over a setup needs the OTHER scripts' texts, not one source by name: whether two
