@@ -1773,6 +1773,25 @@ class _Synthesis {
       final cell = instructions[before].resolved;
       if (cell != null) out.putIfAbsent(cell, () => 'bool');
     }
+    // A cell stored straight from another cell holds the same value, so it takes that cell's type:
+    // `Push a; Store b` is `b = a` with no conversion between, and a `bool` copied through it stays
+    // a `bool` (the compile inserts `IntToNumber` only when the two types differ, so an adjacent
+    // push and store states they are the same representation).
+    for (var pass = 0; pass < 8; pass++) {
+      var changed = false;
+      for (var i = 0; i + 1 < instructions.length; i++) {
+        if (instructions[i].mnemonic != 'Push') continue;
+        if (instructions[i + 1].mnemonic != 'Store') continue;
+        final from = instructions[i].resolved;
+        final to = instructions[i + 1].resolved;
+        if (from == null || to == null) continue;
+        final type = out[from];
+        if (type == null || out[to] != null) continue;
+        out[to] = type;
+        changed = true;
+      }
+      if (!changed) break;
+    }
     // A comparison with a value of known type fixes the other side: `==` and the orderings take
     // two operands of one representation (`Script Language.md:122`).
     const comparisons = {
