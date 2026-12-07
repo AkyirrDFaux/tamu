@@ -185,10 +185,10 @@ const Map<String, String> scriptOpcodeForms = {
   'PushConst': '',
   'PushImm': '',
   // Containers and calls: a run of cells moved whole, and a call to a function the text declares.
-  'Copy': '',
-  'PullN': '',
-  'Call': '',
-  'Return': '',
+  // `Copy`, `PullN`, `Call` and `Return` state a container move and a function body neither this
+  // direction reconstructs yet: they are listed in [scriptOpcodePending], which is where a verdict
+  // has to come from. Listing one here as `''` would claim the synthesis writes it back - and the
+  // walk would then have to refuse it with a sentence that blames the language for a form it has.
   // Conversion.
   'IntToNumber': '',
   'NumberToInt': '',
@@ -820,8 +820,6 @@ class _FunctionSpan {
     required this.name,
     this.inCount = 0,
     this.outCount = 0,
-    this.frameBase,
-    this.pullCount = 0,
   });
 
   /// The body's first instruction index - what a `Call` names.
@@ -839,10 +837,10 @@ class _FunctionSpan {
   final int outCount;
 
   /// The frame's first cell, as the `PullN` prologue's `PushImm` states it.
-  final int? frameBase;
+  int? frameBase;
 
   /// Words `PullN` lands: the parameter cells.
-  final int pullCount;
+  int pullCount = 0;
 
   /// One past the frame's last cell, from every cell the body names.
   int frameEnd = 0;
@@ -1116,6 +1114,7 @@ class _Synthesis {
   final List<_ForPending> _pendingFors = [];
 
   _Built run() {
+    _planFunctions();
     final refusal = _prepare();
     if (refusal != null) return _Built(refusal: refusal);
     _planSlots();
@@ -1139,6 +1138,80 @@ class _Synthesis {
 
   // -- planning ---------------------------------------------------------------------------
 
+  /// The local functions the description block names: the instruction span each body occupies and
+  /// the frame it works in.
+  ///
+  /// A `Call` carries the body's first instruction index, and the block's `localFunction` record
+  /// states the callee's name and the words the caller pushes and the callee leaves. A span ends
+  /// where the next function starts, or at the body's end - the layout `_layoutFunctions` writes,
+  /// which puts every frame after the main body's cells. The two facts name a region of this image
+  /// without the function table the body no longer carries (`Script.md:291`).
+  void _planFunctions() {
+    final block = description;
+    if (block == null || !block.isVerified) return;
+    final records = block.localFunctions;
+    if (records.isEmpty) return;
+    final starts = records.keys.toList()..sort();
+    for (var i = 0; i < starts.length; i++) {
+      final start = starts[i];
+      final record = records[start]!;
+      final span = _FunctionSpan(
+        start: start,
+        end: i + 1 < starts.length
+            ? starts[i + 1]
+            : disassembly.instructions.length,
+        name: record.name,
+        inCount: record.inCount,
+        outCount: record.outCount,
+      );
+      _readFrame(span);
+      functionSpans.add(span);
+      functionAt[start] = span;
+    }
+  }
+
+  /// The frame a function's body works in: its prologue's `PullN` states how many words it lands,
+  /// and every cell the body names lies inside one run that starts at the frame's first cell - the
+  /// caller pushes that cell as a literal before the arguments, so it is the lowest cell the body
+  /// or its call site names.
+  void _readFrame(_FunctionSpan span) {
+    final instructions = disassembly.instructions;
+    if (span.start < instructions.length) {
+      final first = instructions[span.start];
+      if (first.mnemonic == 'PullN') span.pullCount = first.resolved ?? 0;
+    }
+    var low = 1 << 30;
+    var high = -1;
+    void note(int cell) {
+      if (cell < low) low = cell;
+      if (cell > high) high = cell;
+    }
+
+    for (var i = span.start; i < span.end; i++) {
+      final at = instructions[i];
+      if (at.parameterKind != ScriptParameterKind.cellIndex) continue;
+      final cell = at.resolved;
+      if (cell != null) note(cell);
+    }
+    // The frame base is the literal the call site pushes first: a cell index outside the span's
+    // own body only the `Call` can state, and it is the lowest cell the callee's frame holds.
+    for (final at in instructions) {
+      if (at.mnemonic != 'Call' || at.resolved != span.start) continue;
+      for (var i = at.index - 1; i >= 0; i--) {
+        final push = instructions[i];
+        if (push.mnemonic != 'PushImm') continue;
+        final cell = push.resolved;
+        if (cell != null && cell <= low) {
+          low = cell;
+          break;
+        }
+      }
+    }
+    if (high < 0 || low > high) return;
+    span.frameBase = low;
+    span.frameEnd = high + 1;
+  }
+
   _BuildRefusal? _prepare() {
     final header = disassembly.header;
     if (header.functionCount > 0) {
@@ -1150,11 +1223,14 @@ class _Synthesis {
     final index = _firstUnsupported();
     if (index != null) {
       final at = disassembly.instructions[index];
+      final callee = at.mnemonic == 'Call' ? functionAt[at.resolved] : null;
+      final named = callee == null
+          ? ''
+          : ' `${callee.name}` (${callee.inCount} in, ${callee.outCount} out)';
+      final parameter = at.parameterText.isEmpty ? '' : ' (${at.parameterText})';
       return _BuildRefusal(
         ScriptDecompileRefusal.unsupported,
-        '${at.mnemonic} '
-        '${at.parameterText.isEmpty ? '' : '(${at.parameterText}) '}'
-        '${scriptOpcodeSentence(at.mnemonic)}',
+        '${at.mnemonic}$parameter$named ${scriptOpcodeSentence(at.mnemonic)}',
         instruction: at.index,
         byteOffset: at.byteOffset,
       );
@@ -2527,7 +2603,10 @@ class _Synthesis {
         instructions[target].mnemonic == 'PushImm' &&
         instructions[target].resolved == 0 &&
         instructions[target - 1].mnemonic == 'Jump' &&
-        (instructions[target - 1].resolved ?? -1) > target) {
+        // The `skip:` arm of `_and` is exactly the literal `false`: the jump past it lands on the
+        // very next instruction. An `if`/`else` whose else arm happens to start with `PushImm 0`
+        // (a store of zero) looks alike until that is required, and it is a statement, not `&&`.
+        (instructions[target - 1].resolved ?? -1) == target + 1) {
       return _logicalValue(
         index,
         from: index + 1,
