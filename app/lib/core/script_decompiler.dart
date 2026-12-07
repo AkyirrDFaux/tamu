@@ -184,6 +184,11 @@ const Map<String, String> scriptOpcodeForms = {
   'Store': '',
   'PushConst': '',
   'PushImm': '',
+  // Containers and calls: a run of cells moved whole, and a call to a function the text declares.
+  'Copy': '',
+  'PullN': '',
+  'Call': '',
+  'Return': '',
   // Conversion.
   'IntToNumber': '',
   'NumberToInt': '',
@@ -789,9 +794,69 @@ class _Slot {
   /// The type the declaration states: `vector<n>` for a run, else a scalar type word.
   String type;
 
+  /// True when this run is one frame cell of a local function: its declaration belongs inside the
+  /// function body, not at the top of the text.
+  bool inFunction = false;
+
+  /// True once the function's own text has declared this frame run, so the `Copy` that fills it is
+  /// written as the declaration and a later `Copy` into it is an assignment.
+  bool declared = false;
+
   bool get isContainer => cells > 1;
 
   String typed() => isContainer ? 'vector<$cells> $name' : '$type $name';
+}
+
+/// One local function the description block names: the instruction span its body occupies, the
+/// frame the body works in, and the slots that frame is cut into.
+///
+/// A `Call` carries the body's first instruction index, and the description block's
+/// `localFunction` record (kind 2) names it and states the words the caller pushes and the words
+/// the callee leaves. Those two facts are the whole of what a call site needs.
+class _FunctionSpan {
+  _FunctionSpan({
+    required this.start,
+    required this.end,
+    required this.name,
+    this.inCount = 0,
+    this.outCount = 0,
+    this.frameBase,
+    this.pullCount = 0,
+  });
+
+  /// The body's first instruction index - what a `Call` names.
+  final int start;
+
+  /// One past the body's last instruction.
+  final int end;
+
+  final String name;
+
+  /// Words the caller pushes, the frame base included.
+  final int inCount;
+
+  /// Words the callee leaves on the stack.
+  final int outCount;
+
+  /// The frame's first cell, as the `PullN` prologue's `PushImm` states it.
+  final int? frameBase;
+
+  /// Words `PullN` lands: the parameter cells.
+  final int pullCount;
+
+  /// One past the frame's last cell, from every cell the body names.
+  int frameEnd = 0;
+
+  /// The runs of the frame that are parameters, in the order the prologue pulled them.
+  final List<_Slot> parameters = [];
+
+  /// The runs of the frame the body allocates for itself.
+  final List<_Slot> locals = [];
+
+  bool covers(int index) => index >= start && index < end;
+
+  bool holdsCell(int cell) =>
+      frameBase != null && cell >= frameBase! && cell < frameEnd;
 }
 
 /// One link, as the description block and the binding part state it.
@@ -872,7 +937,14 @@ class _Built {
 
 /// A value on the expression stack: its text and what kind of thing it is.
 class _Value {
-  const _Value(this.text, {this.prec = _primary, this.cell, this.colourBytes});
+  const _Value(
+    this.text, {
+    this.prec = _primary,
+    this.cell,
+    this.link,
+    this.elementOffset,
+    this.colourBytes,
+  });
 
   /// The expression text, without outer parentheses.
   final String text;
@@ -883,6 +955,13 @@ class _Value {
 
   /// The cell index this value is, when it is one cell of the body.
   final int? cell;
+
+  /// The field link this value is one element of, when it is an element read: the caller's
+  /// argument list groups element reads of one field back into the container they came from.
+  final _Link? link;
+
+  /// The element of [link] this value reads, when it is an element read.
+  final int? elementOffset;
 
   /// The four bytes of a colour this walk is building, when it is one in progress: `BytePut` writes
   /// one byte of a cell per instruction (`Script.md:180`), and `colour(r, g, b, a)` is the only
@@ -1022,6 +1101,15 @@ class _Synthesis {
   /// The first instruction the walk states: the instructions before it were folded into the
   /// declarations.
   int _start = 0;
+
+  /// The local functions the description block names, in the order it names them.
+  final List<_FunctionSpan> functionSpans = [];
+
+  /// The local function whose body starts at an instruction index - what a `Call` names.
+  final Map<int, _FunctionSpan> functionAt = {};
+
+  /// The indentation the walk's own lines start from: 0 in the main body, 1 inside a function.
+  int _indentBase = 0;
 
   /// The `for` headers the walk has written, innermost last: each cannot be completed until the
   /// assignment that steps its counter is reached.
@@ -2425,6 +2513,9 @@ class _Synthesis {
         index,
         from: index + 1,
         to: target - 1,
+        // The right operand ends with its own `Jump` to the merge point, and that jump states
+        // nothing the `&&` does not: the walk resumes where the jump lands, not on the jump.
+        resumeAt: instructions[target - 1].resolved,
         operator: '&&',
         precedence: _and,
       );
@@ -2441,6 +2532,7 @@ class _Synthesis {
     int index, {
     required int from,
     required int to,
+    int? resumeAt,
     required String operator,
     required int precedence,
   }) {
@@ -2468,7 +2560,7 @@ class _Synthesis {
         prec: precedence,
       ),
     );
-    _resume = to;
+    _resume = resumeAt ?? to;
     return (stated: true, refusal: null);
   }
 
