@@ -185,10 +185,14 @@ const Map<String, String> scriptOpcodeForms = {
   'PushConst': '',
   'PushImm': '',
   // Containers and calls: a run of cells moved whole, and a call to a function the text declares.
-  // `Copy`, `PullN`, `Call` and `Return` state a container move and a function body neither this
-  // direction reconstructs yet: they are listed in [scriptOpcodePending], which is where a verdict
-  // has to come from. Listing one here as `''` would claim the synthesis writes it back - and the
-  // walk would then have to refuse it with a sentence that blames the language for a form it has.
+  // All four have a written form: `Copy` is `a = b` on two values of one shape, `PullN` is the
+  // `(results) fn name(parameters):` header, `Call` is `f(arguments)`, and `Return` is `return ...`
+  // or the end of a body. The walk reconstructs each one (`_copy`, `_call`, `_return`) from the
+  // span [_FunctionSpan] the description block's `localFunction` records name.
+  'Copy': '',
+  'PullN': '',
+  'Call': '',
+  'Return': '',
   // Conversion.
   'IntToNumber': '',
   'NumberToInt': '',
@@ -210,12 +214,8 @@ const Map<String, String> scriptOpcodePending = {
   'SubV': '`a - b` on two `vector<n>`',
   'MulV': '`a .* b` on two containers of one shape',
   'DivV': '`a ./ b` on two containers of one shape',
-  'Copy': '`a = b` on two values of one container shape',
   'CopyFromConst': 'a bracketed literal, `[a, b, ...]` or `[[a, b], [c, d]]`',
   'PushN': 'a container value written where one is read',
-  'PullN': 'a function\'s parameters, from its `(results) fn name(parameters):` header',
-  'Call': '`f(arguments)` and `(a, b) = f(arguments)`',
-  'Return': '`return ...` and the end of a function body',
 };
 
 /// True when [mnemonic] is stated by a form this synthesis writes.
@@ -1107,7 +1107,7 @@ class _Synthesis {
   final Map<int, _FunctionSpan> functionAt = {};
 
   /// The indentation the walk's own lines start from: 0 in the main body, 1 inside a function.
-  int _indentBase = 0;
+  final int _indentBase = 0;
 
   /// The `for` headers the walk has written, innermost last: each cannot be completed until the
   /// assignment that steps its counter is reached.
@@ -1118,6 +1118,7 @@ class _Synthesis {
     final refusal = _prepare();
     if (refusal != null) return _Built(refusal: refusal);
     _planSlots();
+    _bindFunctionSlots();
     _planControl();
     _planForShapes();
     _planElseIf();
@@ -1180,36 +1181,75 @@ class _Synthesis {
       final first = instructions[span.start];
       if (first.mnemonic == 'PullN') span.pullCount = first.resolved ?? 0;
     }
-    var low = 1 << 30;
+    // The call site pushes one word per `in_count` the record states, and the FIRST of them is the
+    // frame base (`_call`: `_pushLiteral(compiler._frameBase[function]!)` before the arguments), so
+    // the deepest word of that run is the base - no guess. The frame's last cell is the highest the
+    // body names: a cell it pushes or stores, or a run a `Copy` moves.
+    var base = -1;
     var high = -1;
     void note(int cell) {
-      if (cell < low) low = cell;
       if (cell > high) high = cell;
     }
 
-    for (var i = span.start; i < span.end; i++) {
-      final at = instructions[i];
-      if (at.parameterKind != ScriptParameterKind.cellIndex) continue;
-      final cell = at.resolved;
-      if (cell != null) note(cell);
-    }
-    // The frame base is the literal the call site pushes first: a cell index outside the span's
-    // own body only the `Call` can state, and it is the lowest cell the callee's frame holds.
     for (final at in instructions) {
       if (at.mnemonic != 'Call' || at.resolved != span.start) continue;
-      for (var i = at.index - 1; i >= 0; i--) {
-        final push = instructions[i];
-        if (push.mnemonic != 'PushImm') continue;
-        final cell = push.resolved;
-        if (cell != null && cell <= low) {
-          low = cell;
-          break;
+      final firstPushed = at.index - span.inCount;
+      if (firstPushed < 0) continue;
+      final push = instructions[firstPushed];
+      if (push.mnemonic != 'PushImm') continue;
+      final cell = push.resolved;
+      if (cell == null) continue;
+      if (base < 0 || cell < base) base = cell;
+    }
+    for (var i = span.start; i < span.end; i++) {
+      final at = instructions[i];
+      if (at.mnemonic == 'Push' || at.mnemonic == 'Store') {
+        final cell = at.resolved;
+        if (cell != null) note(cell);
+      } else if (at.mnemonic == 'Copy' && i >= 2) {
+        final cells = at.resolved ?? 0;
+        for (final operand in [
+          disassembly.instructions[i - 2],
+          disassembly.instructions[i - 1],
+        ]) {
+          final cell = operand.resolved;
+          if (cell != null) note(cell + cells - 1);
         }
       }
     }
-    if (high < 0 || low > high) return;
-    span.frameBase = low;
+    if (base < 0 || high < base) return;
+    span.frameBase = base;
     span.frameEnd = high + 1;
+  }
+
+  /// Cuts each function's frame into the runs its own text declares: the parameters the header
+  /// lists (the cells the prologue's `PullN` lands) and the locals the body allocates.
+  ///
+  /// The header's parameter list is the object the call site's arguments are grouped by, so a frame
+  /// whose runs cannot be cut at the parameter boundary is a frame this reader cannot state - and
+  /// the note says so rather than writing a header that splits one parameter in two.
+  void _bindFunctionSlots() {
+    for (final span in functionSpans) {
+      final base = span.frameBase;
+      if (base == null) continue;
+      final parametersEnd = base + span.pullCount;
+      for (final slot in slots) {
+        if (slot.base < base || slot.base >= span.frameEnd) continue;
+        slot.inFunction = true;
+        if (slot.base < parametersEnd) {
+          if (slot.base + slot.cells > parametersEnd) {
+            notes.add(
+              'the frame run at cell ${slot.base} of "${span.name}" straddles the end of its '
+              'parameter cells ($parametersEnd), so its header cannot state the parameters',
+            );
+            continue;
+          }
+          span.parameters.add(slot);
+        } else {
+          span.locals.add(slot);
+        }
+      }
+    }
   }
 
   _BuildRefusal? _prepare() {
@@ -1419,6 +1459,20 @@ class _Synthesis {
         if (cells <= 1) continue;
         final base = _pushesUpTo(i, cells);
         if (base != null) runs[base] = cells;
+      } else if (instruction.mnemonic == 'Copy' && i >= 2) {
+        // `PushImm source; PushImm destination; Copy n` copies a WHOLE run (`_containerAssign`),
+        // so both ends are n-cell runs - the only statement the body makes about the shape of a
+        // function's frame, which the image states nowhere else.
+        final cells = instruction.resolved ?? 0;
+        if (cells <= 1) continue;
+        for (final operand in [
+          disassembly.instructions[i - 2],
+          disassembly.instructions[i - 1],
+        ]) {
+          final base = operand.resolved;
+          if (operand.mnemonic != 'PushImm' || base == null) continue;
+          runs.putIfAbsent(base, () => cells);
+        }
       }
     }
     final cells = disassembly.header.cellCount;
@@ -2065,6 +2119,8 @@ class _Synthesis {
       lines.add(_Line(0, 'const number ${constNameOf(i)} = ${_q16(disassembly.dataWords[i])}'));
     }
     for (final slot in slots) {
+      // A local function's frame cells are declared inside its body, under its header.
+      if (slot.inFunction) continue;
       // A `for` header declares its own counter, at the place the body allocated it.
       if (forCounters.contains(slot.base)) continue;
       final init = slotInit[slot.base];
@@ -2172,7 +2228,7 @@ class _Synthesis {
       // The `Jump` that ends the then arm: the else arm follows at the if's own indentation -
       // unless the arm opens an `If`, which writes the whole `else if` itself.
       if (!collapsedJumps.contains(index)) {
-        lines.add(_Line(open.length - 1, 'else:'));
+        lines.add(_Line(_indentBase + open.length - 1, 'else:'));
       }
       return null;
     }
@@ -2219,7 +2275,7 @@ class _Synthesis {
     }
   }
 
-  void _line(String text) => lines.add(_Line(open.length, text));
+  void _line(String text) => lines.add(_Line(_indentBase + open.length, text));
 
   _BuildRefusal _refuseAt(int index, String message) => _BuildRefusal(
     ScriptDecompileRefusal.unsupported,
@@ -2685,7 +2741,7 @@ class _Synthesis {
     if (elseIfOf.containsKey(index) && open.isNotEmpty) {
       // `else if (cond):` - the arm is one construct, so no block is opened: the parent's own
       // block is the arm's, and it closes where the parent does.
-      lines.add(_Line(open.length - 1, 'else if (${_conditionText(condition)}):'));
+      lines.add(_Line(_indentBase + open.length - 1, 'else if (${_conditionText(condition)}):'));
       open.last.jumpAt = shape.jumpAt;
       stack.clear();
       return null;
