@@ -696,11 +696,13 @@ _AliasRead _decodeAlias(List<int> payload, int at, int version) {
   if (count == 0) {
     return const _AliasRead.refused('an alias record names no cells');
   }
-  if (fieldLength == 0) {
-    return const _AliasRead.refused(
-      'an alias record has no stored field name',
-    );
-  }
+  // An EMPTY field name is a state the writer produces, not a broken record: a dynamic block's row
+  // that its `.DN_` file leaves unnamed has no name to state, so the record carries the address and
+  // the empty name (`_recordFieldName`, "an unnamed field is addressed by its number" - owner,
+  // 2026-12-06). Reading it as a fault made every body compiled against such a row unreadable - the
+  // whole akyirr rig's dynamic blocks - and the decompiler then refused it as a hash mismatch it was
+  // not. Only the binding NAME is required, because the text reads a field through an alias; a
+  // record with neither name nor field name is the inline store, which is exact.
   for (final (start, length) in [
     (nameAt, nameLength),
     (fieldAt, fieldLength),

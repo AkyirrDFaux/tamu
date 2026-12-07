@@ -327,10 +327,12 @@ class ScriptDecompile {
 /// still exact, because a key is part of the address, but not the spelling the contract prefers.
 ///
 /// [fieldTypes] is the second fact the image does not carry: a field's own `ValueInfo` data type
-/// (`DataType.value`), by the same field address. A cell assigned from that field then takes the
-/// field's type, which is the back-propagation the Owner ruling of 2026-12-06 asks for ("for types
-/// our best guess comes from the bindings"). Without it a value nothing else types is declared
-/// `unknown` rather than guessed as `number`.
+/// (`DataType.value`), by the same field address - and a keyed row's OWN address is asked first,
+/// because a dictionary's key carries its own type (key 0 is the zero-size marker that states the
+/// dict type and no value). A cell assigned from that field then takes the field's type, which is
+/// the back-propagation the Owner ruling of 2026-12-06 asks for ("for types our best guess comes
+/// from the bindings"). Without it a value nothing else types is declared `unknown` rather than
+/// guessed as `number`.
 ScriptDecompile decompileScriptBody(
   List<int> image, {
   Map<int, int> dictTypes = const {},
@@ -400,11 +402,14 @@ ScriptDecompile decompileScriptBody(
   }
   final description = ScriptDescription.read(image);
   if (description != null && !description.isVerified) {
+    // Two different faults, and the message has to be the one that happened: a payload this reader
+    // cannot decode is not a body whose hash moved, and printing both hashes for the second case
+    // once produced "it says 0x178db77c, the body hashes to 0x178db77c" - a sentence that refutes
+    // itself. `ScriptDescription.refusal` states which of the two it is.
     return refused(
       ScriptDecompileRefusal.decode,
-      'the description block does not hash to the body (it says 0x'
-      '${description.bodyHash.toRadixString(16)}, the body hashes to 0x'
-      '${description.computedHash.toRadixString(16)}), so its names describe some other body',
+      '${description.refusal} The names in it are what the text would be written from, so a '
+      'payload this app cannot trust offers no text',
     );
   }
 
@@ -952,22 +957,42 @@ class _Synthesis {
       );
       final binding = ScriptFieldBinding(
         target: link.blockInfo,
-        name: entry?.fieldLabel ?? 'f${(link.blockInfo >> 8) & 0xFF}',
-        type: DataType.number.value,
-        size: cells * 4,
+        // The record's own field name, EMPTY included: a dynamic row its `.DN_` file leaves
+        // unnamed has no name to state, and the recompile has to write that same record back
+        // (`_recordFieldName` falls back to this name). The block is still named, so the address
+        // is the owner's form - `@Right_Eye.3.Colour_1`.
+        name: entry?.fieldName ?? '',
+        // The ROW's own `ValueInfo` type when the caller states it, or the field's. It is not a
+        // decoration: the round-trip compile reads the type off this binding, so a bool row typed
+        // `number` lowers `1` to the pooled Q16.16 word 65536 where the body wrote the immediate
+        // 1, and the text is refused for a difference the map invented. `number` stays the answer
+        // only when the metadata states nothing.
+        type: fieldTypes[link.blockInfo] ??
+            fieldTypes[link.blockInfo & ~0xFF] ??
+            DataType.number.value,
+        // The link's own BYTE length, not `cells * 4`: a one-byte row (`bool`, `Enum`) links one
+        // byte, and a map that states four makes the round-trip compile write a link record the
+        // body does not have.
+        size: link.length,
       );
       final type = (link.blockInfo >> 22) & 0x3FF;
       final field = (link.blockInfo >> 8) & 0xFF;
       final key = link.blockInfo & 0xFF;
-      if (entry != null &&
-          entry.blockName.isNotEmpty &&
-          entry.fieldName.isNotEmpty) {
-        final name = '${entry.blockName}.${entry.fieldName}';
-        fields[name] = binding;
+      final blockName = entry?.blockName ?? '';
+      final fieldName = entry?.fieldName ?? '';
+      if (blockName.isNotEmpty) {
+        // The spelling the text writes, keyed exactly as the record names it: `Block.Field` when
+        // the row has a name, `Block.` when it does not (the same convention `scriptFieldsFromSites`
+        // uses - the compile learns a block's name from it and leaves the unnamed row a number).
+        // A named block with an unnamed field is the ordinary case on a dynamic block: the entry
+        // carries the block's own name and a label, never a row name.
+        final written =
+            '$blockName.${fieldName.isEmpty ? '' : fieldName}';
+        fields.putIfAbsent(written, () => binding);
         // The text this synthesis writes for a keyed link names that key (`_atLabel`), so the map
         // the round-trip compile resolves it against carries that key's own binding - and the base
         // name keeps pointing at the field so an unkeyed reference is still resolvable.
-        if (key != 0) fields['$name[$key]'] = binding;
+        if (key != 0) fields.putIfAbsent('$written[$key]', () => binding);
       }
       fields['@$type.$field'] = binding;
       if (key != 0) fields['@$type.$field[$key]'] = binding;
@@ -990,8 +1015,9 @@ class _Synthesis {
     }
   }
 
-  /// The `@Block.Field` a link is written as: the stored names folded to their written form, or
-  /// the numeric `@type.instance.field` when the description block names the block with nothing.
+  /// The `@Block.Field` a link is written as: the stored names folded to their written form, the
+  /// block's name with the field's NUMBER when the row has no name of its own, or the numeric
+  /// `@type.instance.field` when the description block names no block.
   ///
   /// A link to a KEY of the field carries the key byte in its `BlockInfo`, and the text has to say
   /// which key or the round trip would link key 0 instead (`@Block.Field.Size`, card t_74c7dd6f).
@@ -999,6 +1025,13 @@ class _Synthesis {
   /// when the field's dict type is known the entry is written by its NAME, because that is the
   /// contract - a key index can move between setups; otherwise the index is written, which is the
   /// only spelling the image alone can support, and it is still exact.
+  ///
+  /// The components mix freely (`_fieldAndKey`, "a field is a name or a whole number"): a dynamic
+  /// block's row can have NO name - the record states nothing for it - while the BLOCK is named.
+  /// That is the owner's own address, `@Right_Eye.3.Colour_1`: the block by name, the row by
+  /// number, the key by name. Writing the whole address numerically there would throw away the one
+  /// name the record states. A name the record DOES state is a name even when it reads `Field 0`
+  /// (the `.DN_` file is the only place a dynamic name lives, and a stored name is the user's).
   String _atLabel(int blockInfo, ScriptDescriptionEntry? entry) {
     final type = (blockInfo >> 22) & 0x3FF;
     final instance = (blockInfo >> 16) & 0x3F;
@@ -1007,13 +1040,18 @@ class _Synthesis {
     // comes from the block's `.DN_` file (the only place it lives now, firmware card t_4d44fe39);
     // a row that file leaves blank has NO name, and is written numerically. A name that begins
     // with a numeral cannot be written at all, so it is written numerically too.
-    final named =
+    final blockNamed =
         entry != null &&
         entry.blockName.isNotEmpty &&
+        scriptAddressNameWritable(entry.blockName);
+    final fieldNamed =
+        entry != null &&
         entry.fieldName.isNotEmpty &&
         scriptAddressNameWritable(entry.fieldName);
-    final base = named
+    final base = blockNamed && fieldNamed
         ? '@${writeScriptName(entry.blockName)}.${writeScriptName(entry.fieldName)}'
+        : blockNamed
+        ? '@${writeScriptName(entry.blockName)}.$field'
         : '@$type.$instance.$field';
     final key = blockInfo & 0xFF;
     if (key == 0) return base;
@@ -1445,7 +1483,13 @@ class _Synthesis {
       if (from < 0 || instructions[from].mnemonic != 'ReadField') continue;
       final link = links[_accessLink(instructions[from].parameterWord)];
       if (link == null) continue;
-      final word = _scriptTypeWord(fieldTypes[link.blockInfo & ~0xFF]);
+      // The ROW's own type first: a keyed row carries its own `ValueInfo` (a dictionary's key 4 is
+      // a colour while its key 0 is the zero-size marker that only names the dict), so asking the
+      // field's base address alone would type every key by the marker. The base is the fallback for
+      // a field whose rows share one type.
+      final word = _scriptTypeWord(
+        fieldTypes[link.blockInfo] ?? fieldTypes[link.blockInfo & ~0xFF],
+      );
       if (word != null) out[cell] = word;
     }
     // A comparison with a value of known type fixes the other side: `==` and the orderings take
