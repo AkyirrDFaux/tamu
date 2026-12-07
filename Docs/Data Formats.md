@@ -24,7 +24,7 @@ The data types used across the protocol, with their enum value and encoding. A t
 | `Geometry`     | 0x1001 | A dictionary describing a geometric shape.                               |
 | `Texture`      | 0x1002 | A dictionary describing a texture.                                       |
 
-`ValueInfo.Type` is the full 16-bit value: nothing else lives in the field, and the whole word is the type. `ValueInfo.Size` is the value's byte length and must agree with a shaped type - a vector of n is 4n bytes and a matrix of r x c is 4rc - and a `Size` that disagrees with the shape is refused, not trusted.
+`ValueInfo.Type` is the full 16-bit value: nothing else lives in the field, and the whole word is the type. `ValueInfo.Size` is the value's byte length and must agree with a shaped type - a vector of n is 4n bytes and a matrix of r x c is 4rc - and a `Size` that disagrees with the shape is refused, not trusted. A matrix field holds at most 63 cells (252 B): `Size` is one byte, so the type can state a shape up to 16 x 16, but a shape over 63 cells can never satisfy it and is refused as a bad shape.
 
 `Vector` and `Matrix` were `0x07` and `0x08`, and those codes are retired: a row that still carries one is a scalar of a type the list no longer defines, never a container. A stored table is rewritten with the new code, not reinterpreted, so a setup upload re-saves every `.DT_XX` and the setup archive's copy.
 ### ID
