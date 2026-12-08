@@ -322,6 +322,26 @@ echo "### native storage size-query tests (a known, an absent and an unreadable 
 build_run "storagesize" "storage_size_query_test.cpp" -DBOARD_DAS_v0_1 -DSTORAGE_FLASH_SIZE=512 -DSTORAGE_BLOCK_SIZE=64 -DMEMORY_BACKUP_CAP=128
 echo
 
+# t_faedbd60: a read is a RANGE and a write fragment may be RE-SENT. The real StorageService::Handle
+# runs over the real StorageBlockFS on a fake 8192 B store (256 B pages - big enough for the card's
+# 4639 B body, which is 73 fragments of 64 content bytes), in BOTH shapes the tree builds:
+#   * the app target's resumable cursor (-DUSE_APP_INTERFACE, driven by StreamTick as
+#     AppInterface::Pump drives it): a read from byte 2560 answers fragments 40..72 only, numbered in
+#     the file's own numbering with START on 40, and the bytes from the two attempts concatenate to
+#     the file - the hole is healed by 33 fragments where a whole re-read moves 73. A range at or
+#     past the end is refused; an unaligned offset is served from the fragment containing it.
+#   * the bus-only node's single-dispatch stream: NO range form (the DAS has 8 B of code space left
+#     before .fixed_data at 0x3E00 and the whole store is 320 B of data), so a range request is
+#     answered with the whole file from fragment 0 - the fallback an older firmware gives, which the
+#     requester detects from the first fragment's index.
+# Both builds also pin the write half: a fragment the sender re-sends (its ack was lost) is acked
+# AGAIN and not written twice (a second write would move the offset and corrupt every later
+# fragment), while a fragment that SKIPS one is refused.
+echo "### native storage resume tests: a read starts where it is told, and a re-sent write fragment is acked"
+build_run "storageresumeapp" "storage_read_resume_test.cpp" -DUSE_APP_INTERFACE -DSTORAGE_FLASH_SIZE=8192 -DSTORAGE_BLOCK_SIZE=256
+build_run "storageresumenode" "storage_read_resume_test.cpp" -DSTORAGE_FLASH_SIZE=8192 -DSTORAGE_BLOCK_SIZE=256
+echo
+
 # The dispatcher half is device-layer (it pulls every service) and cannot be linked on the host, so
 # the wiring is pinned on the source: a repeat must be ANSWERED from the record and must SKIP the
 # service switch, the outcome must be recorded where the reply is built, and no retry site may still

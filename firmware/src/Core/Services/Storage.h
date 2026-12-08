@@ -55,17 +55,32 @@ private:
     // app-task pass; the current fragment is built only when the ring has room for it, and
     // nothing is ever refused.
     //
-    // One cursor, one file: a new Read request supersedes an open stream (the old cursor is
-    // dropped - its remaining fragments are never sent - and the new reply starts at fragment 0
-    // under its own TRID, so the app cannot mix the two). A link disconnect abandons the stream
-    // through StreamAbort(); a later request re-reads the file from the start.
+    // ONE RETRY RULE, the read's half (card t_faedbd60). A read is a RANGE of the file: the
+    // request names the first content byte it still needs (`StorageReadFrom`), and the reply keeps
+    // the file's own fragment numbering, so fragment `i` always carries content bytes
+    // `[i*Cap, (i+1)*Cap)` wherever the range began. A requester that lost a fragment therefore
+    // re-asks for the range starting at the first byte it does not hold, and every byte it already
+    // has stays valid; it never has to read the whole file again, and never lands in the ring that
+    // just dropped a fragment. The three ways a transfer can fail are named once, in the app's
+    // terms, because each needs a different answer: `queueTimeout` (nothing was ever sent - the
+    // link, not the device), `fragmentHole` (the stream started and lost a fragment - ask again
+    // from that fragment), `stopMissing` (the stream ended without its STOP - ask again from the
+    // last fragment the requester holds). A device that does not carry this form (an older
+    // firmware) ignores the 4 bytes after the name and streams from byte 0, which the requester
+    // can see in the first fragment's index; that fallback is the requester's to name, once.
     //
-    // The request frame itself is not kept (a PacketFrame is 128 B): only the three fields a reply
+    // One cursor, one file: a new Read request supersedes an open stream (the old cursor is
+    // dropped - its remaining fragments are never sent - and the new reply starts at the range's
+    // own first fragment under its own TRID, so the app cannot mix the two). A link disconnect
+    // abandons the stream through StreamAbort(); a later request re-reads from wherever it names.
+    //
+    // The request frame itself is not kept (a PacketFrame is 128 B): only the fields a reply
     // echoes are, and SendFragTo() builds the frame from them.
     //
     // Only an app target compiles this: a bus-only node has no ring to overrun, so it streams from
     // the dispatch as before and must not spend RAM on a cursor it cannot use (the DAS sits at
-    // statics + stack = its whole 2 kB).
+    // statics + stack = its whole 2 kB). Both paths read their start offset through the same
+    // StorageReadFrom(), so the range form has one meaning.
     struct ReadStream
     {
         bool Active = false;
@@ -77,6 +92,7 @@ private:
         uint32_t Size = 0;    // content bytes
         uint16_t Cap = 0;     // content bytes per fragment
         uint16_t Frag = 0;    // next fragment index to emit
+        uint16_t First = 0;   // fragment index this stream started at (0 = whole file)
         uint16_t Total = 1;   // fragment count
         uint16_t Tgt = 0;     // the requester's address (echoed into every reply)
         uint16_t Cmd = 0;     // its CMD
@@ -121,6 +137,43 @@ inline bool StorageReadFrags(const PacketFrame &Frame, const char *Name, uint32_
     return true;
 }
 
+// Where a read's RANGE begins: the request's 8-byte name, optionally followed by a u32 content
+// offset (card t_faedbd60). The payload is still one whole request - the name plus four bytes
+// inside the frame's existing payload budget (MAX_PAYLOAD_SIZE 116 B), never a second frame or a
+// fragment - and a request that stops at the name is the older form and begins at byte 0, so a
+// requester that does not carry the offset still works.
+//
+// The range begins at the FRAGMENT that contains the named byte, not at the byte itself: fragments
+// are a fixed stride (`Cap`), the reply keeps the file's own numbering so a fragment index means
+// the same bytes in every reply, and a requester places what it receives by that index. Starting
+// mid-fragment would put a short fragment where index i is expected to carry a full stride.
+//
+// A range that begins at or after the end is refused, never streamed: there is no byte to name
+// there, and the remainder underflows into a large read of whatever follows the file. A from-0
+// request is always in range, so a zero-length file still answers its one empty fragment.
+//
+// Returns false when it has already answered FLAG_FAIL; `*First` is the fragment the reply starts
+// at, and the resume is logged once here, for both read paths.
+inline bool StorageReadFrom(const PacketFrame &Frame, const char *Name, uint32_t TotalContent,
+                            uint16_t ContentCap, uint16_t Frags, uint16_t *First)
+{
+    uint32_t From = 0;
+    if (PayloadBytes(Frame) >= 12)
+        From = LoadUnaligned<uint32_t>(Frame.Payload + 8);
+    if (From != 0 && From >= TotalContent)
+    {
+        DeviceLog("STORAGE", "read '%.8s' from byte %u is past the end (%u bytes)", Name,
+                  (unsigned)From, (unsigned)TotalContent);
+        SendResponse(Frame, nullptr, 0, FLAG_FAIL);
+        return false;
+    }
+    *First = (uint16_t)(From / ContentCap);
+    if (*First != 0)
+        DeviceLog("STORAGE", "read '%.8s' resumes at byte %u (fragment %u/%u)", Name,
+                  (unsigned)((uint32_t)*First * ContentCap), (unsigned)*First, (unsigned)Frags);
+    return true;
+}
+
 // A Storage request the service cannot execute must ANSWER, not fall silent: the caller can only
 // run out its own timeout against silence, and cannot tell a dead node from a refused request -
 // the rig's size query reported "cannot size the file (no reply (tag 0xF003))" for exactly this
@@ -155,6 +208,12 @@ inline bool StorageService::BeginRead(const PacketFrame &Frame)
     if (!StorageReadFrags(Frame, Name, TotalContent, ContentCap, &Frags))
         return false;
 
+    // The range this reply covers starts where the request says it does (StorageReadFrom): a
+    // re-request after a lost fragment names the first byte the requester does not hold.
+    uint16_t First;
+    if (!StorageReadFrom(Frame, Name, TotalContent, ContentCap, Frags, &First))
+        return false;
+
     if (Read.Active)
         DeviceLog("STORAGE", "read '%.8s' supersedes an open stream ('%.8s' at %u/%u)", Name,
                   Read.Name, (unsigned)Read.Frag, (unsigned)Read.Total);
@@ -166,7 +225,8 @@ inline bool StorageService::BeginRead(const PacketFrame &Frame)
     Read.Start = FileOffset;
     Read.Size = TotalContent;
     Read.Cap = ContentCap;
-    Read.Frag = 0;
+    Read.First = First;
+    Read.Frag = First;
     Read.Total = Frags;
     Read.Tgt = Frame.IdSrc;
     Read.Cmd = Frame.Cmd;
@@ -189,8 +249,12 @@ inline bool StorageService::EmitReadFragment()
         if (Read.Report && AppTxIdle() &&
             (int32_t)(DeviceStatus.UptimeMs - Read.ReportAt) >= 0)
         {
+            // The count is the fragments THIS STREAM emitted (Total - First), which is the whole
+            // file for a from-0 read and only the resumed tail for a re-request - the line then
+            // says what went out, not what the file holds. The text is unchanged from before the
+            // range form, so a rig log's `256 frag(s) out` still means the same thing.
             DeviceLog("STORAGE", "read '%.8s' %u frag(s) out, tx dropped %u", Read.Name,
-                      (unsigned)Read.Total, (unsigned)AppTxDropped());
+                      (unsigned)(Read.Total - Read.First), (unsigned)AppTxDropped());
             Read.Report = false;
         }
 #endif
@@ -222,7 +286,8 @@ inline bool StorageService::EmitReadFragment()
         return false;
     }
     memcpy(TxFrame.Payload + 4, Read.Name, 8);
-    SendFragTo(Read.Tgt, Read.Cmd, Read.Trid, Read.Frag, Read.Total, (uint16_t)(8 + ContentLen));
+    SendFragTo(Read.Tgt, Read.Cmd, Read.Trid, Read.Frag, Read.Total, (uint16_t)(8 + ContentLen),
+               PRIORITY_STREAM, Read.First);
     Read.Frag = (uint16_t)(Read.Frag + 1);
     if (Read.Frag >= Read.Total)
     {
@@ -257,6 +322,7 @@ inline void StorageService::StreamAbort()
     Read.Active = false;
     Read.Report = false;
     Read.Frag = 0;
+    Read.First = 0;
 }
 
 // App-link entry points (declared in Core/Functions/AppInterface.h): the pump drives the cursor
@@ -378,7 +444,15 @@ inline bool StorageService::Handle(const PacketFrame &Frame)
                 StreamTick();
 #else
             // No app link on this target: there is no ring to overrun, so the reply is streamed
-            // onto the bus from this same dispatch, exactly as before.
+            // onto the bus from this same dispatch, exactly as before - and it starts at byte 0.
+            //
+            // A bus-only node has NO range form (card t_faedbd60): the app-link read is the one
+            // that can drop a fragment into a 24 KiB ring, and the node's whole store is 320 B of
+            // data, so a whole-file re-read costs it a handful of fragments. The four bytes a
+            // range request carries after the name are ignored here, which is exactly what an
+            // older firmware does - the requester sees fragment 0 first and names the fallback
+            // once. The code space to honor them does not exist: the DAS image ends 32 B past
+            // .fixed_data at 0x3E00 with the read half in (measured, this build).
             const char *Name = reinterpret_cast<const char *>(Frame.Payload);
             uint32_t FileOffset, FileSize;
             if (Storage.GetFileInfo(Name, &FileOffset, &FileSize)) {
@@ -455,6 +529,20 @@ inline bool StorageService::Handle(const PacketFrame &Frame)
             if (!Storage.GetFileInfo((const char *)Name, &FileOffset, &FileSize)) {
                 DeviceLog("STORAGE", "write stream target '%.8s' missing", Name);
                 SendResponse(Frame, nullptr, 0, FLAG_FAIL);
+                break;
+            }
+            // A fragment the sender RE-SENT because its ack was lost: the sequence it carries is
+            // the one already written at this offset, so answer that same sequence again and write
+            // nothing. Writing it twice would advance WriteOff by a second chunk and put every
+            // later fragment 64 bytes past where it belongs (the corrupt-file shape B13 names).
+            // The name and the stream limit were checked above, before this branch.
+            if (WriteActive && WriteSeq != 0xFFFF && Frag.Current == WriteSeq) {
+                DeviceLog("STORAGE", "write '%.8s' fragment %u re-sent (already at %u)", Name,
+                          (unsigned)Frag.Current, (unsigned)WriteOff);
+                if (Frame.Flags & FLAG_REQACK) {
+                    uint8_t Ack[2] = {(uint8_t)(WriteSeq & 0xFF), (uint8_t)(WriteSeq >> 8)};
+                    SendResponse(Frame, Ack, 2);
+                }
                 break;
             }
             // Every rejection above and below must be visible to the sender: the ack carries the

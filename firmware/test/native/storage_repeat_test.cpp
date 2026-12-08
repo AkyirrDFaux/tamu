@@ -31,7 +31,7 @@
 //      swallowed for ever);
 //   7. another source's frame under the same TRID is a different transaction and executes;
 //   8. CIDs the ledger deliberately does NOT cover still behave as the audit says: a Read re-reads
-//      (payload, not replayable) and a repeated Write fragment is refused by its own sequence check
+//      (payload, not replayable) and a repeated Write fragment is ACKED AGAIN without being applied
 //      instead of being applied twice;
 //   9. the RAM cost is the stated one record (sizeof(BusRepeatEntry) == 10 B, .bss 12 B aligned).
 //
@@ -339,8 +339,15 @@ int main()
     ResetReplies();
     StorageSvc.Handle(Fragment(1, 0xA4)); // the same fragment retransmitted
     CHECK_EQ(ReplyCount, 1);
-    ShowReply("write fragment 1, repeat  ", Replies[0]);
-    CHECK(Replies[0].Flags & FLAG_FAIL); // refused out of order: not applied a second time
+    ShowReply("write fragment 1, re-sent  ", Replies[0]);
+    // ACKED AGAIN, and not applied a second time (card t_faedbd60). The sequence it carries is the
+    // one already written, so a lost ack is recoverable by re-sending the same chunk - refusing it
+    // as "out of order" left the sender with no chunk it could legally repeat. The bytes below are
+    // the proof that nothing was written twice, and a chunk that SKIPS one is still refused
+    // (storage_read_resume_test.cpp).
+    CHECK(!(Replies[0].Flags & FLAG_FAIL));
+    CHECK_EQ(Replies[0].PayloadLen, 2);
+    CHECK_EQ((uint16_t)(Replies[0].Payload[0] | (Replies[0].Payload[1] << 8)), 1);
 
     uint8_t Landed[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     CHECK(Storage.ReadFromFile("RPT_5   ", 0, 8, (char *)Landed) == 8);

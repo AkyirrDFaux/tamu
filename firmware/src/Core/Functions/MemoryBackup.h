@@ -54,10 +54,17 @@ __attribute__((noinline)) void SendResponse(const PacketFrame &Frame, const uint
 // Shared by both fragment senders so a stream cannot be terminated differently depending on
 // whether the request frame is still in hand (SendFragFragment) or only its routing fields are
 // (SendFragTo).
-inline uint8_t FragFlags(uint16_t Frag, uint16_t Frags)
+//
+// `First` is the index THIS STREAM started at - 0 for every reply that carries its whole range.
+// A resumed storage read (Core/Services/Storage.h, the `fromOffset` form of CID 5) is a stream
+// over a RANGE of a file and keeps the file's own fragment numbering, so its first fragment is
+// not index 0; START then marks the fragment the stream begins with, and the fragment info says
+// which byte of the file that is. A sender that ignores START is unaffected: the indices still
+// place every fragment.
+inline uint8_t FragFlags(uint16_t Frag, uint16_t Frags, uint16_t First = 0)
 {
     uint8_t Flags = FLAG_TYPE | FLAG_FRAG;
-    if (Frag == 0) Flags |= FLAG_START;
+    if (Frag == First) Flags |= FLAG_START;
     if (Frag == Frags - 1) Flags |= FLAG_STOP;
     return Flags;
 }
@@ -67,9 +74,10 @@ inline uint8_t FragFlags(uint16_t Frag, uint16_t Frags)
 // streamed reply (enumerate, storage read, subscription tables, SNDB read-all, logs) uses it.
 __attribute__((noinline)) void SendFragFragment(const PacketFrame &Frame, uint16_t Frag,
                                                 uint16_t Frags, uint16_t Len,
-                                                uint8_t Priority = PRIORITY_STREAM)
+                                                uint8_t Priority = PRIORITY_STREAM,
+                                                uint16_t First = 0)
 {
-    const uint8_t Flags = FragFlags(Frag, Frags);
+    const uint8_t Flags = FragFlags(Frag, Frags, First);
     WriteFragInfo(TxFrame.Payload, Frag, Frags);
     FinalizeReply(TxFrame, Frame, Flags, (uint16_t)(4 + Len), Priority);
     DispatchPacket(TxFrame);
@@ -80,9 +88,10 @@ __attribute__((noinline)) void SendFragFragment(const PacketFrame &Frame, uint16
 // passes) can only carry target/CMD/TRID. Produces exactly the frame SendFragFragment would.
 __attribute__((noinline)) void SendFragTo(uint16_t Tgt, uint16_t Cmd, uint16_t Trid,
                                           uint16_t Frag, uint16_t Frags, uint16_t Len,
-                                          uint8_t Priority = PRIORITY_STREAM)
+                                          uint8_t Priority = PRIORITY_STREAM,
+                                          uint16_t First = 0)
 {
-    const uint8_t Flags = FragFlags(Frag, Frags);
+    const uint8_t Flags = FragFlags(Frag, Frags, First);
     WriteFragInfo(TxFrame.Payload, Frag, Frags);
     FinalizeReplyTo(TxFrame, Tgt, Cmd, Trid, Flags, (uint16_t)(4 + Len), Priority);
     DispatchPacket(TxFrame);
