@@ -5,6 +5,7 @@ library;
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'device_db.dart';
 import 'diagnostics.dart';
 import 'protocol.dart';
 import 'request_channel.dart';
@@ -249,7 +250,26 @@ class FileTableRead {
 class StorageClient {
   final int deviceId;
 
-  StorageClient({required this.deviceId});
+  /// The target's capability bits when the caller already has them (a test, a sweep that just
+  /// read the identity). Null means "ask the app's device database", which is where every page's
+  /// client gets them from - the sweep that fills it runs on connect, so a live device is known
+  /// before any file is read.
+  final int? _statedCapabilities;
+
+  StorageClient({required this.deviceId, int? capabilities})
+    : _statedCapabilities = capabilities;
+
+  /// The device's capability bits (firmware `Enums.h`), or 0 when the device is not known yet.
+  int get capabilities =>
+      _statedCapabilities ??
+      DeviceDatabase.instance.byId(deviceId)?.capabilities ??
+      0;
+
+  /// True when the device STATES the storage range form (Docs/Services/Storage.md: "A device
+  /// states whether it carries this form in its capabilities"). A requester that does not find
+  /// that statement must read from offset 0 with the whole-file request, never assume the range
+  /// form - an older device would read our `Offset`/`Length` as nothing and stream from 0.
+  bool get hasStorageRange => capabilities & Capability.storageRange != 0;
 
   /// The first failure of this client's requests since the caller last cleared it, so a caller that
   /// must report WHY a file write did not land can say what the device answered (see
@@ -466,11 +486,21 @@ class StorageClient {
 
   /// Storage CID 5 for one file name, from content byte [fromOffset].
   ///
-  /// The payload is the 8-byte name and, once a read resumes, a `u32` little-endian content
-  /// offset at bytes 8..11 (firmware `559a340`: `PayloadLen` 12; a payload that stops at the name
-  /// is the old form and reads from byte 0). The device serves the fragment CONTAINING that byte
-  /// and keeps the file's own numbering in the reply. An offset of 0 sends the name alone, so a
-  /// first read stays byte-identical on the wire to what every device already serves.
+  /// Two shapes on the wire, both from Docs/Services/Storage.md ("File Ranges and Streams"):
+  ///
+  ///   * 8 B, `[Name]` - the older whole-file read. Offset 0, length to the end, and the reply
+  ///     keeps the 8-byte name echo. This is what a device that does not state
+  ///     [Capability.storageRange] is sent, and what a first read of any file is sent.
+  ///   * 16 B, `[Name][Offset u32][Length u32]` - the range form, sent only to a device that
+  ///     states the capability. The caller names the bytes still NEEDED ([remaining]), so the
+  ///     request asks for exactly the tail it does not hold: not the whole file, and not "the rest
+  ///     of the file" when the file table already says how long the tail is. The reply carries NO
+  ///     name: the stream's fragments are `[frag info][content]`, indexed by the FILE's own
+  ///     fragment numbering, so a resume's first fragment is e.g. 40 of 73 and merges by index.
+  ///
+  /// [rangeForm] is the caller's statement that this device carries the 16-byte form; it is false
+  /// for a whole-file request even on a capable device, so a first read stays byte-identical to
+  /// what every device already serves.
   ///
   /// The app's connection implements [TolerantRequestChannel], which is what lets a 16 kB reply
   /// arrive at all when the link drops fragments, and it hands back the packet's SUCCESS/FAIL
@@ -485,11 +515,18 @@ class StorageClient {
     RequestChannel channel,
     String name, {
     int fromOffset = 0,
+    int remaining = 0,
+    bool rangeForm = false,
     void Function(int received, int total)? onProgress,
   }) async {
     final request = <int>[
       ...padName(name),
-      if (fromOffset > 0) ...uint32ToBytes(fromOffset),
+      if (rangeForm && fromOffset > 0) ...[
+        ...uint32ToBytes(fromOffset),
+        // The bytes still needed, not the whole tail: the recovery is named by one range, and a
+        // request that asks for "the rest of the file" would re-send fragments already in hand.
+        ...uint32ToBytes(remaining),
+      ],
     ];
     // A long reply is a fragment stream: when the channel can say how many fragments the device
     // declared and how many have arrived, publish that while the reply is still being reassembled
@@ -617,6 +654,10 @@ class StorageClient {
       );
     }
     final assembly = _ReadAssembly();
+    // Whether this device carries the 16-byte range form at all, read ONCE per read: a device's
+    // capabilities do not change mid-read, and a read that flipped form halfway would be a bug.
+    final rangeForm = hasStorageRange;
+    if (!rangeForm) _noteNoRangeForm();
     PacketResponse? reply;
     String? fault;
     FileReadFault? kind;
@@ -658,6 +699,20 @@ class StorageClient {
         // The one whole-file re-request an old firmware gets.
         offset = 0;
         wholeFallback = false;
+        wholeAttempt = true;
+      } else if (!rangeForm && offset > 0) {
+        // The device does not state the range form, so a request that carries an offset is not
+        // one it knows: its only read is the whole file. The card's rule is ONE such re-request -
+        // and it is said out loud, because this read just paid for the whole file to recover a
+        // fragment. If that re-request is short too, the wholeAttempt branch below reports it
+        // (one re-request, never a loop of them).
+        AppDiagnostics.log(
+          'storage',
+          'read "$name": the device does not state the range form '
+              '(capabilities 0x${capabilities.toRadixString(16)}), so byte $offset '
+              'cannot be resumed from - re-requesting the whole file once',
+        );
+        offset = 0;
         wholeAttempt = true;
       }
       if (offset != rangeStart) {
@@ -711,10 +766,11 @@ class StorageClient {
       failure = null;
       if (sends > 1) {
         // The line this policy exists for: which byte the re-request starts at, never 0 while a
-        // hole is open.
+        // hole is open - and the range it names is the bytes still needed, not the whole tail.
         AppDiagnostics.log(
           'storage',
-          'read "$name": re-requesting from byte $offset '
+          'read "$name": re-requesting from byte $offset, '
+              'length ${_remainingBytes(offset, size)} '
               '(fragment ${offset ~/ fragmentContentMax} of the file) after '
               '${assembly.summary()}',
         );
@@ -728,6 +784,8 @@ class StorageClient {
           channel,
           name,
           fromOffset: offset,
+          remaining: _remainingBytes(offset, size),
+          rangeForm: rangeForm,
           onProgress: onProgress,
         );
       } on RequestQueueTimeout catch (error) {
@@ -787,7 +845,17 @@ class StorageClient {
       final r = reply;
       final rangeReply = r.chunks.isNotEmpty;
       final gap = r.gap;
-      if (rangeReply || r.payload.isNotEmpty) assembly.add(r);
+      // The range form's fragments carry no name; the older whole-file form echoes it in every
+      // fragment. The reply itself says which it is (see [_replyEchoesName]).
+      final askedRange = rangeForm && offset > 0;
+      final echoes = _replyEchoesName(
+        r,
+        rangeAsked: askedRange,
+        answeredFromZero: askedRange && rangeReply && r.chunks.first.index == 0,
+      );
+      if (rangeReply || r.payload.isNotEmpty) {
+        assembly.add(r, echo: echoes, askedFrom: offset ~/ fragmentContentMax);
+      }
       // A range reply may have closed the file outright - most obviously when the device ignored
       // the offset and streamed the whole file. Then nothing is reported and nothing is retried:
       // the bytes in hand are the file, whatever the request asked for.
@@ -801,7 +869,7 @@ class StorageClient {
         if (fallbackUsed) {
           fault =
               'the device answered the request for byte $offset from fragment 0 '
-              'again - it has no offset form'
+              'again - it does not carry the range form it states'
               '${gap == null ? '' : '; ${gap.message}'}';
           kind = FileReadFault.partial;
           failure = ReadFailure.fragmentHole;
@@ -930,6 +998,24 @@ class StorageClient {
     );
   }
 
+  /// Whether a CID-5 reply's fragment bodies carry the 8-byte name echo.
+  ///
+  /// The older whole-file form echoes the name in every fragment; the range form
+  /// (Docs/Services/Storage.md "File Ranges and Streams") carries `[frag info][content]` with no
+  /// name. The reply is judged on its own bytes first - an echo fragment is at most a stride of
+  /// content plus 8, so a body longer than a stride can be nothing else - and only a reply that
+  /// could be either is judged by the request that produced it.
+  static bool _replyEchoesName(
+    PacketResponse reply, {
+    required bool rangeAsked,
+    required bool answeredFromZero,
+  }) {
+    if (reply.chunks.any((c) => c.body.length > fragmentContentMax)) return true;
+    if (!rangeAsked) return true; // the older whole-file form always echoes
+    if (answeredFromZero) return true; // the offset was ignored: that is the older form
+    return false;
+  }
+
   /// `256 of 256 fragments, STOP received, 16384 byte(s)` - the shape a rig log quotes, so a
   /// run's fragment counts can be read against the reply they belong to.
   static String _fragmentSummary(PacketResponse reply) {
@@ -937,6 +1023,26 @@ class StorageClient {
     if (reply.chunks.isEmpty) return 'single packet, $bytes byte(s)';
     return '${reply.chunks.length} of ${reply.total} fragments, '
         'STOP received, $bytes byte(s)';
+  }
+
+  /// The bytes a resume from [offset] still needs: the file table's size when it knows one, and
+  /// 0 - the range form's own "to the end of the file" - when it does not. Never a guess: an
+  /// unknown size names the tail rather than a length taken from nothing.
+  static int _remainingBytes(int offset, int? size) =>
+      (size != null && size > offset) ? size - offset : 0;
+
+  /// Says ONE line for a device that does not state the storage range form, so a log reader knows
+  /// why a lost fragment costs the whole file. Once per client, not once per range: a 73-fragment
+  /// read would otherwise repeat the same sentence on every resume.
+  void _noteNoRangeForm() {
+    if (_saidNoRangeForm) return;
+    _saidNoRangeForm = true;
+    AppDiagnostics.log(
+      'storage',
+      'dev ${idToString(deviceId)} does not state the storage range form '
+      '(capabilities 0x${capabilities.toRadixString(16)}): a lost fragment costs the '
+      'whole file, read from byte 0',
+    );
   }
 
   /// Records why a read ended without data, on the client's [trace] (the restore report's reason).
@@ -1043,6 +1149,10 @@ class StorageClient {
   /// bound ([readMaxSends]) is spent does this get a value - after which [lastReadFailure] names
   /// the kind.
   String? lastReadError;
+
+  /// Whether this client has already said, once, that the device it reads does not state the
+  /// storage range form (see [_noteNoRangeForm]).
+  bool _saidNoRangeForm = false;
 
   /// Parses 16-byte file-table records. Unwritten entries are all 0xFF and terminate the
   /// table. A record with offset 0 is a superseded/invalidated entry (rename/delete/table
@@ -1216,7 +1326,6 @@ class StorageClient {
   /// (an erase-the-file's-area / replace-in-place command) are recorded on [resizeFile].
   Future<bool> writeFile(String name, List<int> bytes) =>
       _stageAndSwap(name, bytes);
-
   /// Stage under a temporary name, write, then rename over the target only once the content is
   /// safely staged, so a failed create/write cannot destroy the original.
   Future<bool> _stageAndSwap(String name, List<int> bytes) async {
@@ -1355,17 +1464,38 @@ class _ReadAssembly {
 
   /// Places every fragment the reply carried, by its own index. A single-packet reply carries no
   /// fragmentation info at all, so it is the whole body from byte 0.
-  void add(PacketResponse reply) {
+  ///
+  /// [echo] says the fragment bodies carry the 8-byte name in front of their content (the older
+  /// whole-file form); the range form's fragments are content only. [askedFrom] is the fragment
+  /// index the request asked from, which is where a single-packet range reply's content belongs
+  /// when the reply carries no index of its own.
+  void add(PacketResponse reply, {bool echo = true, int askedFrom = 0}) {
     if (reply.chunks.isEmpty) {
-      if (total == 0) total = 1;
-      _place(0, StorageClient.stripFragmentNames(reply.payload));
+      // A single-packet reply carries no fragmentation info at all, so it is one whole body: the
+      // older form's fragments each carry the name in front of their content, the range form's do
+      // not - the same distinction the chunked path makes. A range reply still says where it
+      // belongs ([PacketResponse.startIndex]), and a body that starts at fragment 40 of 73 is not
+      // a file the assembled set can call whole.
+      final index = echo
+          ? 0
+          : (reply.startIndex != 0 ? reply.startIndex : askedFrom);
+      if (total <= index) total = index + 1;
+      _place(
+        index,
+        echo ? StorageClient.stripFragmentNames(reply.payload) : reply.payload,
+      );
       if (reply.stopped) _stopSeen = true;
       return;
     }
     if (reply.total > total) total = reply.total;
     for (final chunk in reply.chunks) {
-      if (chunk.body.length < nameLength) continue;
-      _place(chunk.index, chunk.body.sublist(nameLength));
+      if (echo) {
+        // A body shorter than the echo is a torn fragment, not a fragment of short content.
+        if (chunk.body.length < nameLength) continue;
+        _place(chunk.index, chunk.body.sublist(nameLength));
+      } else {
+        _place(chunk.index, chunk.body);
+      }
     }
     // Only a STOP that closes the FILE's last fragment finishes it; a STOP on fragment 62 of 73
     // is a stream that ended early and is reported, not accepted.

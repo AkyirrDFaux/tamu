@@ -736,6 +736,12 @@ class Capability {
   static const node = 1 << 8;
   static const subscriptionProvide = 1 << 9;
 
+  /// The device carries the storage RANGE form (Docs/Services/Storage.md "File Ranges and
+  /// Streams"): a read names `Name, Offset, Length` in one packet and the reply carries no name.
+  /// A device that does not state this bit must be read from offset 0 with the older whole-file
+  /// request - the app must never send the range form to it.
+  static const storageRange = 1 << 10;
+
   static List<String> describe(int caps) {
     final names = <String>[];
     if (caps & core != 0) names.add('Core');
@@ -746,6 +752,7 @@ class Capability {
     if (caps & subscriptionRequest != 0) names.add('SubReq');
     if (caps & subscriptionProvide != 0) names.add('SubProv');
     if (caps & node != 0) names.add('Node');
+    if (caps & storageRange != 0) names.add('Range');
     return names;
   }
 }

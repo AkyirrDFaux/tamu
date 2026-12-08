@@ -1,10 +1,14 @@
 /// The storage reader resumes at the first missing byte (card t_118fc138).
 ///
-/// The device half is firmware `559a340`: Storage CID 5's payload is the 8-byte name plus an
-/// optional `u32` little-endian content offset at bytes 8..11, and a reply to that request is a
-/// stream over a RANGE that KEEPS the file's own fragment numbering (`fragInfo.current` = 40 of
-/// 73, `FLAG_START` on the first fragment served, `FLAG_STOP` on the last). Fragment `i` always
-/// carries content bytes `[i*64, (i+1)*64)`.
+/// The device half is firmware `b6560cf` (Docs/Services/Storage.md "File Ranges and Streams"):
+/// Storage CID 5's range payload is `[Name 8][Offset u32][Length u32]` and its reply is a stream
+/// of `[frag info 4][content]` with NO name, over a RANGE that KEEPS the file's own fragment
+/// numbering (`fragInfo.current` = 40 of 73, `FLAG_START` on the first fragment served,
+/// `FLAG_STOP` on the last). Fragment `i` always carries content bytes `[i*64, (i+1)*64)`. An
+/// 8-byte name-only payload is the older whole-file read, and its reply echoes the name.
+///
+/// The range form is sent only to a device that states [Capability.storageRange] - a device that
+/// does not is read whole from byte 0, because it would ignore the extra bytes.
 ///
 /// This file is the app's half, measured on the host:
 ///
@@ -31,7 +35,7 @@ import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/request_channel.dart';
 import 'package:tamuapp/core/request_gate.dart';
 import 'package:tamuapp/core/storage_client.dart';
-import 'package:tamuapp/core/types.dart' show uint32FromBytes;
+import 'package:tamuapp/core/types.dart' show Capability, uint32FromBytes;
 
 import 'support/fake_channel.dart';
 
@@ -44,6 +48,9 @@ List<int> _body() => [for (var i = 0; i < _bodyLength; i++) (i * 37 + 11) & 0xFF
 
 /// The fragments of [name]'s body that a read starting at content byte [offset] is served: the
 /// device serves the fragment CONTAINING the byte and keeps the file's own numbering.
+///
+/// [echo] is the reply's form: the older whole-file reply prefixes every fragment with the 8-byte
+/// name; the range form (Docs/Services/Storage.md) carries `[frag info][content]` and no name.
 List<PacketFrame> _rangeFrames(
   String name,
   List<int> body, {
@@ -51,10 +58,11 @@ List<PacketFrame> _rangeFrames(
   int? dropFragment,
   bool stopFrame = true,
   int? stopAfter,
+  bool echo = true,
 }) {
   final total = (body.length + _fragment - 1) ~/ _fragment;
   final first = offset ~/ _fragment;
-  final echo = StorageClient.padName(name);
+  final echoBytes = StorageClient.padName(name);
   final frames = <PacketFrame>[];
   var served = 0;
   for (var i = first; i < total; i++) {
@@ -78,7 +86,7 @@ List<PacketFrame> _rangeFrames(
         srvSource: 0xF321,
         payload: Uint8List.fromList([
           ...writeFragInfo(i, total),
-          ...echo,
+          if (echo) ...echoBytes,
           ...body.sublist(at, end),
         ]),
       ),
@@ -176,6 +184,13 @@ class _RangeDevice extends FakeTolerantChannel {
   /// The content offset each request carried (0 for the name-only form).
   final List<int> offsets = [];
 
+  /// The `Length` each range request carried; empty for a name-only request.
+  final List<int> lengths = [];
+
+  /// The whole payload of every request, so the wire shape itself can be asserted: the first
+  /// read is 8 B (name alone) and every resume is 16 B ([Name][Offset][Length]).
+  final List<List<int>> payloads = [];
+
   int _served = 0;
 
   @override
@@ -200,8 +215,12 @@ class _RangeDevice extends FakeTolerantChannel {
       throw StateError('Not connected');
     }
     final name = StorageClient.unpadName(payload);
-    final offset = payload.length >= 12 ? uint32FromBytes(payload, 8) : 0;
+    payloads.add(payload);
+    // The range form is 16 B: [Name 8][Offset u32][Length u32]. A name-only payload is the older
+    // whole-file request (offset 0, length to the end).
+    final offset = payload.length >= 16 ? uint32FromBytes(payload, 8) : 0;
     offsets.add(offset);
+    if (payload.length >= 16) lengths.add(uint32FromBytes(payload, 12));
     final withoutStop =
         noStop || (stopMissingTimes != null && _served < stopMissingTimes!);
     _served++;
@@ -215,6 +234,10 @@ class _RangeDevice extends FakeTolerantChannel {
         dropFragment: dropped,
         stopFrame: !withoutStop,
         stopAfter: stopAfter,
+        // The reply's shape follows the device's form: a device that only knows the 8-byte read
+        // treats any request as that (it ignores the bytes after the name), and a device with the
+        // range form answers a 16-byte request without the name (firmware `b6560cf`).
+        echo: !rangeForm || payload.length < 16,
       ),
     );
   }
@@ -222,6 +245,14 @@ class _RangeDevice extends FakeTolerantChannel {
 
 List<String> _logsSince(int index) =>
     [for (final e in AppDiagnostics.events.skip(index)) e.message];
+
+/// The client a page builds. `StorageClient(deviceId:)` reads the target's capabilities from the
+/// app's device database, which a host test does not fill - so the target states them here. Every
+/// test that expects a resume states [Capability.storageRange]; the no-range-form tests do not.
+StorageClient _client({bool rangeForm = true, int deviceId = 1}) => StorageClient(
+  deviceId: deviceId,
+  capabilities: rangeForm ? Capability.storageRange : 0,
+);
 
 void main() {
   final body = _body();
@@ -233,7 +264,7 @@ void main() {
     addTearDown(() => installRequestChannel(null));
     final from = AppDiagnostics.events.length;
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client();
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isTrue, reason: 'the hole was healed by the resume');
@@ -247,6 +278,18 @@ void main() {
           'point of the card',
     );
     expect(read.attempts, 2, reason: 'one send, one resume');
+    expect(
+      device.lengths,
+      [_bodyLength - 40 * _fragment],
+      reason: 'the resume names Length = the bytes still needed (2079), not the whole tail',
+    );
+    expect(
+      device.payloads.map((p) => p.length).toList(),
+      [8, 16],
+      reason:
+          'the first read stays the old 8-byte form; the resume is the 16-byte '
+          '[name][offset][length] form',
+    );
 
     final resumed = _logsSince(
       from,
@@ -254,14 +297,16 @@ void main() {
     expect(resumed, hasLength(1), reason: 'the resume is logged once');
     expect(
       resumed.single,
-      contains('re-requesting from byte 2560'),
-      reason: 'the log line quotes the offset the re-request carried',
+      contains('re-requesting from byte 2560, length 2079'),
+      reason: 'the log line quotes the offset the re-request carried and its length',
     );
     expect(
       resumed.single,
       isNot(contains('from byte 0')),
       reason: 'a re-request that starts at 0 would be the defect this card removes',
     );
+    // The exact line the card's handoff quotes.
+    print('resume log: ${resumed.single}');
   });
 
   test('ten repeats, ten whole reads, every one resumed from a non-zero byte', () async {
@@ -272,7 +317,7 @@ void main() {
       final lost = 5 + round * 7;
       final device = _RangeDevice(body, dropFragment: lost);
       installRequestChannel(device);
-      final client = StorageClient(deviceId: 1);
+      final client = _client();
       final read = await client.readFileWhole('xmas$round', size: _bodyLength);
       if (read.ok && _sameBytes(read.bytes, body)) healed++;
       expect(
@@ -286,6 +331,7 @@ void main() {
     expect(healed, 10, reason: '10 repeats, 10/10 whole');
     expect(offsetsSeen, everyElement(greaterThan(0)));
     expect(offsetsSeen.toSet(), hasLength(10), reason: 'ten different resume points');
+    print('ten repeats: $healed/10 whole; resume offsets $offsetsSeen');
   });
 
   test('a read with the device unplugged is its own kind, and is not retried', () async {
@@ -293,7 +339,7 @@ void main() {
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client();
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isFalse);
@@ -314,7 +360,7 @@ void main() {
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client();
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isFalse);
@@ -336,7 +382,7 @@ void main() {
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client();
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isFalse);
@@ -356,7 +402,7 @@ void main() {
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client();
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isTrue);
@@ -372,7 +418,7 @@ void main() {
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client();
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isFalse);
@@ -389,7 +435,7 @@ void main() {
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client();
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isTrue);
@@ -403,7 +449,7 @@ void main() {
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client();
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isFalse);
@@ -417,10 +463,11 @@ void main() {
     expect(read.detail, contains('without its STOP frame'));
   });
 
-  test('an old firmware costs ONE whole-file re-request, and the fallback is stated', () async {
-    // No range form: the device ignores the offset and streams from fragment 0. The resume is
-    // answered from 0 and still short, so the read re-requests the whole file once - and then
-    // reports, because a device with no offset form will not do better.
+  test('a device that answers the range form from fragment 0 costs ONE whole-file re-request '
+      'and says so', () async {
+    // The capability claims the range form, but the answer to an offset request starts at
+    // fragment 0: this firmware ignores the bytes after the name. The read gives it exactly one
+    // whole-file re-request - and then reports, because such a device will not do better.
     final device = _RangeDevice(
       body,
       rangeForm: false,
@@ -431,7 +478,7 @@ void main() {
     addTearDown(() => installRequestChannel(null));
     final from = AppDiagnostics.events.length;
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client();
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isFalse);
@@ -441,11 +488,14 @@ void main() {
       [0, 2560, 0],
       reason: 'resume at the hole, then exactly one whole-file re-request',
     );
+    expect(
+      device.lengths,
+      [_bodyLength - 2560],
+      reason: 'the resume named the bytes still needed (2079), not the whole tail',
+    );
     expect(read.detail, contains('no offset form'));
     expect(read.detail, contains('fragment 40 of 73 never arrived'));
-    final lines = _logsSince(
-      from,
-    ).where((line) => line.contains('no offset form')).toList();
+    final lines = _logsSince(from);
     expect(
       lines.any((line) => line.contains('re-requesting the whole file once')),
       isTrue,
@@ -456,31 +506,83 @@ void main() {
       isTrue,
       reason: 'and its failure is stated, not hidden',
     );
+    // The exact lines the card's handoff quotes.
+    print(
+      'fallback log: ${lines.firstWhere((l) => l.contains('re-requesting the whole file once'))}',
+    );
+    print('fallback outcome: ${read.detail}');
   });
 
-  test('an old firmware whose whole re-request arrives whole is healed', () async {
+  test('a device with NO range form is read whole, and its one fallback is stated', () async {
+    // The capability bit is absent, so the app never sends the 16-byte form to this device: every
+    // request is the name-only whole-file read. A lost fragment therefore costs the file once, is
+    // re-requested once whole, and the log says why the bytes could not be resumed.
     final device = _RangeDevice(
       body,
       rangeForm: false,
       dropFragment: 40,
-      dropTimes: 2,
+      dropTimes: 3,
+    );
+    installRequestChannel(device);
+    addTearDown(() => installRequestChannel(null));
+    final from = AppDiagnostics.events.length;
+
+    final client = _client(rangeForm: false);
+    final read = await client.readFileWhole(name, size: _bodyLength);
+    // A second read on the same client: the absence is stated once per client, not per read.
+    final again = await client.readFileWhole(name, size: _bodyLength);
+
+    expect(read.ok, isFalse);
+    expect(
+      again.ok,
+      isTrue,
+      reason: 'the fourth reply is whole, so the second read is healed by its own re-request',
+    );
+    expect(again.bytes, body);
+    expect(
+      device.offsets,
+      [0, 0, 0, 0],
+      reason: 'not one request carried an offset: the device does not state the form',
+    );
+    expect(device.lengths, isEmpty);
+    expect(read.detail, contains('no offset form'));
+    expect(read.detail, contains('fragment 40 of 73 never arrived'));
+    final lines = _logsSince(from);
+    expect(
+      lines.where((line) => line.contains('does not state the storage range form')),
+      hasLength(1),
+      reason: 'said once per client, not once per read',
+    );
+    expect(
+      lines.any((line) => line.contains('re-requesting the whole file once')),
+      isTrue,
+    );
+    print(
+      'no-range-form log: ${lines.firstWhere((l) => l.contains('does not state the storage range form'))}',
+    );
+  });
+
+  test('a device with no range form whose second whole read arrives whole is healed', () async {
+    final device = _RangeDevice(
+      body,
+      rangeForm: false,
+      dropFragment: 40,
+      dropTimes: 1,
     );
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client(rangeForm: false);
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isTrue);
     expect(read.bytes, body);
     expect(
       device.offsets,
-      [0, 2560, 0],
-      reason:
-          'the reply to the offset request began at fragment 0 and was still short, so '
-          'the one whole-file re-request followed',
+      [0, 0],
+      reason: 'the hole is healed by the one whole-file re-request, not by an offset',
     );
-    expect(read.attempts, 3);
+    expect(read.attempts, 2);
   });
 
   test('the retry budget is per RANGE: a hole that keeps coming back is bounded', () async {
@@ -488,7 +590,7 @@ void main() {
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
 
-    final client = StorageClient(deviceId: 1);
+    final client = _client();
     final read = await client.readFileWhole(name, size: _bodyLength);
 
     expect(read.ok, isFalse);
