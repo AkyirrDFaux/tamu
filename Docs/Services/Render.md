@@ -122,6 +122,28 @@ Each limit is a named ceiling, refused by name when exceeded, never clamped.
 | `RenderMaxHandles` | 65 535 | The handle space, exclusive of zero. |
 
 The byte ceiling is the binding one: a list is refused when it does not fit, whatever its instruction count.
+### Semantics
+These are the rules two implementations must share. Everything here is stated in panel cells, and every quantity is Q16.16 unless it says otherwise.
+#### Coordinates
+The panel's origin is the top-left cell, x to the right and y downward. Cell `(x, y)` covers the square `[x, x+1) x [y, y+1)`, and its centre is `(x + 0.5, y + 0.5)`.
+
+A shape's geometry is transformed **before** it is rasterised: the current transform is applied to the shape's vertices and edges, and the rasteriser then works in panel cells. There is no per-pixel transform, so a rotated shape is not resampled - its edges are transformed and filled exactly.
+#### Rasterisation
+- `Rect` and `Ellipse` are filled analytically against their transformed outline.
+- `Poly` and `Path` use the **non-zero winding** rule.
+- Coverage is **one bit per pixel**: a pixel is either painted or not, decided by whether its centre is inside the shape. There is no anti-aliasing, because a 16-cell panel cannot show it and a 4 096-pixel panel cannot afford the supersample. This is a stated property, not an omission: it is what makes the host harness able to compare buffers byte for byte.
+- A shape wholly outside the panel or the scissor paints nothing. A shape that straddles an edge is clipped **per scanline** - the span is intersected with the clip rectangle and the panel, never rejected.
+- `Stroke` widens the outline symmetrically about the path, in cells, with square ends and no joins beyond a filled square at each vertex.
+#### Paint
+- The buffer is **RGB888**, one pixel per layout cell, rows packed with no padding.
+- `Colour` is RGBA8888; `Alpha` multiplies its alpha component. Straight (non-premultiplied) alpha throughout.
+- `Mix` is `dst = round((src * a + dst * (255 - a)) / 255)` per channel, with `a` the source alpha after `Alpha`.
+- `Add` is saturating addition per channel. `Replace` writes the source channel values and ignores the destination.
+- The strip's **W** channel is derived at scanout, not in the buffer: `w = min(r, g, b)` and the three channels are reduced by `w`, which is the rule the panel's white LED needs to show a neutral white without tinting the coloured parts.
+#### Determinism
+The same list executed against the same starting buffer produces the **same bytes**, always. That is the property the host harness tests, and the reason the semantics above are stated rather than left to the implementation.
+#### Load-time refusals
+A stack is refused, by name, when: an opcode is unknown; an instruction's operand count disagrees with its opcode; the buffer does not end with `End`; the declared count or length disagrees with what the decode finds; or the hash disagrees with the buffer. A refused stack is never executed, and the display keeps what it had.
 ### Relationship to the Display Blocks
 The dynamic block that carries geometry today (`Snowflake`, its fields and keys) is **not read by the renderer** once a stack exists. It remains as an authoring input: a script or the app may read it and emit instructions from it, which is how the current picture becomes a stack without a compiler.
 
