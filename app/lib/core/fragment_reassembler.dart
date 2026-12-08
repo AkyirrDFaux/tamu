@@ -56,6 +56,10 @@ class FragmentComplete extends FragmentEvent {
   /// The fragment count the stream declared (0 for a single-packet reply).
   final int total;
 
+  /// The fragment index the reply BEGAN at: 0 for a whole-file reply, the range's own index for
+  /// a read that resumed at an offset (a tolerant stream only - see the class comment).
+  final int startIndex;
+
   /// True when the reply is known to be incomplete: a fragment never arrived, or the stream
   /// ended without its STOP frame. A caller that must not accept half a reply checks this.
   bool get partial => missing.isNotEmpty || !stopped;
@@ -68,6 +72,7 @@ class FragmentComplete extends FragmentEvent {
     this.missing = const [],
     this.stopped = true,
     this.total = 0,
+    this.startIndex = 0,
   });
 }
 
@@ -95,6 +100,14 @@ class FragmentAbort extends FragmentEvent {
 /// over BLE - the core answers a 16 kB file from one handler into an 8 kB transmit ring and drops
 /// whole frames when the link back-pressures, so the tail is routinely missing. It stays opt-in
 /// so a short reply cannot be half-accepted by accident.
+///
+/// A tolerant stream may also START at a non-zero fragment: a storage read that resumes at a
+/// content offset is answered over a RANGE of the file, and the device keeps the file's own
+/// fragment numbering (`fragInfo.current` = 40 of 73, `FLAG_START` on 40). That is not a lost
+/// head - it is the request's own range - so the stream is placed by index exactly as any other,
+/// [FragmentComplete.startIndex] names where it began, and [FragmentComplete.missing] counts only
+/// the fragments the range declared (`startIndex .. total-1`). A STRICT stream still refuses to
+/// start anywhere but 0: a reader that cannot keep what arrived must not half-accept a range.
 ///
 /// This is the pure state machine behind the reply path, split out so the framing can be
 /// exercised without a live transport.
@@ -190,7 +203,7 @@ class FragmentReassembler {
         );
       }
       if (state == null) {
-        if (info.current != 0) {
+        if (info.current != 0 && !tolerant) {
           discard(txId);
           return FragmentAbort('stream starts at fragment ${info.current}');
         }
@@ -232,10 +245,13 @@ class FragmentReassembler {
     final buffer = _buffers[txId] ?? <int>[];
     final chunks = _chunks[txId] ?? const <FragmentChunk>[];
     final total = _frag[txId]?.total ?? 0;
+    // A range reply keeps the file's own numbering, so its first fragment IS its start: the
+    // fragments before it were never part of this reply and are not missing from it.
+    final start = chunks.isEmpty ? 0 : chunks.first.index;
     final seen = {for (final c in chunks) c.index};
     final missing = [
       if (chunks.isNotEmpty)
-        for (var i = 0; i < total; i++)
+        for (var i = start; i < total; i++)
           if (!seen.contains(i)) i,
     ];
     discard(txId);
@@ -247,6 +263,7 @@ class FragmentReassembler {
       missing: List<int>.unmodifiable(missing),
       stopped: stopped,
       total: total,
+      startIndex: start,
     );
   }
 }

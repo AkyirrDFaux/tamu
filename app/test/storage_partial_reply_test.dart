@@ -15,22 +15,19 @@
 ///     2026-11-04): **256 of 256 fragments with the STOP frame**, 16384 bytes of table.
 ///
 /// The app's answer is the owner's ruling - "process it correctly no matter what (re-request if
-/// something fails, detect it)": a reply with a hole or without its STOP is a FAILED read that
-/// names the hole's index and is never parsed (`StorageClient`'s read policy); a `.TABLE` parsed
-/// from a fragment set without its STOP is never rendered as the file list, because a truncated
-/// table showing 32 of N files is worse than an error.
+/// something fails, detect it)": a reply with a hole is never parsed (`StorageClient`'s read
+/// policy), and since CID 5 took a content offset (firmware `559a340`) the re-request RESUMES at
+/// the first missing byte instead of asking for the whole file again.
 ///
-/// **It is sent once, not three times.** Storage CID 5 asks a file BY NAME - there is no offset
-/// form to resume from - so every re-request is the WHOLE file again, and it arrives at the same
-/// 24 KiB transmit ring that just dropped fragments, before that ring has drained. Three whole
-/// re-requests could not recover anything a quiet second would not, and a page that lists N files
-/// paid it per file. The retry is the page's Try again, on a link that has had time to settle;
-/// the re-send policy ([StorageClient.readAttempts]) is kept for a request that THREW, never for
-/// a reply that arrived short. That includes a reply that carried NOTHING: a head cut before the
-/// first fragment is a failed attempt and is re-sent, while a stream that STARTED and stopped is a
-/// reported hole (one send).
+/// The captured replies in this file are what an OLD device answers: the fake repeats the same
+/// stream from fragment 0 whatever offset it is asked for, which is the shape of a firmware with
+/// no offset form. The policy's answer to that is exactly one whole-file re-request, and then the
+/// failure is reported. The range-aware half - a device that answers from fragment 40 and lets the
+/// read merge - is `storage_read_resume_test.dart`.
+///
 /// The failure names the hole and the attempt count: `fragment 202 of 256 never arrived (33 of
-/// 256 missing, 223 received) ... It was asked 1 time(s).`
+/// 256 missing, 223 received) ... It was asked 3 time(s).` and `lastReadFailure` says which KIND
+/// it was ([ReadFailure]).
 library;
 
 import 'dart:math' as math;
@@ -39,6 +36,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/fragment_reassembler.dart';
 import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/request_channel.dart';
+import 'package:tamuapp/core/types.dart' show uint32FromBytes;
 
 import 'support/fake_channel.dart';
 import 'support/storage_fixtures.dart';
@@ -113,6 +111,9 @@ class _ReplyChannel extends FakeTolerantChannel {
   final List<PacketResponse?> replies;
   final List<String> asked = [];
 
+  /// The content offset each request carried, as the wire says it: 0 for a name-only payload.
+  final List<int> offsets = [];
+
   @override
   int takeTxId() => 0xF900;
 
@@ -125,6 +126,7 @@ class _ReplyChannel extends FakeTolerantChannel {
     Duration timeout = const Duration(seconds: 2),
   }) async {
     asked.add(StorageClient.unpadName(payload));
+    offsets.add(payload.length >= 12 ? uint32FromBytes(payload, 8) : 0);
     final reply = replies[math.min(asked.length - 1, replies.length - 1)];
     if (reply == null) throw StateError('the device did not answer');
     return reply;
@@ -191,7 +193,12 @@ void main() {
       );
     });
 
-    test('one send: the hole is reported, not re-burst', () async {
+    test('the hole is resumed at its own offset, and a device with no offset form '
+        'gets ONE whole re-request', () async {
+      // The 223-of-256 capture is what an old firmware answers: it ignores the 4 bytes after the
+      // name and repeats the same stream from fragment 0. The read asks for byte 12928 (fragment
+      // 202, the first hole), sees the answer start at fragment 0, says so once and re-reads the
+      // whole file a single time - never a loop of whole-file bursts.
       final channel = _ReplyChannel([_replay(truncated)]);
       installRequestChannel(channel);
       addTearDown(() => installRequestChannel(null));
@@ -201,31 +208,37 @@ void main() {
 
       expect(table, isNull, reason: 'a partial table is never data');
       expect(
-        channel.asked,
-        hasLength(1),
+        channel.offsets,
+        [0, 202 * 64, 0],
         reason:
-            'a reply that ARRIVED incomplete is not asked for again: the re-request '
-            'would be the whole file, into the ring that just dropped it',
+            'the re-request carried the first missing byte (12928), not 0; the device '
+            'answered from fragment 0, so the fallback asked for the whole file once',
+      );
+      expect(
+        channel.asked,
+        hasLength(3),
+        reason: 'one offset resume, one whole-file re-request, then it is reported',
       );
       expect(channel.asked, everyElement('.TABLE'));
-      expect(client.lastReadAttempts, 1);
+      expect(client.lastReadAttempts, 3);
+      expect(client.lastReadFailure, ReadFailure.fragmentHole);
       expect(
         client.lastReadError,
         contains('fragment 202 of 256 never arrived'),
+        reason: 'the hole is still named in the report',
       );
-      expect(client.lastReadError, contains('asked 1 time(s)'));
       expect(
         client.lastReadError,
-        contains('It was not asked again'),
-        reason: 'the sentence says why the read was not retried',
+        contains('no offset form'),
+        reason: 'the fallback is stated, not silent',
       );
+      expect(client.lastReadError, contains('fragment hole'));
     });
 
-    test('a stream cut at 200 of 256 is one send, naming the hole', () async {
+    test('a stream cut at 200 of 256 resumes at 12800 and is bounded', () async {
       // The card's fixture shape: the device's own 256-fragment table, with everything from
-      // fragment 200 on lost. Before this policy the read re-requested the WHOLE file three
-      // times (three 16 kB bursts at the ring that had just dropped 56 fragments); now it is
-      // one send, and the failure names the hole and the attempt count.
+      // fragment 200 on lost. The read asks for byte 12800 first; the fake - an old device -
+      // answers from fragment 0 again, which costs exactly one whole-file re-request.
       final cut = _replayFrames(_firstFragments(whole, 200));
       expect(cut.total, 256);
       expect(cut.chunks, hasLength(200));
@@ -241,19 +254,16 @@ void main() {
 
       expect(read.ok, isFalse);
       expect(read.partial, isTrue);
-      expect(
-        channel.asked,
-        hasLength(1),
-        reason: 'bounded attempts: exactly one',
-      );
-      expect(read.attempts, 1);
+      expect(read.failure, ReadFailure.fragmentHole);
+      expect(channel.offsets, [0, 200 * 64, 0]);
+      expect(read.attempts, 3, reason: 'bounded: the range budget plus the one fallback');
       expect(
         read.detail,
         contains(
           'fragment 200 of 256 never arrived (56 of 256 missing, 200 received)',
         ),
       );
-      expect(read.detail, contains('asked 1 time(s)'));
+      expect(read.detail, contains('asked 3 time(s)'));
     });
   });
 
@@ -305,28 +315,28 @@ void main() {
       expect(client.lastReadAttempts, StorageClient.readAttempts);
     });
 
-    test('the retry is the page\'s, on a quiet link - and it works', () async {
-      // The re-request is now the user's Try again (or the page's next refresh), not three
-      // bursts fired inside the failure. The read policy itself is unchanged in what it accepts.
+    test('the read heals the hole itself, on a link with no offset form', () async {
+      // A device that ignores the offset costs one whole-file re-request, and this fake answers
+      // the second read whole - so the read recovers without the user ever pressing Try again.
       final channel = _ReplyChannel([_replay(truncated), _replay(whole)]);
       installRequestChannel(channel);
       addTearDown(() => installRequestChannel(null));
 
       final client = StorageClient(deviceId: 1);
-      final first = await client.readFileTable();
-      expect(first, isNull);
-      expect(channel.asked, hasLength(1), reason: 'one send, then the failure');
+      final table = await client.readFileTable();
 
-      final second = await client.readFileTable();
+      expect(table, isNotNull, reason: 'the resumed read arrived whole');
+      expect(table, hasLength(32));
       expect(
-        second,
-        isNotNull,
-        reason: 'the deliberate second read arrived whole',
+        channel.offsets,
+        [0, 202 * 64],
+        reason:
+            'the re-request carried the first missing byte (12928), not 0 - and that '
+            'answer was the whole file, so no fallback re-read was owed',
       );
-      expect(channel.asked, hasLength(2), reason: 'one send per read');
-      expect(client.lastReadAttempts, 1);
+      expect(client.lastReadAttempts, 2);
       expect(client.lastReadError, isNull);
-      expect(second, hasLength(32));
+      expect(client.lastReadFailure, isNull);
     });
 
     test('the whole reply is the device\'s 32 files, LAY_1 included', () async {
@@ -353,7 +363,7 @@ void main() {
   });
 
   group('a file read', () {
-    test('a body that lost its tail is reported, never returned', () async {
+    test('a body that lost its tail is resumed, then healed', () async {
       final channel = _ReplyChannel([
         lay1Reply(loseTheLast: true),
         lay1Reply(),
@@ -362,19 +372,23 @@ void main() {
       addTearDown(() => installRequestChannel(null));
 
       final client = StorageClient(deviceId: 1);
-      final bytes = await client.readFile('LAY_1', size: 223);
-      expect(bytes, isNull, reason: 'a hole is never decoded as a layout');
-      expect(
-        channel.asked,
-        hasLength(1),
-        reason: 'one send: the tail is gone and a re-request is the whole file',
-      );
-      expect(client.lastReadAttempts, 1);
-      expect(client.lastReadError, contains('fragment 3 of 4 never arrived'));
+      final read = await client.readFileWhole('LAY_1', size: 223);
 
-      // The user's own retry is what recovers it, on a link that has settled.
-      final retried = await client.readFile('LAY_1', size: 223);
-      expect(retried, hasLength(223));
+      expect(
+        read.bytes,
+        isNotNull,
+        reason: 'the hole is asked for by offset: 192 is the lost fragment\'s first byte',
+      );
+      expect(read.bytes, hasLength(223));
+      expect(read.bytes, lay1Content());
+      expect(
+        channel.offsets,
+        [0, 3 * 64],
+        reason:
+            'the tail is resumed at byte 192, and that answer covered the file',
+      );
+      expect(read.attempts, 2);
+      expect(client.lastReadError, isNull);
     });
   });
 

@@ -256,5 +256,57 @@ void main() {
         [10, 20],
       );
     });
+
+    group('a range reply (a storage read that resumed at an offset)', () {
+      test('a tolerant stream may start at a non-zero fragment', () {
+        // firmware 559a340: a read that resumes at a content offset is answered over the range
+        // that CONTAINS it, and the reply keeps the file's own fragment numbering - 2 of 3,
+        // FLAG_START on 2. That is not a lost head, so the stream is kept.
+        final r = FragmentReassembler()..begin(_txId, tolerant: true);
+        final event = r.feed(
+          _txId,
+          _frag(_txId, 2, 3, data: [7, 7], start: true, stop: true),
+        );
+        final done = event as FragmentComplete;
+        expect(done.payload, [7, 7]);
+        expect(
+          done.startIndex,
+          2,
+          reason: 'the reply began at the file\'s third fragment',
+        );
+        expect(
+          done.missing,
+          isEmpty,
+          reason: 'fragments 0..1 were never part of this range',
+        );
+        expect(done.stopped, isTrue);
+        expect(done.partial, isFalse);
+      });
+
+      test('a hole inside a range is missing, counted from the range', () {
+        final r = FragmentReassembler()..begin(_txId, tolerant: true);
+        r.feed(_txId, _frag(_txId, 2, 5, data: [1], start: true));
+        final done =
+            r.feed(_txId, _frag(_txId, 4, 5, data: [3], stop: true))
+                as FragmentComplete;
+        expect(done.startIndex, 2);
+        expect(
+          done.missing,
+          [3],
+          reason: 'fragment 3 is the hole; fragments 0..1 were never asked for',
+        );
+      });
+
+      test('a STRICT stream still refuses to start at a non-zero fragment', () {
+        final r = FragmentReassembler()..begin(_txId);
+        final event = r.feed(_txId, _frag(_txId, 2, 3, data: [1]));
+        expect(event, isA<FragmentAbort>());
+        expect(
+          (event as FragmentAbort).reason,
+          'stream starts at fragment 2',
+          reason: 'a reader that cannot keep what arrived must not half-accept a range',
+        );
+      });
+    });
   });
 }

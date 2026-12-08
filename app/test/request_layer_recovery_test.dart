@@ -377,7 +377,7 @@ void main() {
 
   group('a reply that stops mid-stream', () {
     test(
-      'is closed by the stream watchdog and reported ONCE, naming the hole',
+      'is closed by the stream watchdog, resumed at the hole, then reported',
       () async {
         final transport = _StallingTransport()..fragments = 2;
         final manager = await _connected(transport);
@@ -391,22 +391,27 @@ void main() {
         final elapsed = DateTime.now().difference(started);
 
         expect(result.records, isNull, reason: 'a partial read is never data');
+        // This transport answers from fragment 0 whatever offset the request carried - a device
+        // with no offset form. So the resume at fragment 2's first byte is answered from 0 again,
+        // which costs exactly one whole-file re-request, and then the read is given up on. Every
+        // send is closed by the watchdog, not by the read deadline.
         expect(
           transport.frames,
-          hasLength(1),
-          reason: 'one send: a stream that started is not re-burst',
+          hasLength(3),
+          reason: 'the resume, the one whole-file re-request, and no more',
         );
-        expect(result.attempts, 1);
+        expect(result.attempts, 3);
         expect(result.detail, contains('fragment 2 of 4 never arrived'));
         expect(
           result.detail,
           contains('the stream stopped without its STOP frame'),
         );
+        expect(result.detail, contains('no offset form'));
         expect(
           elapsed,
-          lessThan(ConnectionManager.fragmentStallTimeout * 2),
+          lessThan(ConnectionManager.fragmentStallTimeout * 4),
           reason:
-              'closed by the stream watchdog, not by the 10 s read deadline',
+              'each send was closed by the stream watchdog, not by the 10 s read deadline',
         );
         await manager.disconnect();
       },

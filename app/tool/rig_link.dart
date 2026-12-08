@@ -404,6 +404,7 @@ class RigChannel implements RigLink, TolerantRequestChannel {
           :final missing,
           :final stopped,
           :final total,
+          :final startIndex,
         ):
           _stall.remove(txId)?.cancel();
           _tolerant.remove(txId);
@@ -416,6 +417,7 @@ class RigChannel implements RigLink, TolerantRequestChannel {
               missing: missing,
               stopped: stopped,
               total: total,
+              startIndex: startIndex,
             ),
           );
         case FragmentAbort(:final reason):

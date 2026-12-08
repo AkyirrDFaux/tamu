@@ -22,6 +22,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/fragment_reassembler.dart';
 import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/request_channel.dart';
+import 'package:tamuapp/core/types.dart' show uint32FromBytes;
 
 import 'support/fake_channel.dart';
 import 'package:tamuapp/core/storage_client.dart';
@@ -58,6 +59,9 @@ class _TableDevice extends FakeTolerantChannel {
   /// How many `.TABLE` reads the client sent (the retry policy's sends included).
   int tableSends = 0;
 
+  /// The content offset each `.TABLE` request carried (0 for the name-only form).
+  final List<int> offsets = [];
+
   @override
   Future<PacketResponse> answer(
     int targetId,
@@ -70,6 +74,7 @@ class _TableDevice extends FakeTolerantChannel {
       return PacketResponse(payload: const [], success: true, fail: false);
     }
     tableSends++;
+    offsets.add(payload.length >= 12 ? uint32FromBytes(payload, 8) : 0);
     switch (mode) {
       case _Mode.absent:
         // The firmware's answer for a name its file table does not carry: FLAG_FAIL, no payload.
@@ -354,7 +359,7 @@ void main() {
     expect(client.lastReadError, isNull);
   });
 
-  test('a partial table is sent once and never returned as data', () async {
+  test('a partial table is resumed, bounded, and never returned as data', () async {
     final device = _TableDevice(_Mode.hole, scriptTable);
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
@@ -364,15 +369,21 @@ void main() {
 
     expect(read.partial, isTrue);
     expect(read.ok, isFalse);
+    expect(read.failure, ReadFailure.fragmentHole);
     expect(
       device.tableSends,
-      1,
+      3,
       reason:
-          'a hole is reported, not re-burst: the re-request would be the whole file '
-          'into the ring that just dropped it',
+          'the hole is resumed at byte 64, this fake answers from fragment 0, and that '
+          'costs exactly one whole-file re-request before the failure is reported',
+    );
+    expect(
+      device.offsets,
+      [0, 64, 0],
+      reason: 'the resume carried the first missing byte, not 0',
     );
     expect(read.detail, contains('fragment 1 of 2 never arrived'));
-    expect(read.detail, contains('asked 1 time(s)'));
+    expect(read.detail, contains('asked 3 time(s)'));
   });
 
   test('a whole table decodes to the records, one send', () async {

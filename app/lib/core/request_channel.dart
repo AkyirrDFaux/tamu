@@ -89,6 +89,12 @@ class PacketResponse {
   /// The fragment count the stream declared (0 for a single-packet reply).
   final int total;
 
+  /// The fragment index the reply began at: 0 for a whole-file reply, the range's own index when
+  /// the device answered a read that resumed at an offset (`fragInfo.current` of the first
+  /// fragment, e.g. 40 of 73). A caller that asked for a range uses it to tell a device that
+  /// honours the offset from an old one that streamed the whole file from fragment 0.
+  final int startIndex;
+
   /// True when the reply arrived incomplete: a fragment never came, or the stream stopped
   /// before its STOP frame (the core's transmit ring drops whole frames under BLE
   /// back-pressure). Only a request sent with `tolerant: true` can complete this way in the app;
@@ -115,6 +121,7 @@ class PacketResponse {
     this.missing = const [],
     this.stopped = true,
     this.total = 0,
+    this.startIndex = 0,
   });
 
   /// A reply is accepted only when it is explicitly successful. A FAIL response (or a

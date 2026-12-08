@@ -92,6 +92,11 @@ class _RigChannel extends FakeTolerantChannel {
   final List<PacketResponse> table;
   final List<({ServiceType service, int cid, String name})> asked = [];
 
+  /// The content offset each `.TABLE` request carried, as the wire says it: 0 for the name-only
+  /// form. This fake replays captured replies whatever offset it is asked for, so a non-zero
+  /// offset here is a re-request that would have cost the whole file before firmware `559a340`.
+  final List<int> offsets = [];
+
   int _tableAsks = 0;
 
   int get tableAsks => _tableAsks;
@@ -112,6 +117,7 @@ class _RigChannel extends FakeTolerantChannel {
     final name = payload.length >= 8 ? StorageClient.unpadName(payload) : '';
     asked.add((service: ServiceType.storage, cid: cid, name: name));
     if (name == '.TABLE') {
+      offsets.add(payload.length >= 12 ? uint32FromBytes(payload, 8) : 0);
       final index = _tableAsks < table.length ? _tableAsks : table.length - 1;
       _tableAsks++;
       return table[index];
@@ -240,7 +246,7 @@ void main() {
       expect(channel.tableAsks, 1, reason: 'a whole reply is not re-requested');
     });
 
-    testWidgets('a truncated reply is one send, and Try again recovers it', (
+    testWidgets('a truncated reply is resumed at the hole, and the page heals it', (
       tester,
     ) async {
       tester.view.physicalSize = const Size(1000, 1800);
@@ -258,23 +264,18 @@ void main() {
       );
       await _settleRetries(tester);
 
-      // The BLE hole is reported, not re-burst: a second read of a 16 kB table would land in the
-      // ring that just dropped the fragments.
+      // The BLE hole is asked for by OFFSET now (firmware `559a340`): the re-request carries byte
+      // 12928, fragment 202's first byte, instead of the whole 16 kB table again into the ring
+      // that had just dropped 33 fragments. The rig's second answer is whole, so the read heals
+      // itself and the page shows the files.
       expect(
-        channel.tableAsks,
-        1,
-        reason:
-            'one send - the retry is the page\'s, not three inside the failure',
+        channel.offsets,
+        [0, 202 * 64],
+        reason: 'the re-request carried the first missing byte, not 0',
       );
-      expect(find.text('The file table could not be read'), findsOneWidget);
-
-      // The user's retry runs on a link that has had time to settle, and it works.
-      await tester.tap(find.text('Try again'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-
-      expect(channel.tableAsks, 2);
+      expect(channel.tableAsks, 2, reason: 'one send, one resume');
       expect(find.textContaining('LAY_1'), findsWidgets);
+      expect(find.text('The file table could not be read'), findsNothing);
     });
 
     testWidgets('a table that never completes ends in an error, not a list', (
@@ -295,10 +296,18 @@ void main() {
       );
       await _settleRetries(tester);
 
+      // This fake answers from fragment 0 whatever offset it is asked for - the shape of a device
+      // with no offset form. The resume at 12928 is answered that way, which costs exactly ONE
+      // whole-file re-request, and then the read is reported: never a loop of 16 kB bursts.
+      expect(
+        channel.offsets,
+        [0, 202 * 64, 0],
+        reason: 'resume at the hole, then the one whole-file re-request',
+      );
       expect(
         channel.tableAsks,
-        1,
-        reason: 'bounded attempts: a hole is reported once, never re-burst',
+        3,
+        reason: 'bounded: the resume, one fallback, and then the failure',
       );
       expect(find.text('The file table could not be read'), findsOneWidget);
       // The hole is named, and there is an action - never an empty directory.
@@ -306,6 +315,7 @@ void main() {
         find.textContaining('fragment 202 of 256 never arrived'),
         findsOneWidget,
       );
+      expect(find.textContaining('no offset form'), findsWidgets);
       expect(find.text('Try again'), findsOneWidget);
       expect(find.textContaining('LAY_1'), findsNothing);
     });

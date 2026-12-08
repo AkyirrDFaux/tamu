@@ -1028,6 +1028,7 @@ class ConnectionManager extends ChangeNotifier
           :final missing,
           :final stopped,
           :final total,
+          :final startIndex,
         ):
           _cancelFragmentStall(txId);
           completer.complete(
@@ -1039,6 +1040,7 @@ class ConnectionManager extends ChangeNotifier
               missing: missing,
               stopped: stopped,
               total: total,
+              startIndex: startIndex,
             ),
           );
         case FragmentAbort(:final reason):
@@ -1094,6 +1096,7 @@ class ConnectionManager extends ChangeNotifier
             // it rather than decode it (see StorageClient's read policy).
             stopped: false,
             total: truncated?.total ?? 0,
+            startIndex: truncated?.startIndex ?? 0,
           ),
         );
       } else if (!completer.isCompleted) {

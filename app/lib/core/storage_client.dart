@@ -70,10 +70,19 @@ class PlacedFile {
   /// How many gaps the reply had after the prefix - the bytes that are NOT in [bytes].
   final int holes;
 
+  /// The fragment index the placed run began at: 0 for a whole-file reply, the range's own index
+  /// for a read that resumed at an offset.
+  final int startIndex;
+
+  /// The file's whole fragment count as the reply declared it (0 for a single-packet reply).
+  final int total;
+
   const PlacedFile({
     required this.bytes,
     required this.fragmentsUsed,
     required this.holes,
+    this.startIndex = 0,
+    this.total = 0,
   });
 }
 
@@ -103,6 +112,50 @@ enum FileReadFault {
   final String label;
 }
 
+/// Why a read produced no bytes, named so that each case gets its own answer.
+///
+/// These are not interchangeable even though every one of them ends a read. A **queue timeout**
+/// means not one frame went out - the device was never asked, so nothing about the device is
+/// known and re-sending only spends the queue bound again. A **fragment hole** means the device
+/// answered and the link dropped part of the answer: asking again from the first missing byte is
+/// the right move, and asking for the whole file again is what used to make one lost fragment
+/// cost the entire body. A **missing STOP** means every fragment of the range arrived and only
+/// the terminator did not, so the answer is to ask for the LAST fragment, not the missing middle.
+/// A **no link** read never reached a device at all (unplugged, out of range).
+enum ReadFailure {
+  /// The link never gave the read a turn (`RequestQueueTimeout`): nothing was sent, so the
+  /// device was never asked. Answer: let the link drain, or find what is holding every slot.
+  queueTimeout('queue timeout'),
+
+  /// The request went out and the reply arrived with a fragment missing: the device sent the
+  /// range and the link dropped part of it. Answer: re-request from the first missing byte.
+  fragmentHole('fragment hole'),
+
+  /// Every fragment of the reply arrived but the stream ended without its STOP frame. Answer:
+  /// ask for the last fragment again - the bytes are in hand, the terminator is not.
+  stopMissing('stop missing'),
+
+  /// There is no link to the device: it was unplugged, went out of range, or never answered one.
+  /// Answer: reconnect; re-sending would only wait for the same absence.
+  noLink('no link'),
+
+  /// The request was sent and nothing came back within its deadline.
+  noReply('no reply'),
+
+  /// The reply was gap-free and STOP-terminated, yet shorter than the file the table records.
+  /// Nothing a fragment offset can recover: the device holds less than the record says.
+  shortBody('short body'),
+
+  /// The device answered FAIL - for a resume offset at or past the end of the file, a refusal of
+  /// the offset rather than a lost read.
+  refused('refused');
+
+  const ReadFailure(this.label);
+
+  /// The word a log line and a page use for this kind.
+  final String label;
+}
+
 /// One whole-file read: the bytes when the device sent them whole, otherwise WHY not.
 ///
 /// The single result type every page reads through - the Storage list, the Scripts page's
@@ -118,6 +171,10 @@ class FileRead {
   /// Null only when [bytes] is set.
   final FileReadFault? fault;
 
+  /// Which failure it was, named (see [ReadFailure]). Null when the read produced bytes, or for
+  /// the device's own "no such file" answer - that is data, not a failure.
+  final ReadFailure? failure;
+
   /// One sentence a page can show: what failed, naming the file and - for a [FileReadFault.partial]
   /// reply - the fragment index that never arrived. Null when the read is whole.
   final String? detail;
@@ -129,6 +186,7 @@ class FileRead {
     required this.name,
     this.bytes,
     this.fault,
+    this.failure,
     this.detail,
     this.attempts = 0,
   });
@@ -159,6 +217,10 @@ class FileTableRead {
   final List<FileRecord>? records;
   final FileReadFault? fault;
 
+  /// Which failure it was, named (see [ReadFailure]); null when the records arrived or the table
+  /// is legitimately absent.
+  final ReadFailure? failure;
+
   /// One sentence a page can show (which file, which fragment if the reply was short).
   final String? detail;
 
@@ -168,6 +230,7 @@ class FileTableRead {
   const FileTableRead({
     this.records,
     this.fault,
+    this.failure,
     this.detail,
     this.attempts = 0,
   });
@@ -337,7 +400,8 @@ class StorageClient {
   /// Three outcomes, kept apart: [FileTableRead.records] (whole), [FileTableRead.absent] (the
   /// device holds no `.TABLE` file, which is an empty filesystem and renders as an empty list), and
   /// [FileTableRead.failed] / [FileTableRead.partial] (an error with the reason in
-  /// [FileTableRead.detail], never an empty list).
+  /// [FileTableRead.detail], never an empty list). [FileTableRead.failure] names which failure it
+  /// was, so a queue timeout and a lost fragment are not reported as the same thing.
   Future<FileTableRead> readFileTableResult({
     void Function(int received, int total)? onProgress,
     bool Function()? isCancelled,
@@ -363,19 +427,20 @@ class StorageClient {
       );
     }
     if (read.fault != null) {
+      final failure = read.failure ?? ReadFailure.noReply;
       _recordReadFault(read, cid: 5, detail: read.fault!);
       lastReadError =
-          'The device could not send its file table: ${read.fault}. '
-          'It was asked $lastReadAttempts time(s).'
-          '${_notResentNote(read.kind)} '
+          'The device could not send its file table (${failure.label}): ${read.fault}. '
+          'It was asked $lastReadAttempts time(s). '
           'Try again, or move closer if the link is Bluetooth.';
       AppDiagnostics.log(
         'storage',
-        'file table: FAILED (${read.kind?.label ?? FileReadFault.failed.label}) '
-            '- ${lastReadError!}',
+        'file table: FAILED (${read.kind?.label ?? FileReadFault.failed.label}, '
+            '${failure.label}) - ${lastReadError!}',
       );
       return FileTableRead(
         fault: read.kind ?? FileReadFault.failed,
+        failure: failure,
         detail: lastReadError,
         attempts: lastReadAttempts,
       );
@@ -399,7 +464,13 @@ class StorageClient {
   Future<List<FileRecord>?> readFileTable() async =>
       (await readFileTableResult()).records;
 
-  /// Storage CID 5 for one file name, through whichever request the channel offers.
+  /// Storage CID 5 for one file name, from content byte [fromOffset].
+  ///
+  /// The payload is the 8-byte name and, once a read resumes, a `u32` little-endian content
+  /// offset at bytes 8..11 (firmware `559a340`: `PayloadLen` 12; a payload that stops at the name
+  /// is the old form and reads from byte 0). The device serves the fragment CONTAINING that byte
+  /// and keeps the file's own numbering in the reply. An offset of 0 sends the name alone, so a
+  /// first read stays byte-identical on the wire to what every device already serves.
   ///
   /// The app's connection implements [TolerantRequestChannel], which is what lets a 16 kB reply
   /// arrive at all when the link drops fragments, and it hands back the packet's SUCCESS/FAIL
@@ -413,8 +484,13 @@ class StorageClient {
   Future<PacketResponse> _readFileReply(
     RequestChannel channel,
     String name, {
+    int fromOffset = 0,
     void Function(int received, int total)? onProgress,
   }) async {
+    final request = <int>[
+      ...padName(name),
+      if (fromOffset > 0) ...uint32ToBytes(fromOffset),
+    ];
     // A long reply is a fragment stream: when the channel can say how many fragments the device
     // declared and how many have arrived, publish that while the reply is still being reassembled
     // (a 16 kB `.TABLE` is 256 fragments over BLE). Only this read's own reply counts - the
@@ -435,7 +511,7 @@ class StorageClient {
           deviceId,
           ServiceType.storage,
           5,
-          payload: padName(name),
+          payload: request,
           timeout: const Duration(seconds: 10),
         );
       }
@@ -443,7 +519,7 @@ class StorageClient {
         deviceId,
         ServiceType.storage,
         5,
-        payload: padName(name),
+        payload: request,
         timeout: const Duration(seconds: 10),
       );
       if (payload.isEmpty) {
@@ -455,25 +531,26 @@ class StorageClient {
     }
   }
 
-  /// How many times one whole-file read is SENT when the attempt ended in
-  /// [FileReadFault.failed]: the first attempt plus two re-sends.
+  /// How many times ONE RANGE of a whole-file read is sent before it is given up on: the first
+  /// send plus two re-sends, [readRetryBackoff] apart.
   ///
-  /// Storage CID 5 asks a file BY NAME and has no offset form, so a re-request is the whole file
-  /// again - there is nothing cheaper to retry. What is retried is [FileReadFault.failed]: the
-  /// send threw (the frame was lost, the link dropped mid-request), the reply carried no usable
-  /// file bytes, or NOTHING of the reply ever arrived. That last one is the HEAD of a reply and it
-  /// is the device's queue, not silence (`connection.dart` `fragmentStallTimeout`: the device
-  /// forwards one request at a time, so a read can sit behind up to eight of them or behind a 25 s
-  /// Save All), so it is bounded by the request deadline (10 s) and re-sent like any other failed
-  /// attempt.
-  ///
-  /// A reply that came back SHORT or with a HOLE is NOT re-sent - see [_readWhole]: it arrived
-  /// incomplete from the ring that just dropped it, and asking the same request again lands in the
-  /// same ring. That is the one shape that is reported rather than retried.
+  /// A range, not a file. Storage CID 5 takes a content offset (firmware `559a340`), so a
+  /// re-request is no longer the whole file: it starts at the first byte this read has not
+  /// received, and every attempt that brings NEW fragments starts a new range with a fresh
+  /// budget. That is what keeps one lost fragment in a 4639 B body (a 145-fragment file, 73
+  /// fragments now that a fragment is 64 bytes of content) from costing all 145 bytes of it,
+  /// while a range that keeps coming back with the same hole is still bounded.
   static const int readAttempts = 3;
 
-  /// The pause before each re-send; [readAttempts] - 1 entries. Short, because the failure it
-  /// recovers from is a lost frame on a link that is otherwise up.
+  /// The most sends one whole-file read may make in total, however many ranges it walks.
+  ///
+  /// [readAttempts] bounds a RANGE; this bounds the read. A file whose fragments keep being
+  /// dropped would otherwise spend three sends per fragment - 219 sends for a 4639 B body - and
+  /// a page would sit on the spinner for minutes.
+  static const int readMaxSends = 12;
+
+  /// The pause before each re-send of the same range; [readAttempts] - 1 entries. Short, because
+  /// the failure it recovers from is a lost frame on a link that is otherwise up.
   static const List<Duration> readRetryBackoff = [
     Duration(milliseconds: 200),
     Duration(milliseconds: 600),
@@ -481,27 +558,37 @@ class StorageClient {
 
   /// Reads one file whole, with the recovery policy.
   ///
-  /// An attempt fails when the reply lost a fragment, when its STOP frame never came, when the
-  /// placed bytes are shorter than [size], or when the request itself threw. Which of those is
-  /// re-sent depends on [kind]: a `partial` reply (a hole, a missing STOP, a short body - a stream
-  /// that STARTED and then stopped) is logged with the hole's index and returned after ONE send,
-  /// while a `failed` attempt (the request threw, its reply carried no file bytes, or nothing of it
-  /// ever arrived) is asked for again after the matching [readRetryBackoff] pause. After
-  /// [readAttempts] sends the last fault is returned and the caller surfaces it. This never waits
-  /// forever: every attempt is bounded by the request timeout, a stream that stops by the stream
-  /// watchdog, and a link whose slots are all taken by the queue bound (which is reported as a busy
-  /// link, not as a device that did not answer).
+  /// The read walks the file in RANGES. Every attempt asks from the first content byte not yet
+  /// in hand ([_readFileReply]'s `fromOffset`), and the bytes it brings are merged by the file's
+  /// own fragment index, so a hole anywhere in the file costs that fragment and not the file.
+  /// Which kind the attempt ended in decides what happens next ([ReadFailure]):
   ///
-  /// [kind] says which of the three cases the attempt ended in: `absent` is the device answering
-  /// FAIL with no bytes (the name is not in its file table) - a whole-file read does NOT retry
-  /// that, because the answer will be the same three times; `partial` is a reply that started and
-  /// lost a fragment / its STOP frame / its tail; `failed` is nothing usable at all.
+  ///   * `fragmentHole` - the reply carried the range but the link lost a fragment. Re-request
+  ///     from that fragment's first byte.
+  ///   * `stopMissing` - every fragment of the range arrived and the STOP frame did not. Ask for
+  ///     the file's LAST fragment again: the bytes are in hand, the terminator is not.
+  ///   * `noReply` - the send threw and nothing was placed. Re-send the same range.
+  ///   * `noLink` - the link is gone (unplugged mid-read). Reported as its own kind, not as a
+  ///     device that did not answer; the link's state is checked, not guessed.
+  ///   * `queueTimeout` - the link never gave the read a turn, so nothing was sent. The read ends
+  ///     here: re-sending spends the whole queue bound again for a queue that is still held.
+  ///   * `shortBody` / `refused` - gap-free but shorter than the record, or the device refused the
+  ///     resume offset. Nothing a fragment offset recovers; reported.
+  ///
+  /// An old firmware (or a bus-only node) has no offset form: it ignores the 4 bytes after the
+  /// name and streams from fragment 0, which the reply's own first index shows. That is answered
+  /// by ONE whole-file re-request - never a loop of them - and the log says so.
+  ///
+  /// Nothing here waits forever: every attempt is bounded by the request timeout, a stream that
+  /// stops is closed by the stream watchdog, [readAttempts] bounds a range, [readMaxSends] bounds
+  /// the read.
   Future<
     ({
       PacketResponse? reply,
       PlacedFile? placed,
       String? fault,
       FileReadFault? kind,
+      ReadFailure? failure,
       bool busy,
     })
   >
@@ -513,23 +600,35 @@ class StorageClient {
   }) async {
     lastReadAttempts = 0;
     lastReadError = null;
+    lastReadFailure = null;
     final channel = requestChannel;
     // A read that cannot go out is not retried: there is no link, and three timeouts would only
     // make the screen wait longer for the same sentence. (A link that DROPS mid-read is a failed
-    // attempt like any other - the request throws.)
+    // attempt like any other - the request throws, and the kind is read from the link's state.)
     if (channel == null || !channel.isConnected) {
+      lastReadFailure = ReadFailure.noLink;
       return (
         reply: null,
         placed: null,
         fault: 'there is no link to the device',
         kind: FileReadFault.failed,
+        failure: ReadFailure.noLink,
         busy: false,
       );
     }
+    final assembly = _ReadAssembly();
     PacketResponse? reply;
     String? fault;
     FileReadFault? kind;
-    for (var attempt = 1; attempt <= readAttempts; attempt++) {
+    ReadFailure? failure;
+    var sends = 0;
+    var rangeStart = 0;
+    var rangeAttempts = 0;
+    var fallbackUsed = false;
+    var wholeFallback = false;
+    var wholeAttempt = false;
+
+    while (true) {
       // A cancelled read sends nothing further: the page has stopped waiting and the user asked it
       // to stop, so only the attempt already in flight can still land.
       if (isCancelled?.call() ?? false) {
@@ -538,24 +637,109 @@ class StorageClient {
           placed: null,
           fault: 'the read was cancelled',
           kind: FileReadFault.failed,
+          failure: null,
           busy: false,
         );
       }
-      lastReadAttempts = attempt;
+      var offset = assembly.resumeOffset;
+      if (offset == null) {
+        // Nothing left to ask for. Either the file is whole, or it is gap-free but shorter than
+        // the record says - which no offset can recover.
+        if (!assembly.isWhole(size)) {
+          fault =
+              'only ${assembly.bytes.length} of $size byte(s) arrived '
+              '(${assembly.fragments} gap-free fragment(s))';
+          kind = FileReadFault.partial;
+          failure = ReadFailure.shortBody;
+        }
+        break;
+      }
+      if (wholeFallback) {
+        // The one whole-file re-request an old firmware gets.
+        offset = 0;
+        wholeFallback = false;
+        wholeAttempt = true;
+      }
+      if (offset != rangeStart) {
+        // A new range: its own budget, per the policy above.
+        rangeStart = offset;
+        rangeAttempts = 0;
+      }
+      if (rangeAttempts >= readAttempts || sends >= readMaxSends) {
+        // The budget for this range is spent. A reply that was whole for its own range but left
+        // the file short is still a hole: name where the read could not get past.
+        if (fault == null) {
+          final hole = assembly.firstMissing;
+          fault =
+              'the read could not get past byte $offset - ${assembly.summary()}'
+              '${hole == null ? '' : '; fragment $hole never arrived'}';
+          kind = FileReadFault.partial;
+          failure = hole == null
+              ? ReadFailure.stopMissing
+              : ReadFailure.fragmentHole;
+        }
+        AppDiagnostics.log(
+          'storage',
+          'read "$name": giving up at byte $offset after $rangeAttempts of '
+              '$readAttempts send(s) for this range ($sends send(s) in total) - '
+              '${failure?.label ?? 'no usable reply'}: $fault',
+        );
+        break;
+      }
+      if (rangeAttempts > 0) {
+        final index = rangeAttempts - 1 < readRetryBackoff.length
+            ? rangeAttempts - 1
+            : readRetryBackoff.length - 1;
+        await Future<void>.delayed(readRetryBackoff[index]);
+        if (isCancelled?.call() ?? false) {
+          return (
+            reply: reply,
+            placed: null,
+            fault: 'the read was cancelled',
+            kind: FileReadFault.failed,
+            failure: null,
+            busy: false,
+          );
+        }
+      }
+      rangeAttempts++;
+      sends++;
+      lastReadAttempts = sends;
       reply = null;
       fault = null;
       kind = null;
-      try {
-        reply = await _readFileReply(channel, name, onProgress: onProgress);
-      } on RequestQueueTimeout catch (error) {
-        // The link never gave this read a turn, so the device was never asked. Re-sending costs the
-        // whole queue bound again (5 s) for a queue that is still held by whatever was ahead of it,
-        // so the read ends here and says which of the two things happened: a busy link, not a
-        // device that did not answer.
+      failure = null;
+      if (sends > 1) {
+        // The line this policy exists for: which byte the re-request starts at, never 0 while a
+        // hole is open.
         AppDiagnostics.log(
           'storage',
-          'read "$name": never got a slot on the link: $error',
+          'read "$name": re-requesting from byte $offset '
+              '(fragment ${offset ~/ fragmentContentMax} of the file) after '
+              '${assembly.summary()}',
         );
+      }
+      // True for the send that carries the one whole-file re-request an old firmware gets, so its
+      // reply can be judged as that and not as another range.
+      final wholeReplyAttempt = wholeAttempt;
+      wholeAttempt = false;
+      try {
+        reply = await _readFileReply(
+          channel,
+          name,
+          fromOffset: offset,
+          onProgress: onProgress,
+        );
+      } on RequestQueueTimeout catch (error) {
+        // The link never gave this read a turn, so the device was never asked. Re-sending costs
+        // the whole queue bound again (5 s) for a queue that is still held by whatever was ahead
+        // of it, so the read ends here and says which of the two things happened: a busy link,
+        // not a device that did not answer.
+        AppDiagnostics.log(
+          'storage',
+          'read "$name": queue timeout at byte $offset - nothing was sent: $error',
+        );
+        lastReadFailure = ReadFailure.queueTimeout;
         return (
           reply: null,
           placed: null,
@@ -564,27 +748,97 @@ class StorageClient {
               '${error.limit} slots taken, nothing came free in '
               '${error.waited.inMilliseconds} ms), so this read was never sent',
           kind: FileReadFault.failed,
+          failure: ReadFailure.queueTimeout,
           busy: true,
         );
       } catch (error) {
+        // The send threw. A link that is GONE is its own kind and is NOT retried: an unplugged
+        // device will not come back inside the backoff, so three sends would only add a second of
+        // waiting to the same sentence. A link that is still up and simply did not answer is
+        // retried like any other failed attempt.
+        final up = channel.isConnected;
+        if (!up) {
+          lastReadFailure = ReadFailure.noLink;
+          fault = 'the device is no longer on the link ($error)';
+          AppDiagnostics.log(
+            'storage',
+            'read "$name": the link went away at byte $offset '
+                '(${ReadFailure.noLink.label}) - not retried: $error',
+          );
+          return (
+            reply: reply,
+            placed: null,
+            fault: fault,
+            kind: FileReadFault.failed,
+            failure: ReadFailure.noLink,
+            busy: false,
+          );
+        }
+        failure = ReadFailure.noReply;
         fault = 'the device did not answer ($error)';
         kind = FileReadFault.failed;
+        AppDiagnostics.log(
+          'storage',
+          'read "$name": the request for byte $offset failed '
+              '(${failure.label}) - $fault',
+        );
+        continue;
       }
-      PlacedFile? placed;
-      if (fault == null) {
-        final gap = reply!.gap;
-        if (gap != null) {
-          // A reply that carried NOT ONE fragment is a HEAD that was cut, not a hole in a stream:
-          // nothing of the answer arrived, so asking again is the same question once the link has
-          // had time to move, and it is retried below. A reply that STARTED and then stopped is
-          // the reported hole ([FileReadFault.partial]) and is never re-burst. The link's stream
-          // watchdog is armed by the first fragment that lands, so a head is normally closed by the
-          // request deadline instead - this branch is the shape for a channel that reports it.
-          fault = gap.message;
-          kind = gap.received == 0
-              ? FileReadFault.failed
-              : FileReadFault.partial;
-        } else if (!reply.ok && reply.payload.isEmpty && reply.chunks.isEmpty) {
+      final r = reply;
+      final rangeReply = r.chunks.isNotEmpty;
+      final gap = r.gap;
+      if (rangeReply || r.payload.isNotEmpty) assembly.add(r);
+      // A range reply may have closed the file outright - most obviously when the device ignored
+      // the offset and streamed the whole file. Then nothing is reported and nothing is retried:
+      // the bytes in hand are the file, whatever the request asked for.
+      final finished = assembly.resumeOffset == null && assembly.isWhole(size);
+
+      // An old firmware has no offset form: it ignores the 4 bytes after the name and streams the
+      // whole file from fragment 0. The reply's own first index says so - a range reply to a
+      // non-zero offset can never legitimately begin at the file's first fragment.
+      if (!finished && offset > 0 && rangeReply && r.chunks.first.index == 0) {
+        final asked = offset ~/ fragmentContentMax;
+        if (fallbackUsed) {
+          fault =
+              'the device answered the request for byte $offset from fragment 0 '
+              'again - it has no offset form'
+              '${gap == null ? '' : '; ${gap.message}'}';
+          kind = FileReadFault.partial;
+          failure = ReadFailure.fragmentHole;
+          AppDiagnostics.log('storage', 'read "$name": $fault');
+          break;
+        }
+        fallbackUsed = true;
+        wholeFallback = true;
+        AppDiagnostics.log(
+          'storage',
+          'read "$name": the device answered the request for byte $offset '
+              '(fragment $asked) from fragment 0 - it has no offset form; '
+              're-requesting the whole file once',
+        );
+        continue;
+      }
+
+      if (finished) {
+        // Whole: the loop's next turn finds nothing left to ask for.
+      } else if (gap != null && gap.received == 0) {
+        // A reply that carried NOT ONE fragment is a HEAD that was cut, not a hole in a stream:
+        // nothing of the answer arrived, so asking again is the same question once the link has
+        // had time to move. It shares the range's budget, like any other send.
+        fault = gap.message;
+        kind = FileReadFault.failed;
+        failure = ReadFailure.noReply;
+      } else if (gap != null) {
+        // Sent, and part of it lost. The bytes that arrived are already placed by index, so the
+        // next send starts at the first fragment still missing (or at the last fragment, when
+        // only the STOP frame is owed).
+        fault = gap.message;
+        kind = FileReadFault.partial;
+        failure = gap.missing.isNotEmpty
+            ? ReadFailure.fragmentHole
+            : ReadFailure.stopMissing;
+      } else if (!r.ok && !rangeReply && r.payload.isEmpty) {
+        if (offset == 0) {
           // The device's answer for a name its file table does not carry: FLAG_FAIL with no
           // payload and no fragment (firmware `Core/Services/Storage.h`, `BeginRead`). That is
           // DATA, not a lost read: the file is absent, the same answer three times over, and the
@@ -595,84 +849,86 @@ class StorageClient {
                 'bytes (1 send, not retried)',
           );
           return (
-            reply: reply,
+            reply: r,
             placed: null,
             fault: null,
             kind: FileReadFault.absent,
+            failure: null,
             busy: false,
           );
-        } else {
-          placed = placeFragments(reply);
-          if (placed == null || placed.bytes.isEmpty) {
-            fault = 'the reply carried no file bytes';
-            kind = FileReadFault.failed;
-          } else if (size != null && placed.bytes.length < size) {
-            // A gap-free fragment set can still come up short of the record's size when the
-            // device answered with a prefix of the file: same loss, same recovery.
-            fault =
-                'only ${placed.bytes.length} of $size byte(s) arrived '
-                '(${placed.fragmentsUsed} fragment(s))';
-            kind = FileReadFault.partial;
-          }
         }
+        // A resume offset at or past the file's size is refused the same way. That is a short
+        // body, never "the device holds no such file": the first send proved it has the file.
+        fault =
+            'the device refused to resume at byte $offset (FAIL, no bytes); '
+            '${assembly.bytes.length} byte(s) are in hand';
+        kind = FileReadFault.partial;
+        failure = ReadFailure.refused;
+      } else if (r.fail && rangeReply) {
+        // A flash read that fails mid-stream still ends the stream with FLAG_FAIL under this
+        // request's TRID: the fragments that did arrive are placed, and what is missing is a
+        // hole like any other.
+        final hole = assembly.firstMissing;
+        fault = hole == null
+            ? 'the device failed the read after '
+                  '${assembly.fragments} of ${assembly.total} fragment(s)'
+            : 'the device failed the read mid-stream: '
+                  '${gap?.message ?? 'the stream ended without its STOP frame'}';
+        kind = FileReadFault.partial;
+        failure = hole == null
+            ? ReadFailure.stopMissing
+            : ReadFailure.fragmentHole;
       }
-      if (fault == null) {
+      if (wholeReplyAttempt && fault != null) {
+        // The whole-file re-request an old firmware is given, and it still did not arrive whole.
+        // The card's rule is one: a device with no offset form is reported, not re-read again.
+        fault =
+            'the device has no offset form and the whole-file re-request did not '
+            'arrive whole either: $fault';
         AppDiagnostics.log(
           'storage',
-          'read "$name": complete on attempt $attempt/$readAttempts - '
-              '${_fragmentSummary(reply!)}',
+          'read "$name": no offset form, and the one whole-file re-request '
+              'failed too - ${failure?.label}: $fault',
         );
-        return (
-          reply: reply,
-          placed: placed,
-          fault: null,
-          kind: null,
-          busy: false,
-        );
+        break;
       }
-      if (kind == FileReadFault.partial) {
-        // A reply that ARRIVED with a hole is reported, not asked for again. Storage CID 5 asks a
-        // file BY NAME: there is no offset form to resume from, so a re-request is the WHOLE file
-        // again - and it lands in the same 24 KiB transmit ring that just dropped fragments,
-        // before that ring has drained. Three whole re-requests never recovered anything a quiet
-        // second would not, and a page that lists N files paid it per file. The retry is the
-        // page's Try again (or the next refresh), at the moment the user chooses, on a link that
-        // has had time to settle.
-        AppDiagnostics.log(
-          'storage',
-          'read "$name": attempt $attempt failed (${kind!.label}) - $fault; '
-              'not re-requested (an incomplete reply is reported, never re-burst)',
-        );
-        return (
-          reply: reply,
-          placed: null,
-          fault: fault,
-          kind: kind,
-          busy: false,
-        );
-      }
-      final more = attempt < readAttempts;
-      final wait = more ? readRetryBackoff[attempt - 1] : Duration.zero;
+      // Anything else is a whole reply for this range: the loop's next turn resumes at the hole,
+      // or finishes the file.
+    }
+    if (fault == null && assembly.isWhole(size)) {
+      final placed = assembly.placed(size: size);
       AppDiagnostics.log(
         'storage',
-        'read "$name": attempt $attempt/$readAttempts failed '
-            '(${kind?.label ?? FileReadFault.failed.label}) - $fault'
-            '${more ? '; re-requesting the whole file in '
-                      '${wait.inMilliseconds} ms' : '; giving up'}',
+        'read "$name": complete after $sends send(s) - ${_fragmentSummary(reply!)}, '
+            '${assembly.fragments} of ${assembly.total} fragment(s) in hand, '
+            '${placed.bytes.length} byte(s)',
       );
-      if (more) await Future<void>.delayed(wait);
+      return (
+        reply: reply,
+        placed: placed,
+        fault: null,
+        kind: null,
+        failure: null,
+        busy: false,
+      );
     }
-    return (reply: reply, placed: null, fault: fault, kind: kind, busy: false);
+    if (fault == null) {
+      // Defensive: every break out of the loop either finishes the file or sets a fault, so this
+      // is the shape a future edit would produce if it forgot one.
+      fault = 'the read stopped with ${assembly.summary()}';
+      kind = FileReadFault.partial;
+      failure = ReadFailure.fragmentHole;
+    }
+    lastReadFailure = failure;
+    return (
+      reply: reply,
+      placed: null,
+      fault: fault,
+      kind: kind,
+      failure: failure,
+      busy: false,
+    );
   }
-
-  /// Why a reply that came back short was not asked for again: the read has no offset form, so a
-  /// re-request is the whole file - back down the link that just failed to deliver it, whether it
-  /// delivered a hole or nothing at all.
-  static String _notResentNote(FileReadFault? kind) =>
-      kind == FileReadFault.partial
-      ? ' It was not asked again: this read has no offset form, so a re-request is the '
-            'whole file again, back down the link that just failed to deliver it.'
-      : '';
 
   /// `256 of 256 fragments, STOP received, 16384 byte(s)` - the shape a rig log quotes, so a
   /// run's fragment counts can be read against the reply they belong to.
@@ -695,6 +951,7 @@ class StorageClient {
       PlacedFile? placed,
       String? fault,
       FileReadFault? kind,
+      ReadFailure? failure,
       bool busy,
     })
     read, {
@@ -748,7 +1005,8 @@ class StorageClient {
     }
     if (byIndex.isEmpty) return null;
     final out = <int>[];
-    var index = 0;
+    final start = byIndex.keys.reduce((a, b) => a < b ? a : b);
+    var index = start;
     while (byIndex.containsKey(index)) {
       out.addAll(byIndex[index]!);
       index++;
@@ -761,15 +1019,29 @@ class StorageClient {
       if (i > index && i != previous + 1) runs++;
       previous = i;
     }
-    return PlacedFile(bytes: out, fragmentsUsed: index, holes: runs);
+    return PlacedFile(
+      bytes: out,
+      fragmentsUsed: index - start,
+      holes: runs,
+      startIndex: start,
+      total: response.total,
+    );
   }
 
   /// How many times the last whole-file read was sent (1 = it arrived whole first time).
   int lastReadAttempts = 0;
 
+  /// Which kind the last whole-file read failed with, when it did (see [ReadFailure]): a queue
+  /// timeout, a lost fragment, a missing STOP frame and an unplugged device need different
+  /// answers, and this is where a page or a log line reads which one happened. Null when the read
+  /// produced bytes or the device answered "no such file".
+  ReadFailure? lastReadFailure;
+
   /// Why the last whole-file read did not produce a complete file, in one sentence a page can
-  /// show - null when it did. A truncated reply is never rendered as data: it is reported after
-  /// one send, a request that threw after [readAttempts], and only then does this get a value.
+  /// show - null when it did. A truncated reply is never rendered as data: the read resumes at the
+  /// first missing byte, and only when the range budget ([readAttempts] sends) or the read's own
+  /// bound ([readMaxSends]) is spent does this get a value - after which [lastReadFailure] names
+  /// the kind.
   String? lastReadError;
 
   /// Parses 16-byte file-table records. Unwritten entries are all 0xFF and terminate the
@@ -892,18 +1164,20 @@ class StorageClient {
       );
     }
     if (read.fault != null) {
+      final failure = read.failure ?? ReadFailure.noReply;
       _recordReadFault(read, cid: 5, detail: read.fault!);
       lastReadError =
-          'Could not read "$name": ${read.fault}. '
+          'Could not read "$name" (${failure.label}): ${read.fault}. '
           'It was asked $lastReadAttempts time(s); try again.';
       AppDiagnostics.log(
         'storage',
-        'read "$name": FAILED (${read.kind?.label ?? FileReadFault.failed.label}) '
-            '- ${lastReadError!}',
+        'read "$name": FAILED (${read.kind?.label ?? FileReadFault.failed.label}, '
+            '${failure.label}) - ${lastReadError!}',
       );
       return FileRead(
         name: name,
         fault: read.kind ?? FileReadFault.failed,
+        failure: failure,
         detail: lastReadError,
         attempts: lastReadAttempts,
       );
@@ -1020,5 +1294,120 @@ class StorageClient {
   static String _tempName(String name) {
     final base = name.length <= 7 ? name : name.substring(0, 7);
     return '~$base';
+  }
+}
+
+/// The bytes one file read has in hand, merged across attempts by the file's own fragment index.
+///
+/// A storage read is answered over RANGES now (firmware `559a340`): a reply may begin at fragment
+/// 40 of 73 and carry only the fragments from there, and the next attempt continues wherever the
+/// hole is. Fragment `i` always carries content bytes `[i*64, (i+1)*64)` whatever offset the
+/// request asked for, so the parts merge by index; the lowest index not in hand is both the hole
+/// and the byte a resume must start from.
+///
+/// The assembled bytes are only ever handed to a caller when [isWhole]: a body with a hole in it
+/// is a list of zeros where the hole was, never a file.
+class _ReadAssembly {
+  static const int stride = StorageClient.fragmentContentMax;
+  static const int nameLength = StorageClient.nameLength;
+
+  /// The content bytes placed so far. Short or holey until the read is whole - never returned.
+  final List<int> bytes = <int>[];
+
+  final Set<int> _have = <int>{};
+
+  /// The file's whole fragment count as the device declared it (0 before the first reply).
+  int total = 0;
+
+  bool _stopSeen = false;
+
+  /// How many of the file's fragments are in hand.
+  int get fragments => _have.length;
+
+  /// The lowest fragment index this read has not received, or null when it has them all.
+  int? get firstMissing {
+    for (var i = 0; i < total; i++) {
+      if (!_have.contains(i)) return i;
+    }
+    return null;
+  }
+
+  /// Where the next request must start, or null when there is nothing left to ask for.
+  ///
+  /// A hole is its first missing fragment's first byte; a range whose fragments all arrived but
+  /// whose STOP frame did not is the file's LAST fragment; a file with every fragment and its
+  /// STOP is done.
+  int? get resumeOffset {
+    if (total == 0) return 0; // nothing has arrived yet: ask from the start
+    final hole = firstMissing;
+    if (hole != null) return hole * stride;
+    return _stopSeen ? null : (total - 1) * stride;
+  }
+
+  /// True when the file's bytes are all in hand AND the reply that closed the last one ended on
+  /// its STOP frame. [size], when the file table knows it, is the record's own check: a gap-free
+  /// reply can still be shorter than the file the table describes.
+  bool isWhole(int? size) =>
+      total > 0 &&
+      _have.length >= total &&
+      _stopSeen &&
+      (size == null || bytes.length >= size);
+
+  /// Places every fragment the reply carried, by its own index. A single-packet reply carries no
+  /// fragmentation info at all, so it is the whole body from byte 0.
+  void add(PacketResponse reply) {
+    if (reply.chunks.isEmpty) {
+      if (total == 0) total = 1;
+      _place(0, StorageClient.stripFragmentNames(reply.payload));
+      if (reply.stopped) _stopSeen = true;
+      return;
+    }
+    if (reply.total > total) total = reply.total;
+    for (final chunk in reply.chunks) {
+      if (chunk.body.length < nameLength) continue;
+      _place(chunk.index, chunk.body.sublist(nameLength));
+    }
+    // Only a STOP that closes the FILE's last fragment finishes it; a STOP on fragment 62 of 73
+    // is a stream that ended early and is reported, not accepted.
+    if (reply.stopped && reply.chunks.last.index >= total - 1) _stopSeen = true;
+  }
+
+  void _place(int index, List<int> content) {
+    final at = index * stride;
+    final end = at + content.length;
+    // A growable int list cannot grow through `length =` (the padding is a null a non-nullable
+    // element type cannot hold), and 0 is a byte a hole may legitimately hold later - `_have` is
+    // what says whether an index is really in hand.
+    if (bytes.length < end) {
+      bytes.addAll(List<int>.filled(end - bytes.length, 0));
+    }
+    bytes.setAll(at, content);
+    _have.add(index);
+  }
+
+  /// `41 of 73 fragment(s), 2624 byte(s), first hole at fragment 40 (byte 2560)` - the shape a log
+  /// line quotes, so a resume can be read against the replies it came from.
+  String summary() {
+    if (total == 0) return 'nothing received yet';
+    final hole = firstMissing;
+    if (hole != null) {
+      return '$fragments of $total fragment(s), ${bytes.length} byte(s), '
+          'first hole at fragment $hole (byte ${hole * stride})';
+    }
+    return '$fragments of $total fragment(s), ${bytes.length} byte(s), '
+        '${_stopSeen ? 'STOP received' : 'no STOP frame yet'}';
+  }
+
+  /// The read's result once [isWhole] holds.
+  PlacedFile placed({int? size}) {
+    var content = bytes;
+    if (size != null && content.length > size) content = content.sublist(0, size);
+    return PlacedFile(
+      bytes: content,
+      fragmentsUsed: _have.length,
+      holes: total - _have.length,
+      startIndex: 0,
+      total: total,
+    );
   }
 }
