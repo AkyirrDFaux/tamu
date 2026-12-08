@@ -180,6 +180,13 @@ void main() {
     // `akyirr_setup_rewrite.json` slot 3: Brightness regulation. Its rows are NAMED by that
     // archive (`Iris fill`, `Background fill`, ...), so those are the names the text states -
     // still no placeholder - and it carries the local calls and the colour keys.
+    //
+    // The card asks for `@Right_Eye.3.Colour_1`, which is the ADDRESS the archive's own source
+    // text writes for this store (`@Right_Eye.3.Colour_1 = colour(0, 140, 0, 255)`). The view
+    // prints the same address by the name the body's description block records for it - one
+    // address, two spellings: `@Right_Eye.3.Colour_1` when the register names no row (the first
+    // test in this file is that form), `@Right_Eye.Iris_fill.Colour_1` when it does. Neither is
+    // a placeholder; the plain `3` would be the address printed by a body that carries no name.
     final body = _bodyOf(
       setup
           .akyirrScripts()
@@ -193,10 +200,49 @@ void main() {
     // ignore: avoid_print
     print('--- akyirr slot 3 (Brightness regulation):\n$text');
     expect(text, contains('@Right_Eye.Iris_fill.Colour_1'));
+    expect(
+      text,
+      contains('@Right_Eye.Iris_fill.Colour_1 = colour(0, 140, 0, 255)'),
+    );
     expect(text, contains('fn paintRight('));
     expect(text, contains('paintRight('));
     expect(text, contains('colour('));
     expect(text, isNot(contains('block1008')));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the Lid timer body is recovered as the language it was written in', (
+    tester,
+  ) async {
+    // The card's named body: "akyirr slot 3 (`Lid timer`)" is the third document of the archive
+    // (slot index 2), and it is the one that carries all three things asked for - a dictionary
+    // key, `time()`, and a local `place(...)` call. Its rows are NAMED by that archive, so the
+    // text states `@Right_Eye.Lid_mask.Position` rather than a numeric row: the name the
+    // register stores, never a placeholder. No `k0`, `c0`, `block1008` or `@1008.0`.
+    final script = setup
+        .akyirrScripts()
+        .firstWhere((s) => s.function == 'Lid timer');
+    final body = _bodyOf(
+      script.text,
+      setup.akyirrFields(),
+      slot: script.slot,
+    );
+    expect(body.decompiled.offered, isTrue, reason: body.decompiled.summaryLine);
+    await _pump(tester, body, const Size(900, 2400));
+
+    final text = _recoveredText(tester);
+    // ignore: avoid_print
+    print('--- akyirr slot ${script.slot} (${script.function}):\n$text');
+    expect(text, contains('@Right_Eye.Lid_mask.Position'));
+    expect(text, contains('@Left_Eye.Lid_mask.Position'));
+    expect(text, contains('time()'));
+    expect(text, contains('fn place('));
+    expect(text, contains('place('));
+    expect(text, isNot(contains('block1008')));
+    expect(text, isNot(contains('@1008.0')));
+    expect(text, isNot(contains('k0')));
+    expect(text, isNot(contains('c0')));
+    expect(find.text('Recovered source'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
