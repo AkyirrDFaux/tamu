@@ -179,6 +179,12 @@ class PacketFrame {
   /// Builds a single-packet frame (START|STOP set, default priority). Requests carry
   /// REQACK: several services (System/Dynamic Memory) respond only when it is set.
   /// Set [requestFrag] if THIS REQUEST PACKET is a fragment (carries 4-byte frag info).
+  ///
+  /// [startFrame] false leaves FLAG_START off. One service reads that bit as more than framing:
+  /// Storage CID 6 (Docs/Services/Storage.md "File Ranges and Streams") takes a packet with
+  /// FLAG_START - and no fragment information - as the OPEN of a write stream, and every packet
+  /// after it as a fragment, which carries FLAG_FRAG and not FLAG_START. A fragment that carried
+  /// both would be two shapes at once, and firmware `b6560cf` refuses it rather than guess.
   factory PacketFrame.single({
     required int targetId,
     required int srvTarget,
@@ -186,10 +192,11 @@ class PacketFrame {
     required bool response,
     List<int> payload = const [],
     bool requestFrag = false,
+    bool startFrame = true,
   }) {
     return PacketFrame(
       flags:
-          flagStart |
+          (startFrame ? flagStart : 0) |
           flagStop |
           flagReqAck |
           (response ? flagType : 0) |

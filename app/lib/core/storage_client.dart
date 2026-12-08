@@ -157,6 +157,87 @@ enum ReadFailure {
   final String label;
 }
 
+/// Why a bounded WRITE (an opened CID-6 stream) did not land, named so each case gets its own
+/// answer - for the same reason [ReadFailure] exists.
+enum WriteFailure {
+  /// The device does not state [Capability.storageRange], so it has no OPEN packet: its only write
+  /// stream starts at byte 0 and runs to the file's own end. A bounded write cannot name its range
+  /// there, so nothing is sent. The whole-file writer ([StorageClient.writeFile]) is that path.
+  noRangeForm('no range form'),
+
+  /// There is no link to the device (unplugged, out of range). Not retried.
+  noLink('no link'),
+
+  /// The link never gave a packet a turn: nothing was sent, so the device was never asked.
+  queueTimeout('queue timeout'),
+
+  /// A packet was sent and nothing came back within its deadline. A fragment is idempotent at the
+  /// device (a re-sent sequence is acknowledged again, not written twice), so this one is retried.
+  noReply('no reply'),
+
+  /// The device answered FLAG_FAIL: the file is missing, the offset is past its end, another
+  /// stream is still unfinished, or the fragment was out of order.
+  refused('refused'),
+
+  /// The device acknowledged a sequence this write had not reached, so it is at a different byte
+  /// of the stream and continuing would write the rest at the wrong offset.
+  unacked('unacknowledged'),
+
+  /// The range was opened and only part of it was written before a fragment failed; whatever was
+  /// written stays inside the range (that bound holds on the device), but the range is neither the
+  /// old bytes nor the new ones.
+  partial('partially written');
+
+  const WriteFailure(this.label);
+
+  /// The word a log line and a page use for this kind.
+  final String label;
+}
+
+/// One bounded write's outcome: the range it named and how far it got.
+class FileWriteResult {
+  /// The file as asked for (unpadded).
+  final String name;
+
+  /// The content byte the range began at.
+  final int offset;
+
+  /// How many bytes the open packet declared, and therefore the whole of what this write may
+  /// touch. Zero for a refusal that never reached the device.
+  final int length;
+
+  /// Null when the range was written.
+  final WriteFailure? failure;
+
+  /// One sentence: what failed and where, or null when the range landed. A page shows this
+  /// instead of claiming a write that only half happened.
+  final String? detail;
+
+  /// How many fragments the range took.
+  final int fragments;
+
+  /// How many CID-6 packets were sent (the open included).
+  final int sends;
+
+  const FileWriteResult({
+    required this.name,
+    required this.offset,
+    required this.length,
+    this.failure,
+    this.detail,
+    this.fragments = 0,
+    this.sends = 0,
+  });
+
+  bool get ok => failure == null;
+
+  @override
+  String toString() => ok
+      ? 'FileWriteResult("$name", $length byte(s) at $offset, $sends send(s))'
+      : 'FileWriteResult("$name", $length byte(s) at $offset, '
+            '${failure!.name}: $detail)';
+}
+
 /// One whole-file read: the bytes when the device sent them whole, otherwise WHY not.
 ///
 /// The single result type every page reads through - the Storage list, the Scripts page's
@@ -247,6 +328,15 @@ class FileTableRead {
   List<FileRecord> get recordsOrEmpty => records ?? const <FileRecord>[];
 }
 
+/// How far one opened write range got: the failure (null when the range landed), the sentence that
+/// says where it stopped, and the counts a log line quotes.
+typedef _WriteRun = ({
+  WriteFailure? failure,
+  String? detail,
+  int fragments,
+  int sends,
+});
+
 class StorageClient {
   final int deviceId;
 
@@ -281,6 +371,7 @@ class StorageClient {
     List<int> payload = const [],
     Duration? timeout,
     bool requestFrag = false,
+    bool startFrame = true,
   }) => serviceRequest(
     deviceId,
     ServiceType.storage,
@@ -291,6 +382,7 @@ class StorageClient {
     // legitimately exceed the default transaction timeout.
     defaultTimeout: const Duration(seconds: 6),
     requestFrag: requestFrag,
+    startFrame: startFrame,
     tag: 'storage',
     trace: trace,
   );
@@ -1324,8 +1416,396 @@ class StorageClient {
   /// file's own, already-programmed area, and flash only programs 1s to 0s - so the write answers
   /// success and leaves `new & old` on the device. The evidence and the firmware gap it needs
   /// (an erase-the-file's-area / replace-in-place command) are recorded on [resizeFile].
+  ///
+  /// The stream itself is the OLDER shape - `[frag info][name][content]`, whose fragment 0 opens
+  /// the stream at byte 0 (B12). That is deliberate (card t_9443bce6): it is what every firmware
+  /// serves, and it leaves the device with no opened stream to be stuck in. An OPENED stream
+  /// (`[Name][Offset][Length]` + name-less fragments) that is abandoned mid-range blocks the
+  /// device's next open until its range completes, and the firmware has no abort for it - so the
+  /// opened form is used only where the range itself is the point, by [writeFileRange].
   Future<bool> writeFile(String name, List<int> bytes) =>
       _stageAndSwap(name, bytes);
+
+  /// How many times ONE fragment of an opened write is sent before the write is given up on: a
+  /// fragment is idempotent at the device (a re-sent sequence is acknowledged again and not
+  /// written a second time), so a lost acknowledgement costs one re-send, not the range.
+  static const int writeFragmentAttempts = 3;
+
+  /// The pause before a write fragment's re-send. Short: the failure it recovers from is a lost
+  /// acknowledgement on a link that is otherwise up.
+  static const Duration writeRetryBackoff = Duration(milliseconds: 200);
+
+  /// Writes [bytes] into [name] at content byte [offset], and touches no byte outside that range.
+  ///
+  /// This is the RANGE form of a write (Docs/Services/Storage.md, "File Ranges and Streams"): the
+  /// first packet OPENS the stream and is `[Name 8][Offset u32][Length u32]` with no fragment
+  /// information and no content, and every packet after it is a fragment `[frag info][content]`
+  /// with NO name - the stream is the open's TRID. `Length` is `bytes.length`, so the range is
+  /// named once and the device refuses (FLAG_FAIL, logged) any fragment that would carry content
+  /// past it: the bound is enforced on both ends, not merely intended on this one.
+  ///
+  /// Only a device that states [Capability.storageRange] can be asked. The older form has no open
+  /// packet - its fragment 0 opens the stream at byte 0 and runs to the file's own end - so a
+  /// bounded write there is refused with [WriteFailure.noRangeForm] and NOTHING is sent; the
+  /// whole-file rewrite is [writeFile].
+  ///
+  /// Two limits this does not hide:
+  ///
+  ///   * Flash only programs 1s to 0s, and a CID-6 fragment is written straight over the file's
+  ///     live area with nothing erased in front of it (see [resizeFile]). A bounded write is
+  ///     therefore only sound when the new bytes CLEAR bits the old bytes hold - which is what a
+  ///     format's in-place field update does. Different bytes need the file rewritten through
+  ///     [writeFile].
+  ///   * A stream that was opened and lost its link cannot be aborted from this side (the firmware
+  ///     has no command for it), so an unfinished open blocks the next open until its range is
+  ///     complete. While the link is up, a failed fragment DRAINS the rest of its own range to
+  ///     release the stream; what it wrote stays inside the range it named, and [FileWriteResult]
+  ///     says how far it got instead of claiming nothing happened.
+  Future<FileWriteResult> writeFileRange(
+    String name,
+    int offset,
+    List<int> bytes,
+  ) async {
+    if (offset < 0) {
+      return FileWriteResult(
+        name: name,
+        offset: offset,
+        length: bytes.length,
+        failure: WriteFailure.refused,
+        detail: 'a range cannot begin before byte 0',
+      );
+    }
+    if (bytes.isEmpty) {
+      return FileWriteResult(
+        name: name,
+        offset: offset,
+        length: 0,
+        failure: WriteFailure.refused,
+        detail:
+            'a range of no bytes names nothing: the open packet reads Length 0 as '
+            '"to the end of the file", so an empty bounded write cannot be stated',
+      );
+    }
+    if (!hasStorageRange) {
+      // One line: this refusal is the answer to the caller's request, so it is said per call
+      // (the read path's once-per-client note is about a lost fragment costing the whole file,
+      // which is a different sentence and would double this one).
+      final detail =
+          'the device does not state the storage range form '
+          '(capabilities 0x${capabilities.toRadixString(16)}), so it has no open packet: '
+          'a bounded write cannot name its range (rewrite the file with writeFile instead)';
+      AppDiagnostics.log('storage', 'write "$name": $detail');
+      return FileWriteResult(
+        name: name,
+        offset: offset,
+        length: bytes.length,
+        failure: WriteFailure.noRangeForm,
+        detail: detail,
+      );
+    }
+    final open = await _openWrite(name, offset, bytes.length);
+    if (open.failure != null) {
+      return FileWriteResult(
+        name: name,
+        offset: offset,
+        length: bytes.length,
+        failure: open.failure,
+        detail: open.detail,
+        sends: 1,
+      );
+    }
+    final run = await _writeOpenedRange(name, offset, bytes);
+    final result = FileWriteResult(
+      name: name,
+      offset: offset,
+      length: bytes.length,
+      failure: run.failure,
+      detail: run.detail,
+      fragments: run.fragments,
+      sends: run.sends + 1,
+    );
+    if (result.ok) {
+      AppDiagnostics.log(
+        'storage',
+        'write "$name": range byte $offset..${offset + bytes.length} '
+        '(${bytes.length} B) written in ${run.fragments} fragment(s): the open named the '
+        'length, so nothing outside it was touched',
+      );
+    }
+    return result;
+  }
+
+  /// Sends the OPEN packet of an opened write: `[Name 8][Offset u32][Length u32]`, no fragment
+  /// information and no content.
+  ///
+  /// The packet's flags come from the link's own request builder: `PacketFrame.single` sets
+  /// FLAG_START and FLAG_REQACK on a single request and FLAG_FRAG only when the caller asks for a
+  /// fragment - which is exactly the firmware's test for an open (`FLAG_START` set, `FLAG_FRAG`
+  /// clear). The device acknowledges the open with FLAG_SUCCESS, and refuses it with FLAG_FAIL
+  /// when the file is missing, the offset is past its end, or another stream is unfinished.
+  Future<({WriteFailure? failure, String? detail})> _openWrite(
+    String name,
+    int offset,
+    int length,
+  ) async {
+    final packet = await _writePacket(
+      [...padName(name), ...uint32ToBytes(offset), ...uint32ToBytes(length)],
+      fragment: false,
+    );
+    if (packet.failure != null) {
+      AppDiagnostics.log(
+        'storage',
+        'write "$name": open of byte $offset length $length failed '
+        '(${packet.failure!.label}): ${packet.detail}',
+      );
+      return (failure: packet.failure, detail: packet.detail);
+    }
+    AppDiagnostics.log(
+      'storage',
+      'write "$name": opened byte $offset length $length (FLAG_START, no fragment '
+      'info, no content)',
+    );
+    return (failure: null, detail: null);
+  }
+
+  /// One CID-6 packet: the open ([fragment] false) or a fragment of an opened stream.
+  ///
+  /// The SUCCESS/FAIL flag is what discriminates a verdict from a lost frame: FLAG_FAIL is
+  /// [WriteFailure.refused] and is not retried, while a packet that never came back is
+  /// [WriteFailure.noReply] (or [WriteFailure.noLink] when the link itself went away).
+  ///
+  /// The OPEN keeps FLAG_START (the link's builder sets it on every single packet) and the
+  /// FRAGMENT leaves it off ([PacketFrame.single]'s `startFrame`): firmware `b6560cf` reads
+  /// FLAG_START with no fragment information as the open and refuses a packet that is both,
+  /// so a fragment must be FLAG_FRAG and not FLAG_START.
+  Future<({PacketResponse? reply, WriteFailure? failure, String? detail})>
+  _writePacket(List<int> payload, {required bool fragment}) async {
+    final link = requestChannel;
+    if (link == null) {
+      return (
+        reply: null,
+        failure: WriteFailure.noLink,
+        detail: 'there is no link to the device',
+      );
+    }
+    try {
+      final reply = await link.requestWithFlags(
+        deviceId,
+        ServiceType.storage,
+        6,
+        payload: payload,
+        timeout: const Duration(seconds: 6),
+        requestFrag: fragment,
+        startFrame: !fragment,
+      );
+      if (reply.fail) {
+        trace.refused(
+          deviceId,
+          service: ServiceType.storage,
+          cid: 6,
+          payload: reply.payload,
+        );
+        return (
+          reply: reply,
+          failure: WriteFailure.refused,
+          detail:
+              'the device refused the ${fragment ? 'fragment' : 'open'} '
+              '(FLAG_FAIL)',
+        );
+      }
+      return (reply: reply, failure: null, detail: null);
+    } on RequestQueueTimeout catch (error) {
+      return (
+        reply: null,
+        failure: WriteFailure.queueTimeout,
+        detail:
+            'the link was busy holding other requests (${error.inFlight} of '
+            '${error.limit} slots taken), so this packet was never sent',
+      );
+    } catch (error) {
+      if (!link.isConnected) {
+        return (
+          reply: null,
+          failure: WriteFailure.noLink,
+          detail: 'the device is no longer on the link ($error)',
+        );
+      }
+      return (
+        reply: null,
+        failure: WriteFailure.noReply,
+        detail: 'the device did not answer ($error)',
+      );
+    }
+  }
+
+  /// The fragments of an opened range, numbered by the FILE's own fragment index so a fragment
+  /// index means the same bytes here as in a read.
+  Future<_WriteRun> _writeOpenedRange(
+    String name,
+    int offset,
+    List<int> bytes,
+  ) async {
+    final first = offset ~/ fragmentContentMax;
+    final fragments = (bytes.length + fragmentContentMax - 1) ~/ fragmentContentMax;
+    var sends = 0;
+    var written = 0;
+    WriteFailure? failed;
+    String? failedDetail;
+    var failedIndex = 0;
+    for (var i = 0; i * fragmentContentMax < bytes.length; i++) {
+      final at = i * fragmentContentMax;
+      final end = (at + fragmentContentMax > bytes.length)
+          ? bytes.length
+          : at + fragmentContentMax;
+      final index = first + i;
+      final payload = <int>[
+        ...writeFragInfo(index, 0xFFFF),
+        ...bytes.sublist(at, end),
+      ];
+      WriteFailure? failure;
+      String? detail;
+      for (var attempt = 0; attempt < writeFragmentAttempts; attempt++) {
+        if (attempt > 0) {
+          await Future<void>.delayed(writeRetryBackoff);
+          AppDiagnostics.log(
+            'storage',
+            'write "$name": re-sending fragment $index at byte ${offset + at} '
+            '(${failure?.label})',
+          );
+        }
+        final packet = await _writePacket(payload, fragment: true);
+        sends++;
+        failure = packet.failure;
+        detail = packet.detail;
+        if (failure == null) {
+          final body = packet.reply!.payload;
+          if (body.length < 2) {
+            final said =
+                'the device answered fragment $index with ${body.length} '
+                'byte(s), not the u16 sequence it accepted';
+            trace.unusable(
+              deviceId,
+              service: ServiceType.storage,
+              cid: 6,
+              payload: body,
+              detail: said,
+            );
+            failure = WriteFailure.refused;
+            detail = said;
+          } else {
+            final acked = body[0] | (body[1] << 8);
+            if (acked != index) {
+              final said =
+                  'the device acknowledged fragment $acked, not the $index it was '
+                  'sent: it is at a different byte of the stream';
+              trace.unusable(
+                deviceId,
+                service: ServiceType.storage,
+                cid: 6,
+                payload: body,
+                detail: said,
+              );
+              failure = WriteFailure.unacked;
+              detail = said;
+            }
+          }
+        }
+        if (failure == null) break;
+        // A packet that never came back is a lost acknowledgement on a link that is up, so the
+        // SAME fragment is re-sent: the device acknowledges a re-sent sequence and writes nothing
+        // twice. Every other kind is a verdict about the stream and is not retried.
+        if (failure != WriteFailure.noReply) break;
+      }
+      if (failure != null) {
+        // What the caller needs first is whether the range landed: bytes it named DID reach the
+        // file when [written] is non-zero, so the kind is `partial` and the detail keeps the
+        // kind that stopped the range.
+        failed = written > 0 ? WriteFailure.partial : failure;
+        failedIndex = i;
+        failedDetail =
+            'fragment $index of ${first + fragments - 1} at byte '
+            '${offset + at} failed (${failure.label}): $detail'
+            '${written > 0 ? '; $written byte(s) of the range were written before it' : ''}';
+        break;
+      }
+      written = end;
+    }
+    if (failed == null) {
+      return (
+        failure: null,
+        detail: null,
+        fragments: fragments,
+        sends: sends,
+      );
+    }
+    // Release the device's opened stream: an unfinished open refuses the next open, and this side
+    // has no abort for it. The remaining fragments belong to the range this write already named,
+    // so draining cannot touch a byte outside it.
+    final drained = await _drainOpenedRange(
+      name,
+      bytes,
+      firstIndex: first,
+      fromFragment: failedIndex,
+      offset: offset,
+    );
+    return (
+      failure: failed,
+      detail:
+          '$failedDetail; ${drained.acked} of the ${drained.remaining} remaining '
+          'fragment(s) of the range were sent to release the stream'
+          '${drained.stopped == null ? '' : ' - it stopped at the ${drained.stopped!.label} '
+                    'of the next one, so the device keeps this stream open until it is complete'}',
+      fragments: fragments,
+      sends: sends + drained.sends,
+    );
+  }
+
+  /// Sends the rest of an opened range after a fragment failed, so the device's stream reaches the
+  /// length its open declared and the NEXT open is accepted. One attempt per fragment: this is
+  /// housekeeping, not a second write attempt, and every fragment it sends is inside the range.
+  ///
+  /// [acked] is how many fragments the device accepted before it stopped, and [stopped] is the
+  /// kind that stopped it (null when the range was drained to its end). The two are reported
+  /// rather than collapsed: "nothing sent because the link went away" and "the device refused the
+  /// next fragment" leave the same opened stream behind but are different facts.
+  Future<({int remaining, int acked, int sends, WriteFailure? stopped})>
+  _drainOpenedRange(
+    String name,
+    List<int> bytes, {
+    required int firstIndex,
+    required int fromFragment,
+    required int offset,
+  }) async {
+    var sends = 0;
+    var acked = 0;
+    WriteFailure? stopped;
+    for (var i = fromFragment; i * fragmentContentMax < bytes.length; i++) {
+      final at = i * fragmentContentMax;
+      final end = (at + fragmentContentMax > bytes.length)
+          ? bytes.length
+          : at + fragmentContentMax;
+      final packet = await _writePacket(<int>[
+        ...writeFragInfo(firstIndex + i, 0xFFFF),
+        ...bytes.sublist(at, end),
+      ], fragment: true);
+      sends++;
+      if (packet.failure != null) {
+        stopped = packet.failure;
+        break;
+      }
+      acked++;
+    }
+    final remaining =
+        ((bytes.length + fragmentContentMax - 1) ~/ fragmentContentMax) - fromFragment;
+    AppDiagnostics.log(
+      'storage',
+      'write "$name": drained $acked of $remaining remaining fragment(s) of the range at '
+      'byte $offset to release the opened stream'
+      '${stopped == null ? '' : ' - stopped at ${stopped.label}'}',
+    );
+    return (remaining: remaining, acked: acked, sends: sends, stopped: stopped);
+  }
+
   /// Stage under a temporary name, write, then rename over the target only once the content is
   /// safely staged, so a failed create/write cannot destroy the original.
   Future<bool> _stageAndSwap(String name, List<int> bytes) async {
@@ -1364,7 +1844,16 @@ class StorageClient {
         ...padName(name), // every fragment carries the name
         ...bytes.sublist(offset, end),
       ];
-      final reply = await _request(6, payload: payload, requestFrag: true);
+      final reply = await _request(
+        6,
+        payload: payload,
+        requestFrag: true,
+        // A fragment of a write stream carries FLAG_FRAG and NOT FLAG_START: the device reads
+        // FLAG_START as "this packet OPENS the stream" (Storage.h case 6, the gate before the
+        // switch). The app's single-packet builder sets START on every request by default, so
+        // without this a whole-file write would be refused as two shapes at once.
+        startFrame: false,
+      );
       if (reply == null || reply.length < 2) {
         if (reply != null) {
           trace.unusable(

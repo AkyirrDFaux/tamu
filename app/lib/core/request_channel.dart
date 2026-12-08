@@ -140,6 +140,10 @@ abstract class RequestChannel {
 
   /// Sends a single-packet request and waits for its response payload (REQACK is
   /// always set). Throws on timeout.
+  ///
+  /// [startFrame] false sends the packet without FLAG_START: a Storage CID-6 fragment of an
+  /// already-opened write stream is one shape, and the device reads the bit as "this opens the
+  /// stream" (see [PacketFrame.single]).
   Future<List<int>> request(
     int targetId,
     ServiceType service,
@@ -147,6 +151,7 @@ abstract class RequestChannel {
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
   });
 
@@ -159,6 +164,7 @@ abstract class RequestChannel {
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
   });
 

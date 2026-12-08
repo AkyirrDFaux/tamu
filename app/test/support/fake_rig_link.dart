@@ -52,6 +52,7 @@ abstract class ScriptedRigLink implements RigLink {
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
   }) async => (await answer(
     targetId,
@@ -71,6 +72,7 @@ abstract class ScriptedRigLink implements RigLink {
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
   }) => answer(
     targetId,

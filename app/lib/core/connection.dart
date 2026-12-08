@@ -1142,6 +1142,7 @@ class ConnectionManager extends ChangeNotifier
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
   }) async => (await requestWithFlags(
     targetId,
@@ -1150,6 +1151,7 @@ class ConnectionManager extends ChangeNotifier
     payload: payload,
     timeout: timeout,
     requestFrag: requestFrag,
+    startFrame: startFrame,
     transactionId: transactionId,
   )).payload;
 
@@ -1163,6 +1165,7 @@ class ConnectionManager extends ChangeNotifier
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
     bool tolerant = false,
   }) async {
@@ -1202,6 +1205,7 @@ class ConnectionManager extends ChangeNotifier
         response: false,
         payload: payload,
         requestFrag: requestFrag,
+        startFrame: startFrame,
       );
 
       final completer = Completer<PacketResponse>();

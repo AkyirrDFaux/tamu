@@ -59,6 +59,7 @@ abstract class FakeTolerantChannel implements TolerantRequestChannel {
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
   }) async => (await requestTolerant(
     targetId,
@@ -76,6 +77,7 @@ abstract class FakeTolerantChannel implements TolerantRequestChannel {
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
   }) => requestTolerant(
     targetId,

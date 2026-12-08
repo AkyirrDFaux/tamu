@@ -105,6 +105,7 @@ Future<List<int>?> serviceRequest(
   Duration? timeout,
   Duration defaultTimeout = const Duration(seconds: 3),
   bool requestFrag = false,
+  bool startFrame = true,
   required String tag,
   RequestTrace? trace,
 }) async {
@@ -121,6 +122,7 @@ Future<List<int>?> serviceRequest(
       payload: payload,
       timeout: timeout ?? defaultTimeout,
       requestFrag: requestFrag,
+      startFrame: startFrame,
     );
   } on RequestQueueTimeout catch (error) {
     // The request never got a turn: the link was busy, the device was never asked. Its own kind,

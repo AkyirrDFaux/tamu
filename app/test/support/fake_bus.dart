@@ -61,6 +61,7 @@ abstract class FakeBus implements RequestChannel {
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
   }) async {
     sent.add((
@@ -80,6 +81,7 @@ abstract class FakeBus implements RequestChannel {
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
   }) async {
     sent.add((

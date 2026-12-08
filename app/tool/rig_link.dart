@@ -232,6 +232,7 @@ class RigChannel implements RigLink, TolerantRequestChannel {
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
   }) async => (await requestWithFlags(
     targetId,
@@ -240,6 +241,7 @@ class RigChannel implements RigLink, TolerantRequestChannel {
     payload: payload,
     timeout: timeout,
     requestFrag: requestFrag,
+    startFrame: startFrame,
     transactionId: transactionId,
   )).payload;
 
@@ -251,6 +253,7 @@ class RigChannel implements RigLink, TolerantRequestChannel {
     List<int> payload = const [],
     Duration timeout = const Duration(seconds: 2),
     bool requestFrag = false,
+    bool startFrame = true,
     int? transactionId,
     bool tolerant = false,
   }) async {
@@ -270,6 +273,7 @@ class RigChannel implements RigLink, TolerantRequestChannel {
       response: false,
       payload: payload,
       requestFrag: requestFrag,
+      startFrame: startFrame,
     );
     final completer = Completer<PacketResponse>();
     _pending[txId] = completer;
