@@ -144,10 +144,21 @@ class DiFixtureBlock {
   final String name;
   final Map<int, DiFixtureRow> rows;
 
+  /// The rows' names as the block's `.DN_<hex2>` file states them, keyed by [diValueKey]: the
+  /// file is positional in the table's order, so a fake that generates it names each entry by the
+  /// address that entry carries.
+  final Map<int, String> rowNames;
+
+  /// A `.DN_` file served EXACTLY as given, instead of one generated from [rowNames] - the way a
+  /// test models a file written for another table revision.
+  final List<int>? namesBytes;
+
   const DiFixtureBlock({
     required this.index,
     required this.name,
     required this.rows,
+    this.rowNames = const <int, String>{},
+    this.namesBytes,
   });
 }
 
@@ -206,6 +217,13 @@ class DiTestDevice extends FakeTolerantChannel {
       );
     }
     return DiTestDevice(blocks: blocks, di: di);
+  }
+
+  /// The `.DT_` bytes this device serves for the block at [index] - the table a `.DN_` file's hash
+  /// is checked against.
+  List<int>? tableOf(int index) {
+    final block = blocks[index];
+    return block == null ? null : _tableOf(block);
   }
 
   /// The block's metadata: the banked type, with the field count in `size`.
@@ -274,11 +292,14 @@ class DiTestDevice extends FakeTolerantChannel {
         if (block == null || table == null) {
           return const PacketResponse(payload: [], success: true, fail: true);
         }
+        if (block.namesBytes != null) return _fileReply(asked, block.namesBytes!);
+        // Positional in the table's order, which [_tableOf] sorts by (field, key).
+        final keys = block.rows.keys.toList()..sort();
         return _fileReply(
           asked,
           dynamicNames(uint32FromBytes(table, 2), [
             block.name,
-            for (var i = 0; i < block.rows.length; i++) '',
+            for (final key in keys) block.rowNames[key] ?? '',
           ]),
         );
       }

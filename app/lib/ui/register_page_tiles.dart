@@ -10,6 +10,33 @@
 part of 'register_page.dart';
 
 extension on _RegisterPageState {
+  /// The one line that says a dynamic block's `.DN_<hex2>` file was NOT applied, and why.
+  ///
+  /// It is a NOTE in the muted voice, never an error state: the rows below it are drawn and
+  /// editable, addressed by number, exactly as a block the file does not name is.
+  Widget _namingNote(BuildContext context, int instance) {
+    final note = _dynamicNameNotes[instance];
+    if (note == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(Spacing.lg, Spacing.sm, Spacing.lg, 0),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.info_outline, size: IconSize.sm, color: kTextMuted),
+          const SizedBox(width: Spacing.xs),
+          Expanded(
+            child: Text(
+              'Names not applied: $note',
+              style: Theme.of(
+                context,
+              ).textTheme.labelSmall?.copyWith(color: kTextMuted),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Renders one category field of a loaded script (Header/Input/Output/Variable/
   /// Constant) as a keyed list. Only `ScriptField.input` is editable; the header, outputs,
   /// variables and constants are read-only (variables are edited through the script file,
@@ -257,6 +284,7 @@ extension on _RegisterPageState {
               child: Column(
                 children: [
                   const Divider(),
+                  if (isDynamic) _namingNote(context, block.inst),
                   if (block.meta.size > 0) ...[
                     if (_editMode && isDynamic)
                       ReorderableListView(
@@ -340,9 +368,16 @@ extension on _RegisterPageState {
       final head = entries.firstOrNull?.$2;
       final isDict = head != null && isRenderDictType(head.meta.type);
       final dictType = head?.meta.type ?? 0;
-      final extraKeys = <({int key, ({ValueInfo meta, List<int> value}) e})>[];
+      // The block's `.DN_<hex2>` file names a row by its (field, key), and this page reads it
+      // beside the rows. A name the device carries is the row's TITLE; `Field k` and `key k` are
+      // only what a row the file does not name is called.
+      final fieldName = _dynamicRowName(inst, fieldIndex, 0);
+      String rowTitle(String fallback) => fieldName.isEmpty ? fallback : fieldName;
+      final extraKeys = <({int key, String name, ({ValueInfo meta, List<int> value}) e})>[];
       for (final (k, e) in entries) {
-        if (k > 0 && e != null) extraKeys.add((key: k, e: e));
+        if (k > 0 && e != null) {
+          extraKeys.add((key: k, name: _dynamicRowName(inst, fieldIndex, k), e: e));
+        }
       }
 
       // Plain field (key 0 only, not a dictionary): a single editable value tile.
@@ -356,7 +391,7 @@ extension on _RegisterPageState {
               SizedBox(
                 width: _labelColumnWidth,
                 child: Text(
-                  'Field $fieldIndex',
+                  rowTitle('Field $fieldIndex'),
                   style: theme.textTheme.labelSmall?.copyWith(
                     color: kTextMuted,
                   ),
@@ -439,8 +474,10 @@ extension on _RegisterPageState {
               width: _labelColumnWidth,
               child: Text(
                 isDict
-                    ? (dictType == geometryDictType ? 'Geometry' : 'Texture')
-                    : 'Field $fieldIndex',
+                    ? rowTitle(
+                        dictType == geometryDictType ? 'Geometry' : 'Texture',
+                      )
+                    : rowTitle('Field $fieldIndex'),
                 style: theme.textTheme.labelSmall?.copyWith(color: kTextMuted),
               ),
             ),
@@ -492,9 +529,11 @@ extension on _RegisterPageState {
                   SizedBox(
                     width: _keyLabelWidth,
                     child: Text(
-                      isDict
-                          ? '${ek.key} · ${renderDictKeyName(dictType, ek.key)}'
-                          : 'key ${ek.key}',
+                      ek.name.isNotEmpty
+                          ? ek.name
+                          : (isDict
+                                ? '${ek.key} · ${renderDictKeyName(dictType, ek.key)}'
+                                : 'key ${ek.key}'),
                       style: theme.textTheme.labelSmall?.copyWith(
                         color: kTextMuted,
                       ),

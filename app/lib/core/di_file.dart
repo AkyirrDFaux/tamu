@@ -66,6 +66,7 @@ library;
 
 import 'dart:convert' show utf8;
 
+import 'dynamic_names.dart';
 import 'script_file.dart' show ScriptUiType, uiStylesForType;
 import 'types.dart';
 
@@ -504,12 +505,27 @@ class DiDeviceBlock {
   /// The block's own metadata (`ValueInfo` with the field count in `size`).
   final ValueInfo meta;
 
+  /// The names the block's `.DN_<hex2>` file states, positional in its table's own order, or null
+  /// when the device holds no name file for the table on it.
+  ///
+  /// A `.DI` record addresses a value by (block, field, key), which is a name in the device's own
+  /// file and nothing on the wire - so this is where a control gets its title.
+  final DynamicBlockNames? names;
+
   const DiDeviceBlock({
     required this.index,
     required this.type,
     this.name = '',
     this.meta = const ValueInfo(type: 0),
+    this.names,
   });
+
+  /// The stored name of one row, or '' when the file does not name it.
+  String nameOf(int field, int key) => names?.nameOf(field, key) ?? '';
+
+  /// A block-level label: the device's name, else its type and instance.
+  String get label =>
+      name.isEmpty ? '${diBlockTypeName(type)} $index' : name;
 
   /// True only for a live banked dynamic block: a tombstone (`None`) or any static type is not one.
   bool get isDynamic => type != BlockType.none.value && isDynamicType(type);
@@ -546,6 +562,14 @@ class DiControl {
   int get blockInfo => record.blockInfo;
 
   String get label => record.addressLabel(block.name);
+
+  /// The name the device's `.DN_<hex2>` file gives this row, or '' when the file leaves it unnamed
+  /// (never a label made up here: a name is what the device states).
+  String get rowName => block.nameOf(record.field, record.key);
+
+  /// What a control is TITLED by: the row's stored name, and its address when the device names no
+  /// row. [label] stays the address either way, because a report has to say which value it means.
+  String get title => rowName.isEmpty ? label : rowName;
 
   DataType get dataType => live.meta.dataType;
 }

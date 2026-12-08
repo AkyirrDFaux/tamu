@@ -10,6 +10,7 @@ import 'package:tamuapp/core/storage_client.dart';
 import 'package:tamuapp/core/types.dart';
 
 import 'support/byte_fixtures.dart';
+import 'support/xmas_controls.dart';
 
 /// The device's files, served to the real reader.
 class _FakeStorage extends StorageClient {
@@ -138,6 +139,65 @@ void main() {
       expect(read.names, isNull);
       expect(read.fault, isNull);
       expect(read.table, isNotNull);
+    });
+  });
+
+  group("the bytes the xmas rig carries name its block and its rows", () {
+    test('the captured .DT_02 and .DN_02 read as Controls / Sway / Speed / Run', () async {
+      // The device's own files, byte for byte: a 30-byte table whose header is
+      // `03 00 | A5 3D BA 93`, and a 68-byte name file written for that hash.
+      final table = xmasTable02();
+      expect(table.length, 30);
+      expect(table.sublist(0, 6), [0x03, 0x00, 0xA5, 0x3D, 0xBA, 0x93]);
+      expect(xmasNames02().length, 68);
+      expect(uint32FromBytes(xmasNames02(), 0), 0x93BA3DA5);
+      // A fake device that GENERATES the table from the rows states serves these exact bytes, so
+      // the page tests below read the device's table and not a lookalike.
+      expect(dynamicTable(xmasRowEntries()), table);
+
+      storage.files['.DT_02'] = table;
+      storage.files['.DN_02'] = xmasNames02();
+      final read = await readDynamicBlockNames(
+        deviceId: 1,
+        globalIndex: xmasControlsIndex,
+        storage: storage,
+      );
+      expect(read.fault, isNull);
+      expect(read.table!.tableHash, 0x93BA3DA5);
+      expect(read.names!.hasBlockName, isTrue);
+      expect(read.names!.blockName, xmasBlockName);
+      final named = [
+        for (final entry in read.table!.entries)
+          read.names!.nameOf(entry.field, entry.key),
+      ];
+      expect(named, xmasRowNames);
+      // ignore: avoid_print
+      print(
+        'named ${read.table!.entries.length} row(s): '
+        '${read.names!.blockName} / ${named.join(' / ')} '
+        '(tableHash 0x93BA3DA5, ${xmasNames02().length} B)',
+      );
+    });
+
+    test('a .DN_ for another revision still names nothing, as a note', () async {
+      storage.files['.DT_02'] = xmasTable02();
+      // The same four names, written for a table that is not the one on the device.
+      storage.files['.DN_02'] = dynamicNames(0x11111111, [
+        xmasBlockName,
+        ...xmasRowNames,
+      ]);
+      final read = await readDynamicBlockNames(
+        deviceId: 1,
+        globalIndex: xmasControlsIndex,
+        storage: storage,
+      );
+      expect(read.names, isNull);
+      expect(
+        read.fault,
+        '.DN_02 was written for table 0x11111111 and this table is '
+        '0x93BA3DA5, so it names another revision - the block and its rows are '
+        'addressed by number',
+      );
     });
   });
 

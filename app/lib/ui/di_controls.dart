@@ -33,6 +33,11 @@ class DiControlsModel {
   /// The file's byte length, for the page's one-line summary.
   int size = 0;
 
+  /// Why a block's `.DN_<hex2>` names were not applied - another table revision, an unreadable
+  /// file. A NOTE and not an error: the controls are still drawn, addressed by number, and the
+  /// page says the names were not used rather than failing.
+  List<String> namingNotes = const <String>[];
+
   /// True when the device holds no `.DI` file: no controls, and nothing is wrong.
   bool absent = false;
 
@@ -47,6 +52,7 @@ class DiControlsModel {
   Future<void> load() async {
     absent = false;
     error = null;
+    namingNotes = const <String>[];
     final read = await storage.readFileWhole(diFileName);
     if (read.absent) {
       size = 0;
@@ -70,18 +76,24 @@ class DiControlsModel {
     // record whose BlockIndex is not dynamic is refused by the plan without asking the device.
     final byIndex = <int, DynBlock>{};
     final readBlocks = <DiDeviceBlock>[];
+    final notes = <String>[];
     for (final record in decoded.records) {
       final index = record.blockIndex;
       if (index == null || byIndex.containsKey(index)) continue;
       final meta = await client.readDynamicBlockMeta(index);
       if (meta == null) continue;
       byIndex[index] = meta;
+      // The block's `.DN_<hex2>` file is where a control's NAME is (the register carries none,
+      // firmware t_4d44fe39), so the one read that names the block names its rows too. A file for
+      // another table revision is a note, never a failure: the row is then drawn by address.
+      if (meta.namesFault != null) notes.add(meta.namesFault!);
       readBlocks.add(
         DiDeviceBlock(
           index: index,
           type: meta.meta.type,
           name: meta.name,
           meta: meta.meta,
+          names: meta.names,
         ),
       );
     }
@@ -104,6 +116,7 @@ class DiControlsModel {
     file = decoded;
     blocks = readBlocks;
     values = live;
+    namingNotes = notes;
     plan = planDi(decoded, blocks: readBlocks, values: live);
   }
 
@@ -193,7 +206,7 @@ class DiControlTile extends StatelessWidget {
         return SwitchListTile(
           dense: true,
           contentPadding: const EdgeInsets.symmetric(horizontal: Spacing.lg),
-          title: Text(control.label),
+          title: Text(control.title),
           subtitle: Text(_subtitle(control, ro)),
           value: control.live.value.isNotEmpty && control.live.value.first != 0,
           onChanged: _enabled ? (v) => onWrite([v ? 1 : 0]) : null,
@@ -202,7 +215,7 @@ class DiControlTile extends StatelessWidget {
         return ListTile(
           dense: true,
           contentPadding: const EdgeInsets.symmetric(horizontal: Spacing.lg),
-          title: Text(control.label),
+          title: Text(control.title),
           subtitle: Text(_subtitle(control, ro)),
           trailing: FilledButton(
             onPressed: _enabled ? () => onWrite([1]) : null,
@@ -218,7 +231,7 @@ class DiControlTile extends StatelessWidget {
         return ListTile(
           dense: true,
           contentPadding: const EdgeInsets.symmetric(horizontal: Spacing.lg),
-          title: Text(control.label),
+          title: Text(control.title),
           subtitle: Text(_subtitle(control, ro)),
           trailing: DropdownButton<int>(
             value: options.isEmpty ? null : index,
@@ -242,7 +255,7 @@ class DiControlTile extends StatelessWidget {
         return ListTile(
           dense: true,
           contentPadding: const EdgeInsets.symmetric(horizontal: Spacing.lg),
-          title: Text(control.label),
+          title: Text(control.title),
           subtitle: Text(_subtitle(control, ro)),
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
@@ -274,7 +287,7 @@ class DiControlTile extends StatelessWidget {
         return ListTile(
           dense: true,
           contentPadding: const EdgeInsets.symmetric(horizontal: Spacing.lg),
-          title: Text(control.label),
+          title: Text(control.title),
           subtitle: Text(_subtitle(control, ro)),
           trailing: MonoText(
             formatValue(control.dataType, control.live.value),
@@ -387,7 +400,7 @@ class _NumberControlState extends State<_NumberControl> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(widget.control.label, style: theme.textTheme.bodyMedium),
+                Text(widget.control.title, style: theme.textTheme.bodyMedium),
                 Text(
                   '${diControlSummary(widget.control)}$limits',
                   style: theme.textTheme.labelSmall?.copyWith(color: kTextMuted),
@@ -486,7 +499,7 @@ class _SliderControlState extends State<_SliderControl> {
             children: [
               Expanded(
                 child: Text(
-                  widget.control.label,
+                  widget.control.title,
                   style: theme.textTheme.bodyMedium,
                 ),
               ),

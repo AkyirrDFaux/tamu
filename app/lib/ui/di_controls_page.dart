@@ -176,6 +176,20 @@ class _DiControlsPageState extends State<DiControlsPage> {
       for (final issue in file.issues) issue.text,
       for (final refusal in plan.refusals) refusal.text,
     ];
+    // One group per block, in the order its first control appears, titled by the BLOCK's own name
+    // from its `.DN_<hex2>` file - the same file that names each row. A block that file leaves
+    // unnamed is titled by its type and index, so nothing here depends on a name existing.
+    final groups = <({String label, List<DiControl> controls})>[];
+    final groupAt = <int, int>{};
+    for (final control in plan.controls) {
+      final at = groupAt[control.blockIndex];
+      if (at == null) {
+        groupAt[control.blockIndex] = groups.length;
+        groups.add((label: control.block.label, controls: <DiControl>[control]));
+      } else {
+        groups[at].controls.add(control);
+      }
+    }
     return ListView(
       padding: Insets.page,
       children: [
@@ -193,19 +207,21 @@ class _DiControlsPageState extends State<DiControlsPage> {
           ],
         ),
         const SizedBox(height: Spacing.md),
-        if (plan.controls.isNotEmpty)
+        for (final group in groups) ...[
           InfoCard(
-            title: 'Controls',
+            title: group.label,
             children: [
-              for (var i = 0; i < plan.controls.length; i++) ...[
+              for (var i = 0; i < group.controls.length; i++) ...[
                 if (i > 0) const Divider(height: 1),
                 DiControlTile(
-                  control: plan.controls[i],
-                  onWrite: (bytes) => _write(plan.controls[i], bytes),
+                  control: group.controls[i],
+                  onWrite: (bytes) => _write(group.controls[i], bytes),
                 ),
               ],
             ],
           ),
+          const SizedBox(height: Spacing.md),
+        ],
         if (plan.controls.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: Spacing.lg),
@@ -214,6 +230,21 @@ class _DiControlsPageState extends State<DiControlsPage> {
               style: theme.textTheme.bodyMedium?.copyWith(color: kTextMuted),
             ),
           ),
+        // A name file that could not be applied is a NOTE: the controls above are drawn and usable,
+        // addressed by number, and nothing about this is an error on the device.
+        if (_model.namingNotes.isNotEmpty) ...[
+          const SectionLabel('Naming notes'),
+          const SizedBox(height: Spacing.xs),
+          for (final note in _model.namingNotes)
+            Padding(
+              padding: const EdgeInsets.only(bottom: Spacing.xs),
+              child: SelectableText(
+                note,
+                style: theme.textTheme.bodySmall?.copyWith(color: kTextMuted),
+              ),
+            ),
+          const SizedBox(height: Spacing.lg),
+        ],
         if (reports.isNotEmpty) ...[
           const SizedBox(height: Spacing.lg),
           InfoCard(

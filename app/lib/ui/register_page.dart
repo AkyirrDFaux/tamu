@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../core/block_registry.dart';
 import '../core/connection.dart';
 import '../core/device_backup.dart';
+import '../core/dynamic_names.dart' show DynamicBlockNames;
 import '../core/register_client.dart';
 import '../core/render_dict.dart'
     show
@@ -89,6 +90,20 @@ class _RegisterPageState extends State<RegisterPage>
       {};
   final Map<int, List<int>> _dynamicFields = {};
   final Map<int, Map<int, List<int>>> _dynamicKeys = {};
+
+  /// Each dynamic block's row names, from its `.DN_<hex2>` file (`dynamic_names.dart`), by the
+  /// block's global index.
+  ///
+  /// The register carries no name for a dynamic row and its `.DT_` table has none (firmware card
+  /// t_4d44fe39), so this file is the ONLY place a row's name can come from: a screen that never
+  /// reads it can only print `Field k`. An entry is read when the block's rows are first loaded and
+  /// dropped on every topology read, so a name written since (a rename, a Save All) is picked up
+  /// without the values tick paying for a file read every half second.
+  final Map<int, DynamicBlockNames?> _dynamicNames = {};
+
+  /// Why a dynamic block's name file was not applied, by the block's global index - a note printed
+  /// with the block's rows, never an error: the rows are drawn, addressed by number.
+  final Map<int, String> _dynamicNameNotes = {};
 
   /// Script blocks (the Scripts range 0x3F4-0x3F7): cacheKey -> field -> keys/entity indexes.
   final Map<int, Map<int, List<int>>> _scriptKeys = {};
@@ -301,6 +316,12 @@ class _RegisterPageState extends State<RegisterPage>
         newMetas.add(b);
       }
       _blockMetas = newMetas;
+      // The row names are read beside the topology for the same reason the topology is: a name
+      // file, and the table its hash must match, are a statement about the table on the device
+      // NOW. Dropping the cache here makes the next row load read them again; the values tick
+      // (which does not get here) keeps using what it already has.
+      _dynamicNames.clear();
+      _dynamicNameNotes.clear();
       _staticFields = const {}; // re-read the layout with the new topology
       await _ensureStaticFields();
       await _loadVisibleFields();
@@ -799,6 +820,26 @@ class _RegisterPageState extends State<RegisterPage>
     }
   }
 
+  /// Reads one dynamic block's `.DN_<hex2>` names, once per topology read.
+  ///
+  /// A block whose file is absent keeps a null entry: a block nobody has named yet is addressed by
+  /// number and that is not a fault. A file that does not fit the table on the device (another
+  /// revision, an unreadable one) is kept as a NOTE beside the rows.
+  Future<void> _ensureDynamicNames(int instance) async {
+    if (_dynamicNames.containsKey(instance)) return;
+    final read = await _client.readDynamicNameFile(instance);
+    _dynamicNames[instance] = read.names;
+    if (read.fault != null) {
+      _dynamicNameNotes[instance] = read.fault!;
+    } else {
+      _dynamicNameNotes.remove(instance);
+    }
+  }
+
+  /// The stored name of one dynamic row, or '' when the block's file does not name it.
+  String _dynamicRowName(int instance, int field, int key) =>
+      _dynamicNames[instance]?.nameOf(field, key) ?? '';
+
   Future<void> _loadBlockFields(
     int blockType,
     int instance,
@@ -877,6 +918,10 @@ class _RegisterPageState extends State<RegisterPage>
     // Dynamic blocks use the flat Field&Key model: enumerate the distinct fields and
     // read every (field, key) entry (cached as cache[field*256 + key]).
     if (isDynamicType(blockType)) {
+      // The rows' NAMES are the block's own `.DN_<hex2>` file and nothing else: the register
+      // answers an empty name slot and the table carries none (firmware card t_4d44fe39). Without
+      // this read a row can only be printed as `Field k`.
+      await _ensureDynamicNames(instance);
       // One enumeration gives EVERY (field, key) row, so the key map is built from it instead
       // of asking the device once per field.
       final byField = groupKeysByField(

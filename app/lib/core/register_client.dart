@@ -42,10 +42,33 @@ class DynBlock {
   final ValueInfo meta;
   String name;
 
-  DynBlock({required this.index, required this.meta, required this.name});
+  /// The names this block's `.DN_<hex2>` file states - the block's own in [name], one per table
+  /// entry in [entryNames] - or null when the device holds no file for the table on it.
+  ///
+  /// This is the register's ONLY source of a dynamic row's name: the register answers an empty
+  /// name slot and the `.DT_` table carries none (firmware card t_4d44fe39), so a reader that
+  /// skips this file has nothing but the row's address to print.
+  final DynamicBlockNames? names;
+
+  /// Why [names] could not be applied, when there was a file that did not fit its table (another
+  /// revision, an unreadable file). A NOTE and not an error: the block and its rows are drawn,
+  /// addressed by number.
+  final String? namesFault;
+
+  DynBlock({
+    required this.index,
+    required this.meta,
+    required this.name,
+    this.names,
+    this.namesFault,
+  });
 
   BlockType get blockType => meta.blockType;
   int get fieldCount => meta.size;
+
+  /// The stored name of one row, or '' when the file does not name it (never a label: a name is
+  /// what the device's file states).
+  String nameOf(int field, int key) => names?.nameOf(field, key) ?? '';
 }
 
 /// Register service client (Docs/Services/Register.md).
@@ -594,10 +617,11 @@ class RegisterClient {
   /// Reads one dynamic block's meta + name. The meta (type + field count) comes from the basic
   /// Read at field `0xFF`; the NAME comes from the block's own `.DN_<hex2>` file
   /// (`dynamic_names.dart`), which is the app's file - the register no longer holds a name and
-  /// answers an empty name slot (firmware card t_4d44fe39). A block whose name file is absent, or
-  /// was written for another revision of its table, reads as '' here and is addressed by number;
-  /// `readDynamicBlockNames` says why when a caller needs the reason. Pass `withName: false` to
-  /// skip the name file when only [DynBlock.meta] is needed.
+  /// answers an empty name slot (firmware card t_4d44fe39). That one read also yields the ROWS'
+  /// names ([DynBlock.nameOf]), which is why a name file is read here and not only for the block
+  /// title. A block whose name file is absent, or was written for another revision of its table,
+  /// reads as '' here and is addressed by number; [DynBlock.namesFault] says why, and
+  /// `withName: false` skips the name file when only [DynBlock.meta] is needed.
   Future<DynBlock?> readDynamicBlockMeta(
     int block, {
     bool withName = true,
@@ -610,16 +634,35 @@ class RegisterClient {
     final meta = ValueInfo.fromBytes(reply, 4);
 
     var name = '';
+    DynamicBlockNames? names;
+    String? namesFault;
     if (withName) {
-      final names = await readDynamicBlockNames(
+      final read = await readDynamicNameFile(block);
+      names = read.names;
+      namesFault = read.fault;
+      name = read.names?.blockName ?? '';
+    }
+    return DynBlock(
+      index: block,
+      meta: meta,
+      name: name,
+      names: names,
+      namesFault: namesFault,
+    );
+  }
+
+  /// Reads one dynamic block's `.DN_<hex2>` name file against the table that is on the device
+  /// now - the block's name and one name per table entry, or the reason they cannot be applied.
+  ///
+  /// The read is [readDynamicBlockNames] itself: the same decode and the same table-hash check a
+  /// restore's name write uses, so a name shown on a screen and a name compiled into a script can
+  /// never come from two readings of the same file.
+  Future<DynamicNameRead> readDynamicNameFile(int globalIndex) =>
+      readDynamicBlockNames(
         deviceId: deviceId,
-        globalIndex: block,
+        globalIndex: globalIndex,
         storage: storageFor(deviceId),
       );
-      name = names.names?.blockName ?? '';
-    }
-    return DynBlock(index: block, meta: meta, name: name);
-  }
 
   /// Reads one dynamic entry's current value (CID 1) at (field, key).
   Future<DynField?> readDynamicField(
