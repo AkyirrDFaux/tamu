@@ -21,6 +21,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/fragment_reassembler.dart';
+import 'package:tamuapp/core/device_db.dart';
 import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/register_client.dart';
 import 'package:tamuapp/core/render_dict.dart'
@@ -221,6 +222,17 @@ Future<void> _settleRetries(WidgetTester tester) async {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  // The Storage page builds its client from the device id alone, so the target's capabilities come
+  // from the app's device database - the field a connect's sweep fills from the System block. These
+  // captures are a rig that carries the storage range form (firmware `b6560cf`), so the database
+  // states it: without the bit the client may only read whole, and the resume these tests pin
+  // would never be asked for.
+  setUp(() {
+    DeviceDatabase.instance.seedDeviceForTest(
+      DeviceEntry(id: 1)..capabilities = Capability.storageRange,
+    );
+  });
 
   group('the Storage page', () {
     testWidgets('lists the device files from a complete reply', (tester) async {

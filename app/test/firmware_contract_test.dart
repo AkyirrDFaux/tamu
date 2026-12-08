@@ -664,6 +664,7 @@ void main() {
           'subscriptionRequest': Capability.subscriptionRequest,
           'node': Capability.node,
           'subscriptionProvide': Capability.subscriptionProvide,
+          'storageRange': Capability.storageRange,
         },
         fw,
         // The firmware namespace does not define bit 1; the app names it Router from

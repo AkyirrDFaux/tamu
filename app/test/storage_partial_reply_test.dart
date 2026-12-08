@@ -21,9 +21,11 @@
 ///
 /// The captured replies in this file are what an OLD device answers: the fake repeats the same
 /// stream from fragment 0 whatever offset it is asked for, which is the shape of a firmware with
-/// no offset form. The policy's answer to that is exactly one whole-file re-request, and then the
-/// failure is reported. The range-aware half - a device that answers from fragment 40 and lets the
-/// read merge - is `storage_read_resume_test.dart`.
+/// no offset form. The client here STATES [Capability.storageRange], so the reply's own first
+/// index - fragment 0 to a request for a later fragment - is what exposes the lie; the policy's
+/// answer is exactly one whole-file re-request, and then the failure is reported. A device that
+/// does not carry the bit at all is read whole from the start, said once: see
+/// `storage_read_resume_test.dart`.
 ///
 /// The failure names the hole and the attempt count: `fragment 202 of 256 never arrived (33 of
 /// 256 missing, 223 received) ... It was asked 3 time(s).` and `lastReadFailure` says which KIND
@@ -36,7 +38,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/fragment_reassembler.dart';
 import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/request_channel.dart';
-import 'package:tamuapp/core/types.dart' show uint32FromBytes;
+import 'package:tamuapp/core/types.dart' show Capability, uint32FromBytes;
 
 import 'support/fake_channel.dart';
 import 'support/storage_fixtures.dart';
@@ -203,7 +205,10 @@ void main() {
       installRequestChannel(channel);
       addTearDown(() => installRequestChannel(null));
 
-      final client = StorageClient(deviceId: 1);
+      final client = StorageClient(
+        deviceId: 1,
+        capabilities: Capability.storageRange,
+      );
       final table = await client.readFileTable();
 
       expect(table, isNull, reason: 'a partial table is never data');
@@ -249,7 +254,10 @@ void main() {
       installRequestChannel(channel);
       addTearDown(() => installRequestChannel(null));
 
-      final client = StorageClient(deviceId: 1);
+      final client = StorageClient(
+        deviceId: 1,
+        capabilities: Capability.storageRange,
+      );
       final read = await client.readFileTableResult();
 
       expect(read.ok, isFalse);
@@ -322,7 +330,10 @@ void main() {
       installRequestChannel(channel);
       addTearDown(() => installRequestChannel(null));
 
-      final client = StorageClient(deviceId: 1);
+      final client = StorageClient(
+        deviceId: 1,
+        capabilities: Capability.storageRange,
+      );
       final table = await client.readFileTable();
 
       expect(table, isNotNull, reason: 'the resumed read arrived whole');
@@ -371,7 +382,10 @@ void main() {
       installRequestChannel(channel);
       addTearDown(() => installRequestChannel(null));
 
-      final client = StorageClient(deviceId: 1);
+      final client = StorageClient(
+        deviceId: 1,
+        capabilities: Capability.storageRange,
+      );
       final read = await client.readFileWhole('LAY_1', size: 223);
 
       expect(

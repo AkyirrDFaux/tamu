@@ -32,6 +32,7 @@ import 'package:tamuapp/core/request_channel.dart';
 import 'package:tamuapp/core/request_gate.dart';
 import 'package:tamuapp/core/storage_client.dart';
 import 'package:tamuapp/core/transport.dart';
+import 'package:tamuapp/core/types.dart' show Capability;
 
 const _link = DiscoveredLink(
   id: 'AA:BB:CC:DD:EE:02',
@@ -387,7 +388,12 @@ void main() {
         // Two of four fragments, then the stream goes quiet: this is the shape the stream
         // watchdog exists for.
         final started = DateTime.now();
-        final result = await StorageClient(deviceId: 1).readFileTableResult();
+        final result = await StorageClient(
+          deviceId: 1,
+          // The link under test is a device that STATES the range form; the capability gate is
+          // not what this test is about, so the resume it pins must be possible.
+          capabilities: Capability.storageRange,
+        ).readFileTableResult();
         final elapsed = DateTime.now().difference(started);
 
         expect(result.records, isNull, reason: 'a partial read is never data');

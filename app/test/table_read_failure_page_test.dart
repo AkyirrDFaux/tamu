@@ -22,7 +22,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/fragment_reassembler.dart';
 import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/request_channel.dart';
-import 'package:tamuapp/core/types.dart' show uint32FromBytes;
+import 'package:tamuapp/core/types.dart' show Capability, uint32FromBytes;
 
 import 'support/fake_channel.dart';
 import 'package:tamuapp/core/storage_client.dart';
@@ -364,7 +364,13 @@ void main() {
     installRequestChannel(device);
     addTearDown(() => installRequestChannel(null));
 
-    final client = StorageClient(deviceId: 1);
+    // This fake is a device that STATES the range form (its reply echoes the name, which the
+    // client detects from the body length): without the capability the client would never ask
+    // for an offset at all, and the policy under test is the resume.
+    final client = StorageClient(
+      deviceId: 1,
+      capabilities: Capability.storageRange,
+    );
     final read = await client.readFileTableResult();
 
     expect(read.partial, isTrue);
