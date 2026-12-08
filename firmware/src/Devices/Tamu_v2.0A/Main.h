@@ -78,13 +78,19 @@ extern const DeviceType KDeviceType = DeviceType::Tamu_v2_0A;
 // Node is advertised (Docs/Devices.md: "Tamu v2.0A ... Core and Node") but is decorative
 // for now: Node is an end device (sensor/actuator/display), and no firmware behaviour reads
 // the bit yet - it may matter for networking later.
+//
+// StorageRange: the app-link read streams the [Name][Offset][Length] range form and the write
+// opens a stream with FLAG_START (Docs/Services/Storage.md at 2c430a5). Stated here so a
+// requester can tell before asking - without the bit it must read from offset 0 with the
+// whole-file request, which this firmware still answers.
 extern const uint32_t KCapabilities = Capabilities::Core |
                                         Capabilities::Node |
                                         Capabilities::DynamicMemory |
                                         Capabilities::Scripts |
                                         Capabilities::AppInterface |
                                         Capabilities::SubscriptionRequest |
-                                        Capabilities::SubscriptionProvide;
+                                        Capabilities::SubscriptionProvide |
+                                        Capabilities::StorageRange;
 
 // Reads the factory MAC from eFuse as the 14-byte serial number (cached).
 //

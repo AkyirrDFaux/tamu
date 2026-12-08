@@ -22,6 +22,13 @@ namespace Capabilities {
     constexpr uint32_t SubscriptionRequest = 1u << 7;
     constexpr uint32_t Node           = 1u << 8;
     constexpr uint32_t SubscriptionProvide = 1u << 9;
+    // The storage range form (Docs/Services/Storage.md, the paragraph under "File Ranges and
+    // Streams"): CID 5 takes [Name][Offset][Length] and answers without a name echo, and CID 6
+    // opens a stream with FLAG_START before its fragments. A bit of its own, appended after the
+    // last one so no existing bit moves: a requester that does not find it reads the file from
+    // offset 0 with the whole-file request it already knows rather than assume either shape.
+    // Only a device whose read can stream a range carries it - the bus-only node does not.
+    constexpr uint32_t StorageRange   = 1u << 10;
 }
 
 enum class TriggerType : uint8_t {

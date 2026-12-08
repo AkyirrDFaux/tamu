@@ -56,16 +56,30 @@ __attribute__((noinline)) void SendResponse(const PacketFrame &Frame, const uint
 // (SendFragTo).
 //
 // `First` is the index THIS STREAM started at - 0 for every reply that carries its whole range.
-// A resumed storage read (Core/Services/Storage.h, the `fromOffset` form of CID 5) is a stream
-// over a RANGE of a file and keeps the file's own fragment numbering, so its first fragment is
-// not index 0; START then marks the fragment the stream begins with, and the fragment info says
-// which byte of the file that is. A sender that ignores START is unaffected: the indices still
-// place every fragment.
-inline uint8_t FragFlags(uint16_t Frag, uint16_t Frags, uint16_t First = 0)
+// A resumed storage read (Core/Services/Storage.h, CID 5) is a stream over a RANGE of a file and
+// keeps the file's own fragment numbering, so its first fragment is not index 0; START then marks
+// the fragment the stream begins with, and the fragment info says which byte of the file that is.
+// `StopAt` is the same for the other end: a stream over a range that ends BEFORE the file does
+// must still mark its last fragment, or a reader waits for a STOP that can never come
+// (`stopMissing`). 0xFFFF means "the file's last fragment", which is what every whole-file stream
+// wants.
+//
+// `StopAt` exists only where a range can be streamed - the app target. A bus-only node (the DAS,
+// whose image ends at .fixed_data 0x3E00 and sits at 100 % of its 2 kB RAM) streams no ranges and
+// compiles the older signature, so this extension costs it nothing.
+inline uint8_t FragFlags(uint16_t Frag, uint16_t Frags, uint16_t First = 0
+#ifdef USE_APP_INTERFACE
+                         , uint16_t StopAt = 0xFFFF
+#endif
+)
 {
     uint8_t Flags = FLAG_TYPE | FLAG_FRAG;
     if (Frag == First) Flags |= FLAG_START;
+#ifdef USE_APP_INTERFACE
+    if (Frag == (StopAt == 0xFFFF ? (uint16_t)(Frags - 1) : StopAt)) Flags |= FLAG_STOP;
+#else
     if (Frag == Frags - 1) Flags |= FLAG_STOP;
+#endif
     return Flags;
 }
 
@@ -89,9 +103,17 @@ __attribute__((noinline)) void SendFragFragment(const PacketFrame &Frame, uint16
 __attribute__((noinline)) void SendFragTo(uint16_t Tgt, uint16_t Cmd, uint16_t Trid,
                                           uint16_t Frag, uint16_t Frags, uint16_t Len,
                                           uint8_t Priority = PRIORITY_STREAM,
-                                          uint16_t First = 0)
+                                          uint16_t First = 0
+#ifdef USE_APP_INTERFACE
+                                          , uint16_t StopAt = 0xFFFF
+#endif
+)
 {
-    const uint8_t Flags = FragFlags(Frag, Frags, First);
+    const uint8_t Flags = FragFlags(Frag, Frags, First
+#ifdef USE_APP_INTERFACE
+                                    , StopAt
+#endif
+    );
     WriteFragInfo(TxFrame.Payload, Frag, Frags);
     FinalizeReplyTo(TxFrame, Tgt, Cmd, Trid, Flags, (uint16_t)(4 + Len), Priority);
     DispatchPacket(TxFrame);
