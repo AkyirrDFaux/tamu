@@ -26,15 +26,41 @@ The file table holds file records. It is a file itself, managed by this service,
 
 A file is handed to other functions to have data stored in it or read from it, and has its own format.
 ### Commands (030x)
-| Name              | ID | Request                                     | Response                                    | Note                                                  |
-| ----------------- | -- | ------------------------------------------- | ------------------------------------------- | ----------------------------------------------------- |
-| Format Filesystem | 0  | -                                           | Success flag                              |                                                       |
-| Create File       | 1  | Name, Size (>0)                             | Success flag                              | Respond only if requested |
-| Delete File       | 2  | Name                                        | Success flag                              | Respond only if requested |
-| Resize File       | 3  | Name, New Size (>0)                         | Success flag                              | Respond only if requested |
-| Rename File       | 4  | Old Name, New Name                          | Success flag                              | Respond only if requested |
-| Read File         | 5  | Name                                        | Fragmentation, Name, File contents (stream) | Maximum 64 byte stream fragment                       |
-| Write File        | 6  | Fragmentation, Name, File contents (stream) | Last sequential fragmentation index written | Respond only if requested, maximum 64 byte stream fragment |
+| Name              | ID  | Request                                     | Response                                    | Note                                                       |     |
+| ----------------- | --- | ------------------------------------------- | ------------------------------------------- | ---------------------------------------------------------- | --- |
+| Format Filesystem | 0   | -                                           | Success flag                                |                                                            |     |
+| Create File       | 1   | Name, Size (>0)                             | Success flag                                | Respond only if requested                                  |     |
+| Delete File       | 2   | Name                                        | Success flag                                | Respond only if requested                                  |     |
+| Resize File       | 3   | Name, New Size (>0)                         | Success flag                                | Respond only if requested                                  |     |
+| Rename File       | 4   | Old Name, New Name                          | Success flag                                | Respond only if requested                                  |     |
+| Read File         | 5   | Name, Offset, Length                        | Fragmentation, File contents (stream)       | Maximum 64 byte stream fragment                            |     |
+| Write File        | 6   | Name, Offset, Length (open); Fragmentation, File contents (stream) | Last sequential fragmentation index written | Respond only if requested, maximum 64 byte stream fragment |     |
+#### File Ranges and Streams
+A file transfer is a **range** of the file, not the whole of it. Both directions name the range once, and every packet after that carries only content and its fragment index, so a requester that loses a packet re-asks for the bytes it does not hold instead of starting the file again.
+
+Read File's request is `Name`, `Offset` and `Length`, all three in one packet: `Offset` and `Length` are content bytes, and a `Length` of `0` means the rest of the file. The response is that range and nothing else, as a stream of fragments:
+
+```
+[frag info 4][file contents]
+```
+
+The fragments carry no name. The stream is the request's `TRID`, which the device keeps for the life of the stream, so the name is stated once and is not repeated on every packet. A fragment's content is the packet's remaining payload, and its fragment index counts from the start of the **file**, not from the start of the range - a resumed range therefore produces the indices the requester is missing, and a fragment that arrives out of order still says where it belongs.
+
+Write File's first packet **opens** the stream and is not a fragment: it carries `Name`, `Offset` and `Length`, and no fragment information and no content. Every packet after it is a fragment:
+
+```
+[open]      [Name 8][Offset 4][Length 4]
+[fragment]  [frag info 4][file contents]
+```
+
+Rules that make the two shapes unambiguous:
+
+- An open packet while a stream is already active is **refused**, not merged. A fragment of one file silently written into another is worse than a failed upload.
+- Content past the declared `Length` is **refused**, not clipped, so a bounded write touches exactly the bytes it names and nothing else.
+- A fragment arriving with no stream open is refused, as before.
+- A write of no more than one fragment's content is still an open followed by one fragment.
+
+A device states whether it carries this form in its capabilities. A requester that does not find that statement must read the file from offset `0` with the whole-file request it already knows rather than assume either shape - and an older device ignores the extra bytes after the name and streams from `0`, which the requester sees in the first fragment's index.
 ### Implementation Functions
 #### Main Functions (implement per device, ideally not exposed)
 - `bool Init()`
