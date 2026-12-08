@@ -9,11 +9,11 @@ Written in flutter.
 The app shell holds five tabs, in this order (phone/tablet shows them in a drawer, a wide
 window keeps a permanent navigation rail). The tab bar also carries a small link badge
 (`LINK`/`OFF`) showing whether a device session is up.
-- [[Connection]]
-- [[App/Devices|Devices]]
-- [[Update]]
-- [[Backup]]
-- [[Settings]]
+- [Connection](Connection.md)
+- [Devices](Devices.md)
+- [Update](Update.md)
+- [Backup](Backup.md)
+- [Settings](Settings.md)
 ### Overall function
 Interface the different device's firmware via commands, provide a user friendly way to display information and control the devices.
 A large focus on human-readable interpretation, targeted at technically non-proficient users, while subtly displaying extra information for more advanced users.

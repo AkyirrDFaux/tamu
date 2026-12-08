@@ -44,7 +44,7 @@ document is corrected.
   with no line numbers and no depth column. Signatures and layouts are inline code or tables.
 - Lists use `-` and nest with a tab.
 ### Types, Sizes and Numbers
-- A defined custom type is written by its name in [[Data Formats]]: `Number`, `Index`, `Filename`,
+- A defined custom type is written by its name in [Data Formats](Data%20Formats.md): `Number`, `Index`, `Filename`,
   `BlockInfo`, `Vector`, `Matrix`, `Colour`, `Bool`, `SN`, `Name`.
 - Everything else follows C convention: `uint8`, `uint16`, `uint32`, `int32`, `char[8]`.
 - Bit fields and flags use the `-bit` form: `10bit`, `6bit`, `8bit`.
@@ -76,8 +76,12 @@ document is corrected.
 - Layout and wire sketches keep their own shape, which reads better left-to-right than forced into
   rows, but their size cells use the same notation as every other table.
 ### Links
-- Use Obsidian wikilinks: `[[Services/Storage]]`, or `[[Services/Storage|Storage]]` when the display
-  text must differ. They survive renames, which markdown paths do not.
+- Use standard Markdown links, relative to the document and carrying the `.md` suffix: from
+  `Services/Subscriptions.md`, `[Register](Register.md)` names its neighbour and
+  `[Data Formats](../Data%20Formats.md)` names one a directory up. A space in the path is written
+  `%20`.
+- A path breaks when its target is renamed or moved, so a rename updates every link that names it.
+  Nothing resolves a stale path.
 - Link every mention, not only the first one in a file.
 - Link documents, not symbols. Code symbols are backticked, never linked.
 ### Addresses and Acronyms
@@ -89,19 +93,19 @@ document is corrected.
 - Case and expansion follow how each acronym is constructed: `TrID` (Transaction ID), `SNDB` (SN Database),
   `CID` (Command ID), `CRC8` (Cyclic Redundancy Check), `NetID` (Network ID), `RSBus` (the RS485 bus).
 ### Implementation Functions
-- Every service documents its implementation functions, not only [[Services/Storage]].
+- Every service documents its implementation functions, not only [Storage](Services/Storage.md).
 - Group them by the service's own visibility classes, stating the class in the heading: "Main Functions
   (implement per device, ideally not exposed)", "Filesystem Utility Functions (filesystem only,
   universal)", "File Based Functions (accessible outside, universal)".
 - Each entry is a backticked signature followed by a tab-indented description covering behaviour,
   parameters and return value.
 ### One Owner per Fact
-- A service document owns its command names, payloads and behaviour. [[Command ID Table]] is an index
+- A service document owns its command names, payloads and behaviour. [Command ID Table](Command%20ID%20Table.md) is an index
   only: section, range, command name: and links to the service document.
-- [[Services/Register]] and the other service documents own protocol and firmware behaviour. The
+- [Register](Services/Register.md) and the other service documents own protocol and firmware behaviour. The
   documents under `App/Service views/` own UI presentation and link to the service document for
   anything protocol-level rather than restating it.
-- [[Code Style]] owns the rules for the source. [[General Architecture]] describes what the firmware
+- [Code Style](Code%20Style.md) owns the rules for the source. [General Architecture](General%20Architecture.md) describes what the firmware
   is built from. `AGENTS.md` keeps only agent-operational rules: git, gate commands, budgets: and
   points there.
 ### Spellings to Fix

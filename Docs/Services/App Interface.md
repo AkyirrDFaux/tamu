@@ -4,7 +4,7 @@ Use define `USE_APP_INTERFACE`.
 
 Provides forwarding of packets to the app over the available interface. Throughput is maximised by splitting into fragments and filling the payload completely, since the line is a bi-directional peer-to-peer link.
 
-The app has a reserved TrID range within [[RSBus and Packets]].
+The app has a reserved TrID range within [RSBus and Packets](../RSBus%20and%20Packets.md).
 #### USB Packet
 The USB packet is 64 bytes long:
 

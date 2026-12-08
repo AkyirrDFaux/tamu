@@ -1,4 +1,4 @@
-Rules for the source under `firmware/` and `app/`: how it is named, laid out, limited and kept small. [[General Architecture]] describes what the firmware is built from and points here; [[Style Guide]] covers the documents under `Docs/`.
+Rules for the source under `firmware/` and `app/`: how it is named, laid out, limited and kept small. [General Architecture](General%20Architecture.md) describes what the firmware is built from and points here; [Style Guide](Style%20Guide.md) covers the documents under `Docs/`.
 ### Scope
 Applies to everything under `firmware/src/` and `app/lib/`. New and edited code follows it; it is not a licence to reformat files nobody is touching. Where this guide and an existing file disagree, the guide wins for the lines being touched - a wholesale reformat is its own change-set with its own size measurement.
 ### Services
@@ -14,7 +14,7 @@ Applies to everything under `firmware/src/` and `app/lib/`. New and edited code 
 - A single-letter name is reserved for a short-lived loop index or scratch counter, in the conventional lowercase form: `i`, `j`, `k`, `x`, `y`. Any other identifier is named for what it holds: `Byte`, `Pin`, `EntryIndex`, `Slot`.
 - No prefixes on state. A member or a static is named for what it holds, not for its storage class: `WriteOffset`, never `s_write_off` or `m_writeOffset`.
 - Identifiers that belong to an external library keep their own spelling and are never converted: the NimBLE and ESP-IDF symbols, the CH32 device headers, and what they return.
-- An acronym keeps its canonical spelling instead of being re-cased into PascalCase: `GetServiceCID`, `NextSystemTrID`, `SNDBFile`, `CRC8`. The canonical forms are listed in [[General Architecture]].
+- An acronym keeps its canonical spelling instead of being re-cased into PascalCase: `GetServiceCID`, `NextSystemTrID`, `SNDBFile`, `CRC8`. The canonical forms are listed in [General Architecture](General%20Architecture.md).
 - Macros and compile-time defines are UPPER_SNAKE: `MAX_PAYLOAD_SIZE`, `USE_SCRIPTS`, `FIELD_RESPONSE_MAX_VALUE`.
 - An enum class names the type and gives every member an explicit value: `enum class RegisterCid : uint8_t { EnumerateBlocks = 0, Read = 2 };`
 - Files are named after the type or topic they hold, in PascalCase. A split service's parts are `Service` plus `Part`: `RegisterRead.h`, `SubscriptionsProvider.h`.

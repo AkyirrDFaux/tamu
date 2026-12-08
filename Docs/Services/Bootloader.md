@@ -1,6 +1,6 @@
 Allows the app to replace the main binary. The bootloader section, the app section and storage are aligned to the erase page size, and each size is a whole multiple of it.
 
-Entered by holding a button during boot; it lights the white LED permanently, otherwise the app is launched. It is as rudimentary and flash-saving as possible, and ignores the standard packets. USB devices take the packets directly, cores add a passthrough to RSBus, and the other devices take them over [[RSBus and Packets|RSBus]].
+Entered by holding a button during boot; it lights the white LED permanently, otherwise the app is launched. It is as rudimentary and flash-saving as possible, and ignores the standard packets. USB devices take the packets directly, cores add a passthrough to RSBus, and the other devices take them over [RSBus](../RSBus%20and%20Packets.md).
 
 Writes are acknowledged: a write is answered with the offset of the last successfully written chunk, so the app can pipeline and resynchronise after a rejection. A chunk that could not be written is answered with **its page address, bit 0 set**.
 
@@ -235,7 +235,7 @@ The app-to-bootloader jump uses a fixed published address that is a build-time c
 
 | Element              | Value / Mechanism                                            |
 | -------------------- | ------------------------------------------------------------ |
-| Published entry addr | `Bootloader::BL_ENTRY_ADDR = 0x7FC` ([[Core/Functions/Bootloader.h]]) — the last word of the DAS's 2 KB bootloader region. |
+| Published entry addr | `Bootloader::BL_ENTRY_ADDR = 0x7FC` ([Bootloader.h](../../firmware/src/Core/Functions/Bootloader.h)) — the last word of the DAS's 2 KB bootloader region. |
 | Section placement    | `.bootentry` pinned at `0x7FC` by `-Wl,--section-start=.bootentry=0x7FC` in `platformio.ini` (`DAS_bootloader` env). |
 | Stub symbol          | `BootloaderEntryStub` — a 4-byte RVC `jal` to `BootloaderEntry`, kept alive by `-Wl,--undefined=BootloaderEntryStub` (prevents `--gc-sections` from dropping it) and `__attribute__((section(".bootentry"), used, noinline))`. |
 | Post-link check      | `scripts/bootloader_entry_check.py` runs as a post-build action; it fails the build if the stub is missing, not at `0x7FC`, if `.bootentry` is misplaced or runs past `0x800`, or if any other section overlaps the contract word. |

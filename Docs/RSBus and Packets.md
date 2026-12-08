@@ -65,8 +65,8 @@ Reserved ranges:
 | Service                                   | Range         | Type                                |
 | ----------------------------------------- | ------------- | ----------------------------------- |
 | System, Logs                              | 0x0000-0x0FFF | Incrementing, resets on overflow    |
-| [[Services/Subscriptions\|Subscriptions]] | 0x1000-0x1FFF | Table                               |
-| [[Services/Script\|Scripts]]              | 0x2000-0xEFFF | Slot based, asynchronous operations |
+| [Subscriptions](Services/Subscriptions.md) | 0x1000-0x1FFF | Table                               |
+| [Scripts](Services/Script.md)              | 0x2000-0xEFFF | Slot based, asynchronous operations |
 | App                                       | 0xF000-0xFFFF | Slot based, asynchronous operations |
 
 Each new outgoing request packet carries a transaction ID, and repeats reuse it. Responses arrive on the same TrID as the request.

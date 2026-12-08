@@ -11,12 +11,12 @@ Every device the scan finds becomes one inventory entry. An entry answers the qu
 
 | Field | Source | Note |
 | --- | --- | --- |
-| Role | Device type and capability bits | Core ([[Devices\|Tamu]]) or node ([[Devices\|DAS]], [[Devices\|Valu]]) |
+| Role | Device type and capability bits | Core ([Tamu](Devices.md)) or node ([DAS](Devices.md), [Valu](Devices.md)) |
 | Address | SNDB | `NetID.Device`, such as `0.1` |
 | Type | Register System block, DeviceType | |
 | Capabilities | Register System block, Capability bits | Drives the service prerequisites |
 | Services | Capability bits | Script and subscription services are capability-gated; storage is universal |
-| Modules | The blocks the device exposes | [[Modules and Blocks/LED Display\|LED display]], [[Modules and Blocks/Buttons & LEDs\|buttons and LEDs]], [[Modules and Blocks/Generic System Blocks\|fan]], [[Modules and Blocks/Measurement\|measurement]] |
+| Modules | The blocks the device exposes | [LED display](Modules%20and%20Blocks/LED%20Display.md), [buttons and LEDs](Modules%20and%20Blocks/Buttons%20&%20LEDs.md), [fan](Modules%20and%20Blocks/Generic%20System%20Blocks.md), [measurement](Modules%20and%20Blocks/Measurement.md) |
 ### Test Categories
 A test belongs to one of five categories. The category fixes when the test runs and what it needs. A run leaves the bootloader category out; it is started on its own because it takes its device off the bus.
 
@@ -25,7 +25,7 @@ A test belongs to one of five categories. The category fixes when the test runs 
 | Generic | One device | Independent |
 | Service | One device and one service | Independent |
 | Module | One device and one module | Independent |
-| Bootloader | One device in [[Services/Bootloader\|bootloader]] mode | Exclusive |
+| Bootloader | One device in [bootloader](Services/Bootloader.md) mode | Exclusive |
 | Partner | Two or more devices | Coupled |
 ### Prerequisites
 A test carries a prerequisite the rig satisfies or not. The runner reads the prerequisite against the rig inventory and skips the test when it does not hold.
@@ -42,8 +42,8 @@ A test carries a prerequisite the rig satisfies or not. The runner reads the pre
 ### Independence and Ordering
 The HIL suite is destructive: a test changes the device's blocks, files, subscriptions and addresses, and the device is not restored to the example setup afterwards. A test clears the temporaries it creates.
 An independent test touches only its own device's state. Independent tests run in any order, and two devices run different tests at the same time.
-A coupled test changes state the whole network shares, such as a [[Services/Subscriptions|subscription]] table, a broadcast or an address assignment. Coupled tests run one at a time, after the independent set. A coupled test on a rig of one device is a skip.
-A device runs every test its prerequisites allow, so a rig of one core, one [[Devices|DAS]] and one [[Devices|Valu]] runs a different set per device in the same pass.
+A coupled test changes state the whole network shares, such as a [subscription](Services/Subscriptions.md) table, a broadcast or an address assignment. Coupled tests run one at a time, after the independent set. A coupled test on a rig of one device is a skip.
+A device runs every test its prerequisites allow, so a rig of one core, one [DAS](Devices.md) and one [Valu](Devices.md) runs a different set per device in the same pass.
 A bootloader test takes its device off the bus and runs alone; the device stays in bootloader mode and is reset back to its application by hand.
 ### Skips and Reporting
 A skipped test names the prerequisite that failed to hold. The run summary counts pass, fail and skip per test, not per file.

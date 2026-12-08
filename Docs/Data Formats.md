@@ -16,7 +16,7 @@ The data types used across the protocol, with their enum value and encoding. A t
 | `Filename`     | 0x0B  | 8 characters.                                                            |
 | `Enum`         | 0x0C  | A generic enum, used in dictionaries.                                    |
 | `Uint32`       | 0x0E  | An unsigned 32bit integer.                                               |
-| `DevType`      | 0x0F  | A device type, as listed in [[Devices]].                                 |
+| `DevType`      | 0x0F  | A device type, as listed in [Devices](Devices.md).                                 |
 | `BlockInfo`    | 0x10  | A 32-bit register pointer: 10-bit type, 6-bit instance, 8-bit field and 8-bit key.                                           |
 | `Char`         | 0x11  | One character, an element of a `Name`.                                   |
 | `Name`         | 0x12  | 16 characters. The reusable type for any 16-character name.              |
@@ -53,4 +53,4 @@ An address is written as `NetID.Device`:
 - 0.3FE: branch broadcast (not implemented)
 - 3.2: device 2 in net 3
 ### Dictionaries
-The keyed types, `UnknownKeyed`, `Geometry` and `Texture`, describe structured data as a dictionary of keys. Texture values name textures and effects. The generic dictionary is always key 0 with no value, a length of 0 and an invalid offset, which makes it a marker. The keys of the geometry and the texture dictionaries are listed in [[Modules and Blocks/LED Display]].
+The keyed types, `UnknownKeyed`, `Geometry` and `Texture`, describe structured data as a dictionary of keys. Texture values name textures and effects. The generic dictionary is always key 0 with no value, a length of 0 and an invalid offset, which makes it a marker. The keys of the geometry and the texture dictionaries are listed in [LED Display](Modules%20and%20Blocks/LED%20Display.md).

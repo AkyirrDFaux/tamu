@@ -1,4 +1,4 @@
-A script is a text the app compiles into a script file. The text is the whole definition: its aliases, constants, variables, structs, functions and body, and nothing outside it is part of the program. [[Services/Script|Script]] owns the file it compiles to.
+A script is a text the app compiles into a script file. The text is the whole definition: its aliases, constants, variables, structs, functions and body, and nothing outside it is part of the program. [Script](Script.md) owns the file it compiles to.
 ### Lexical
 - One declaration or statement to a line, and the line's end ends it: no semicolon, no continuation, and no brace opens or closes a block.
 - One tab is one level, and a block is the run of lines indented exactly one tab deeper than its header. A space in a line's leading run is refused.
@@ -89,7 +89,7 @@ Every `number` is Q16.16, a literal rounds to the nearest 1/65536, and no operat
 
 A struct's fields are the scalar types, so no struct holds another. A bracketed literal fills a vector's elements, a struct literal fills a struct's fields by name, and a count that disagrees with a vector's n is refused with `SCRIPT_COMPILE_VECTOR_LENGTH` and the declaration. A matrix literal fills its rows and columns in the same way, and one that gives a row count or a column count other than r and c is refused with that same code and the declaration.
 ### Aliases
-`:=` links a name to a field of the device's [[Services/Register|Register]]: `lux := @Block.Frame`. `@` reads at register, so the name after `:=` is the register's field and the name before it is the body's. An alias carries no type and no direction, because it is the field and not a copy of it: a read of the name reads the field, a store into it writes the field, and a field the body does both to is one alias.
+`:=` links a name to a field of the device's [Register](Register.md): `lux := @Block.Frame`. `@` reads at register, so the name after `:=` is the register's field and the name before it is the body's. An alias carries no type and no direction, because it is the field and not a copy of it: a read of the name reads the field, a store into it writes the field, and a field the body does both to is one alias.
 
 A script's inputs and outputs are links to fields that already exist: the aliases it declares, `x := @Block.Field`. There is no script-owned row to write and none to create, so a value the script needs is a field someone declared, and a script that wants one names it.
 

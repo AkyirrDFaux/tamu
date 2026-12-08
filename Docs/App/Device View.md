@@ -15,11 +15,11 @@ same data the Device commands expose.
   SubProv, Node)
 ### Second section - Services
 Per services available, hide unavailable (based on capabilities device field), list of links to specialized viewer
-- [[App/Service Views/Register|Register]]
-- [[App/Service Views/Storage|Storage]]
-- [[App/Service Views/Subscriptions|Subscriptions]] (only when the device has a subscription
+- [Register](Service%20Views/Register.md)
+- [Storage](Service%20Views/Storage.md)
+- [Subscriptions](Service%20Views/Subscriptions.md) (only when the device has a subscription
   capability)
-- [[App/Service Views/Script|Scripts]] (only when the device has the Scripts capability)
+- [Scripts](Service%20Views/Script.md) (only when the device has the Scripts capability)
 - SN Database viewer (Core only)
 - Log viewer (Core only - the log database lives on cores; nodes are outbound-only reporters)
 - Router table viewer (Router only - not yet available; the firmware Router service is still a stub)

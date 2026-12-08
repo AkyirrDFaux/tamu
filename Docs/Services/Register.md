@@ -55,7 +55,7 @@ Since blocks of the same type use the same amount of space within a memory sub-t
 #### Triggers
 When a write happens on a field or key with the trigger flag, the trigger table is searched for the matching function. It is called before the write itself and applies the write instead of the standard one.
 #### Persistence
-Storage is a structural 1:1 mirror of the persistent memory, held in a `.SV` file. The device can only overwrite or load the whole file; targeted saves and recalls are handled by [[App/Service Views/Register|the app]].
+Storage is a structural 1:1 mirror of the persistent memory, held in a `.SV` file. The device can only overwrite or load the whole file; targeted saves and recalls are handled by [the app](../App/Service%20Views/Register.md).
 ### Basic Commands (010x)
 | Name             | ID | Request                                             | Response                                                               | Note                                |
 | ---------------- | -- | --------------------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------- |

@@ -1,8 +1,8 @@
 The devices the firmware targets, with their pins, services, modules and storage geometry. Device-specific implementations are guarded with `BOARD_DeviceName`.
 
-Use define `TYPE_CORE` for a Core or `TYPE_NODE` for a Node. (The multi-bus `TYPE_ROUTER` is described in [[Services/Router]] and is not implemented yet.)
+Use define `TYPE_CORE` for a Core or `TYPE_NODE` for a Node. (The multi-bus `TYPE_ROUTER` is described in [Router](Services/Router.md) and is not implemented yet.)
 
-The bootloader drives the white LED as its boot indicator (see [[Services/Bootloader]]); the Tamu v2.0A and Valu v2.0 pre-date that specification and drive their red LED instead (the Tamu v2.0A has no white LED).
+The bootloader drives the white LED as its boot indicator (see [Bootloader](Services/Bootloader.md)); the Tamu v2.0A and Valu v2.0 pre-date that specification and drive their red LED instead (the Tamu v2.0A has no white LED).
 ### Device Types
 | Device             | Type |
 | ------------------ | ---- |
@@ -23,10 +23,10 @@ The bootloader drives the white LED as its boot indicator (see [[Services/Bootlo
 Services:
 
 - Mandatory and Core
-- USB Bootloader and passthrough, see [[Services/Bootloader]]
-- Dynamic memory, under [[Services/Register]]
-- [[Services/Script|Script]]
-- [[Services/Subscriptions|Subscriptions]], request and provide
+- USB Bootloader and passthrough, see [Bootloader](Services/Bootloader.md)
+- Dynamic memory, under [Register](Services/Register.md)
+- [Script](Services/Script.md)
+- [Subscriptions](Services/Subscriptions.md), request and provide
 
 Modules:
 
@@ -54,8 +54,8 @@ Clock re-sync interval: 150 s (+/-10% jitter)
 Services:
 
 - Mandatory
-- RSBus Bootloader, see [[Services/Bootloader]]
-- [[Services/Subscriptions|Subscriptions]], provide only
+- RSBus Bootloader, see [Bootloader](Services/Bootloader.md)
+- [Subscriptions](Services/Subscriptions.md), provide only
 
 Modules:
 
@@ -83,10 +83,10 @@ Clock re-sync interval: 60 s (+0-15 s jitter)
 Services:
 
 - Mandatory
-- USB Bootloader, see [[Services/Bootloader]]
-- App interface over USB, see [[Services/App Interface]]
-- Dynamic memory, under [[Services/Register]]
-- [[Services/Script|Script]]
+- USB Bootloader, see [Bootloader](Services/Bootloader.md)
+- App interface over USB, see [App Interface](Services/App%20Interface.md)
+- Dynamic memory, under [Register](Services/Register.md)
+- [Script](Services/Script.md)
 
 Modules:
 

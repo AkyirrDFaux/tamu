@@ -17,7 +17,7 @@ Main interaction layer.
 	- Display name (a stale entry is marked " · stale", dimmed)
 	- A smaller subtext displays the ID and Device type in text
 	- Cores carry a star marker
-	- Tap on entry opens [[Device View]]
+	- Tap on entry opens [Device View](Device%20View.md)
 #### Main View (Graph Variant)
  - A pannable/zoomable graph view
 	- Cores drawn topmost (their contents are given by SNDB)
@@ -26,7 +26,7 @@ Main interaction layer.
 	- Use icons for rough device types
 	- Display name
 	- A smaller subtext displays the ID and Device type in text
-	- Tap on block opens [[Device View]]
+	- Tap on block opens [Device View](Device%20View.md)
  - The router tree / net hierarchy is not drawn yet (routers are not implemented in firmware);
    blocks are grouped cores-first, then nodes.
 #### States

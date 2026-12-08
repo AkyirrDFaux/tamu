@@ -45,13 +45,13 @@ A script's semantic form carries its lines, functions, function reservations and
 | Kind | Read, the field into the script's cells, or write, the cells into the field. |
 | Length | The range's length in cells, stated when the value spans more than one cell. |
 
-The block is named by its type word and instance - its identity in the Register - rather than by a position in one device's block table, so a restore onto a different device resolves that block on the target, where a positional index would name whatever block sits there. The field is named the same way, by its word as [[Services/Register|Register]] shows it.
+The block is named by its type word and instance - its identity in the Register - rather than by a position in one device's block table, so a restore onto a different device resolves that block on the target, where a positional index would name whatever block sits there. The field is named the same way, by its word as [Register](../Services/Register.md) shows it.
 
 Order carries no meaning: the compiler writes one record per entry in ascending order of the value name they belong to, so a list the archive reorders compiles to the same body. The cell a range starts at is the compiler's to assign from the declaration, so the entry carries the range's length and never its first cell.
 
 A binding whose block or field is absent on the target is a named refusal, never a silent drop: the restore plan reports the script unavailable with `SCRIPT_COMPILE_NO_BINDING` and the value's name, and writes nothing for it. A field present with another type or range length is refused the same way with `SCRIPT_COMPILE_BINDING_TYPE`.
 
-The bindings are semantic like the rest of the entry: no instruction, record offset or first cell travels in the archive, and the body is still compiled on restore, in the file format [[Services/Script|Script]] states.
+The bindings are semantic like the rest of the entry: no instruction, record offset or first cell travels in the archive, and the body is still compiled on restore, in the file format [Script](../Services/Script.md) states.
 
 A file is archived as a binary only when it has no semantic form: a `SCR_XXX` script is stored
 only as the semantic script and the file is rebuilt on restore, so a file that has a semantic
