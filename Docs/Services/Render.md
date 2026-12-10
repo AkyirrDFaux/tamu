@@ -84,12 +84,13 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 
 **`edge` is the width of the mask's own edge**, and it exists because a hard edge on a 16-cell display reads as blocks: this panel is sparse enough that anything drawn without an edge reads as squares rather than shapes. A mask with `edge = 0` is a hard step; with `edge > 0`, coverage ramps across that many cells at the boundary, inward. The parameter is per mask rather than global because a background wants a hard edge and a flake does not.
 #### Colouring
-A colouring op **always blends onto the current buffer**, across its full extent, with the mask's coverage as the weight. There is no mode to choose and no separate flat fill: the two operations are the two continuous definitions, and a flat colour is a blend whose two colours are equal.
+A colouring op **always blends onto the current buffer**, across its full extent, with the mask's coverage as the weight. There is no mode to choose: the three operations differ only in how the colour varies across the extent.
 
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
-| 0x20 | `BlendLinear` | colour A, colour B, extent | Ramps A to B across `extent` cells. |
-| 0x21 | `BlendRadial` | colour A, colour B, extent | Ramps A to B from the centre out to `extent`. |
+| 0x20 | `Fill` | rgba8888 | One colour over the whole mask. With no mask it fills the whole buffer, which is the background case. |
+| 0x21 | `BlendLinear` | colour A, colour B, extent | Ramps A to B across `extent` cells. |
+| 0x22 | `BlendRadial` | colour A, colour B, extent | Ramps A to B from the centre out to `extent`. |
 
 **The orientation and origin come from the transform**, not from operands: the ramp runs along the current transform's +x axis, starting at its origin, so a rotated or translated gradient needs no extra field - `Transform` already said it. That is what "the transformation is given from before" buys: the geometry of a colouring op is the transform it inherits.
 
@@ -157,8 +158,8 @@ Mask operations combine coverage values: `Replace` copies, `Add` saturates the s
 There is no separate anti-aliasing stage: the edge width is the only thing that softens a boundary, and a hard edge is what `edge = 0` asks for. That keeps the picture deterministic and lets the host harness compare buffers byte for byte.
 #### Paint
 - The buffer is **RGBA8888**, one pixel per layout cell, rows packed with no padding. Alpha is stored, because a picture is composed in layers and the layers have to survive to the scanout.
-- A colouring op carries two RGBA colours and an `extent`; its weight at a pixel is `a = colour_alpha * cov / 255`, with `cov` from the mask.
-- The blend is **source-over** on the whole buffer: `dst = src*a + dst*(255-a)`, per channel including alpha, `dst_alpha = a + dst_alpha*(255-a)/255`. A flat fill is a ramp whose two colours are equal.
+- A colouring op carries either one RGBA colour or two plus an `extent`; its weight at a pixel is `a = colour_alpha * cov / 255`, with `cov` from the mask.
+- The blend is **source-over** on the whole buffer: `dst = src*a + dst*(255-a)`, per channel including alpha, `dst_alpha = a + dst_alpha*(255-a)/255`.
 - The strip's **RGBA to RGBW** conversion happens at scanout, not in the buffer: the buffer is composited over black (alpha resolved), then `w = min(r, g, b)` with the three channels reduced by `w` - the rule the panel's white LED needs to show a neutral white without tinting the coloured parts.
 - A shape wholly outside the panel paints nothing. A shape that straddles an edge is clipped **per scanline** - the span is intersected with the panel, never rejected.
 #### Determinism
