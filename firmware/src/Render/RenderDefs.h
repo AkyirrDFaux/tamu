@@ -27,10 +27,10 @@
 #define RenderMaxHandles 65535
 #define RenderMaxEdge 4
 
-// Opcodes this phase implements. The doc lists more (Outline 0x14, Points 0x15, Noise 0x16,
-// HalfPlane 0x17, Parabola 0x18, DualParabola 0x19, Curve 0x1A, Nop 0x00) and they are
-// deliberately absent: an opcode that is not in this table is unknown and the buffer using it is
-// refused by name, which is the correct behaviour until each one is built.
+// Opcodes this phase implements. The doc lists more (Parabola 0x18, DualParabola 0x19, Curve 0x1A,
+// Nop 0x00) and they are deliberately absent: an opcode that is not in this table is unknown and
+// the buffer using it is refused by name, which is the correct behaviour until each one is built.
+// The masking category is otherwise complete.
 enum class RenderOpcode : uint8_t
 {
 	Transform = 0x01,     // matrix 2x3 (6 words), composes onto the current transform
@@ -39,6 +39,10 @@ enum class RenderOpcode : uint8_t
 	Rect = 0x11,          // mode, edge, w, h
 	Ellipse = 0x12,       // mode, edge, rx, ry
 	Poly = 0x13,          // mode, edge, coordinates (2 words per point, 3 points or more)
+	Outline = 0x14,       // mode, width - the last shape's boundary, widened
+	Points = 0x15,        // mode, cells (one word per cell, row high byte, column low)
+	Noise = 0x16,         // mode, kind, seed, threshold
+	HalfPlane = 0x17,     // mode, edge - the straight split
 	Fill = 0x20,          // rgba8888
 	BlendLinear = 0x21,   // colour A, colour B, extent
 	BlendRadial = 0x22,   // colour A, colour B, extent
@@ -59,8 +63,9 @@ enum class RenderMaskOp : uint8_t
 #define RenderCoverageIncluded 255
 
 // The operand-word count an opcode states, or RenderArityUnknown when the opcode is not part of
-// this phase. Poly is the variable one: its count carries the point count, so a length that is
-// not "2 + 2 * points, points >= 3" disagrees with the opcode like any other.
+// this phase. Two opcodes are variable: Poly's count carries its point count and Points' carries
+// its cell count, so a length that is not a whole number of elements disagrees with the opcode
+// like any other.
 #define RenderArityUnknown 0xFFFE
 #define RenderArityVariable 0xFFFF
 static inline uint16_t RenderOperandWords(uint8_t Opcode)
@@ -76,7 +81,13 @@ static inline uint16_t RenderOperandWords(uint8_t Opcode)
 	case (uint8_t)RenderOpcode::Ellipse:
 		return 4;
 	case (uint8_t)RenderOpcode::Poly:
+	case (uint8_t)RenderOpcode::Points:
 		return RenderArityVariable;
+	case (uint8_t)RenderOpcode::Outline:
+	case (uint8_t)RenderOpcode::HalfPlane:
+		return 2;
+	case (uint8_t)RenderOpcode::Noise:
+		return 4;
 	case (uint8_t)RenderOpcode::Fill:
 		return 1;
 	case (uint8_t)RenderOpcode::BlendLinear:
@@ -94,6 +105,18 @@ static inline bool RenderPolyWordsValid(uint16_t Words)
 	if (Words < 2 + 2 * 3)
 		return false;
 	return ((Words - 2) % 2) == 0;
+}
+
+// Whether a variable opcode's declared count is a whole number of its elements. Points is one word
+// of mode followed by one word per cell and states no minimum: a Points naming no cell covers
+// nothing, which is exactly what its count says, so the count is read and never reinterpreted.
+static inline bool RenderVariableWordsValid(uint8_t Opcode, uint16_t Words)
+{
+	if (Opcode == (uint8_t)RenderOpcode::Poly)
+		return RenderPolyWordsValid(Words);
+	if (Opcode == (uint8_t)RenderOpcode::Points)
+		return Words >= 1;
+	return false;
 }
 
 // Why a buffer was refused. Each is named in the doc's "Initialisation" paragraph; HandleZero is
@@ -234,6 +257,10 @@ static inline uint32_t RenderRefusalText(const RenderRefusalInfo &Info, char *Ou
 		if (Info.Opcode == (uint8_t)RenderOpcode::Poly)
 		{
 			Text.PutText(" wants 2 + 2 * points words, ");
+		}
+		else if (Info.Opcode == (uint8_t)RenderOpcode::Points)
+		{
+			Text.PutText(" wants 1 + one word per cell, ");
 		}
 		else
 		{

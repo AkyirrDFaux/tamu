@@ -115,6 +115,96 @@ static uint32_t WriteDemo(uint8_t *Out)
 	return W.Len;
 }
 
+// The masking picture, authored as bytes: a rectangle with an Outline border, the doc's ring
+// recipe (Ellipse Cut then Ellipse Outline Add), a Points glyph and a Noise sprinkle over the lot.
+// It is the buffer the card renders and looks at, and its shape is what the handoff describes:
+//
+//	rows 0..8, columns 0..8   a 2-cell red border (the 8x8 rect's Outline), hollow from 1..6
+//	rows 8..15, columns 8..15 an orange ring: a radius-4 disc, a radius-2.5 Cut, and the Outline
+//	                          band around the cut - so a hole of radius 2 in its middle
+//	rows 10..12, columns 1..3 a five-cell azure plus, named cell by cell (Points)
+//	everywhere                a translucent white grain over about a fifth of the cells (Noise)
+static uint32_t WriteMasks(uint8_t *Out)
+{
+	DemoWriter W;
+	W.Data = Out;
+	// 16: Transform - the border's rectangle is centred on cell (4, 4).
+	W.Header(0x01, 6, 16);
+	W.Fixed(Fx(1));
+	W.Fixed(0);
+	W.Fixed(Fx(4));
+	W.Fixed(0);
+	W.Fixed(Fx(1));
+	W.Fixed(Fx(4));
+	// 32: Rect - 8x8, hard edged, replacing the mask.
+	W.Header(0x11, 4, 32);
+	W.Fixed(0);      // mode Replace
+	W.Fixed(0);      // edge
+	W.Fixed(Fx(8));  // w
+	W.Fixed(Fx(8));  // h
+	// 48: Outline - the same rectangle's boundary at width 2, so a 2-cell band either side of it.
+	W.Header(0x14, 2, 48);
+	W.Fixed(0);      // mode Replace: the band alone, so the interior is a hole
+	W.Fixed(Fx(2));  // width
+	// 64: Fill - the border, opaque red.
+	W.Header(0x20, 1, 64);
+	W.U32(0xFF0000FFu);
+	// 72: ResetTransform, then the ring's own centre at cell (12, 12).
+	W.Header(0x02, 0, 72);
+	W.Header(0x01, 6, 80);
+	W.Fixed(Fx(1));
+	W.Fixed(0);
+	W.Fixed(Fx(12));
+	W.Fixed(0);
+	W.Fixed(Fx(1));
+	W.Fixed(Fx(12));
+	// 96: Ellipse - a disc of radius 4, replacing the mask.
+	W.Header(0x12, 4, 96);
+	W.Fixed(0);      // mode Replace
+	W.Fixed(0);      // edge
+	W.Fixed(Fx(4));  // rx
+	W.Fixed(Fx(4));  // ry
+	// 112: Ellipse - a smaller one, radius 2.5, Cut out of it: an annulus. It also leaves the
+	// smaller ellipse as the last shape, which is what the Outline below reads.
+	W.Header(0x12, 4, 112);
+	W.Fixed(2);       // mode Cut
+	W.Fixed(0);       // edge
+	W.Fixed(Fx(5) / 2); // rx 2.5
+	W.Fixed(Fx(5) / 2); // ry 2.5
+	// 128: Outline - that smaller ellipse's boundary at width 1, added back: the ring's wall
+	// becomes two cells thick and its hole is the radius the cut left.
+	W.Header(0x14, 2, 128);
+	W.Fixed(1);       // mode Add
+	W.Fixed(Fx(1));   // width
+	// 136: Fill - the ring, opaque orange.
+	W.Header(0x20, 1, 136);
+	W.U32(0xFF00A5FFu);
+	// 144: ResetMask, then the glyph: five named cells in the panel's own coordinates.
+	W.Header(0x10, 0, 144);
+	W.Header(0x15, 6, 152); // mode + five cells
+	W.Fixed(0);             // mode Replace
+	W.U32(0x000A02u);       // row 10, column 2
+	W.U32(0x000B02u);       // row 11, column 2
+	W.U32(0x000C02u);       // row 12, column 2
+	W.U32(0x000B01u);       // row 11, column 1
+	W.U32(0x000B03u);       // row 11, column 3
+	// 176: Fill - the glyph, opaque azure.
+	W.Header(0x20, 1, 176);
+	W.U32(0xFFFF8000u);
+	// 184: ResetMask, then the sprinkle: white noise, seed 3, over a fifth of the panel.
+	W.Header(0x10, 0, 184);
+	W.Header(0x16, 4, 192);
+	W.Fixed(0);   // mode Replace
+	W.Fixed(0);   // kind White
+	W.U32(3);     // seed
+	W.Fixed(Fx(205));
+	// 212: Fill - a translucent white over the grain's cells, so the picture reads as sprinkled
+	// rather than as a second pattern of holes.
+	W.Header(0x20, 1, 212);
+	W.U32(0x80FFFFFFu);
+	return W.Len;
+}
+
 static bool ReadFile(const char *Path, uint32_t &OutLen)
 {
 	FILE *File = std::fopen(Path, "rb");
@@ -162,9 +252,11 @@ static void PpmPath(const char *BufferPath, char *Out, uint32_t Cap)
 
 int main(int Argc, char **Argv)
 {
-	if (Argc == 3 && std::strcmp(Argv[1], "--write-demo") == 0)
+	if (Argc == 3 && (std::strcmp(Argv[1], "--write-demo") == 0 ||
+					  std::strcmp(Argv[1], "--write-masks") == 0))
 	{
-		const uint32_t Len = WriteDemo(SourceBytes);
+		const bool Masks = std::strcmp(Argv[1], "--write-masks") == 0;
+		const uint32_t Len = Masks ? WriteMasks(SourceBytes) : WriteDemo(SourceBytes);
 		FILE *File = std::fopen(Argv[2], "wb");
 		if (File == nullptr)
 		{
@@ -185,7 +277,8 @@ int main(int Argc, char **Argv)
 	if (Argc < 2 || Argc > 4)
 	{
 		std::printf("usage: render_harness <buffer-file> [width] [height]\n"
-					"       render_harness --write-demo <buffer-file>\n");
+					"       render_harness --write-demo <buffer-file>\n"
+					"       render_harness --write-masks <buffer-file>\n");
 		return 2;
 	}
 

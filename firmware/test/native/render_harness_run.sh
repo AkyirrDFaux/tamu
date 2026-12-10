@@ -45,9 +45,27 @@ elif [ "$(head -c 2 "$PPM")" != "P6" ]; then
     echo "FAIL: $PPM is not a P6 PPM"
     fail=1
 fi
-# A refusal is a refusal: the harness must name it and write nothing.
+# The masking picture: the same determinism, on a buffer that uses Outline, Points and Noise.
+MASKS="$OUT/masks.render"
+"$OUT/render_harness" --write-masks "$MASKS"
+MASK_FIRST=$("$OUT/render_harness" "$MASKS" 16 16)
+MASK_SECOND=$("$OUT/render_harness" "$MASKS" 16 16)
+echo "$MASK_FIRST"
+MASK_SHA=$(printf '%s\n' "$MASK_FIRST" | sed -n 's/^sha256 //p')
+MASK_SHA_SECOND=$(printf '%s\n' "$MASK_SECOND" | sed -n 's/^sha256 //p')
+MASK_PPM=$(printf '%s\n' "$MASK_FIRST" | sed -n 's/^ppm \([^ ]*\) .*/\1/p')
+if [ -z "$MASK_SHA" ] || [ "$MASK_SHA" != "$MASK_SHA_SECOND" ]; then
+    echo "FAIL: the masking buffer gave two different pictures ($MASK_SHA vs $MASK_SHA_SECOND)"
+    fail=1
+fi
+if [ ! -s "$MASK_PPM" ]; then
+    echo "FAIL: the harness wrote no PPM at $MASK_PPM"
+    fail=1
+fi
+# A refusal is a refusal: the harness must name it and write nothing. 0x18 is Parabola, which is a
+# doc opcode this phase still refuses - so this is also the check that refusals still work.
 BAD="$OUT/unknown.render"
-printf '\x14\x02\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00' > "$BAD"
+printf '\x18\x03\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' > "$BAD"
 if "$OUT/render_harness" "$BAD" 16 16 > "$OUT/refused.txt" 2>&1; then
     echo "FAIL: a buffer with an unknown opcode was executed instead of refused"
     fail=1

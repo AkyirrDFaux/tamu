@@ -3,10 +3,12 @@
 // Execution: the buffer's instructions become an RGBA picture, with a one-byte coverage mask in
 // between (Docs/Services/Render.md, "Semantics").
 //
-// Three categories: transformation (Transform, ResetTransform), masking (ResetMask, Rect,
-// Ellipse, Poly) and colouring (Fill, BlendLinear, BlendRadial). The opcodes the doc lists but
-// this phase leaves out (Outline, Points, Noise, HalfPlane, Parabola, DualParabola, Curve, Nop)
-// are not in the dispatch: the decoder refuses them as unknown before execution is reached.
+// Three categories: transformation (Transform, ResetTransform), masking (ResetMask, Rect, Ellipse,
+// Poly, Outline, Points, Noise, HalfPlane) and colouring (Fill, BlendLinear, BlendRadial). The
+// opcodes the doc lists but this phase leaves out (Parabola, DualParabola, Curve, Nop) are not in
+// the dispatch: the decoder refuses them as unknown before execution is reached. The mask set is
+// otherwise complete, so `RenderMaskParabola` (the split HalfPlane is the k = 0 case of) is reached
+// only by the native test that proves the two limits agree.
 //
 // Fixed point throughout: every operand and every intermediate is Q16.16 (Number), the coverage
 // is one byte and the picture is RGBA8888. Nothing here allocates - the RGBA buffer and the
@@ -143,10 +145,16 @@ struct RenderCanvas
 	uint16_t Height = 0;
 	RenderAffine Transform;      // the current transform
 	RenderAffine DisplayOffset;  // where every execution begins and ResetTransform returns
+	// The last Rect/Ellipse/Poly this execution rasterised, which is what Outline reads. Only the
+	// instruction's opcode and its byte offset in the buffer are kept, and the operands are read
+	// back from there when the Outline runs: the band is that shape's own boundary, not a copy of
+	// its numbers, so the two cannot drift apart. 0 (no shape yet) is not an opcode.
+	uint8_t LastShapeOpcode = 0;
+	uint16_t LastShapeOffset = 0;
 };
 
 // Turns the canvas back into the state every execution begins from: a transparent-black buffer,
-// the mask included everywhere, and the transform at the display's Offset.
+// the mask included everywhere, the transform at the display's Offset, and no last shape.
 static inline void RenderCanvasReset(RenderCanvas &C)
 {
 	const uint32_t Pixels = (uint32_t)C.Width * C.Height;
@@ -159,6 +167,8 @@ static inline void RenderCanvasReset(RenderCanvas &C)
 		C.Coverage[I] = RenderCoverageIncluded;
 	}
 	C.Transform = C.DisplayOffset;
+	C.LastShapeOpcode = 0;
+	C.LastShapeOffset = 0;
 }
 
 static inline void RenderCanvasBegin(RenderCanvas &C, uint8_t *Rgba, uint8_t *Coverage,
@@ -380,6 +390,293 @@ static inline void RenderMaskPoly(RenderCanvas &C, const RenderLocalMap &L, Rend
 	}
 }
 
+// --- the rest of the masking category ----------------------------------------------------------
+
+// The boundary distance a band is measured against: how far a point lies from a segment, in the
+// square metric - the larger of its distance off the segment's line and its distance beyond either
+// end. The doc asks Outline for "square ends, and a filled square at each vertex", and this is
+// exactly that: the round metric would leave a disc at a join, the square metric leaves a square.
+static inline Number RenderSegmentSquareDistance(Number Ax, Number Ay, Number Bx, Number By,
+												 Number Px, Number Py)
+{
+	const Number Ex = Bx - Ax;
+	const Number Ey = By - Ay;
+	const Number LengthSq = Ex * Ex + Ey * Ey;
+	if (LengthSq.Value == 0)
+		return RenderLength(Px - Ax, Py - Ay);
+	const Number Length = RenderSqrt(LengthSq);
+	// Off the line: |E x (P - A)| / |E|.
+	Number Cross = Ex * (Py - Ay) - Ey * (Px - Ax);
+	if (Cross.Value < 0)
+		Cross = -Cross;
+	const Number Perpendicular = Cross / Length;
+	// Along the line, so the two ends can be squared rather than rounded.
+	const Number Along = ((Px - Ax) * Ex + (Py - Ay) * Ey) / Length;
+	Number Overhang = 0;
+	if (Along.Value < 0)
+		Overhang = -Along;
+	else if (Along > Length)
+		Overhang = Along - Length;
+	return Perpendicular > Overhang ? Perpendicular : Overhang;
+}
+
+// Outline: the last shape's boundary, widened symmetrically to `Width` - so the band is Width / 2
+// either side of it, and a Curve-then-Outline is "a curved line of a stated width" as the doc puts
+// it. Coverage is a hard step: Outline carries a width and no edge, so the band has no ramp and a
+// pixel centre is in it or out of it. Square ends and square joins come from the square metric.
+//
+// The shape is read from `Buffer` at the offset the canvas recorded - its opcode and operands, not
+// a copy of its geometry - and rasterised under the transform current at the Outline, the same way
+// every other mask is. `Width` is in panel cells, so with a scaled transform the band is the stated
+// panel width and not the stated shape-space width: the half is converted into the shape's own
+// units once, not per pixel. No last shape, or a width of zero, is an empty band - which combines
+// as any empty shape does, so `Replace` leaves nothing and `Add` leaves the mask alone.
+static inline void RenderMaskOutline(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
+									 Number Width, const uint8_t *Buffer, uint8_t ShapeOpcode,
+									 uint16_t ShapeOffset)
+{
+	const uint16_t ShapeOperand = (uint16_t)(ShapeOffset + 4);
+	const Number Half = Width / 2;
+	const Number LocalHalf = L.Scale.Value > 0 ? Half / L.Scale : Half;
+	const bool BandExists = ShapeOpcode != 0 && Width.Value > 0;
+	Number HalfX = 0, HalfY = 0, RadiusX = 0, RadiusY = 0, MinRadius = 0;
+	uint16_t Points = 0;
+	if (BandExists && ShapeOpcode == (uint8_t)RenderOpcode::Rect)
+	{
+		HalfX = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(ShapeOperand + 8))) / 2;
+		HalfY = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(ShapeOperand + 12))) / 2;
+	}
+	else if (BandExists && ShapeOpcode == (uint8_t)RenderOpcode::Ellipse)
+	{
+		RadiusX = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(ShapeOperand + 8)));
+		RadiusY = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(ShapeOperand + 12)));
+		if (RadiusX.Value <= 0 || RadiusY.Value <= 0)
+			return;
+		MinRadius = RadiusX < RadiusY ? RadiusX : RadiusY;
+	}
+	else if (BandExists && ShapeOpcode == (uint8_t)RenderOpcode::Poly)
+	{
+		const uint16_t Words = Buffer[(uint16_t)(ShapeOffset + 1)];
+		Points = (uint16_t)((Words - 2) / 2);
+	}
+
+	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	{
+		const Number Py = RenderPixelCentre(Y);
+		for (uint16_t X = 0; X < C.Width; ++X)
+		{
+			const Number Px = RenderPixelCentre(X);
+			const Number Qx = L.A * Px + L.B * Py + L.C;
+			const Number Qy = L.D * Px + L.E * Py + L.F;
+			bool Covered = false;
+			if (BandExists && ShapeOpcode == (uint8_t)RenderOpcode::Rect)
+			{
+				// The four sides as band rectangles squared off at both ends. This is the segment
+				// metric above for an axis-aligned rectangle, without the divisions: a side covers
+				// where the point is within LocalHalf of it and no more than that past a corner.
+				const Number AbsX = abs(Qx);
+				const Number AbsY = abs(Qy);
+				const bool NearLeftRight =
+					abs(AbsX - HalfX).Value <= LocalHalf.Value &&
+					AbsY.Value <= (HalfY + LocalHalf).Value;
+				const bool NearTopBottom =
+					abs(AbsY - HalfY).Value <= LocalHalf.Value &&
+					AbsX.Value <= (HalfX + LocalHalf).Value;
+				Covered = NearLeftRight || NearTopBottom;
+			}
+			else if (BandExists && ShapeOpcode == (uint8_t)RenderOpcode::Ellipse)
+			{
+				// The same normalised radius the ellipse itself is filled by: 1 is the boundary.
+				const Number Radius = RenderLength(Qx / RadiusX, Qy / RadiusY);
+				Covered = abs((Number(1) - Radius) * MinRadius).Value <= LocalHalf.Value;
+			}
+			else if (BandExists && Points != 0)
+			{
+				Number Ax, Ay, Bx, By, Nearest = 0;
+				RenderPolyPoint(Buffer, (uint16_t)(ShapeOperand + 8), (uint16_t)(Points - 1), Ax, Ay);
+				for (uint16_t I = 0; I < Points; ++I)
+				{
+					RenderPolyPoint(Buffer, (uint16_t)(ShapeOperand + 8), I, Bx, By);
+					const Number D = RenderSegmentSquareDistance(Ax, Ay, Bx, By, Qx, Qy);
+					if (I == 0 || D < Nearest)
+						Nearest = D;
+					Ax = Bx;
+					Ay = By;
+				}
+				Covered = Nearest.Value <= LocalHalf.Value;
+			}
+			const uint8_t Shape = Covered ? 255 : 0;
+			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
+			Pixel = RenderMaskCombine(Pixel, Shape, Op);
+		}
+	}
+}
+
+// Points: coverage is 255 exactly on a named cell and 0 everywhere else, so `Replace` leaves
+// nothing but the named cells. A cell word carries the row in its high byte and the column in its
+// low, in panel cells - a glyph has no geometry for a transform to move, so the transform is not
+// consulted. The count is the instruction's operand-word count less the mode word, never an
+// operand, so a cell word that happens to look like a count cannot shorten or lengthen the list. A
+// cell outside the panel covers nothing (the same clipping every shape gets).
+static inline void RenderMaskPoints(RenderCanvas &C, RenderMaskOp Op, const uint8_t *Buffer,
+									uint16_t FirstWord, uint16_t Cells)
+{
+	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	{
+		for (uint16_t X = 0; X < C.Width; ++X)
+		{
+			bool Named = false;
+			for (uint16_t I = 0; I < Cells && !Named; ++I)
+			{
+				const uint32_t Word = RenderWord(Buffer, (uint16_t)(FirstWord + 4 * I));
+				const uint16_t Row = (uint16_t)((Word >> 8) & 0xFF);
+				const uint16_t Column = (uint16_t)(Word & 0xFF);
+				Named = Row == Y && Column == X;
+			}
+			const uint8_t Shape = Named ? 255 : 0;
+			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
+			Pixel = RenderMaskCombine(Pixel, Shape, Op);
+		}
+	}
+}
+
+// --- noise ----------------------------------------------------------------------------------
+//
+// The hash is a 32-bit integer mix - multiply, shift-xor, multiply, shift-xor - so it is the same
+// field on every target and needs no table. It takes the panel cell and the seed, and is reduced
+// modulo 255: a field value is then 0..254, which is what makes threshold 0 cover the whole panel
+// and threshold 255 cover none of it, in every kind.
+static inline uint32_t RenderNoiseHash(uint32_t X, uint32_t Y, uint32_t Seed)
+{
+	uint32_t H = (X * 0x9E3779B1u) ^ ((Y + 0x85EBCA77u) * 0x165667B1u) ^ (Seed * 0xC2B2AE3Du);
+	H ^= H >> 15;
+	H *= 0x2C1B3C6Du;
+	H ^= H >> 12;
+	H *= 0x297A2D39u;
+	H ^= H >> 15;
+	return H % 255u;
+}
+
+// One octave of value noise: a hashed lattice of `Pitch` cells, bilinearly interpolated. The
+// lattice point (i, j) is the cell (i * Pitch, j * Pitch), so the weights are exact fractions and
+// the result stays an integer in 0..254. The pitch is a power of two (4 cells for the first
+// octave, 2 for Fbm's second), which keeps "cell modulo pitch" exactly representable.
+static inline uint32_t RenderNoiseValue(uint32_t X, uint32_t Y, uint32_t Seed, uint32_t Pitch)
+{
+	const uint32_t I = X / Pitch;
+	const uint32_t J = Y / Pitch;
+	const uint32_t Fx = ((X % Pitch) * 256u) / Pitch;
+	const uint32_t Fy = ((Y % Pitch) * 256u) / Pitch;
+	const uint32_t V00 = RenderNoiseHash(I, J, Seed);
+	const uint32_t V10 = RenderNoiseHash(I + 1, J, Seed);
+	const uint32_t V01 = RenderNoiseHash(I, J + 1, Seed);
+	const uint32_t V11 = RenderNoiseHash(I + 1, J + 1, Seed);
+	const uint32_t Near = (V00 * (256u - Fx) + V10 * Fx) >> 8;
+	const uint32_t Far = (V01 * (256u - Fx) + V11 * Fx) >> 8;
+	return (Near * (256u - Fy) + Far * Fy) >> 8;
+}
+
+// The field a kind names: White 0 is the hash itself, Value 1 the interpolated lattice, Fbm 2 two
+// octaves of it (the second at half the pitch and half the weight, on a lattice of its own so the
+// scales are not correlated). A kind outside the three is taken as White, the same way a mask
+// operation outside the six is taken as Replace: no refusal is named for an operand's value, and
+// the picture has to stay defined.
+#define RenderNoiseKindWhite 0
+#define RenderNoiseKindValue 1
+#define RenderNoiseKindFbm 2
+#define RenderNoiseOctave2 0x9E3779B9u
+
+static inline uint32_t RenderNoiseField(uint32_t X, uint32_t Y, uint8_t Kind, uint32_t Seed)
+{
+	if (Kind == RenderNoiseKindValue)
+		return RenderNoiseValue(X, Y, Seed, 4);
+	if (Kind == RenderNoiseKindFbm)
+	{
+		const uint32_t Coarse = RenderNoiseValue(X, Y, Seed, 4);
+		const uint32_t Fine = RenderNoiseValue(X, Y, Seed ^ RenderNoiseOctave2, 2);
+		return (2u * Coarse + Fine) / 3u;
+	}
+	return RenderNoiseHash(X, Y, Seed);
+}
+
+// Noise: the field against the threshold, binary because it has no edge to ramp. `Threshold` is
+// Q16.16 and the field is a whole number on the same 0..255 scale, so a fractional threshold is
+// honoured. The field is indexed by the panel cell - "a hash of (x, y, seed) per cell" - so a
+// transform moves the shapes a picture is masked by, not the grain over them.
+static inline void RenderMaskNoise(RenderCanvas &C, RenderMaskOp Op, uint8_t Kind, uint32_t Seed,
+								   int32_t Threshold)
+{
+	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	{
+		for (uint16_t X = 0; X < C.Width; ++X)
+		{
+			const uint32_t Field = RenderNoiseField(X, Y, Kind, Seed);
+			const uint8_t Shape = ((int32_t)(Field << 16) >= Threshold) ? 255 : 0;
+			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
+			Pixel = RenderMaskCombine(Pixel, Shape, Op);
+		}
+	}
+}
+
+// --- the splitting shapes --------------------------------------------------------------------
+//
+// HalfPlane and Parabola are one primitive: the inside is the side the curve opens toward, the
+// concave one, so k = 0 - the parabola flattened to the x axis - is the half plane. HalfPlane
+// carries its own opcode because the common case should not pay for a curvature operand, but the
+// two are written out separately here and the native test compares their coverage pixel for pixel,
+// which is the doc's claim that they "can never disagree about a limit" made measurable.
+
+// HalfPlane: everything on the transform's +y side of its x axis. The signed distance is the local
+// y itself, positive inward, so `edge` ramps coverage across the axis and nothing else softens it.
+static inline void RenderMaskHalfPlane(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
+									   Number Edge)
+{
+	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	{
+		const Number Py = RenderPixelCentre(Y);
+		for (uint16_t X = 0; X < C.Width; ++X)
+		{
+			const Number Px = RenderPixelCentre(X);
+			const Number Qy = L.D * Px + L.E * Py + L.F;
+			const bool Inside = Qy.Value >= 0;
+			const uint8_t Shape = RenderShapeCoverage(Inside, Qy * L.Scale, Edge);
+			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
+			Pixel = RenderMaskCombine(Pixel, Shape, Op);
+		}
+	}
+}
+
+// Parabola: y = k * x^2, apex at the transform's origin and axis along its +y, inside the side it
+// opens toward. The signed distance is the vertical gap to the curve divided by the curve's own
+// slope factor sqrt(1 + (2kx)^2) - the perpendicular distance, since the vertical gap alone would
+// understate it away from the apex. At k = 0 the factor is exactly 1 and the signed distance is
+// exactly the local y: HalfPlane, to the bit.
+//
+// 0x18 is not in the dispatch yet (the doc's three curved splitters are a later phase), so nothing
+// but the native test reaches this with a non-zero k; it is written here because HalfPlane's
+// equivalence is only a fact about this function.
+static inline void RenderMaskParabola(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
+									  Number Edge, Number K)
+{
+	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	{
+		const Number Py = RenderPixelCentre(Y);
+		for (uint16_t X = 0; X < C.Width; ++X)
+		{
+			const Number Px = RenderPixelCentre(X);
+			const Number Qx = L.A * Px + L.B * Py + L.C;
+			const Number Qy = L.D * Px + L.E * Py + L.F;
+			const Number Gap = Qy - K * Qx * Qx;
+			const Number SlopeFactor = RenderSqrt(Number(1) + Number(4) * K * K * Qx * Qx);
+			const bool Inside = Gap.Value >= 0;
+			const Number Distance = SlopeFactor.Value == 0 ? Gap : Gap / SlopeFactor;
+			const uint8_t Shape = RenderShapeCoverage(Inside, Distance * L.Scale, Edge);
+			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
+			Pixel = RenderMaskCombine(Pixel, Shape, Op);
+		}
+	}
+}
+
 // --- colouring -------------------------------------------------------------------------------
 
 static inline uint8_t RenderColourChannel(uint32_t Colour, uint8_t Channel)
@@ -510,6 +807,9 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 			RenderLocalMapPrepare(C.Transform, Local);
 			if (!Local.Valid)
 				break;
+			// This is now "the last shape" an Outline reads: the instruction, not its numbers.
+			C.LastShapeOpcode = Opcode;
+			C.LastShapeOffset = Offset;
 			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
 			if (Opcode == (uint8_t)RenderOpcode::Rect)
 			{
@@ -529,6 +829,67 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 				const uint16_t Points = (uint16_t)((Words - 2) / 2);
 				RenderMaskPoly(C, Local, Mode, Edge, Buffer, (uint16_t)(Operand + 8), Points);
 			}
+			break;
+		}
+		case (uint8_t)RenderOpcode::Outline:
+		{
+			// Reads the last shape's boundary - so it inherits that shape's own mode and nothing
+			// else - and applies its own mode to the band.
+			const RenderMaskOp Mode = RenderMaskOpOf(RenderWord(Buffer, Operand));
+			if (Mode == RenderMaskOp::Invert)
+			{
+				RenderMaskInvert(C);
+				break;
+			}
+			RenderLocalMapPrepare(C.Transform, Local);
+			if (!Local.Valid)
+				break;
+			const Number Width = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
+			RenderMaskOutline(C, Local, Mode, Width, Buffer, C.LastShapeOpcode,
+							  C.LastShapeOffset);
+			break;
+		}
+		case (uint8_t)RenderOpcode::Points:
+		{
+			const RenderMaskOp Mode = RenderMaskOpOf(RenderWord(Buffer, Operand));
+			if (Mode == RenderMaskOp::Invert)
+			{
+				RenderMaskInvert(C);
+				break;
+			}
+			const uint16_t Words = Buffer[Offset + 1];
+			RenderMaskPoints(C, Mode, Buffer, (uint16_t)(Operand + 4), (uint16_t)(Words - 1));
+			break;
+		}
+		case (uint8_t)RenderOpcode::Noise:
+		{
+			const RenderMaskOp Mode = RenderMaskOpOf(RenderWord(Buffer, Operand));
+			if (Mode == RenderMaskOp::Invert)
+			{
+				RenderMaskInvert(C);
+				break;
+			}
+			// kind and seed are identities, not quantities: the word's own bits are what they name.
+			// The threshold is a quantity, so it is Q16.16 like every other operand that is one.
+			const uint8_t Kind = (uint8_t)(RenderWord(Buffer, (uint16_t)(Operand + 4)) & 0xFF);
+			const uint32_t Seed = RenderWord(Buffer, (uint16_t)(Operand + 8));
+			const int32_t Threshold = (int32_t)RenderWord(Buffer, (uint16_t)(Operand + 12));
+			RenderMaskNoise(C, Mode, Kind, Seed, Threshold);
+			break;
+		}
+		case (uint8_t)RenderOpcode::HalfPlane:
+		{
+			const RenderMaskOp Mode = RenderMaskOpOf(RenderWord(Buffer, Operand));
+			if (Mode == RenderMaskOp::Invert)
+			{
+				RenderMaskInvert(C);
+				break;
+			}
+			RenderLocalMapPrepare(C.Transform, Local);
+			if (!Local.Valid)
+				break;
+			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
+			RenderMaskHalfPlane(C, Local, Mode, Edge);
 			break;
 		}
 		case (uint8_t)RenderOpcode::Fill:

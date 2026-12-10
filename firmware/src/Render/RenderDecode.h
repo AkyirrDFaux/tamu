@@ -71,8 +71,9 @@ static inline bool RenderDecode(const uint8_t *Buffer, uint32_t Given, uint32_t 
 			Refusal.Opcode = Opcode;
 			return false;
 		}
-		const bool CountValid =
-			(Stated == RenderArityVariable) ? RenderPolyWordsValid(Words) : (Words == Stated);
+		const bool CountValid = (Stated == RenderArityVariable)
+									? RenderVariableWordsValid(Opcode, Words)
+									: (Words == Stated);
 		if (!CountValid)
 		{
 			Refusal.Reason = RenderRefusal::OperandCount;
@@ -104,9 +105,11 @@ static inline bool RenderDecode(const uint8_t *Buffer, uint32_t Given, uint32_t 
 		}
 
 		// The named limits that a decoder can see: a mask edge wider than RenderMaxEdge. mode is
-		// operand word 0 and edge word 1 for Rect, Ellipse and Poly.
+		// operand word 0 and edge word 1 for Rect, Ellipse, Poly and HalfPlane, so the one check
+		// covers every instruction that carries an edge. Outline's second word is a width, not an
+		// edge - a band wider than the ceiling is a wider band, not a runaway ramp - so it has none.
 		if (Opcode == (uint8_t)RenderOpcode::Rect || Opcode == (uint8_t)RenderOpcode::Ellipse ||
-			Opcode == (uint8_t)RenderOpcode::Poly)
+			Opcode == (uint8_t)RenderOpcode::Poly || Opcode == (uint8_t)RenderOpcode::HalfPlane)
 		{
 			const int32_t Edge = (int32_t)RenderWord(Buffer, (uint16_t)(Offset + 8));
 			if (Edge > (RenderMaxEdge << 16))

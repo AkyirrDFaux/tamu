@@ -122,6 +122,44 @@ static void Poly(Buf &Out, uint16_t Handle, RenderMaskOp Mode, int32_t Edge, con
 	}
 }
 
+static void Outline(Buf &Out, uint16_t Handle, RenderMaskOp Mode, int32_t Width)
+{
+	Out.Header(RenderOpcode::Outline, 2, Handle);
+	Out.Fixed((int32_t)(uint32_t)Mode);
+	Out.Fixed(Width);
+}
+
+// A cell word: row in the high byte, column in the low, which is how Points names them.
+static uint32_t CellWord(uint8_t Row, uint8_t Column)
+{
+	return ((uint32_t)Row << 8) | (uint32_t)Column;
+}
+
+static void Points(Buf &Out, uint16_t Handle, RenderMaskOp Mode, const uint32_t *Cells, uint16_t Count)
+{
+	Out.Header(RenderOpcode::Points, (uint8_t)(1 + Count), Handle);
+	Out.Fixed((int32_t)(uint32_t)Mode);
+	for (uint16_t I = 0; I < Count; ++I)
+		Out.U32(Cells[I]);
+}
+
+static void Noise(Buf &Out, uint16_t Handle, RenderMaskOp Mode, uint8_t Kind, uint32_t Seed,
+				  int32_t Threshold)
+{
+	Out.Header(RenderOpcode::Noise, 4, Handle);
+	Out.Fixed((int32_t)(uint32_t)Mode);
+	Out.Fixed(Kind);
+	Out.U32(Seed); // an identity, not a quantity: the word's own bits select the field
+	Out.Fixed(Threshold);
+}
+
+static void HalfPlane(Buf &Out, uint16_t Handle, RenderMaskOp Mode, int32_t Edge)
+{
+	Out.Header(RenderOpcode::HalfPlane, 2, Handle);
+	Out.Fixed((int32_t)(uint32_t)Mode);
+	Out.Fixed(Edge);
+}
+
 static void Fill(Buf &Out, uint16_t Handle, uint32_t Rgba)
 {
 	Out.Header(RenderOpcode::Fill, 1, Handle);
@@ -308,27 +346,29 @@ static void TestUnknownOpcode()
 	Case("an unknown opcode is refused, and the reason names the opcode and the offset");
 	Buf Source;
 	Fill(Source, 16, RedOpaque);
-	// 0x14 is Outline, which this phase leaves out; the decoder must not know it.
-	Source.Header((RenderOpcode)0x14, 2, 32);
-	Source.Fixed(0);
-	Source.Fixed(0);
+	// An opcode that is not in the doc at all: nothing but the decoder's own table can know it.
+	Source.Header((RenderOpcode)0x99, 0, 32);
 
 	Scene S;
 	CHECK(!S.Run(Source));
 	CHECK(S.Refusal.Reason == RenderRefusal::UnknownOpcode);
 	std::printf("    %s\n", Refused(S));
-	CHECK(Contains(Refused(S), "0x14"));
+	CHECK(Contains(Refused(S), "0x99"));
 	CHECK(Contains(Refused(S), "offset 8"));
 
-	// The same for an opcode that is not in the doc at all.
+	// The same for an opcode the doc lists and this phase does not implement.
 	Buf Other;
-	Other.Header((RenderOpcode)0x99, 0, 16);
+	Fill(Other, 16, RedOpaque);
+	Other.Header((RenderOpcode)0x18, 3, 32);
+	Other.Fixed(0);
+	Other.Fixed(0);
+	Other.Fixed(0);
 	Scene T;
 	CHECK(!T.Run(Other));
 	CHECK(T.Refusal.Reason == RenderRefusal::UnknownOpcode);
 	std::printf("    %s\n", Refused(T));
-	CHECK(Contains(Refused(T), "0x99"));
-	CHECK(Contains(Refused(T), "offset 0"));
+	CHECK(Contains(Refused(T), "0x18"));
+	CHECK(Contains(Refused(T), "offset 8"));
 }
 
 static void TestOperandCount()
@@ -599,6 +639,296 @@ static void TestPolyAndEllipse()
 	CHECK_EQ(E.Cov(4, 0), 0);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The rest of the masking category: Outline, Points, Noise, HalfPlane.
+
+// Every cell the coverage buffer holds at full, and where they are, so a case can state a whole
+// picture rather than a handful of pixels.
+static uint32_t CoveredCells(const Scene &S)
+{
+	uint32_t Count = 0;
+	for (uint32_t I = 0; I < PanelPixels; ++I)
+		Count += S.Coverage[I] == 255 ? 1 : 0;
+	return Count;
+}
+
+static void TestOutlineIsABorder()
+{
+	Case("Outline of a rectangle is a border, and the interior is uncovered");
+	// A 4x4 rect centred on the panel - its boundary is the square |x| = 2, |y| = 2 in the
+	// rect's own space - then its outline at width 2, which is one cell either side of the
+	// boundary. Replace, so the mask is the band alone: the interior has to be uncovered.
+	Buf Source;
+	Translate(Source, 16, Fx(4), Fx(4));
+	Rect(Source, 32, RenderMaskOp::Replace, 0, Fx(4), Fx(4));
+	Outline(Source, 48, RenderMaskOp::Replace, Fx(2));
+
+	Scene S;
+	CHECK(S.Run(Source));
+	std::printf("    outline border, row y=3 coverage x=0..7:");
+	for (uint16_t X = 0; X < PanelW; ++X)
+		std::printf(" %u", (unsigned)S.Cov(X, 3));
+	std::printf("\n");
+	CHECK_EQ(S.Cov(2, 3), 255); // one cell inside the boundary
+	CHECK_EQ(S.Cov(1, 3), 255); // one cell outside it: the band straddles the boundary
+	CHECK_EQ(S.Cov(0, 3), 0);   // past the band
+	CHECK_EQ(S.Cov(3, 3), 0);   // the interior: nothing covered
+	CHECK_EQ(S.Cov(4, 4), 0);
+	CHECK_EQ(CoveredCells(S), 32);
+
+	// The same band with Add on top of the filled rect is a border over a filled shape: the
+	// interior keeps the rect's own coverage. Same coverage combination as any mask.
+	Buf Filled;
+	Translate(Filled, 16, Fx(4), Fx(4));
+	Rect(Filled, 32, RenderMaskOp::Replace, 0, Fx(4), Fx(4));
+	Outline(Filled, 48, RenderMaskOp::Add, Fx(2));
+	Scene T;
+	CHECK(T.Run(Filled));
+	CHECK_EQ(T.Cov(3, 3), 255);
+
+	// A width of one makes half-width a half cell, which is where the square join shows: the
+	// cell diagonally beyond a corner is 0.71 cells from the vertex - outside a round join, and
+	// inside the square one the doc asks for.
+	Buf Squared;
+	Translate(Squared, 16, Fx(4), Fx(4));
+	Rect(Squared, 32, RenderMaskOp::Replace, 0, Fx(4), Fx(4));
+	Outline(Squared, 48, RenderMaskOp::Replace, Fx(1));
+	Scene Q;
+	CHECK(Q.Run(Squared));
+	CHECK_EQ(Q.Cov(1, 1), 255); // the filled square at the vertex
+	CHECK_EQ(Q.Cov(0, 0), 0);
+	CHECK_EQ(Q.Cov(3, 3), 0);
+}
+
+static void TestOutlineReadsTheLastShape()
+{
+	Case("Outline of the last shape reads the last shape, not a stored copy");
+	// Two rects: a 2x2 first (boundary at |x| = 1) and a 6x6 second (boundary at |x| = 3). The
+	// outline has to be the second one's.
+	Buf Source;
+	Translate(Source, 16, Fx(4), Fx(4));
+	Rect(Source, 32, RenderMaskOp::Replace, 0, Fx(2), Fx(2));
+	Rect(Source, 48, RenderMaskOp::Replace, 0, Fx(6), Fx(6));
+	Outline(Source, 64, RenderMaskOp::Replace, Fx(2));
+
+	Scene S;
+	CHECK(S.Run(Source));
+	CHECK_EQ(S.Cov(0, 0), 255); // on the 6x6 boundary
+	CHECK_EQ(S.Cov(7, 7), 255);
+	// The panel centre is 1.5 cells inside the 6x6 boundary (outside the band) but 0.5 from the
+	// 2x2's own boundary - so a band left over from the first rect would cover it.
+	CHECK_EQ(S.Cov(3, 3), 0);
+	CHECK_EQ(S.Cov(4, 4), 0);
+
+	// Nothing is carried from the earlier instruction: the same last shape alone draws the very
+	// same band.
+	Buf Alone;
+	Translate(Alone, 16, Fx(4), Fx(4));
+	Rect(Alone, 32, RenderMaskOp::Replace, 0, Fx(6), Fx(6));
+	Outline(Alone, 48, RenderMaskOp::Replace, Fx(2));
+	Scene T;
+	CHECK(T.Run(Alone));
+	CHECK(memcmp(S.Coverage, T.Coverage, sizeof(S.Coverage)) == 0);
+
+	// The last shape may be a Poly: the band follows its edges, not a rectangle's.
+	int32_t Triangle[] = {Fx(-3), Fx(3), Fx(3), Fx(3), Fx(0), Fx(-3)};
+	Buf Curved;
+	Translate(Curved, 16, Fx(4), Fx(4));
+	Poly(Curved, 32, RenderMaskOp::Replace, 0, Triangle, 3);
+	Outline(Curved, 48, RenderMaskOp::Replace, Fx(2));
+	Scene P;
+	CHECK(P.Run(Curved));
+	CHECK_EQ(P.Cov(4, 7), 255); // on the triangle's bottom edge
+	CHECK_EQ(P.Cov(4, 4), 0);   // its middle, three cells from every edge
+	CHECK_EQ(P.Cov(0, 0), 0);   // the corner its edges leave out
+}
+
+static void TestPointsCoversExactly()
+{
+	Case("Points covers exactly the named cells and nothing else");
+	uint32_t Cells[] = {CellWord(0, 0), CellWord(7, 7), CellWord(5, 3), CellWord(1, 2)};
+	Buf Source;
+	Points(Source, 16, RenderMaskOp::Replace, Cells, 4);
+
+	Scene S;
+	CHECK(S.Run(Source));
+	CHECK_EQ(S.Cov(0, 0), 255);
+	CHECK_EQ(S.Cov(7, 7), 255);
+	CHECK_EQ(S.Cov(3, 5), 255); // row in the high byte, column in the low
+	CHECK_EQ(S.Cov(2, 1), 255);
+	CHECK_EQ(CoveredCells(S), 4);
+	CHECK_EQ(S.Cov(1, 1), 0);
+	CHECK_EQ(S.Cov(0, 1), 0);
+	CHECK_EQ(S.Cov(1, 0), 0);
+
+	// Add puts the names on top of the mask instead of replacing it, so the same glyph over an
+	// included-everywhere mask leaves the panel included.
+	uint32_t One[] = {CellWord(4, 4)};
+	Buf Added;
+	Points(Added, 16, RenderMaskOp::Add, One, 1);
+	Scene T;
+	CHECK(T.Run(Added));
+	CHECK_EQ(CoveredCells(T), PanelPixels);
+}
+
+static void TestPointsCountFromHeader()
+{
+	Case("Points takes its count from the operand count, not from an operand");
+	// Two cells whose words are 7 and 0x0205 - a reader that took a count from an operand would
+	// take seven cells, or 517. The header says three words: mode and two cells.
+	uint32_t Cells[] = {CellWord(0, 7), CellWord(2, 5)};
+	Buf Source;
+	Points(Source, 16, RenderMaskOp::Replace, Cells, 2);
+	CHECK_EQ(Source.Data[1], 3); // the header's own count: mode + two cells
+	Scene S;
+	CHECK(S.Run(Source));
+	CHECK_EQ(CoveredCells(S), 2);
+	CHECK_EQ(S.Cov(7, 0), 255);
+	CHECK_EQ(S.Cov(5, 2), 255);
+
+	// Three cells: the header carries four words, and three cells are what it covers.
+	uint32_t Three[] = {CellWord(0, 0), CellWord(4, 4), CellWord(6, 2)};
+	Buf Wider;
+	Points(Wider, 16, RenderMaskOp::Replace, Three, 3);
+	CHECK_EQ(Wider.Data[1], 4);
+	Scene T;
+	CHECK(T.Run(Wider));
+	CHECK_EQ(CoveredCells(T), 3);
+
+	// A header that declares no word at all is an operand count that disagrees with its opcode,
+	// and the reason names the opcode rather than the count.
+	Buf Empty;
+	Empty.Header(RenderOpcode::Points, 0, 16);
+	Scene E;
+	CHECK(!E.Run(Empty));
+	CHECK(E.Refusal.Reason == RenderRefusal::OperandCount);
+	std::printf("    %s\n", Refused(E));
+	CHECK(Contains(Refused(E), "0x15"));
+	CHECK(Contains(Refused(E), "one word per cell"));
+}
+
+static void TestNoiseDeterminism()
+{
+	Case("Noise with the same seed is the same pattern, and two seeds differ");
+	Buf First;
+	Noise(First, 16, RenderMaskOp::Replace, RenderNoiseKindWhite, 7, Fx(128));
+	Buf Second = First;
+	Buf Other;
+	Noise(Other, 16, RenderMaskOp::Replace, RenderNoiseKindWhite, 8, Fx(128));
+
+	Scene A, B, C;
+	CHECK(A.Run(First));
+	CHECK(B.Run(Second));
+	CHECK(C.Run(Other));
+	CHECK(memcmp(A.Coverage, B.Coverage, sizeof(A.Coverage)) == 0);
+	// The field is a pattern and not a constant: some cells are covered and some are not, so
+	// "the two seeds differ" is a statement about a picture rather than about two empty masks.
+	const uint32_t Covered = CoveredCells(A);
+	CHECK(Covered > 0);
+	CHECK(Covered < PanelPixels);
+	std::printf("    seed 7 covers %u of %u cells\n", (unsigned)Covered, (unsigned)PanelPixels);
+	CHECK(memcmp(A.Coverage, C.Coverage, sizeof(A.Coverage)) != 0);
+
+	// And it is reproducible from the bytes rather than from a run: a third run of the first
+	// buffer is the first run again, byte for byte.
+	Scene D;
+	CHECK(D.Run(First));
+	CHECK(memcmp(A.Coverage, D.Coverage, sizeof(A.Coverage)) == 0);
+}
+
+static void TestNoiseThresholds()
+{
+	Case("Noise at threshold 0 covers everything and at 255 covers nothing");
+	// The field is 0..254 in every kind, which is what puts both ends where the card says. If a
+	// kind's field could reach 255, the top end would cover the cells that saturate.
+	for (uint8_t Kind = 0; Kind < 3; ++Kind)
+	{
+		Buf All;
+		Noise(All, 16, RenderMaskOp::Replace, Kind, 3, 0);
+		Scene A;
+		CHECK(A.Run(All));
+		CHECK_EQ(CoveredCells(A), PanelPixels);
+
+		Buf None;
+		Noise(None, 16, RenderMaskOp::Replace, Kind, 3, Fx(255));
+		Scene N;
+		CHECK(N.Run(None));
+		CHECK_EQ(CoveredCells(N), 0);
+	}
+	std::printf("    white, value and fbm all cover 64 of 64 at threshold 0 and none at 255\n");
+
+	// A threshold in between is a fraction of the panel, and a fractional one is honoured: half
+	// the field sits below 128 for every kind, near enough to prove the comparison is on the
+	// field and not on a rounded threshold.
+	Buf Half;
+	Noise(Half, 16, RenderMaskOp::Replace, RenderNoiseKindValue, 5, Fx(128));
+	Scene H;
+	CHECK(H.Run(Half));
+	CHECK(CoveredCells(H) > 0);
+	CHECK(CoveredCells(H) < PanelPixels);
+}
+
+static void TestHalfPlaneIsParabolaAtZero()
+{
+	Case("HalfPlane and Parabola at k = 0 agree pixel for pixel");
+	// A transform that moves and turns the axis, so the agreement is not a property of the
+	// identity: local (x, y) lands at panel (-y + 2, x + 4), so the local x axis is panel x = 2.
+	Buf Source;
+	Translate(Source, 16, Fx(2), Fx(4));
+	Rotate90(Source, 32);
+	Buf Split = Source;
+	HalfPlane(Split, 48, RenderMaskOp::Replace, Fx(2));
+
+	Scene S;
+	CHECK(S.Run(Split));
+	CHECK_EQ(S.Cov(0, 0), 191); // 1.5 cells inside the axis, a 2-cell edge: 255 * 1.5 / 2
+	CHECK_EQ(S.Cov(1, 0), 64);  // half a cell inside: 255 * 0.5 / 2
+	CHECK_EQ(S.Cov(2, 0), 0);   // the other side
+	CHECK_EQ(S.Cov(7, 7), 0);
+
+	// The parabola rasteriser over the same canvas state, at k = 0 and the same edge: the doc's
+	// claim is that this is the same mask, so it must be the same bytes.
+	Scene P;
+	CHECK(P.RunCanvas(Source));
+	RenderLocalMap Local;
+	RenderLocalMapPrepare(P.Canvas.Transform, Local);
+	CHECK(Local.Valid);
+	RenderMaskParabola(P.Canvas, Local, RenderMaskOp::Replace, Number::FromRaw(Fx(2)), Number(0));
+	CHECK(memcmp(S.Coverage, P.Coverage, sizeof(S.Coverage)) == 0);
+	uint32_t NonZero = 0;
+	for (uint32_t I = 0; I < PanelPixels; ++I)
+		NonZero += S.Coverage[I] != 0 ? 1 : 0;
+	std::printf("    half plane and parabola k=0: %u of %u cells identical, %u of 64 with coverage\n",
+				(unsigned)PanelPixels, (unsigned)PanelPixels, (unsigned)NonZero);
+}
+
+static void TestCurvedSplittersStillRefused()
+{
+	Case("a buffer that uses Parabola is still refused, and the reason names the opcode and the offset");
+	// The three curved splitters and the control slot: each is a doc opcode this phase does not
+	// implement, so each is refused as unknown, by name, at its own offset.
+	const uint8_t Opcodes[] = {0x18, 0x19, 0x1A, 0x00};
+	const uint8_t Words[] = {3, 4, 4, 0};
+	for (uint8_t I = 0; I < 4; ++I)
+	{
+		Buf Source;
+		Fill(Source, 16, RedOpaque);
+		Source.Header((RenderOpcode)Opcodes[I], Words[I], 32);
+		for (uint8_t W = 0; W < Words[I]; ++W)
+			Source.Fixed(0);
+		Scene S;
+		CHECK(!S.Run(Source));
+		CHECK(S.Refusal.Reason == RenderRefusal::UnknownOpcode);
+		std::printf("    %s\n", Refused(S));
+		char Name[8];
+		std::snprintf(Name, sizeof(Name), "0x%02X", (unsigned)Opcodes[I]);
+		CHECK(Contains(Refused(S), Name));
+		CHECK(Contains(Refused(S), "offset 8"));
+		// A refused buffer is never executed: the picture is the marker, untouched.
+		CHECK_EQ(S.Rgba[0], Scene::Marker);
+	}
+}
+
 int main()
 {
 	std::printf("== native render stack tests (buffer -> table -> coverage -> RGBA) ==\n");
@@ -615,6 +945,14 @@ int main()
 	TestFillThroughMask();
 	TestHarnessDeterminism();
 	TestPolyAndEllipse();
+	TestOutlineIsABorder();
+	TestOutlineReadsTheLastShape();
+	TestPointsCoversExactly();
+	TestPointsCountFromHeader();
+	TestNoiseDeterminism();
+	TestNoiseThresholds();
+	TestHalfPlaneIsParabolaAtZero();
+	TestCurvedSplittersStillRefused();
 	std::printf("== %d cases, %d checks, %d failures ==\n", cases, checks, failures);
 	return failures == 0 ? 0 : 1;
 }
