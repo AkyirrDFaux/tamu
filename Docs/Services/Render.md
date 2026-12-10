@@ -87,9 +87,10 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 | 0x14 | `Outline` | mode, width | The boundary of the last shape, widened to `width` and applied with `mode`. |
 | 0x15 | `Points` | mode, cells | Coverage exactly at the cells named - one word each, row in the high byte, column in the low. |
 | 0x16 | `Noise` | mode, kind, seed, threshold | Coverage from a hashed field: texture a shape cannot give. |
-| 0x17 | `Parabola` | mode, edge, k | One parabola, apex at the transform origin, `y = k * x^2`, covering the side it opens toward. |
-| 0x18 | `DualParabola` | mode, edge, k, separation | Two mirrored parabolas, `separation` apart, covering the lens between them. |
-| 0x19 | `Curve` | mode, edge, points | A closed loop of quadratic segments: a `Poly` that bends. |
+| 0x17 | `HalfPlane` | mode, edge | The straight split: everything on one side of the transform's x axis. |
+| 0x18 | `Parabola` | mode, edge, k | One parabola, apex at the transform origin, `y = k * x^2`, covering the side it opens toward. |
+| 0x19 | `DualParabola` | mode, edge, k, separation | Two mirrored parabolas, `separation` apart, covering the lens between them. |
+| 0x1A | `Curve` | mode, edge, points | An open quadratic chain: it splits the panel, it does not enclose it. |
 
 **No instruction states how many elements it carries.** The operand-word count in the header already says it, so a list of points, a coordinate pair set or a stack of cells is as long as its count says and no longer - which also means the buffer cannot disagree with itself about a length.
 
@@ -104,20 +105,22 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 | Fbm | 2 | Two octaves of Value, so structure holds at both scales: what reads as a snow drift rather than a sprinkle. |
 
 The seed selects which field, and the same seed is the same pattern forever, so a picture is reproducible and the harness can compare bytes.
-#### Open curves
-A **bounding curve** is open, so it divides the panel rather than enclosing a region. Each one therefore has a defined **inside**, and `Invert` is how you take the other side:
+#### Splitting shapes
+`HalfPlane`, `Parabola`, `DualParabola` and `Curve` are **open**: they divide the panel into two halves rather than enclosing a region. Each has a defined **inside**, and `Invert` is how you take the other half.
 
-`Parabola` is `y = k * x^2` with its apex at the transform's origin and its axis along the transform's +y, so `k` is curvature and nothing else - orientation is the transform's, as it is for every mask. Its inside is the **concave side**, the one it opens toward, and `Parabola ... Invert` is everything above it. `k = 0` is a straight edge, a valid degenerate case rather than a refusal.
+`HalfPlane` is the straight split - everything on one side of the transform's x axis, at the transform's origin. It is the primitive every curved splitter degenerates to, and it earns its opcode because the common case (a horizon, a mask edge that is simply a line) should not pay for a curvature operand it does not use.
+
+`Parabola` is `y = k * x^2` with its apex at the transform's origin and its axis along the transform's +y, so `k` is curvature and nothing else - orientation is the transform's, as it is for every mask. Its inside is the **concave side**, the one it opens toward; `Parabola ... Invert` is everything above it. `k = 0` is `HalfPlane`, which is why the two can never disagree about a limit.
 
 `DualParabola` places that parabola at `+separation/2` and its mirror at `-separation/2` along the transform's x axis. Its inside is the **lens between them** - the eye, the leaf, the petal - and `Invert` keeps both cups instead. This is the shape a snowflake arm actually is, and it is one instruction instead of a polygon that approximates it at whatever vertices someone happened to pick.
 
-`Curve` is the closed counterpart of `Poly`: the same coordinate list, but each segment is quadratic, so a shape with a bend is one instruction. A closed loop already has an inside, so it needs no convention and takes `Invert` like any other mask.
+`Curve` is the same idea with an arbitrary outline: an open quadratic chain, `(x, y, kind)` per point, `kind = 1` marking a control point for the next. Its inside is **the left of the direction of travel** - the same handedness the polygon winding uses - so a chain that turns one way and a chain that turns the other are the two halves of the panel, stated the same way. It does not close, and it does not enclose: a chain of curves that closes is an area, which is a different thing and is not in this set.
 
 Everything else that looks like another mask opcode is already one: a rotated or skewed rectangle is `Rect` under a `Transform`, a ring is `Ellipse Add` then `Ellipse Cut`, and a line is a thin `Rect`.
 #### Outline
-`Outline` reads the boundary of the **last shape** - `Rect`, `Ellipse`, `Poly` or `Curve` - widens it symmetrically by `width`, and applies that band to the mask with its own `mode`. So `Rect` then `Outline` is a border without restating the rectangle, and `Ellipse Cut` then `Ellipse Outline Add` is a ring.
+`Outline` reads the boundary of the **last shape** - `Rect`, `Ellipse`, `Poly` or `Curve` - widens it symmetrically by `width`, and applies that band to the mask with its own `mode`. So `Rect` then `Outline` is a border without restating the rectangle, `Ellipse Cut` then `Ellipse Outline Add` is a ring, and `Curve` then `Outline` is a curved line of a stated width - which is what a line is, since a straight one is `HalfPlane`'s edge or a thin `Rect`.
 
-There is no path instruction. A curve that is not a polygon has no area, and a mask is coverage - so what a path would have been is a shape, and shapes here are closed by definition. A line is a **thin `Rect` under a `Transform`**, which also gives it a direction without a second operand.
+There is no path instruction: a path that only states a line is a `Curve`, and one that closes is an area this set does not have.
 #### Points and Noise
 - **`Points`** names cells directly. A glyph, an arrow, a single lit pixel has no smaller description on a 16x16 panel, and every geometric mask would only approximate it.
 - **`Noise`** takes coverage from a hash of `(x, y, seed)` against a threshold. It is the one texture this panel can afford: dithering needs resolution to be read as tone and there is none to spare at 16 cells, while a hashed sprinkle across a mask reads as grain at any resolution. Two `Noise` with different seeds are two different patterns; the same seed is the same pattern, always.
