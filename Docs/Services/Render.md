@@ -87,7 +87,9 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
 | 0x20 | `Fill` | rgba8888 | Paints the current mask; with **no mask it fills the whole buffer**, which is the background case. |
-| 0x21 | `Texture` | source, w, h | Samples a texture through the current mask instead of a flat colour. The source is named by the texture types and is still to be defined. |
+| 0x21 | `Blend` | mode | How a fill meets what is already there: `Replace` (0), `Mix` (1), `Add` (2). |
+
+A **continuous definition** is the intended colour source beyond a flat fill - a colour stated as a function of position (a gradient, a ramp over distance, a pattern in cells) rather than a sampled tile. That is what a texture should be on this panel: a tile is a discrete sample of something the display could compute exactly, and it costs buffer space per pixel to say less. The opcodes for it are not written yet; when they are, they are one or two entries in this category, and the blend modes below are what they compose with.
 #### Control
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
@@ -95,7 +97,7 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 
 There is **no `End`**: the buffer's length is the terminator, so a terminator instruction would state the same fact a second time - and be able to disagree with it.
 
-There is **no `Blend` and no `Alpha` yet**: nothing in the picture has needed either, and a fill that carries its own alpha is enough. Each is one opcode in the colouring category when it is needed, which is a cheaper thing to add than to remove.
+There is **no `Alpha` yet**: `Fill` carries its own alpha channel, and nothing in the picture has needed a second multiplier. It is one opcode in the colouring category when something does - a cheaper thing to add than to remove.
 ### Editing and Script Access
 One read, one write, one insert, one remove - and **no commit**: a write is one operation applied as a whole, so the renderer never sees half of it and there is nothing to publish.
 
@@ -151,8 +153,8 @@ Mask operations combine coverage values: `Replace` copies, `Add` saturates the s
 There is no separate anti-aliasing stage: the edge width is the only thing that softens a boundary, and a hard edge is what `edge = 0` asks for. That keeps the picture deterministic and lets the host harness compare buffers byte for byte.
 #### Paint
 - The buffer is **RGB888**, one pixel per layout cell, rows packed with no padding.
-- `Fill` and `Texture` carry RGBA8888; the source alpha multiplied by coverage is the paint's weight, `a = alpha * cov / 255`.
-- The compositing rule is `dst = round((src * a + dst * (255 - a)) / 255)` per channel. With no mask, `cov` is 255 everywhere.
+- `Fill` carries RGBA8888; the source alpha multiplied by coverage is the paint's weight, `a = alpha * cov / 255`.
+- The compositing rule is `dst = round((src * a + dst * (255 - a)) / 255)` per channel for `Mix`. `Add` saturates `dst + src * a / 255`, and `Replace` writes `src * a / 255` where `a` is non-zero and leaves the destination elsewhere. With no mask, `cov` is 255 everywhere.
 - The strip's **W** channel is derived at scanout, not in the buffer: `w = min(r, g, b)` and the three channels are reduced by `w`, which is the rule the panel's white LED needs to show a neutral white without tinting the coloured parts.
 - A shape wholly outside the panel paints nothing. A shape that straddles an edge is clipped **per scanline** - the span is intersected with the panel, never rejected.
 #### Determinism
