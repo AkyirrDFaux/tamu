@@ -3407,6 +3407,19 @@ fi
 fail=$((fail + session_ok))
 echo
 
+# t_1aa4d734: the render stack's first phase (Docs/Services/Render.md) - the buffer format, the
+# handle table rebuilt by decoding, every refusal by name, and the rasteriser for Rect/Ellipse/Poly
+# plus Fill/BlendLinear/BlendRadial. render_test.cpp drives the real headers in src/Render/ and
+# prints one line per case the card names; render_harness_run.sh builds the harness, writes a
+# hand-authored buffer and runs it twice, which is the determinism the doc demands.
+echo "### native render tests (decode, table, refusals, masks, blends, harness)"
+build_run "render" "render_test.cpp"
+echo
+if ! bash "$ROOT/test/native/render_harness_run.sh" "$OUT/render_harness"; then
+    fail=$((fail + 1))
+fi
+echo
+
 # Tool test: the packaging layer. tools/pack_firmware.py turns a built image plus its metadata
 # into binaries/<target>-<version>.fw.zip - the image and a manifest.json naming its address,
 # sha256, crc32 and padded length - and `--verify` re-checks a package against its own bytes. It
