@@ -83,13 +83,41 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 | 0x13 | `Poly` | mode, edge, coordinates | Closed polygon, non-zero winding. The point count is the operand count. |
 | 0x14 | `Outline` | mode, width | The boundary of the last shape, widened to `width` and applied with `mode`. |
 | 0x15 | `Points` | mode, cells | Coverage exactly at the cells named - one word each, row in the high byte, column in the low. |
-| 0x16 | `Noise` | mode, seed, threshold | Coverage where a hash of the cell exceeds the threshold: texture a shape cannot give. |
+| 0x16 | `Noise` | mode, kind, seed, threshold | Coverage from a hashed field: texture a shape cannot give. |
+| 0x17 | `Parabola` | mode, edge, side, k | One parabola, apex at the transform origin, `y = k * x^2`. |
+| 0x18 | `DualParabola` | mode, edge, side, k, separation | Two mirrored parabolas, `separation` apart - the lens between them, or outside both. |
+| 0x19 | `Curve` | mode, edge, points | A closed loop of quadratic segments: a `Poly` that bends. |
 
 **No instruction states how many elements it carries.** The operand-word count in the header already says it, so a list of points, a coordinate pair set or a stack of cells is as long as its count says and no longer - which also means the buffer cannot disagree with itself about a length.
 
 **`edge` is the width of the mask's own edge**, and it exists because a hard edge on a 16-cell display reads as blocks: this panel is sparse enough that anything drawn without an edge reads as squares rather than shapes. A mask with `edge = 0` is a hard step; with `edge > 0`, coverage ramps across that many cells at the boundary, inward. The parameter is per mask rather than global because a background wants a hard edge and a flake does not.
+#### Noise kinds
+`Noise` names a **kind** because one hashed field is not enough to be useful:
+
+| Kind | Value | Coverage |
+| ---- | ----- | -------- |
+| White | 0 | A hash of `(x, y, seed)` per cell, compared to the threshold. Grain with no structure. |
+| Value | 1 | A hashed lattice, bilinearly interpolated, compared to the threshold. Soft blobs, closer to a cloud. |
+| Fbm | 2 | Two octaves of Value, so structure holds at both scales: what reads as a snow drift rather than a sprinkle. |
+
+The seed selects which field, and the same seed is the same pattern forever, so a picture is reproducible and the harness can compare bytes.
+#### Curves and sides
+A **bounding curve** is open, so it divides the panel rather than enclosing a region: `Parabola` and `DualParabola` therefore carry a **side**, which says which part of the panel the mask keeps.
+
+| Side | Value | Meaning |
+| ---- | ----- | ------- |
+| Inside | 0 | The side the curve closes - the concave side of a single parabola, the lens between a pair. |
+| Outside | 1 | Everything the curve does not enclose. |
+
+`Parabola` is `y = k * x^2` with its apex at the transform's origin and its axis along the transform's +y, so `k` is curvature and nothing else - orientation is the transform's, as it is for every mask. `k = 0` is a straight edge, which is a valid degenerate case rather than a refusal.
+
+`DualParabola` places the same parabola at `+separation/2` and its mirror at `-separation/2` along the transform's x axis. `Inside` keeps the lens between them - the eye, the leaf, the petal - and `Outside` keeps both cups. This is the shape a snowflake arm actually is, and it is one instruction instead of a polygon that approximates it at whatever vertices someone happened to pick.
+
+`Curve` is the closed counterpart of `Poly`: the same coordinate list, but each segment is quadratic, so a shape with a bend is one instruction. It has no side, because a closed loop already has an inside; that is why `side` is stated on the two open curves and not on this one.
+
+Everything else that looks like another mask opcode is already one: a rotated or skewed rectangle is `Rect` under a `Transform`, a ring is `Ellipse Add` then `Ellipse Cut`, and a line is a thin `Rect`.
 #### Outline
-`Outline` reads the boundary of the **last shape** - `Rect`, `Ellipse` or `Poly` - widens it symmetrically by `width`, and applies that band to the mask with its own `mode`. So `Rect` then `Outline` is a border without restating the rectangle, and `Ellipse Cut` then `Ellipse Outline Add` is a ring.
+`Outline` reads the boundary of the **last shape** - `Rect`, `Ellipse`, `Poly` or `Curve` - widens it symmetrically by `width`, and applies that band to the mask with its own `mode`. So `Rect` then `Outline` is a border without restating the rectangle, and `Ellipse Cut` then `Ellipse Outline Add` is a ring.
 
 There is no path instruction. A curve that is not a polygon has no area, and a mask is coverage - so what a path would have been is a shape, and shapes here are closed by definition. A line is a **thin `Rect` under a `Transform`**, which also gives it a direction without a second operand.
 #### Points and Noise
@@ -165,7 +193,7 @@ A shape's geometry is transformed **before** it is rasterised: the current trans
 Coverage is **8 bits per pixel**, produced by the mask and consumed by the paint:
 
 - `edge = 0`: a pixel is inside the shape or it is not - 255 or 0, decided by its centre.
-- `edge > 0`: the signed distance from the pixel centre to the shape's edge ramps over the edge width, `cov = clamp(255 * d / edge)`, so the boundary is a ramp rather than a step. Distance is analytic for `Rect`, `Ellipse` and `Points`, and measured to the nearest edge segment for `Poly` and `Outline`. `Noise` is binary: it has no edge to ramp, so its coverage is the threshold decision and `edge` is ignored.
+- `edge > 0`: the signed distance from the pixel centre to the shape's edge ramps over the edge width, `cov = clamp(255 * d / edge)`, so the boundary is a ramp rather than a step. Distance is exact for `Rect` and `Ellipse`, exact to the nearest named cell for `Points`, and measured to the nearest edge segment for `Poly`, `Curve` and `Outline`. A parabola has no closed-form distance, so it is measured against the curve sampled at the panel's cell pitch, which is the resolution the ramp is for anyway. `Noise` is binary: it has no edge to ramp, so `edge` is ignored.
 
 Mask operations combine coverage values: `Replace` copies, `Add` saturates the sum, `Cut` subtracts, `Xor` is the absolute difference, and `Intersect` takes the minimum.
 
