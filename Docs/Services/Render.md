@@ -8,6 +8,7 @@ A render stack is a **buffer**, a **table** and a **program counter**.
 - The **table** maps handle to byte offset as `(handle u16, offset u16)` - 4 bytes per live instruction - and is kept sorted by handle, so execution is a forward walk and a search is a binary one. It is **derived**, never stored: it is rebuilt by decoding the buffer at load.
 - The **buffer's length** is the only header, and it is also the terminator: the end of the last instruction is the end of the buffer, so no instruction has to mark it and nothing can disagree with it.
 - The **program counter** is the renderer's only state beyond the current transform and mask. There is no call stack, no recursion and no nesting: composition happens in the transformation instructions, not in the display.
+- **Execution begins with the transform at the display's `Offset` and the mask included everywhere**, so a stack's first instruction always works on a known state, and `ResetTransform` and `ResetMask` return to exactly that.
 - **Handle 0 is the beginning**: never a valid instruction, only the marker a client names to place something in front of everything.
 ### Instruction Format
 Every instruction begins with a 4-byte header, and its operand words follow:
@@ -81,6 +82,7 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 | 0x12 | `Poly` | mode, edge, n, 2n coordinates | Closed polygon, non-zero winding. |
 | 0x13 | `Path` | mode, edge, n, n segments | Open path: x, y, curve flag per segment. |
 | 0x15 | `Outline` | mode, width | The edge of the current mask, as a band of that width. |
+| 0x18 | `ResetMask` | - | Coverage becomes **included everywhere** - the whole panel, as at the start of a frame. The counterpart of `ResetTransform`. |
 
 **`edge` is the width of the mask's own edge**, and it exists because a hard edge on a 16-cell display reads as blocks: this panel is sparse enough that anything drawn without an edge reads as squares rather than shapes. A mask with `edge = 0` is a hard step; with `edge > 0`, coverage ramps across that many cells at the boundary, inward. The parameter is per mask rather than global because a background wants a hard edge and a flake does not.
 #### Colouring
