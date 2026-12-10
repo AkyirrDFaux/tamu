@@ -80,29 +80,23 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 | 0x10 | `ResetMask` | - | Coverage becomes **included everywhere** - the whole panel, as at the start of a frame. The counterpart of `ResetTransform`. |
 | 0x11 | `Rect` | mode, edge, w, h | Rectangle under the current transform. |
 | 0x12 | `Ellipse` | mode, edge, rx, ry | |
-| 0x13 | `Poly` | mode, edge, n, 2n coordinates | Closed polygon, non-zero winding. |
-| 0x14 | `Path` | n, n segments | States a curve. **Changes no coverage** - it is the outline `Outline` needs. |
-| 0x15 | `Outline` | mode, width | The current outline, widened to `width` and applied with `mode`. |
-| 0x16 | `Points` | mode, n, n cells | Coverage exactly at the cells named - one word each, row in the high byte, column in the low. |
-| 0x17 | `Dither` | mode, threshold, pattern | Coverage by a fixed pattern and a threshold: the cheap fade on a sparse panel. |
+| 0x13 | `Poly` | mode, edge, coordinates | Closed polygon, non-zero winding. The point count is the operand count. |
+| 0x14 | `Outline` | mode, width | The boundary of the last shape, widened to `width` and applied with `mode`. |
+| 0x15 | `Points` | mode, cells | Coverage exactly at the cells named - one word each, row in the high byte, column in the low. |
+| 0x16 | `Noise` | mode, seed, threshold | Coverage where a hash of the cell exceeds the threshold: texture a shape cannot give. |
+
+**No instruction states how many elements it carries.** The operand-word count in the header already says it, so a list of points, a coordinate pair set or a stack of cells is as long as its count says and no longer - which also means the buffer cannot disagree with itself about a length.
 
 **`edge` is the width of the mask's own edge**, and it exists because a hard edge on a 16-cell display reads as blocks: this panel is sparse enough that anything drawn without an edge reads as squares rather than shapes. A mask with `edge = 0` is a hard step; with `edge > 0`, coverage ramps across that many cells at the boundary, inward. The parameter is per mask rather than global because a background wants a hard edge and a flake does not.
-#### Path and Outline
-A `Path` is a **curve, not an area**, which is why it has no `mode` and touches no coverage. It states the current outline and nothing else:
+#### Outline
+`Outline` reads the boundary of the **last shape** - `Rect`, `Ellipse` or `Poly` - widens it symmetrically by `width`, and applies that band to the mask with its own `mode`. So `Rect` then `Outline` is a border without restating the rectangle, and `Ellipse Cut` then `Ellipse Outline Add` is a ring.
 
-- each segment is `(x, y, kind)`, in cells;
-- `kind = 0` is a point the curve passes through, joined to the previous one by a straight line;
-- `kind = 1` is a **control point** for the next segment, so a quadratic bend is stated as `control, end` - two segments;
-- the path ends on a `kind = 0` point, and it is refused by name if it does not.
+There is no path instruction. A curve that is not a polygon has no area, and a mask is coverage - so what a path would have been is a shape, and shapes here are closed by definition. A line is a **thin `Rect` under a `Transform`**, which also gives it a direction without a second operand.
+#### Points and Noise
+- **`Points`** names cells directly. A glyph, an arrow, a single lit pixel has no smaller description on a 16x16 panel, and every geometric mask would only approximate it.
+- **`Noise`** takes coverage from a hash of `(x, y, seed)` against a threshold. It is the one texture this panel can afford: dithering needs resolution to be read as tone and there is none to spare at 16 cells, while a hashed sprinkle across a mask reads as grain at any resolution. Two `Noise` with different seeds are two different patterns; the same seed is the same pattern, always.
 
-`Outline` then gives that outline an area: it widens the curve symmetrically by `width` (square ends, a filled square at each vertex, as `Stroke` used to) and applies the result to the mask with its own `mode`. So a line is `Path` with two points and `Outline` - which is why there is no separate line opcode, and a border around a rectangle is `Rect` (Replace) followed by `Outline`.
-
-`Outline` also works on the boundary of the last filled shape, so `Rect`, `Outline` is a border without restating the rectangle. The state it reads is one outline: the last `Path`, or the boundary of the last `Rect`, `Ellipse` or `Poly`.
-#### The two options that are not geometry
-- **`Points`** names cells directly. On a 16x16 panel a shape that is genuinely a set of cells - an arrow, a glyph, a single lit pixel - has no smaller description, and every other mask would have to approximate it.
-- **`Dither`** takes coverage from a fixed pattern against a threshold, so a fade is a threshold ramp rather than an alpha ramp. It exists because the panel is too sparse for a smooth alpha gradient to read: at 16 cells an ordered dither is what a fade actually looks like.
-
-Everything else that looks like another mask opcode is already one: a rotated or skewed rectangle is `Rect` under a `Transform`, a ring is an `Ellipse Add` followed by an `Ellipse Cut`, and a line is `Path` + `Outline`.
+Everything else that looks like another mask opcode is already one: a rotated or skewed rectangle is `Rect` under a `Transform`, and a ring is `Ellipse Add` then `Ellipse Cut`.
 #### Colouring
 A colouring op **always blends onto the current buffer**, across its full extent, with the mask's coverage as the weight. There is no mode to choose: the three operations differ only in how the colour varies across the extent.
 
@@ -171,7 +165,7 @@ A shape's geometry is transformed **before** it is rasterised: the current trans
 Coverage is **8 bits per pixel**, produced by the mask and consumed by the paint:
 
 - `edge = 0`: a pixel is inside the shape or it is not - 255 or 0, decided by its centre.
-- `edge > 0`: the signed distance from the pixel centre to the shape's edge ramps over the edge width, `cov = clamp(255 * d / edge)`, so the boundary is a ramp rather than a step. Distance is analytic for `Rect` and `Ellipse`, and measured to the nearest segment for `Poly`, `Path` and `Outline`.
+- `edge > 0`: the signed distance from the pixel centre to the shape's edge ramps over the edge width, `cov = clamp(255 * d / edge)`, so the boundary is a ramp rather than a step. Distance is analytic for `Rect`, `Ellipse` and `Points`, and measured to the nearest edge segment for `Poly` and `Outline`. `Noise` is binary: it has no edge to ramp, so its coverage is the threshold decision and `edge` is ignored.
 
 Mask operations combine coverage values: `Replace` copies, `Add` saturates the sum, `Cut` subtracts, `Xor` is the absolute difference, and `Intersect` takes the minimum.
 
