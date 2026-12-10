@@ -101,7 +101,7 @@ A colouring op **always blends onto the current buffer**, across its full extent
 
 There is **no `End`**: the buffer's length is the terminator, so a terminator instruction would state the same fact a second time - and be able to disagree with it.
 
-There is **no `Alpha` yet**: `Fill` carries its own alpha channel, and nothing in the picture has needed a second multiplier. It is one opcode in the colouring category when something does - a cheaper thing to add than to remove.
+There is **no `Alpha` yet**: each blend carries its own two colours with alpha, and nothing in the picture has needed a multiplier on top of them. It is one opcode in the colouring category when something does - a cheaper thing to add than to remove.
 ### Editing and Script Access
 One read, one write, one insert, one remove - and **no commit**: a write is one operation applied as a whole, so the renderer never sees half of it and there is nothing to publish.
 
