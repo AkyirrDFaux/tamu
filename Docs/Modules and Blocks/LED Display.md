@@ -1,4 +1,4 @@
-A generic LED display interface that renders shapes with textures and overlay effects. The LEDs are addressable and connected in series; the layout, or at least the size, must be specified.
+A generic LED display interface that draws a render buffer. The LEDs are addressable and connected in series; the layout, or at least the size, must be specified.
 ### Static Settings Block
 Contains the overall settings.
 
@@ -6,7 +6,7 @@ Contains the overall settings.
 | ----------------------- | --- | ----- | --------- | ---- |
 | Brightness              | 0   |       | Number    | 0-100 %; mapped linearly onto the layout's brightness limit |
 | Offset                  | 1   | P     | `Matrix<2,3>` | A transformation that defines the 0,0 screen position and the default rotation. It is 24 B, not 28: a matrix field is exactly its cells, with no prefix. |
-| Render Block Index | 2   | P     | `Index`   | Index of the block containing shapes, textures and effects; -1 renders nothing |
+| Render Buffer Index     | 2   | P     | `Index`   | Index of the render buffer this display draws; -1 draws nothing |
 | Layout File Name        | 3   | TR, P | `Filename` | The file containing the layout |
 | Refresh Rate            | 4   | RO    | Number    | In FPS, averaged |
 ### Layout File
@@ -18,67 +18,10 @@ Contains the overall settings.
 | Table of LED indexes  | uint16[W x H]  | Row first |
 
 An index of `0xFFFF` means a missing LED. Index 0 is the first LED in the chain, 1 the second, and so on.
-### Rendering Dynamic Block
-The rendering pipeline has two parts, mask and fill. All parts are processed consecutively, in the index order they have in the block.
+### Rendering
+The display draws the buffer that field 2 names, and nothing else. There is no parameters block: the picture is the buffer's instructions, [the render stack](../Services/Render.md) states what they mean, and the render service is how they are written.
 
-The mask is an alpha channel modified by geometric definitions, and the geometry is defined using a dictionary.
-
-| Key Name          | Key | Usual Type        | Note |
-| ----------------- | --- | ----------------- | ---- |
-| Geometry shape    | 1   | `Enum`            |      |
-| Operation type    | 2   | `Enum`            | Replace, Add, Cut, Intersect, XOR |
-| Position          | 3   | `Matrix<2,3>`     | 2D transformation; the writer stores the translation pre-rotated by the linear part (`t' = L * t`) so a shape's centre stays at `-t` under rotation |
-| Size              | 4   | `Vector<2>` or `Number` |      |
-| Fade              | 5   | `Number`          | In pixels |
-| Alpha             | 6   | `Number`          | Default 1, range 0 to 1 |
-| Rounding          | 7   | `Number`          | In pixels |
-| Angles            | 8   | `Number`          |      |
-| Point number      | 9   | `int32`           |      |
-| Point coordinates | 10  | `Matrix<2,N>`     | TODO |
-| Noise seed        | 11  | `int32`           |      |
-
-Not every shape interacts with every parameter.
-
-Shape list:
-
-- Fill
-- HalfFill
-- Square
-- Rectangle
-- Trapezoid
-- Circle
-- Ellipse
-- DoubleParabola
-- Triangle: isosceles (angle and side length)
-- Polygon
-- Star
-- Mesh (TODO)
-- Noise
-
-The fill is the texture or effect applied in the area specified by the mask. Textures and effects are described using a dictionary.
-
-| Key Name            | Key | Usual Type        | Note |
-| ------------------- | --- | ----------------- | ---- |
-| Texture/Effect type | 1   | `Enum`            |      |
-| Position            | 2   | `Matrix<2,3>`     | A 2D transformation that defines the centre; pre-rotated by the linear part (`t' = L * t`) like the geometry Position |
-| Size                | 3   | `Vector<2>` or `Number` |      |
-| Colour 1            | 4   | `Colour`          |      |
-| Colour 2            | 5   | `Colour`          |      |
-| Colour 3            | 6   | `Colour`          |      |
-| Amount              | 7   | `Number`          |      |
-
-Not every texture interacts with every parameter.
-
-Texture list:
-
-- Fill
-- Gradient linear
-- Gradient circular
-
-The effect list continues the texture enum:
-
-- Colour inversion
-- Hue shift
-- Contrast change
-- Brightness change
-- Bitmap (reserved)
+- **Size.** The buffer is one pixel per layout cell, so the layout's width and height are the buffer's width and height, and the display refuses to draw a buffer whose size disagrees with the layout rather than scaling it.
+- **Offset is the starting transform.** Every execution begins with the transform at `Offset`, which is what `ResetTransform` returns to; it is the display's placement and rotation, not an instruction in the buffer.
+- **Scanout.** The buffer's RGBA pixel is composited over black, converted to RGBW, and written through the layout's LED table to the strip. Brightness scales each channel at this point, not in the buffer.
+- **Refresh rate** is measured over the frames the display actually writes, so a paused buffer shows the rate the display is free to run at.
