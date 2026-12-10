@@ -1,6 +1,6 @@
 A display draws by executing an instruction stack it owns, not by reading a block of parameters. The stack is a byte stream of self-describing instructions in the display's own memory, built and changed at runtime by scripts, persisted as a file and loaded at boot.
 
-The pipeline is unchanged in kind: primitives are specified by **coordinates and distances**, painted with **alpha and colour**, rasterised into an RGB buffer, and the layout file maps buffer pixels to physical LEDs at scanout. Nothing in the stack knows about LED order, and nothing in the layout knows what drew a pixel.
+The pipeline is stated in one direction: primitives are specified by **coordinates and distances**, painted with **alpha and colour**, rasterised into an RGBA buffer, and the layout file maps buffer pixels to physical LEDs at scanout. Nothing in the stack knows about LED order, and nothing in the layout knows what drew a pixel.
 ### Model
 A render stack is a **buffer**, a **table** and a **program counter**.
 - The **buffer** is a byte stream of instructions, variable in length, in **handle order**.
@@ -71,7 +71,7 @@ Coordinates are panel cells in Q16.16. Every masking instruction carries a **mas
 
 **Invert is how a side is chosen.** An open curve has a stated inside, and `... Invert` is the other side of it - so no instruction needs a side operand, and every mask gets the flip rather than only the two that would have taken one.
 
-The mask operation is a property of the instruction, not hidden state - `Rect ... Intersect` **is** a clip, which is why there is no separate clip opcode, and a rounded rectangle is a rectangle whose edge is stated, which is why there is no rounding opcode.
+The mask operation is a property of the instruction, not hidden state: `Rect ... Intersect` is a clip, and a rounded rectangle is a rectangle whose edge is stated.
 #### Transformation
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
@@ -116,7 +116,7 @@ The seed selects which field, and the same seed is the same pattern forever, so 
 
 `Curve` is the same idea with an arbitrary outline: an open quadratic chain, `(x, y, kind)` per point, `kind = 1` marking a control point for the next. Its inside is **the left of the direction of travel** - the same handedness the polygon winding uses - so a chain that turns one way and a chain that turns the other are the two halves of the panel, stated the same way. It does not close, and it does not enclose: a chain of curves that closes is an area, which is a different thing and is not in this set.
 
-Everything else that looks like another mask opcode is already one: a rotated or skewed rectangle is `Rect` under a `Transform`, a ring is `Ellipse Add` then `Ellipse Cut`, and a line is a thin `Rect`.
+Other shapes are composed from these: a rotated or skewed rectangle is `Rect` under a `Transform`, a ring is `Ellipse Add` then `Ellipse Cut`, and a straight line is a thin `Rect` or `HalfPlane`'s edge.
 #### Outline
 `Outline` reads the boundary of the **last shape** - `Rect`, `Ellipse`, `Poly` or `Curve` - widens it symmetrically by `width`, and applies that band to the mask with its own `mode`. So `Rect` then `Outline` is a border without restating the rectangle, `Ellipse Cut` then `Ellipse Outline Add` is a ring, and `Curve` then `Outline` is a curved line of a stated width - which is what a line is, since a straight one is `HalfPlane`'s edge or a thin `Rect`.
 
@@ -143,9 +143,9 @@ A colouring op **always blends onto the current buffer**, across its full extent
 | ------ | ---- | -------- | ---- |
 | 0x00 | `Nop` | - | A reserved slot a write may turn into a drawing op. |
 
-There is **no `End`**: the buffer's length is the terminator, so a terminator instruction would state the same fact a second time - and be able to disagree with it.
+The buffer carries **no terminator instruction**: its length ends it, and a second statement of that fact could only disagree with it.
 
-There is **no `Alpha` yet**: each blend carries its own two colours with alpha, and nothing in the picture has needed a multiplier on top of them. It is one opcode in the colouring category when something does - a cheaper thing to add than to remove.
+The colouring category carries **no alpha multiplier**: each blend states its own colours with alpha, and a multiplier on top of them is one more opcode when a picture needs it.
 ### Editing and Script Access
 One read, one write, one insert, one remove - and **no commit**: a write is one operation applied as a whole, so the renderer never sees half of it and there is nothing to publish.
 
@@ -162,15 +162,17 @@ The service carries the same four plus create, delete, save, load and **list**. 
 
 | Name | Request | Response | Note |
 | ---- | ------- | -------- | ---- |
-| List | - | block, instance, length, count per stack | **Which stacks exist** - what a client asks first. |
-| Read | block, instance, offset, length | Buffer bytes | **What is in one of them.** |
-| Write | block, instance, offset, length, bytes | Success flag | Applied as one; the renderer never sees a partial write. |
-| Push | block, instance, behind handle, instruction | New handle | Insert behind that handle. |
-| Pull | block, instance, handle | Success flag | Remove that instruction. |
-| Create | block, instance | Success flag | Empties the stack and allocates the buffer. |
-| Delete | block, instance | Success flag | Frees the buffer; the display draws nothing. |
-| Save | block, instance | Success flag | Writes `.RD_XX`. |
-| Load | block, instance | Success flag | Reads `.RD_XX` and replaces the stack. |
+| List | - | index, length, count per buffer | **Which buffers exist** - what a client asks first. |
+| Read | index, offset, length | Buffer bytes | **What is in one of them.** |
+| Write | index, offset, length, bytes | Success flag | Applied as one; the renderer never sees a partial write. |
+| Push | index, behind handle, instruction | New handle | Insert behind that handle. |
+| Pull | index, handle | Success flag | Remove that instruction. |
+| Create | index | Success flag | Empties the stack and allocates the buffer. |
+| Delete | index | Success flag | Frees the buffer; the display draws nothing. |
+| Save | index | Success flag | Writes `.RD_XX`, `XX` the index in hex. |
+| Load | index | Success flag | Reads `.RD_XX` and replaces the stack. |
+
+A buffer is addressed by **index**, the same number a display block names, so a client never has to know which block draws which buffer.
 
 A write past the buffer, a handle that does not exist, a word offset past an instruction's operands, and a push that would exceed the buffer are each refused **by name**, with the shortfall or the offending handle, and the stack is left as it was.
 ### Limits
@@ -208,6 +210,6 @@ There is no separate anti-aliasing stage: the edge width is the only thing that 
 #### Determinism
 The same list executed against the same starting buffer produces the **same bytes**, always. That is the property the host harness tests, and the reason the semantics above are stated rather than left to the implementation.
 ### Relationship to the Display Blocks
-The dynamic block that carries geometry today (`Snowflake`, its fields and keys) is **not read by the renderer** once a stack exists. It remains as an authoring input: a script or the app may read it and emit instructions from it, which is how the current picture becomes a stack without a compiler.
+A display block does not carry a block of parameters. It carries an **index**: the buffer it draws is the one with that index, and the layout block beside it says how the buffer's pixels reach the strip. A display with index 0 and no buffer draws nothing, which is the empty-display case and needs no flag of its own.
 
-Both paths can run while that happens: a display executes its stack when it has one, and falls back to the parameter renderer when it does not. The fallback is retired when the two produce byte-identical RGB for the same picture.
+The pixel pipeline is the same one the strip already expects - an RGBA buffer, rows packed, one pixel per layout cell - so a layout file and a scanout do not change when the picture comes from a stack. Geometry that a script wants to build procedurally it emits as instructions; the values it reads to build them are the block's business, not the renderer's.
