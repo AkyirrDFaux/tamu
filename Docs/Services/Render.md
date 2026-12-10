@@ -2,12 +2,12 @@ A display draws by executing an instruction stack it owns, not by reading a bloc
 
 The pipeline is unchanged in kind: primitives are specified by **coordinates and distances**, painted with **alpha and colour**, rasterised into an RGB buffer, and the layout file maps buffer pixels to physical LEDs at scanout. Nothing in the stack knows about LED order, and nothing in the layout knows what drew a pixel.
 ### Model
-A render stack is a **buffer**, a **table**, a **header** and a **program counter**.
+A render stack is a **buffer**, a **table** and a **program counter**.
 - The **buffer** is a byte stream of instructions, variable in length, in **handle order**.
 - Every instruction carries a **handle**: a 16-bit identity assigned when it is created and never reused.
 - The **table** maps handle to byte offset as `(handle u16, offset u16)` - 4 bytes per live instruction - and is kept sorted by handle, so execution is a forward walk and a search is a binary one. It is **derived**, never stored: it is rebuilt by decoding the buffer at load.
-- The **header** is the buffer's **length**, and nothing else. The instruction count is what the decode finds, so it is not written down twice.
-- The **program counter** is the renderer's only state beyond the current transform and paint. There is no call stack, no recursion and no nesting: composition happens in the transformation instructions, not in the display.
+- The **buffer's length** is the only header, and it is also the terminator: the end of the last instruction is the end of the buffer, so no instruction has to mark it and nothing can disagree with it.
+- The **program counter** is the renderer's only state beyond the current transform and mask. There is no call stack, no recursion and no nesting: composition happens in the transformation instructions, not in the display.
 - **Handle 0 is the beginning**: never a valid instruction, only the marker a client names to place something in front of everything.
 ### Instruction Format
 Every instruction begins with a 4-byte header, and its operand words follow:
@@ -47,78 +47,82 @@ The stack is loaded from a file at boot:
   buffer   length bytes
 ```
 
-The **table is not in the file**, because it is redundant: decoding the buffer produces it. Neither is a count nor a hash - both are read from the buffer, and a hash that a client wants for a comparison it can compute itself. A load is refused **by name** when the length disagrees with the buffer, an opcode is unknown, an instruction's operand count disagrees with its opcode, the buffer does not end with `End`, or two instructions share a handle. A refused stack is never executed and the display keeps the stack it had. A display with no file starts empty and draws nothing - not a default picture.
+The **table is not in the file**, because it is redundant: decoding the buffer produces it. Neither is a count nor a hash - both are read from the buffer, and a client that wants a hash can compute one in the same pass.
+
+A load is refused **by name** when the length disagrees with the bytes present, an opcode is unknown, an instruction's operand count disagrees with its opcode, an instruction would run past the declared length, or two instructions share a handle. A refused stack is never executed and the display keeps the stack it had. A display with no file starts empty and draws nothing - not a default picture.
 
 `Save` writes the length and the buffer back. Saving is what makes a stack survive a power cut; it is not implied by editing.
 ### Operations
-There are three categories, and they are deliberately few. A **fourth exists for control** and anything further is left until something needs it.
+Three categories: **transformation**, **masking**, **colouring**. A control slot remains for `Nop`; anything further waits until something needs it.
 
-**Editing and script access are not opcodes in this set.** They change the list rather than execute in it, and they are reached the way any other service or script operation is (see below). Earlier drafts mixed them in and that was the mess.
+**Editing and script access are not opcodes in this set.** They change the list rather than execute in it, and they are reached the way any other service or script operation is (see below).
 
-Coordinates are panel cells in Q16.16.
+Coordinates are panel cells in Q16.16. Every masking instruction carries a **mask operation** and an **edge width**:
+
+| Mask operation | Value | Effect on the current mask |
+| -------------- | ----- | -------------------------- |
+| Replace | 0 | The shape becomes the mask. |
+| Add | 1 | Union, coverage saturating. |
+| Cut | 2 | The shape is removed from the mask. |
+| Xor | 3 | Symmetric difference. |
+| Intersect | 4 | Only where both cover. |
+
+The mask operation is a property of the instruction, not hidden state - `Rect ... Intersect` **is** a clip, which is why there is no separate clip opcode, and a rounded rectangle is a rectangle whose edge is stated, which is why there is no rounding opcode.
 #### Transformation
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
 | 0x01 | `Transform` | matrix 2x3 (6 words) | **Composes onto the current transform**: post-multiplied, so instructions nest by accumulation instead of by a stack. |
 | 0x02 | `ResetTransform` | - | Returns to the display's own `Offset`, which is where every execution begins. |
 #### Masking
-A mask says *where* pixels are painted. It carries no colour of its own: it selects coverage, and a colouring operation paints it.
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
-| 0x10 | `Rect` | w, h (2 words) | Replaces the mask with a rectangle under the current transform. |
-| 0x11 | `Ellipse` | rx, ry (2 words) | |
-| 0x12 | `Poly` | n, then 2n coordinates | Closed polygon, non-zero winding. |
-| 0x13 | `Path` | n, then n segments | Open path: x, y, curve flag per segment. |
-| 0x14 | `Rounding` | r (1 word) | Corner radius applied to the next shape. |
-| 0x15 | `Stroke` | width (1 word) | Converts the current outline into a band of that width. |
-| 0x16 | `Clip` | x, y, w, h (4 words) | Intersects the mask with a rectangle until `ClipNone`. |
-| 0x17 | `ClipNone` | - | Removes the clip. |
+| 0x10 | `Rect` | mode, edge, w, h | Rectangle under the current transform. |
+| 0x11 | `Ellipse` | mode, edge, rx, ry | |
+| 0x12 | `Poly` | mode, edge, n, 2n coordinates | Closed polygon, non-zero winding. |
+| 0x13 | `Path` | mode, edge, n, n segments | Open path: x, y, curve flag per segment. |
+| 0x15 | `Outline` | mode, width | The edge of the current mask, as a band of that width. |
+
+**`edge` is the width of the mask's own edge**, and it exists because a hard edge on a 16-cell display reads as blocks: this panel is sparse enough that anything drawn without an edge reads as squares rather than shapes. A mask with `edge = 0` is a hard step; with `edge > 0`, coverage ramps across that many cells at the boundary, inward. The parameter is per mask rather than global because a background wants a hard edge and a flake does not.
 #### Colouring
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
-| 0x20 | `Colour` | rgba8888 (1 word) | Sets the paint. |
-| 0x21 | `Texture` | source, w, h (3 words) | Samples a texture instead of a flat colour. The source is named by the texture types and is still to be defined. |
-| 0x22 | `Blend` | mode (1 word) | `Replace`, `Mix`, `Add`. |
-| 0x23 | `Fill` | - | Paints the current mask with the current paint. |
+| 0x20 | `Fill` | rgba8888 | Paints the current mask; with **no mask it fills the whole buffer**, which is the background case. |
+| 0x21 | `Texture` | source, w, h | Samples a texture through the current mask instead of a flat colour. The source is named by the texture types and is still to be defined. |
 #### Control
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
-| 0x00 | `Nop` | - | A reserved slot a rewrite may turn into a drawing op. |
-| 0x30 | `End` | - | Ends the buffer. Nothing after it executes. |
+| 0x00 | `Nop` | - | A reserved slot a write may turn into a drawing op. |
 
-A mask that is never painted draws nothing, and a paint with no mask paints nothing.
+There is **no `End`**: the buffer's length is the terminator, so a terminator instruction would state the same fact a second time - and be able to disagree with it.
 
-**There is no `Alpha`.** `Colour` already carries an alpha channel and nothing in the picture has needed a second one; when something does, it is one opcode in the colouring category rather than a decision taken early.
+There is **no `Blend` and no `Alpha` yet**: nothing in the picture has needed either, and a fill that carries its own alpha is enough. Each is one opcode in the colouring category when it is needed, which is a cheaper thing to add than to remove.
 ### Editing and Script Access
-Editing is four operations, reached two ways - from the service and from a script - and both name a **handle** and an operand **word offset**, never a raw byte address.
+One read, one write, one insert, one remove - and **no commit**: a write is one operation applied as a whole, so the renderer never sees half of it and there is nothing to publish.
 
 | Operation | Note |
 | --------- | ---- |
+| Read | Reads a range of the buffer, or one operand word of a named instruction. |
+| Write | Writes one operand word, or a range. Applied as one, at the frame boundary. |
 | Push | Inserts an instruction **behind** a named handle; behind handle 0 to place it first. |
 | Pull | Removes the instruction with that handle. |
-| Peek | Reads an operand word of that instruction. |
-| Rewrite | Writes an operand word of that instruction. |
 
-An edit is **staged and committed at a frame boundary**. The renderer never executes a half-edited buffer, and a failed commit leaves the previous one live. A multi-word write is staged as one, so a script that sets a pose writes six words the renderer sees together or not at all.
-
-**Script opcodes `0x8300-0x8303`** are the script machine's, not the renderer's: they exist so a script can reach the four operations above. They never appear in a render buffer.
+**Script opcodes `0x8300-0x8303`** are the script machine's, not the renderer's: they exist so a script can reach these four. They never appear in a render buffer.
 ### Service
-The service carries the four editing operations plus create, delete, save, load and inspect. Its command range is assigned in [Command ID Table](../Command%20ID%20Table.md).
+The service carries the same four plus create, delete, save, load and **list**. Its command range is assigned in [Command ID Table](../Command%20ID%20Table.md).
 
 | Name | Request | Response | Note |
 | ---- | ------- | -------- | ---- |
+| List | - | block, instance, length, count per stack | **Which stacks exist** - what a client asks first. |
+| Read | block, instance, offset, length | Buffer bytes | **What is in one of them.** |
+| Write | block, instance, offset, length, bytes | Success flag | Applied as one; the renderer never sees a partial write. |
+| Push | block, instance, behind handle, instruction | New handle | Insert behind that handle. |
+| Pull | block, instance, handle | Success flag | Remove that instruction. |
 | Create | block, instance | Success flag | Empties the stack and allocates the buffer. |
 | Delete | block, instance | Success flag | Frees the buffer; the display draws nothing. |
-| Info | block, instance | length, count | Both read from the buffer. |
-| Read | block, instance, handle, word offset, word count | Operand words | Inspect; the app renders this as a structured view. |
-| Write | block, instance, handle, word offset, words | Success flag | `Rewrite`, one or more words. |
-| Push | block, instance, after handle, instruction | New handle | Insert behind that handle. |
-| Pull | block, instance, handle | Success flag | Remove that instruction. |
-| Commit | block, instance | Success flag | Publishes a staged edit set. |
 | Save | block, instance | Success flag | Writes `.RD_XX`. |
 | Load | block, instance | Success flag | Reads `.RD_XX` and replaces the stack. |
 
-A write that does not fit the buffer, a handle that does not exist, a word offset past an instruction's operands, and a push that would exceed the buffer are each refused **by name**, with the shortfall or the offending handle, and the stack is left as it was.
+A write past the buffer, a handle that does not exist, a word offset past an instruction's operands, and a push that would exceed the buffer are each refused **by name**, with the shortfall or the offending handle, and the stack is left as it was.
 ### Limits
 Each limit is a named ceiling, refused by name when exceeded, never clamped.
 
@@ -127,6 +131,7 @@ Each limit is a named ceiling, refused by name when exceeded, never clamped.
 | `RenderMaxBytes` | 8 192 | Buffer, in bytes. |
 | `RenderHandleStep` | 16 | Insertion gap. |
 | `RenderMaxHandles` | 65 535 | The handle space, exclusive of zero. |
+| `RenderMaxEdge` | 4 | Mask edge width, in cells. |
 
 The byte ceiling is the binding one: a list is refused when it does not fit, whatever it holds.
 ### Semantics
@@ -135,17 +140,21 @@ These are the rules two implementations must share. Everything here is stated in
 The panel's origin is the top-left cell, x to the right and y downward. Cell `(x, y)` covers the square `[x, x+1) x [y, y+1)`, and its centre is `(x + 0.5, y + 0.5)`.
 
 A shape's geometry is transformed **before** it is rasterised: the current transform is applied to the shape's vertices and edges, and the rasteriser then works in panel cells. There is no per-pixel transform, so a rotated shape is not resampled - its edges are transformed and filled exactly. Because `Transform` composes, a run of them is one accumulated matrix by the time a mask is built.
-#### Rasterisation
-- `Rect` and `Ellipse` are filled analytically against their transformed outline.
-- `Poly` and `Path` use the **non-zero winding** rule.
-- Coverage is **one bit per pixel**: a pixel is either painted or not, decided by whether its centre is inside the mask. There is no anti-aliasing, because a 16-cell panel cannot show it and a 4 096-pixel panel cannot afford the supersample. This is a stated property, not an omission: it is what makes the host harness able to compare buffers byte for byte.
-- A mask wholly outside the panel or the clip paints nothing. A mask that straddles an edge is clipped **per scanline** - the span is intersected with the clip rectangle and the panel, never rejected.
-- `Stroke` widens the outline symmetrically about the path, in cells, with square ends and no joins beyond a filled square at each vertex.
+#### Coverage
+Coverage is **8 bits per pixel**, produced by the mask and consumed by the paint:
+
+- `edge = 0`: a pixel is inside the shape or it is not - 255 or 0, decided by its centre.
+- `edge > 0`: the signed distance from the pixel centre to the shape's edge ramps over the edge width, `cov = clamp(255 * d / edge)`, so the boundary is a ramp rather than a step. Distance is analytic for `Rect` and `Ellipse`, and measured to the nearest segment for `Poly`, `Path` and `Outline`.
+
+Mask operations combine coverage values: `Replace` copies, `Add` saturates the sum, `Cut` subtracts, `Xor` is the absolute difference, and `Intersect` takes the minimum.
+
+There is no separate anti-aliasing stage: the edge width is the only thing that softens a boundary, and a hard edge is what `edge = 0` asks for. That keeps the picture deterministic and lets the host harness compare buffers byte for byte.
 #### Paint
 - The buffer is **RGB888**, one pixel per layout cell, rows packed with no padding.
-- `Colour` is RGBA8888; its alpha is applied when the colour is painted through a mask.
-- `Mix` is `dst = round((src * a + dst * (255 - a)) / 255)` per channel, `Add` is saturating addition per channel, and `Replace` writes the source channel values and ignores the destination.
+- `Fill` and `Texture` carry RGBA8888; the source alpha multiplied by coverage is the paint's weight, `a = alpha * cov / 255`.
+- The compositing rule is `dst = round((src * a + dst * (255 - a)) / 255)` per channel. With no mask, `cov` is 255 everywhere.
 - The strip's **W** channel is derived at scanout, not in the buffer: `w = min(r, g, b)` and the three channels are reduced by `w`, which is the rule the panel's white LED needs to show a neutral white without tinting the coloured parts.
+- A shape wholly outside the panel paints nothing. A shape that straddles an edge is clipped **per scanline** - the span is intersected with the panel, never rejected.
 #### Determinism
 The same list executed against the same starting buffer produces the **same bytes**, always. That is the property the host harness tests, and the reason the semantics above are stated rather than left to the implementation.
 ### Relationship to the Display Blocks
