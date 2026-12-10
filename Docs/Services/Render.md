@@ -84,12 +84,16 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 
 **`edge` is the width of the mask's own edge**, and it exists because a hard edge on a 16-cell display reads as blocks: this panel is sparse enough that anything drawn without an edge reads as squares rather than shapes. A mask with `edge = 0` is a hard step; with `edge > 0`, coverage ramps across that many cells at the boundary, inward. The parameter is per mask rather than global because a background wants a hard edge and a flake does not.
 #### Colouring
+A colouring op **always blends onto the current buffer**, across its full extent, with the mask's coverage as the weight. There is no mode to choose and no separate flat fill: the two operations are the two continuous definitions, and a flat colour is a blend whose two colours are equal.
+
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
-| 0x20 | `Fill` | rgba8888 | Paints the current mask; with **no mask it fills the whole buffer**, which is the background case. |
-| 0x21 | `Blend` | mode | How a fill meets what is already there: `Replace` (0), `Mix` (1), `Add` (2). |
+| 0x20 | `BlendLinear` | colour A, colour B, extent | Ramps A to B across `extent` cells. |
+| 0x21 | `BlendRadial` | colour A, colour B, extent | Ramps A to B from the centre out to `extent`. |
 
-A **continuous definition** is the intended colour source beyond a flat fill - a colour stated as a function of position (a gradient, a ramp over distance, a pattern in cells) rather than a sampled tile. That is what a texture should be on this panel: a tile is a discrete sample of something the display could compute exactly, and it costs buffer space per pixel to say less. The opcodes for it are not written yet; when they are, they are one or two entries in this category, and the blend modes below are what they compose with.
+**The orientation and origin come from the transform**, not from operands: the ramp runs along the current transform's +x axis, starting at its origin, so a rotated or translated gradient needs no extra field - `Transform` already said it. That is what "the transformation is given from before" buys: the geometry of a colouring op is the transform it inherits.
+
+`extent` is in cells and is the width the ramp covers; beyond it the far colour holds. Colours are RGBA8888, and the blend is source-over, so the alpha of a colour is what lets a background show through a flake.
 #### Control
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
@@ -152,10 +156,10 @@ Mask operations combine coverage values: `Replace` copies, `Add` saturates the s
 
 There is no separate anti-aliasing stage: the edge width is the only thing that softens a boundary, and a hard edge is what `edge = 0` asks for. That keeps the picture deterministic and lets the host harness compare buffers byte for byte.
 #### Paint
-- The buffer is **RGB888**, one pixel per layout cell, rows packed with no padding.
-- `Fill` carries RGBA8888; the source alpha multiplied by coverage is the paint's weight, `a = alpha * cov / 255`.
-- The compositing rule is `dst = round((src * a + dst * (255 - a)) / 255)` per channel for `Mix`. `Add` saturates `dst + src * a / 255`, and `Replace` writes `src * a / 255` where `a` is non-zero and leaves the destination elsewhere. With no mask, `cov` is 255 everywhere.
-- The strip's **W** channel is derived at scanout, not in the buffer: `w = min(r, g, b)` and the three channels are reduced by `w`, which is the rule the panel's white LED needs to show a neutral white without tinting the coloured parts.
+- The buffer is **RGBA8888**, one pixel per layout cell, rows packed with no padding. Alpha is stored, because a picture is composed in layers and the layers have to survive to the scanout.
+- A colouring op carries two RGBA colours and an `extent`; its weight at a pixel is `a = colour_alpha * cov / 255`, with `cov` from the mask.
+- The blend is **source-over** on the whole buffer: `dst = src*a + dst*(255-a)`, per channel including alpha, `dst_alpha = a + dst_alpha*(255-a)/255`. A flat fill is a ramp whose two colours are equal.
+- The strip's **RGBA to RGBW** conversion happens at scanout, not in the buffer: the buffer is composited over black (alpha resolved), then `w = min(r, g, b)` with the three channels reduced by `w` - the rule the panel's white LED needs to show a neutral white without tinting the coloured parts.
 - A shape wholly outside the panel paints nothing. A shape that straddles an edge is clipped **per scanline** - the span is intersected with the panel, never rejected.
 #### Determinism
 The same list executed against the same starting buffer produces the **same bytes**, always. That is the property the host harness tests, and the reason the semantics above are stated rather than left to the implementation.
