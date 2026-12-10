@@ -3415,6 +3415,13 @@ echo
 echo "### native render tests (decode, table, refusals, masks, blends, harness)"
 build_run "render" "render_test.cpp"
 echo
+# t_6a119144: the same buffer, the same assertions, in the DAS's number shape - 32-bit only and
+# no Vector/Matrix, where Number's multiply and divide are FixedMul32/FixedDiv32 rather than the
+# 64-bit expressions the core selects. The two coverage fixes (the clamp before the multiply, and
+# the ellipse's gradient-normalised distance) are arithmetic, so both shapes must measure the same.
+echo "### native render tests (DAS shape: NUMBER_ONLY_32BIT + SCALAR_ONLY)"
+build_run "render_das" "render_test.cpp" -DNUMBER_ONLY_32BIT -DSCALAR_ONLY
+echo
 if ! bash "$ROOT/test/native/render_harness_run.sh" "$OUT/render_harness"; then
     fail=$((fail + 1))
 fi

@@ -929,6 +929,157 @@ static void TestCurvedSplittersStillRefused()
 	}
 }
 
+// ---------------------------------------------------------------------------------------------
+// t_6a119144: the two coverage defects the first phase's tests did not measure. Both cases are
+// called LAST from main, so the delivered cases keep their numbers.
+
+// The coverage array of a 16-cell panel - wider than the 8-cell one the rest of the file uses,
+// which a radius-8 ellipse needs before either axis has a ramp on it.
+struct WideScene
+{
+	uint8_t Rgba[16 * 16 * 4];
+	uint8_t Coverage[16 * 16];
+	RenderHandleEntry Entries[8];
+	RenderTable Table;
+	RenderRefusalInfo Refusal;
+
+	bool Run(const Buf &Source)
+	{
+		memset(Rgba, 0, sizeof(Rgba));
+		memset(Coverage, 0, sizeof(Coverage));
+		return RenderRun(Source.Data, Source.Len, Source.Len, 16, 16, RenderAffineIdentity(),
+						 Entries, 8, Rgba, Coverage, Table, Refusal);
+	}
+
+	uint8_t Cov(uint16_t X, uint16_t Y) const { return Coverage[(uint32_t)Y * 16 + X]; }
+};
+
+// A graded-edge shape far larger than the panel is entirely interior at every pixel centre, so
+// the mask it leaves is full coverage everywhere - the doc's "a shape that straddles an edge is
+// clipped per scanline, the span is intersected with the panel, never rejected", and `Limits`
+// caps no shape's size. The product 255 * d used to be taken before the clamp, and a distance
+// past 129 cells overflows int32: a 260-cell square read 0 at the panel centre, and 1000 cells
+// read 0 everywhere, with or without a 4-cell edge. Measured at 260 and 1000 cells, edge 1 and 4.
+static void TestGradedEdgeLargerThanPanel()
+{
+	Case("a graded-edge shape larger than the panel covers its whole interior");
+	const int32_t Sizes[] = {260, 1000};
+	const int32_t Edges[] = {1, 4};
+	for (int32_t Edge : Edges)
+	{
+		for (int32_t Size : Sizes)
+		{
+			Buf Source;
+			Translate(Source, 16, Fx(4), Fx(4));
+			Rect(Source, 32, RenderMaskOp::Replace, Fx(Edge), Fx(Size), Fx(Size));
+			Scene S;
+			CHECK(S.Run(Source));
+			bool Full = true;
+			for (uint32_t I = 0; I < PanelPixels; ++I)
+				Full = Full && S.Coverage[I] == 255;
+			std::printf("    %4d x %4d rect, edge %d: centre %u, whole panel covered %d\n",
+						(int)Size, (int)Size, (int)Edge, (unsigned)S.Cov(4, 4), Full ? 1 : 0);
+			// The panel centre is 129.5 cells inside the boundary at 260, and 499.5 at 1000.
+			CHECK_EQ(S.Cov(4, 4), 255);
+			CHECK(Full);
+		}
+	}
+}
+
+// `edge` is the width of the ramp, and it is a width in panel cells: on an ellipse that is not a
+// circle it has to measure the same on both axes. The distance used to be the shortfall in the
+// normalised radius times the SMALLER radius, which is exact only when rx == ry - rx 8 / ry 2
+// ramped 253 196 137 76 15 over four cells on the long axis where one cell was asked for.
+//
+// The ellipse is centred on a pixel centre (8.5, 8.5), so the row and the column through it are
+// the two axes exactly and the samples on them are whole cells inside the boundary: on +x the
+// boundary is at 8 cells and on +y at 2, so with a 4-cell edge the cells 1, 2 and 3 cells inside
+// must read the same quarter, half and three-quarters on BOTH axes. Half a cell inside a 1-cell
+// edge is 255 - the ramp is one cell wide on each axis, not four on one.
+static void TestEllipseEdgeIsIsotropic()
+{
+	Case("the edge width is the same on both axes of a non-circular ellipse");
+	Buf Source;
+	Translate(Source, 16, Fx(8) + (1 << 15), Fx(8) + (1 << 15)); // centre 8.5, 8.5: a pixel centre
+	Ellipse(Source, 32, RenderMaskOp::Replace, Fx(1), Fx(8), Fx(2));
+	WideScene E;
+	CHECK(E.Run(Source));
+	std::printf("    rx8 ry2 edge 1, +x from the centre:");
+	for (uint16_t X = 8; X < 16; ++X)
+		std::printf(" %u", (unsigned)E.Cov(X, 8));
+	std::printf("\n    rx8 ry2 edge 1, +y from the centre:");
+	for (uint16_t Y = 8; Y < 16; ++Y)
+		std::printf(" %u", (unsigned)E.Cov(8, Y));
+	std::printf("\n");
+	// The cell one cell inside the boundary: full on both axes. On the long axis the old
+	// arithmetic read 63 here (a quarter of a four-cell ramp), on the short axis 255.
+	CHECK_EQ(E.Cov(15, 8), 255); // +x: 7 cells out, the boundary at 8
+	CHECK_EQ(E.Cov(8, 9), 255);  // +y: 1 cell out, the boundary at 2
+	// Past the boundary there is nothing, and the ramp never leaves the axis' own row.
+	CHECK_EQ(E.Cov(8, 10), 0);
+	CHECK_EQ(E.Cov(15, 10), 0);
+	CHECK_EQ(E.Cov(0, 8), 0);   // the far boundary, exactly 8 cells out
+	CHECK_EQ(E.Cov(1, 8), 255); // and one cell inside it
+
+	// The same ellipse widened to 2:1 resolves the ramp on the sampling grid: with a 4-cell edge
+	// the cells 1, 2, 3 and 4 inside read a quarter, a half, three quarters and full - the same
+	// four values, cell for cell, on both axes. The old arithmetic read 16 32 48 64 on +x there.
+	Buf Ramp;
+	Translate(Ramp, 16, Fx(8) + (1 << 15), Fx(8) + (1 << 15));
+	Ellipse(Ramp, 32, RenderMaskOp::Replace, Fx(4), Fx(8), Fx(4));
+	WideScene R;
+	CHECK(R.Run(Ramp));
+	std::printf("    rx8 ry4 edge 4, +x from the centre:");
+	for (uint16_t X = 8; X < 16; ++X)
+		std::printf(" %u", (unsigned)R.Cov(X, 8));
+	std::printf("\n    rx8 ry4 edge 4, +y from the centre:");
+	for (uint16_t Y = 4; Y < 16; ++Y)
+		std::printf(" %u", (unsigned)R.Cov(8, Y));
+	std::printf("\n");
+	for (uint16_t Depth = 1; Depth <= 4; ++Depth)
+	{
+		// +x: the boundary is 8 cells out, so depth d is the column 16 - d.
+		const uint8_t AlongX = R.Cov((uint16_t)(16 - Depth), 8);
+		// +y: the boundary is 4 cells out, so depth d is the row 12 - d.
+		const uint8_t AlongY = R.Cov(8, (uint16_t)(12 - Depth));
+		std::printf("    depth %u cell(s) inside: +x %u, +y %u\n", (unsigned)Depth,
+					(unsigned)AlongX, (unsigned)AlongY);
+		CHECK_EQ(AlongX, AlongY);
+	}
+	CHECK_EQ(R.Cov(15, 8), 64);  // a quarter of the 4-cell ramp, on both axes
+	CHECK_EQ(R.Cov(8, 11), 64);
+	CHECK_EQ(R.Cov(14, 8), 128); // half
+	CHECK_EQ(R.Cov(8, 10), 128);
+	CHECK_EQ(R.Cov(13, 8), 191); // three quarters
+	CHECK_EQ(R.Cov(8, 9), 191);
+	CHECK_EQ(R.Cov(12, 8), 255); // the ramp's inner end: full from 4 cells in
+	CHECK_EQ(R.Cov(8, 8), 255);
+
+	// A circle is the case the old arithmetic already got right: rx 4 keeps the numbers it gave
+	// before this change - 255 255 255 118 along both axes from the centre, the fourth cell
+	// (0.46 cells inside the boundary) the only partial one.
+	Buf Round;
+	Translate(Round, 16, Fx(8), Fx(8));
+	Ellipse(Round, 32, RenderMaskOp::Replace, Fx(1), Fx(4), Fx(4));
+	WideScene C;
+	CHECK(C.Run(Round));
+	std::printf("    rx4 ry4 edge 1, +x from the centre:");
+	for (uint16_t X = 8; X < 16; ++X)
+		std::printf(" %u", (unsigned)C.Cov(X, 8));
+	std::printf("\n    rx4 ry4 edge 1, +y from the centre:");
+	for (uint16_t Y = 8; Y < 16; ++Y)
+		std::printf(" %u", (unsigned)C.Cov(8, Y));
+	std::printf("\n");
+	const uint8_t Expected[4] = {255, 255, 255, 118};
+	for (uint8_t I = 0; I < 4; ++I)
+	{
+		CHECK_EQ(C.Cov((uint16_t)(8 + I), 8), Expected[I]);
+		CHECK_EQ(C.Cov(8, (uint16_t)(8 + I)), Expected[I]);
+	}
+	CHECK_EQ(C.Cov(12, 8), 0);
+	CHECK_EQ(C.Cov(8, 12), 0);
+}
+
 int main()
 {
 	std::printf("== native render stack tests (buffer -> table -> coverage -> RGBA) ==\n");
@@ -953,6 +1104,9 @@ int main()
 	TestNoiseThresholds();
 	TestHalfPlaneIsParabolaAtZero();
 	TestCurvedSplittersStillRefused();
+	// t_6a119144, last so the cases above keep their numbers and their positions.
+	TestGradedEdgeLargerThanPanel();
+	TestEllipseEdgeIsIsotropic();
 	std::printf("== %d cases, %d checks, %d failures ==\n", cases, checks, failures);
 	return failures == 0 ? 0 : 1;
 }

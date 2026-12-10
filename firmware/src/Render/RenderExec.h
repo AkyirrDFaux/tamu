@@ -187,17 +187,23 @@ static inline void RenderCanvasBegin(RenderCanvas &C, uint8_t *Rgba, uint8_t *Co
 // cov = clamp(255 * d / edge) with d the signed distance to the boundary, so the ramp runs
 // inward from the edge and a pixel exactly on it is half covered. edge = 0 is a hard step taken
 // at the pixel centre, which is what makes the picture comparable byte for byte.
+//
+// The clamps come BEFORE the multiply, and that is not a micro-optimisation: 255 << 16 times a
+// distance of 129 cells overflows int32, so the old order (multiply, then clamp) read the wrapped
+// product as negative and answered 0 - a graded-edge shape wider than ~258 cells covered nothing
+// at all in its interior, which is the opposite of "a shape that straddles an edge is clipped per
+// scanline, never rejected". With 0 < d < edge here, 255 * d is at most 255 * 4 cells (the decode
+// refuses an edge above RenderMaxEdge), 66.8 M, and cannot overflow.
 static inline uint8_t RenderShapeCoverage(bool Inside, Number Distance, Number Edge)
 {
 	if (Edge.Value <= 0)
 		return Inside ? 255 : 0;
-	const Number Cov = (Number(255) * Distance) / Edge;
-	const int32_t Value = Cov.RoundToInt();
-	if (Value < 0)
+	if (Distance.Value <= 0)
 		return 0;
-	if (Value > 255)
+	if (Distance.Value >= Edge.Value)
 		return 255;
-	return (uint8_t)Value;
+	const Number Cov = (Number(255) * Distance) / Edge;
+	return (uint8_t)Cov.RoundToInt();
 }
 
 // How a masking instruction combines its shape with the mask (the doc's "Mask operation" table).
@@ -296,9 +302,26 @@ static inline void RenderMaskEllipse(RenderCanvas &C, const RenderLocalMap &L, R
 			const Number Qy = (L.D * Px + L.E * Py + L.F) / RadiusY;
 			// Normalised radius: 1 exactly on the boundary, so the ramp crosses it at 1.
 			const Number Radius = RenderLength(Qx, Qy);
-			const bool Inside = Radius.Value <= Number(1).Value;
-			const Number Distance = (Number(1) - Radius) * MinRadius;
-			const uint8_t Shape = RenderShapeCoverage(Inside, Distance * L.Scale, Edge);
+			uint8_t Shape = 0;
+			if (Radius.Value <= Number(1).Value)
+			{
+				// The distance to the boundary is the shortfall in the normalised radius divided
+				// by the gradient of that radius: d = (1 - r) / |grad r|, and |grad r| is
+				// sqrt((qx / rx)^2 + (qy / ry)^2) / r, so d = (1 - r) * r / that length. It is
+				// exact along both axes (rx - |x| and ry - |y|) and the first-order distance in
+				// between, which is what makes `edge` the width it says on a shape that is not a
+				// circle. Scaling the shortfall by the smaller radius, as this did, is exact only
+				// when rx == ry: rx 8 / ry 2 measured a four-cell ramp on the long axis where one
+				// cell was asked for, the soft edge the edge paragraph exists to prevent.
+				const Number Gradient = RenderLength(Qx / RadiusX, Qy / RadiusY);
+				// A vanishing gradient is the exact centre, where the direction the ramp is
+				// measured in is not defined: the nearest boundary there is the smaller radius,
+				// which is also the limit of the expression above along the short axis.
+				const Number Distance = Gradient.Value > 0
+					? ((Number(1) - Radius) * Radius) / Gradient
+					: MinRadius;
+				Shape = RenderShapeCoverage(true, Distance * L.Scale, Edge);
+			}
 			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
 			Pixel = RenderMaskCombine(Pixel, Shape, Op);
 		}
