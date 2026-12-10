@@ -92,7 +92,7 @@ The mask operation is a property of the instruction, not hidden state: `Rect ...
 | 0x19 | `DualParabola` | mode, edge, k, separation | Two mirrored parabolas, `separation` apart, covering the lens between them. |
 | 0x1A | `Curve` | mode, edge, points | An open quadratic chain: it splits the panel, it does not enclose it. |
 
-**No instruction states how many elements it carries.** The operand-word count in the header already says it, so a list of points, a coordinate pair set or a stack of cells is as long as its count says and no longer - which also means the buffer cannot disagree with itself about a length.
+**No instruction states how many elements it carries.** The operand-word count in the header already says it, so a list of points, a coordinate pair set or a stack of cells is exactly as long as its count says and not a byte more - which also means the buffer cannot disagree with itself about a length.
 
 **`edge` is the width of the mask's own edge**, and it exists because a hard edge on a 16-cell display reads as blocks: this panel is sparse enough that anything drawn without an edge reads as squares rather than shapes. A mask with `edge = 0` is a hard step; with `edge > 0`, coverage ramps across that many cells at the boundary, inward. The parameter is per mask rather than global because a background wants a hard edge and a flake does not.
 #### Noise kinds
