@@ -67,6 +67,9 @@ Coordinates are panel cells in Q16.16. Every masking instruction carries a **mas
 | Cut | 2 | The shape is removed from the mask. |
 | Xor | 3 | Symmetric difference. |
 | Intersect | 4 | Only where both cover. |
+| Invert | 5 | Flips the whole mask: `cov = 255 - cov`. |
+
+**Invert is how a side is chosen.** An open curve has a stated inside, and `... Invert` is the other side of it - so no instruction needs a side operand, and every mask gets the flip rather than only the two that would have taken one.
 
 The mask operation is a property of the instruction, not hidden state - `Rect ... Intersect` **is** a clip, which is why there is no separate clip opcode, and a rounded rectangle is a rectangle whose edge is stated, which is why there is no rounding opcode.
 #### Transformation
@@ -84,8 +87,8 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 | 0x14 | `Outline` | mode, width | The boundary of the last shape, widened to `width` and applied with `mode`. |
 | 0x15 | `Points` | mode, cells | Coverage exactly at the cells named - one word each, row in the high byte, column in the low. |
 | 0x16 | `Noise` | mode, kind, seed, threshold | Coverage from a hashed field: texture a shape cannot give. |
-| 0x17 | `Parabola` | mode, edge, side, k | One parabola, apex at the transform origin, `y = k * x^2`. |
-| 0x18 | `DualParabola` | mode, edge, side, k, separation | Two mirrored parabolas, `separation` apart - the lens between them, or outside both. |
+| 0x17 | `Parabola` | mode, edge, k | One parabola, apex at the transform origin, `y = k * x^2`, covering the side it opens toward. |
+| 0x18 | `DualParabola` | mode, edge, k, separation | Two mirrored parabolas, `separation` apart, covering the lens between them. |
 | 0x19 | `Curve` | mode, edge, points | A closed loop of quadratic segments: a `Poly` that bends. |
 
 **No instruction states how many elements it carries.** The operand-word count in the header already says it, so a list of points, a coordinate pair set or a stack of cells is as long as its count says and no longer - which also means the buffer cannot disagree with itself about a length.
@@ -101,19 +104,14 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 | Fbm | 2 | Two octaves of Value, so structure holds at both scales: what reads as a snow drift rather than a sprinkle. |
 
 The seed selects which field, and the same seed is the same pattern forever, so a picture is reproducible and the harness can compare bytes.
-#### Curves and sides
-A **bounding curve** is open, so it divides the panel rather than enclosing a region: `Parabola` and `DualParabola` therefore carry a **side**, which says which part of the panel the mask keeps.
+#### Open curves
+A **bounding curve** is open, so it divides the panel rather than enclosing a region. Each one therefore has a defined **inside**, and `Invert` is how you take the other side:
 
-| Side | Value | Meaning |
-| ---- | ----- | ------- |
-| Inside | 0 | The side the curve closes - the concave side of a single parabola, the lens between a pair. |
-| Outside | 1 | Everything the curve does not enclose. |
+`Parabola` is `y = k * x^2` with its apex at the transform's origin and its axis along the transform's +y, so `k` is curvature and nothing else - orientation is the transform's, as it is for every mask. Its inside is the **concave side**, the one it opens toward, and `Parabola ... Invert` is everything above it. `k = 0` is a straight edge, a valid degenerate case rather than a refusal.
 
-`Parabola` is `y = k * x^2` with its apex at the transform's origin and its axis along the transform's +y, so `k` is curvature and nothing else - orientation is the transform's, as it is for every mask. `k = 0` is a straight edge, which is a valid degenerate case rather than a refusal.
+`DualParabola` places that parabola at `+separation/2` and its mirror at `-separation/2` along the transform's x axis. Its inside is the **lens between them** - the eye, the leaf, the petal - and `Invert` keeps both cups instead. This is the shape a snowflake arm actually is, and it is one instruction instead of a polygon that approximates it at whatever vertices someone happened to pick.
 
-`DualParabola` places the same parabola at `+separation/2` and its mirror at `-separation/2` along the transform's x axis. `Inside` keeps the lens between them - the eye, the leaf, the petal - and `Outside` keeps both cups. This is the shape a snowflake arm actually is, and it is one instruction instead of a polygon that approximates it at whatever vertices someone happened to pick.
-
-`Curve` is the closed counterpart of `Poly`: the same coordinate list, but each segment is quadratic, so a shape with a bend is one instruction. It has no side, because a closed loop already has an inside; that is why `side` is stated on the two open curves and not on this one.
+`Curve` is the closed counterpart of `Poly`: the same coordinate list, but each segment is quadratic, so a shape with a bend is one instruction. A closed loop already has an inside, so it needs no convention and takes `Invert` like any other mask.
 
 Everything else that looks like another mask opcode is already one: a rotated or skewed rectangle is `Rect` under a `Transform`, a ring is `Ellipse Add` then `Ellipse Cut`, and a line is a thin `Rect`.
 #### Outline
@@ -195,7 +193,7 @@ Coverage is **8 bits per pixel**, produced by the mask and consumed by the paint
 - `edge = 0`: a pixel is inside the shape or it is not - 255 or 0, decided by its centre.
 - `edge > 0`: the signed distance from the pixel centre to the shape's edge ramps over the edge width, `cov = clamp(255 * d / edge)`, so the boundary is a ramp rather than a step. Distance is exact for `Rect` and `Ellipse`, exact to the nearest named cell for `Points`, and measured to the nearest edge segment for `Poly`, `Curve` and `Outline`. A parabola has no closed-form distance, so it is measured against the curve sampled at the panel's cell pitch, which is the resolution the ramp is for anyway. `Noise` is binary: it has no edge to ramp, so `edge` is ignored.
 
-Mask operations combine coverage values: `Replace` copies, `Add` saturates the sum, `Cut` subtracts, `Xor` is the absolute difference, and `Intersect` takes the minimum.
+Mask operations combine coverage values: `Replace` copies, `Add` saturates the sum, `Cut` subtracts, `Xor` is the absolute difference, `Intersect` takes the minimum, and `Invert` flips the finished mask - `cov = 255 - cov` over the whole panel, which is how an open curve's other side is taken.
 
 There is no separate anti-aliasing stage: the edge width is the only thing that softens a boundary, and a hard edge is what `edge = 0` asks for. That keeps the picture deterministic and lets the host harness compare buffers byte for byte.
 #### Paint
