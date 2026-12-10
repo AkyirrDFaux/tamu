@@ -77,14 +77,32 @@ The mask operation is a property of the instruction, not hidden state - `Rect ..
 #### Masking
 | Opcode | Name | Operands | Note |
 | ------ | ---- | -------- | ---- |
-| 0x10 | `Rect` | mode, edge, w, h | Rectangle under the current transform. |
-| 0x11 | `Ellipse` | mode, edge, rx, ry | |
-| 0x12 | `Poly` | mode, edge, n, 2n coordinates | Closed polygon, non-zero winding. |
-| 0x13 | `Path` | mode, edge, n, n segments | Open path: x, y, curve flag per segment. |
-| 0x15 | `Outline` | mode, width | The edge of the current mask, as a band of that width. |
-| 0x18 | `ResetMask` | - | Coverage becomes **included everywhere** - the whole panel, as at the start of a frame. The counterpart of `ResetTransform`. |
+| 0x10 | `ResetMask` | - | Coverage becomes **included everywhere** - the whole panel, as at the start of a frame. The counterpart of `ResetTransform`. |
+| 0x11 | `Rect` | mode, edge, w, h | Rectangle under the current transform. |
+| 0x12 | `Ellipse` | mode, edge, rx, ry | |
+| 0x13 | `Poly` | mode, edge, n, 2n coordinates | Closed polygon, non-zero winding. |
+| 0x14 | `Path` | n, n segments | States a curve. **Changes no coverage** - it is the outline `Outline` needs. |
+| 0x15 | `Outline` | mode, width | The current outline, widened to `width` and applied with `mode`. |
+| 0x16 | `Points` | mode, n, n cells | Coverage exactly at the cells named - one word each, row in the high byte, column in the low. |
+| 0x17 | `Dither` | mode, threshold, pattern | Coverage by a fixed pattern and a threshold: the cheap fade on a sparse panel. |
 
 **`edge` is the width of the mask's own edge**, and it exists because a hard edge on a 16-cell display reads as blocks: this panel is sparse enough that anything drawn without an edge reads as squares rather than shapes. A mask with `edge = 0` is a hard step; with `edge > 0`, coverage ramps across that many cells at the boundary, inward. The parameter is per mask rather than global because a background wants a hard edge and a flake does not.
+#### Path and Outline
+A `Path` is a **curve, not an area**, which is why it has no `mode` and touches no coverage. It states the current outline and nothing else:
+
+- each segment is `(x, y, kind)`, in cells;
+- `kind = 0` is a point the curve passes through, joined to the previous one by a straight line;
+- `kind = 1` is a **control point** for the next segment, so a quadratic bend is stated as `control, end` - two segments;
+- the path ends on a `kind = 0` point, and it is refused by name if it does not.
+
+`Outline` then gives that outline an area: it widens the curve symmetrically by `width` (square ends, a filled square at each vertex, as `Stroke` used to) and applies the result to the mask with its own `mode`. So a line is `Path` with two points and `Outline` - which is why there is no separate line opcode, and a border around a rectangle is `Rect` (Replace) followed by `Outline`.
+
+`Outline` also works on the boundary of the last filled shape, so `Rect`, `Outline` is a border without restating the rectangle. The state it reads is one outline: the last `Path`, or the boundary of the last `Rect`, `Ellipse` or `Poly`.
+#### The two options that are not geometry
+- **`Points`** names cells directly. On a 16x16 panel a shape that is genuinely a set of cells - an arrow, a glyph, a single lit pixel - has no smaller description, and every other mask would have to approximate it.
+- **`Dither`** takes coverage from a fixed pattern against a threshold, so a fade is a threshold ramp rather than an alpha ramp. It exists because the panel is too sparse for a smooth alpha gradient to read: at 16 cells an ordered dither is what a fade actually looks like.
+
+Everything else that looks like another mask opcode is already one: a rotated or skewed rectangle is `Rect` under a `Transform`, a ring is an `Ellipse Add` followed by an `Ellipse Cut`, and a line is `Path` + `Outline`.
 #### Colouring
 A colouring op **always blends onto the current buffer**, across its full extent, with the mask's coverage as the weight. There is no mode to choose: the three operations differ only in how the colour varies across the extent.
 
