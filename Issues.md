@@ -3198,6 +3198,14 @@ host. Consequence: the 36-tick swing at the default `Speed` 300 is ~15 s on the 
 fault the card could name; whichever lane owns the script's timing should either state the
 device's figure or find where the pass loses the ~0.1 s.
 
+**The ~0.1 s was the frame** (card t_dd4847e9, `91634e1`): the pass was 104.4 ms, of which 93.8 ms
+was render-buffer execution, so one `delay(10)` sample cost 104 ms instead of 10. The mask rework
+cut execution to 6.2 ms and the pass to 16.5 ms (`display f4` on xmas: Refresh Rate 9.57 Hz ->
+60.1 Hz), which puts a tick's excess at ~16 ms rather than ~100. The tick figures above were not
+re-measured for it - no script is running on the rig now (the root `Transform` in buffer 0 does not
+move), so the swing's new duration is unverified; the measurement to take is the same angle-over-
+time read against this image.
+
 ## The render page's two app-side rules the doc leaves open (2026-12-11, card t_b1d9ed81)
 
 `Docs/Modules and Blocks/LED Display.md` says a display "refuses to draw a buffer whose size
