@@ -11,6 +11,9 @@
 #include "Core/Services/Register.h"
 #include "Core/Services/ScriptDevice.h" // the script service's management CIDs (ScriptManage.h)
 #include "Core/Services/Subscriptions.h"
+#ifdef USE_RENDER
+#include "Core/Services/Render.h" // the render buffers and their nine operations (0x0600-0x0608)
+#endif
 // Backup/restore system needs these (not dispatched as services)
 #include "Core/Services/StaticMemory.h"
 
@@ -144,6 +147,18 @@ void DispatchPacket(const PacketFrame &Frame)
             ScriptMgmt.Handle(Frame);
 #endif
             break;
+
+        // The render service is core-only and behind USE_RENDER; with the flag off the case does
+        // not exist at all, so a node's dispatcher switch is the one it always compiled (the DAS
+        // has 8 B of image room and an extra jump-table entry costs 16).
+#if defined(USE_RENDER)
+        case ServiceType::Render:
+            // The render buffers (Docs/Services/Render.md "Service"): list/read/write/push/pull
+            // and create/delete/save/load, addressed by buffer index.
+            DeviceLog("DISP", "dispatch Render cid=%d", Cid);
+            RenderSvc.Handle(Frame);
+            break;
+#endif
 
         default:
             DeviceLog("DISP", "unhandled service %u CID %u", (unsigned)TargetSrv, (unsigned)Cid);

@@ -3427,6 +3427,15 @@ if ! bash "$ROOT/test/native/render_harness_run.sh" "$OUT/render_harness"; then
 fi
 echo
 
+# t_6522134f: the render service (Docs/Services/Render.md "Service" and "Editing and Script
+# Access"). render_service_test.cpp drives the REAL RenderStore through the REAL RenderService
+# over the REAL StorageBlockFS on a fake 16 KB NOR flash, with the packets a client would send -
+# so what is asserted is the bytes and flags that leave the device, and every refusal quoted is
+# the firmware's own log line. The ten cases are the card's, in its words.
+echo "### native render service tests (buffers, editing by handle, .RD_XX files)"
+build_run "renderservice" "render_service_test.cpp" -DSTORAGE_FLASH_SIZE=16384 -DSTORAGE_BLOCK_SIZE=256
+echo
+
 # Tool test: the packaging layer. tools/pack_firmware.py turns a built image plus its metadata
 # into binaries/<target>-<version>.fw.zip - the image and a manifest.json naming its address,
 # sha256, crc32 and padded length - and `--verify` re-checks a package against its own bytes. It

@@ -21,11 +21,14 @@
 
 // Every limit is a named ceiling, refused by name when exceeded, never clamped (the doc's
 // "Limits"). RenderHandleStep and RenderMaxHandles belong to handle allocation (Push/renumber),
-// which this phase does not build; they are stated here so the numbers live in one place.
+// which lives in Render/RenderStore.h; they are stated here so the numbers live in one place.
+// RenderMaxBuffers is the buffer count: four buffers of up to RenderMaxBytes each, and a fifth
+// Create is refused by name (the doc's "Limits" table).
 #define RenderMaxBytes 8192
 #define RenderHandleStep 16
 #define RenderMaxHandles 65535
 #define RenderMaxEdge 4
+#define RenderMaxBuffers 4
 
 // The opcode set of Docs/Services/Render.md. Every opcode the doc lists is here: an opcode that
 // is not in this table is unknown and the buffer using it is refused by name.
