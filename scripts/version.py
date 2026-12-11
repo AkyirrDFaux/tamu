@@ -11,6 +11,19 @@ For firmware targets the shared `firmware/platformio.ini` is not hashed wholesal
 `[env]` section, the target's `[env:<name>]` section and the sections it extends, so editing an
 unrelated env (or the bootloader env) does not mint a version for this target.
 
+A target's `roots` must cover every directory whose content can reach that target's image, and
+`files` every single file that does. The hash is deliberately an over-approximation at directory
+granularity (a root is hashed whole, even where `#ifdef`s keep some of it out of a given build):
+a stamp that changes without an image change is harmless, while a stamp that stays the same
+across an image change is the bug this rule exists to prevent. Derive the roots from the build's
+own inputs - `src/CMakeLists.txt`'s source glob for the ESP-IDF targets, `build_src_filter` plus
+the include graph for the PlatformIO ones - never from the directory list alone. `Render/` is
+header-only and arrives through the include graph, so "no .cpp here" does not mean "not shipped".
+
+    python3 scripts/version.py <target>          # print "year month day iteration"
+    python3 scripts/version.py --all             # print every target's version
+    python3 scripts/version.py --check <target>  # hash inputs + stored stamp, mints nothing
+
 The version is the documented System-block shape YY:MM:DD:II (7 year + 4 month + 5 day + 16
 iteration bits; the same shape the firmware packs in Core/Services/RegisterRead.h). The state
 lives in `version.json` at the repo root: it is tracked in git and mutated in place on every
@@ -49,9 +62,28 @@ TARGETS = {
         "files": ["firmware/src/Main.cpp"],
         "exclude": ["firmware/src/Devices/DAS_v0.1/Bootloader.cpp"],
         "platformio_env": "DAS_v0_1",
+        # `firmware/src/Render` is NOT a root here, and that is a decision, not an oversight: the
+        # DAS image is exactly two translation units (`build_src_filter = +<*>` with only
+        # Main.cpp and Devices/DAS_v0.1/Bootloader.cpp as sources), and Devices/DAS_v0.1/Main.h
+        # includes Blocks/Button.h + Blocks/LED.h but never Blocks/Vysi1Display.h - the only
+        # route to Render/ (Vysi1Display.h -> Vysi1Layout.h -> Render/RenderRun.h). Confirmed
+        # against the built objects: .pio/build/DAS_v0_1/src/ holds Main.o and
+        # Devices/DAS_v0.1/Bootloader.o and nothing else. Same for Devices/Tamu_v2.0A and
+        # Devices/Valu_v2.0, which are ESP-IDF/CH32V203 apps with their own envs, and for
+        # Blocks/Vysi1*.h, which no DAS source includes.
     },
     "Tamu_v2_0A": {
-        "roots": ["firmware/src/Core", "firmware/src/Blocks", "firmware/src/Devices/Tamu_v2.0A"],
+        "roots": [
+            "firmware/src/Core",
+            "firmware/src/Blocks",
+            "firmware/src/Devices/Tamu_v2.0A",
+            # Header-only, and shipped all the same: src/CMakeLists.txt globs src/**/*.* into the
+            # one component, and Devices/Tamu_v2.0A/Main.h -> Blocks/Vysi1Display.h ->
+            # Blocks/Vysi1Layout.h -> Render/RenderRun.h pulls the whole decode + execute engine
+            # in. Missing this root is what let t_dd4847e9 (91634e1) change the picture and keep
+            # the old stamp.
+            "firmware/src/Render",
+        ],
         "files": [
             "firmware/src/Main.cpp",
             # ESP-IDF image inputs (the DAS uses the ch32v noneos-sdk platform, so these are
@@ -61,12 +93,26 @@ TARGETS = {
             "firmware/partitions.csv",
             "firmware/src/idf_component.yml",
             "firmware/sdkconfig.Tamu_v2_0A",
+            # `idf_component.yml` asks for ranges (h2zero/esp-nimble-cpp "^2.3.4"), so the
+            # resolved component - its content_hash included - is what this lock pins. The
+            # component's sources live in the gitignored managed_components/, i.e. they reach the
+            # image without being in the tree at all; the lock is the only tracked description of
+            # them, so a dependency bump moves the stamp too.
+            "firmware/dependencies.lock",
         ],
         "exclude": [],
         "platformio_env": "Tamu_v2_0A",
     },
     "Valu_v2_0": {
-        "roots": ["firmware/src/Core", "firmware/src/Blocks", "firmware/src/Devices/Valu_v2.0"],
+        # Render/ again: Devices/Valu_v2.0/Main.h includes Blocks/Vysi1Display.h, so the display
+        # block and the whole render engine compile into this image as well (same blind spot,
+        # same fix as Tamu_v2_0A).
+        "roots": [
+            "firmware/src/Core",
+            "firmware/src/Blocks",
+            "firmware/src/Devices/Valu_v2.0",
+            "firmware/src/Render",
+        ],
         "files": ["firmware/src/Main.cpp"],
         "exclude": ["firmware/src/Devices/Valu_v2.0/Bootloader.cpp"],
         "platformio_env": "Valu_v2_0",
@@ -213,15 +259,53 @@ def ensure_version(target, today=None):
     return updated
 
 
+def check(target):
+    """Print the target's hash inputs and the stamp it currently holds. Mints nothing.
+
+    A dry run for the question "would this change move the stamp?", and the way to see which
+    directories and files a target actually covers.
+    """
+    cfg = TARGETS[target]
+    stored = _load_state().get(target) or {}
+    files = _source_files(target)
+    print("%s  stamp %s  hash %s" % (
+        target,
+        format_version(stored) if stored else "(unstamped)",
+        source_hash(target)))
+    print("  platformio env: %s" % cfg.get("platformio_env", "-"))
+    print("  roots (%d):" % len(cfg["roots"]))
+    for root in cfg["roots"]:
+        n = sum(1 for f in files if f.startswith(root + os.sep))
+        print("    %-38s %3d files" % (root, n))
+    print("  files (%d): %s" % (len(cfg["files"]), ", ".join(cfg["files"])))
+    print("  exclude: %s" % (", ".join(cfg["exclude"]) or "-"))
+    print("  hashed sources: %d" % len(files))
+
+
 def main(argv):
-    if len(argv) != 2:
-        sys.stderr.write("usage: version.py <target>|--all\n")
-        return 2
-    if argv[1] == "--all":
+    args = argv[1:]
+    usage = "usage: version.py <target>|--all|--check [target ...]\n"
+    if args and args[0] == "--all":
+        if len(args) != 1:
+            sys.stderr.write(usage)
+            return 2
         for target in TARGETS:
             print("%s %d %d %d %d" % ((target,) + version_fields(ensure_version(target))))
         return 0
-    print("%d %d %d %d" % version_fields(ensure_version(argv[1])))
+    if args and args[0] == "--check":
+        names = args[1:] or list(TARGETS)
+        unknown = [n for n in names if n not in TARGETS]
+        if unknown:
+            sys.stderr.write("unknown version target(s) %s\n%s"
+                             % (", ".join(unknown), usage))
+            return 2
+        for name in names:
+            check(name)
+        return 0
+    if len(args) != 1:
+        sys.stderr.write(usage)
+        return 2
+    print("%d %d %d %d" % version_fields(ensure_version(args[0])))
     return 0
 
 
