@@ -661,6 +661,58 @@ static void TestList()
 	CHECK_EQ(Empty.Len, 0);
 }
 
+// 11. A push that would take the buffer past RenderMaxBytes is refused by name, with the shortfall,
+//     and the buffer keeps every byte it had.
+static void TestPushTooLarge()
+{
+	Case("a push that would exceed the buffer is refused, and the buffer is unchanged");
+	Fresh();
+	CHECK(CreateBuffer(3).Success());
+
+	// A full buffer: 2 048 Nop instructions, four bytes each. The stream is authored whole and
+	// written in payload-sized fragments, so what the push meets is the byte ceiling and not a
+	// partly-written buffer.
+	static uint8_t Full[RenderMaxBytes];
+	for (uint32_t I = 0; I < RenderMaxBytes / 4; ++I)
+	{
+		const uint16_t Handle = (uint16_t)((I + 1) * RenderHandleStep);
+		Full[I * 4 + 0] = (uint8_t)RenderOpcode::Nop;
+		Full[I * 4 + 1] = 0;
+		Full[I * 4 + 2] = (uint8_t)(Handle & 0xFF);
+		Full[I * 4 + 3] = (uint8_t)(Handle >> 8);
+	}
+	uint16_t At = 0;
+	uint8_t Fragment = 0;
+	while (At < RenderMaxBytes)
+	{
+		const uint16_t Chunk = (uint16_t)((RenderMaxBytes - At > RenderWriteContentMax)
+				? RenderWriteContentMax : (RenderMaxBytes - At));
+		CHECK(WriteRange(3, 0, RenderMaxBytes, Fragment, Full + At, Chunk).Success());
+		At = (uint16_t)(At + Chunk);
+		++Fragment;
+	}
+	CHECK_EQ(RenderSvc.Store.Length(3), RenderMaxBytes);
+
+	char BeforeHash[65];
+	RenderSha256Hex(RenderSvc.Store.Buffer(3), RenderMaxBytes, BeforeHash);
+
+	// Four bytes of ResetMask against zero free: refused by name, and the reply says how much room
+	// there was.
+	const Reply Refused = PushInstruction(3, 0, MakeResetMask());
+	CHECK(Refused.Failed());
+	CHECK_EQ(Refused.Len, 5);
+	CHECK_EQ(Refused.Reason(), (uint8_t)RenderStoreRefusal::PushTooLarge);
+	CHECK_EQ(Refused.Arg(), 0);
+
+	// Not a byte moved.
+	CHECK_EQ(RenderSvc.Store.Length(3), RenderMaxBytes);
+	char AfterHash[65];
+	RenderSha256Hex(RenderSvc.Store.Buffer(3), RenderMaxBytes, AfterHash);
+	CHECK(strcmp(BeforeHash, AfterHash) == 0);
+	std::printf("    full buffer %u bytes, hash %s, %u free; the 4-byte push is refused\n",
+				(unsigned)RenderMaxBytes, BeforeHash, (unsigned)Refused.Arg());
+}
+
 int main()
 {
 	std::printf("== native render service tests (buffers, editing by handle, .RD_XX files) ==\n");
@@ -674,6 +726,7 @@ int main()
 	TestWritePastBuffer();
 	TestFragmentedWrite();
 	TestList();
+	TestPushTooLarge();
 	std::printf("== %d cases, %d checks, %d failures ==\n", cases, checks, failures);
 	return failures == 0 ? 0 : 1;
 }
