@@ -156,7 +156,7 @@ One read, one write, one insert, one remove - and **no commit**: a write is one 
 | Push | Inserts an instruction **behind** a named handle; behind handle 0 to place it first. |
 | Pull | Removes the instruction with that handle. |
 
-**Script opcodes `0x8300-0x8303`** are the script machine's, not the renderer's: they exist so a script can reach these four. They never appear in a render buffer.
+**Script opcodes `0x9000-0x9300`** are the script machine's, not the renderer's: they exist so a script can reach these four. They never appear in a render buffer. Their rows are in [Script](Script.md)'s instruction table, in the Service category.
 ### Service
 The service carries the same four plus create, delete, save, load and **list**. Its command range is assigned in [Command ID Table](../Command%20ID%20Table.md).
 

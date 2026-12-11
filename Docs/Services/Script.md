@@ -164,6 +164,10 @@ An opcode number keeps its value reserved when it is retired and is never reused
 | Service | `Resume` | 0x8C00 | 0 | 1 | 1 | Resumes a slot. | - |
 | Service | `Error` | 0x8D00 | Code | 0 | 0 | Writes the log entry and enters Error with the parameter as its code. | - |
 | Service | `ReportInfo` | 0x8E00 | 0 | 0 | 0 | Logs the script's state and carries on. | - |
+| Service | `RenderRead` | 0x9000 | 0 | 3 | 1 | Reads one operand word of a render instruction; the buffer index, the handle and the word offset are popped, index deepest. Pushes the word. | `LINK` when the index, the handle or the offset is not one the buffer holds | - |
+| Service | `RenderWrite` | 0x9100 | 0 | 4 | 1 | Writes one operand word; index, handle, word offset and value are popped, index deepest. The renderer applies it as one operation. | `LINK` on a handle or an offset the buffer does not hold | - |
+| Service | `RenderPush` | 0x9200 | `Count` | `count + 3` | 1 | Inserts an instruction behind a handle: index, the handle to insert behind (0 is the front), then `count` words of the instruction itself, deepest first. Pushes the new handle. | `LINK` on a missing handle; `OPERAND` when the instruction does not fit the buffer | - |
+| Service | `RenderPull` | 0x9300 | 0 | 2 | 1 | Removes an instruction: the buffer index and the handle are popped. Pushes 1 when it was removed, 0 when the handle was not there. | - |
 | Stack | `Drop` | 0xC000 | 0 | 1 | 0 | Discards the top word, used for a status the author ignores. | `STACK` on an empty stack |
 | Stack | `Push` | 0xC100 | Cell index | 0 | 1 | Pushes the cell's value. | `OPERAND` on an index at or above `CellCount` |
 | Stack | `Store` | 0xC200 | Cell index | 1 | 0 | Pops the value into the cell. | `STACK` on an empty stack; `OPERAND` on an index at or above `CellCount` |
