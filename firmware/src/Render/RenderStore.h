@@ -56,6 +56,7 @@ enum class RenderStoreRefusal : uint8_t
 	NotWordAligned,     // an offset or length that is not a whole number of operand words
 	HandleUnknown,      // no instruction carries that handle
 	PushTooLarge,       // the instruction would take the buffer past RenderMaxBytes
+	InstructionTooLong, // the instruction needs more bytes than one packet's payload leaves it
 	InstructionShape,   // a pushed instruction that is not a whole number of words
 	WriteOpen,          // a write is already open on another buffer
 	WriteMismatch,      // a fragment disagrees with the write it belongs to
@@ -67,7 +68,7 @@ enum class RenderStoreRefusal : uint8_t
 	FileFailed,         // create/write/read of .RD_XX failed
 	HandleExhausted,    // the handle space ran out (a renumber could not make a gap)
 	RequestShort,       // the request is shorter than the operation's own header
-	RequestLong,        // the request is longer than the service's payload budget
+	RequestLong,        // the request is longer than the packet's payload
 	Decode,             // the decoder refused the buffer; Decode says which rule and where
 };
 
@@ -158,6 +159,13 @@ static inline uint32_t RenderStoreRefusalText(const RenderStoreRefusalInfo &Info
 		Text.PutUInt(Info.Arg);
 		Text.PutText(" free)");
 		break;
+	case RenderStoreRefusal::InstructionTooLong:
+		Text.PutText("the instruction does not fit one packet (");
+		Text.PutUInt(Info.Bytes);
+		Text.PutText(" bytes, one packet carries ");
+		Text.PutUInt(Info.Arg);
+		Text.PutText(")");
+		break;
 	case RenderStoreRefusal::InstructionShape:
 		Text.PutText("the instruction is not a whole number of words (");
 		Text.PutUInt(Info.Bytes);
@@ -194,7 +202,9 @@ static inline uint32_t RenderStoreRefusalText(const RenderStoreRefusalInfo &Info
 	case RenderStoreRefusal::ReadTooLong:
 		Text.PutText("the read is longer than one packet (");
 		Text.PutUInt(Info.Bytes);
-		Text.PutText(" bytes)");
+		Text.PutText(" bytes, one packet carries ");
+		Text.PutUInt(Info.Arg);
+		Text.PutText(")");
 		break;
 	case RenderStoreRefusal::FileMissing:
 		Text.PutText("the file .RD_");
@@ -228,9 +238,9 @@ static inline uint32_t RenderStoreRefusalText(const RenderStoreRefusalInfo &Info
 		Text.PutText(")");
 		break;
 	case RenderStoreRefusal::RequestLong:
-		Text.PutText("the request is longer than the service's payload budget (");
+		Text.PutText("the request is longer than one packet (");
 		Text.PutUInt(Info.Bytes);
-		Text.PutText(" bytes, the budget is ");
+		Text.PutText(" bytes, one packet carries ");
 		Text.PutUInt(Info.Arg);
 		Text.PutText(")");
 		break;

@@ -33,7 +33,9 @@ void DispatchPacket(const PacketFrame &Frame)
 uint32_t TimeFromBoot() { return 0; }
 
 // Every line the firmware logs, printed as it happens: the refusals the card asks to quote come
-// from here, in the firmware's own words.
+// from here, in the firmware's own words. The last one is kept so a case can assert that the
+// refusal's text names the numbers it must.
+static char LastLog[256];
 void DeviceLog(const char *Tag, const char *Fmt, ...)
 {
 	char Body[224];
@@ -42,6 +44,7 @@ void DeviceLog(const char *Tag, const char *Fmt, ...)
 	vsnprintf(Body, sizeof(Body), Fmt, Args);
 	va_end(Args);
 	std::printf("    log: %s: %s\n", Tag, Body);
+	std::snprintf(LastLog, sizeof(LastLog), "%s", Body);
 }
 
 #include "Core/Services/Render.h" // the service: the nine CIDs and their packets
@@ -76,8 +79,13 @@ struct Reply
 
 // Sends one request the way the app does: the request's CMD names the service and the operation,
 // REQACK is set, and the reply echoes the CMD and the TRID.
-static Reply Send(RenderCid Cid, const uint8_t *Payload, uint16_t Len)
+//
+// `Len` is how many payload bytes the packet actually holds; `Claimed` is what its length field
+// says. They differ only in the boundary case, where the packet claims more bytes than it carries:
+// the service must refuse it from the length alone, without reading past the payload.
+static Reply SendPacket(RenderCid Cid, const uint8_t *Payload, uint16_t Len, uint16_t Claimed)
 {
+	LastLog[0] = 0;
 	ReplyCount = 0;
 	PacketFrame Frame;
 	memset(&Frame, 0, sizeof(Frame));
@@ -95,6 +103,8 @@ static Reply Send(RenderCid Cid, const uint8_t *Payload, uint16_t Len)
 	if (Len != 0)
 		memcpy(Frame.Payload, Payload, Len);
 	PacketFinalize(&Frame, Len);
+	if (Claimed != Len)
+		Frame.PayloadLen = (uint8_t)Claimed; // a malformed length field: the bytes are not there
 	RenderSvc.Handle(Frame);
 
 	Reply Out;
@@ -107,12 +117,17 @@ static Reply Send(RenderCid Cid, const uint8_t *Payload, uint16_t Len)
 	return Out;
 }
 
+static Reply Send(RenderCid Cid, const uint8_t *Payload, uint16_t Len)
+{
+	return SendPacket(Cid, Payload, Len, Len);
+}
+
 // ---- Authoring an instruction, the format of Docs/Services/Render.md "Instruction Format" ----
 //
 //   [opcode u8][operand words u8][handle u16][operands ...]
 struct Ins
 {
-	uint8_t Data[64];
+	uint8_t Data[256];
 	uint16_t Len = 0;
 
 	void U8(uint8_t Value) { Data[Len++] = Value; }
@@ -163,8 +178,24 @@ static Ins MakeRect(uint32_t Mode, uint32_t Edge, uint32_t W, uint32_t H)
 	return Out;
 }
 
-// Points: opcode 0x15, mode then one word per cell. Eight cells make it 4 + 4 * 9 = 40 bytes,
-// which is more than one write packet carries - the fragmented-write case's instruction.
+// Poly: opcode 0x13, mode, edge, then (x, y) per point - 2 + 2 * points operand words. Three
+// points are 36 bytes with the header, a 39-byte push: the case the old 32-byte budget refused.
+static Ins MakePoly(uint32_t Mode, const uint32_t *Points, uint8_t Count)
+{
+	Ins Out;
+	Out.Header(RenderOpcode::Poly, (uint8_t)(2 + 2 * Count));
+	Out.U32(Mode);
+	Out.U32(0); // edge 0: straight segments
+	for (uint8_t I = 0; I < Count; ++I)
+	{
+		Out.U32(Points[I * 2 + 0]);
+		Out.U32(Points[I * 2 + 1]);
+	}
+	return Out;
+}
+
+// Points: opcode 0x15, mode then one word per cell. The widened write case's instruction: 27
+// cells are 28 operand words and a 116-byte instruction, more than one packet's 110 content bytes.
 static Ins MakePoints(uint32_t Mode, uint8_t Cells)
 {
 	Ins Out;
@@ -186,10 +217,10 @@ static Reply ReadRange(uint8_t Index, uint16_t Offset, uint16_t Length)
 	return Send(RenderCid::Read, Payload, sizeof(Payload));
 }
 
-static Reply WriteRange(uint8_t Index, uint16_t Offset, uint16_t Length, uint8_t Fragment,
-						const uint8_t *Content, uint16_t ContentLen)
+static Reply WriteRangeClaim(uint8_t Index, uint16_t Offset, uint16_t Length, uint8_t Fragment,
+							 const uint8_t *Content, uint16_t ContentLen, uint16_t Claimed)
 {
-	uint8_t Payload[RenderPayloadBudget];
+	uint8_t Payload[MAX_PAYLOAD_SIZE];
 	Payload[0] = Index;
 	Payload[1] = (uint8_t)(Offset & 0xFF);
 	Payload[2] = (uint8_t)(Offset >> 8);
@@ -197,17 +228,34 @@ static Reply WriteRange(uint8_t Index, uint16_t Offset, uint16_t Length, uint8_t
 	Payload[4] = (uint8_t)(Length >> 8);
 	Payload[5] = Fragment;
 	memcpy(Payload + RenderWriteHeader, Content, ContentLen);
-	return Send(RenderCid::Write, Payload, (uint16_t)(RenderWriteHeader + ContentLen));
+	return SendPacket(RenderCid::Write, Payload, (uint16_t)(RenderWriteHeader + ContentLen),
+					  Claimed == 0 ? (uint16_t)(RenderWriteHeader + ContentLen) : Claimed);
+}
+
+static Reply WriteRange(uint8_t Index, uint16_t Offset, uint16_t Length, uint8_t Fragment,
+						const uint8_t *Content, uint16_t ContentLen)
+{
+	return WriteRangeClaim(Index, Offset, Length, Fragment, Content, ContentLen, 0);
+}
+
+static Reply PushInstructionClaim(uint8_t Index, uint16_t Behind, const Ins &Instruction,
+								  uint16_t Claimed)
+{
+	uint8_t Payload[MAX_PAYLOAD_SIZE];
+	uint16_t Copy = Instruction.Len;
+	if (Copy > RenderPushContentMax)
+		Copy = RenderPushContentMax; // the packet holds this many; Claimed says what it wants
+	Payload[0] = Index;
+	Payload[1] = (uint8_t)(Behind & 0xFF);
+	Payload[2] = (uint8_t)(Behind >> 8);
+	memcpy(Payload + RenderPushHeader, Instruction.Data, Copy);
+	const uint16_t Actual = (uint16_t)(RenderPushHeader + Copy);
+	return SendPacket(RenderCid::Push, Payload, Actual, Claimed == 0 ? Actual : Claimed);
 }
 
 static Reply PushInstruction(uint8_t Index, uint16_t Behind, const Ins &Instruction)
 {
-	uint8_t Payload[RenderPayloadBudget];
-	Payload[0] = Index;
-	Payload[1] = (uint8_t)(Behind & 0xFF);
-	Payload[2] = (uint8_t)(Behind >> 8);
-	memcpy(Payload + RenderPushHeader, Instruction.Data, Instruction.Len);
-	return Send(RenderCid::Push, Payload, (uint16_t)(RenderPushHeader + Instruction.Len));
+	return PushInstructionClaim(Index, Behind, Instruction, 0);
 }
 
 static Reply PullInstruction(uint8_t Index, uint16_t Handle)
@@ -249,16 +297,16 @@ static uint16_t PushHandle(uint8_t Index, uint16_t Behind, const Ins &Instructio
 	return (uint16_t)(Out.Payload[0] | (Out.Payload[1] << 8));
 }
 
-// Reads a whole buffer through the service, in the payload budget's own chunks: what a client
-// sees, not what the store holds.
+// Reads a whole buffer through the service, in the reply's own chunks (one packet's payload):
+// what a client sees, not what the store holds.
 static bool ReadWhole(uint8_t Index, uint8_t *Out, uint16_t Length)
 {
 	uint16_t At = 0;
 	while (At < Length)
 	{
-		const uint16_t Want = (uint16_t)((Length - At > RenderPayloadBudget)
-										 ? RenderPayloadBudget
-										 : (Length - At));
+		const uint16_t Want = (uint16_t)((Length - At > RenderReadReplyMax)
+											 ? RenderReadReplyMax
+											 : (Length - At));
 		const Reply Out2 = ReadRange(Index, At, Want);
 		if (!Out2.Success() || Out2.Len != Want)
 			return false;
@@ -589,18 +637,19 @@ static void TestFragmentedWrite()
 	const uint16_t Start = RenderSvc.Store.Length(2);
 	CHECK_EQ(Start, 8);
 
-	Ins Wide = MakePoints(1, 8); // 40 bytes: nine operand words
+	Ins Wide = MakePoints(1, 27); // 116 bytes: 28 operand words, more than one packet's 110
 	// A written instruction states its own handle in its header: Push allocates one, Write writes
 	// the bytes it is handed, so the client picks a number no live instruction holds.
 	Wide.Data[2] = 32;
 	Wide.Data[3] = 0;
-	CHECK_EQ(Wide.Len, 40);
+	CHECK_EQ(Wide.Len, 116);
 	const uint16_t Total = (uint16_t)(Wide.Len);
 	Picture Before;
 	CHECK(Before.Draw(2));
 
-	// Fragment 0 carries the first 26 bytes and stages them.
+	// Fragment 0 carries the first 110 bytes and stages them.
 	const uint16_t FirstLen = RenderWriteContentMax;
+	CHECK_EQ(FirstLen, 110);
 	const Reply First = WriteRange(2, Start, Total, 0, Wide.Data, FirstLen);
 	CHECK(First.Success());
 	// Nothing has been applied: the length is the old one, the old bytes are the ones a read
@@ -622,12 +671,12 @@ static void TestFragmentedWrite()
 	CHECK(Rest.Success());
 	CHECK_EQ(RenderSvc.Store.Length(2), (uint16_t)(Start + Total));
 
-	// Read it back through the service, in payload-sized chunks: the instruction, then the Fill.
-	uint8_t Back[64];
+	// Read it back through the service, in packet-sized chunks: the instruction, then the Fill.
+	uint8_t Back[RenderMaxBytes];
 	CHECK(ReadWhole(2, Back, (uint16_t)(Start + Total)));
 	CHECK(memcmp(Back, RenderSvc.Store.Buffer(2), (size_t)(Start + Total)) == 0);
 	CHECK_EQ(Back[Start + 0], (uint8_t)RenderOpcode::Points);
-	CHECK_EQ(Back[Start + 1], (uint8_t)(1 + 8));
+	CHECK_EQ(Back[Start + 1], (uint8_t)(1 + 27));
 	CHECK(memcmp(Back + Start + 4, Wide.Data + 4, (size_t)(Total - 4)) == 0);
 }
 
@@ -713,6 +762,152 @@ static void TestPushTooLarge()
 				(unsigned)RenderMaxBytes, BeforeHash, (unsigned)Refused.Arg());
 }
 
+// 12. A Poly of three points: a 36-byte instruction and a 39-byte request - the case the old
+//     32-byte service budget refused outright.
+static void TestPolyOfThreePointsPushes()
+{
+	Case("a Poly of three points pushes, decodes and draws");
+	Fresh();
+	CHECK_EQ(RenderPushContentMax, (uint16_t)113);
+	CHECK(CreateBuffer(0).Success());
+	// A triangle in panel coordinates: (1,1), (7,1), (4,7), straight edges, replace.
+	const uint32_t Points[6] = {1u << 16, 1u << 16, 7u << 16, 1u << 16, 4u << 16, 7u << 16};
+	const Ins Poly = MakePoly((uint32_t)RenderMaskOp::Replace, Points, 3);
+	CHECK_EQ(Poly.Len, 36);
+	const uint16_t Handle = PushHandle(0, 0, Poly);
+	PushHandle(0, Handle, MakeFill(0xFFFFFFFFu));
+	std::printf("    poly3: %u-byte instruction, %u-byte push request, handle %u, buffer %u bytes\n",
+				(unsigned)Poly.Len, (unsigned)(RenderPushHeader + Poly.Len), (unsigned)Handle,
+				(unsigned)RenderSvc.Store.Length(0));
+	CHECK_EQ(RenderSvc.Store.Length(0), 44); // the 36-byte Poly, then the 8-byte Fill
+	CHECK_EQ(RenderSvc.Store.Buffer(0)[0], (uint8_t)RenderOpcode::Poly);
+	CHECK_EQ(RenderSvc.Store.Buffer(0)[1], 8); // two + two per point
+	CHECK_EQ(RenderSvc.Store.Buffer(0)[2] | (RenderSvc.Store.Buffer(0)[3] << 8), Handle);
+
+	Picture Drawn;
+	CHECK(Drawn.Draw(0));
+	CHECK_EQ(Drawn.Coverage[4 * PanelW + 4], 255); // inside the triangle
+	CHECK_EQ(Drawn.Coverage[0], 0);                // outside it
+	CHECK_EQ(Drawn.Coverage[7 * PanelW + 7], 0);
+	uint32_t Covered = 0;
+	for (uint32_t I = 0; I < (uint32_t)PanelW * PanelH; ++I)
+		Covered += Drawn.Coverage[I] == 255 ? 1 : 0;
+	CHECK(Covered > 0);
+	CHECK(Covered < (uint32_t)PanelW * PanelH);
+	char Hash[65];
+	Drawn.Hash(Hash);
+	std::printf("    poly3: %u of 64 cells covered, picture %s\n", (unsigned)Covered, Hash);
+}
+
+// 13. An instruction that cannot fit one packet is refused by name, with both numbers: the bytes
+//     it needs and what one packet leaves for it. A Poly of 12 points - the widest that fits - is
+//     accepted.
+static void TestPushTooWide()
+{
+	Case("a Push of an instruction that does not fit one packet is refused, and the reason names the bytes it needs");
+	Fresh();
+	CHECK(CreateBuffer(0).Success());
+	// A Poly of 13 points: 28 operand words, 116 bytes with its header. One packet leaves 113
+	// for the instruction, so the request would be 119 bytes against the packet's 116.
+	uint32_t Points[26];
+	for (uint8_t I = 0; I < 13; ++I)
+	{
+		Points[I * 2 + 0] = (uint32_t)((I % PanelW) + 1) << 16;
+		Points[I * 2 + 1] = (uint32_t)((I % PanelH) + 1) << 16;
+	}
+	const Ins Wide = MakePoly((uint32_t)RenderMaskOp::Replace, Points, 13);
+	CHECK_EQ(Wide.Len, 116);
+	const uint16_t Request = (uint16_t)(RenderPushHeader + Wide.Len);
+	CHECK_EQ(Request, 119);
+	CHECK_EQ(RenderPushContentMax, 113);
+
+	const Reply Pushed = PushInstructionClaim(0, 0, Wide, Request);
+	CHECK(Pushed.Failed());
+	CHECK_EQ(Pushed.Reason(), (uint8_t)RenderStoreRefusal::InstructionTooLong);
+	CHECK_EQ(Pushed.Arg(), RenderPushContentMax); // what one packet leaves for the instruction
+	CHECK(strstr(LastLog, "116 bytes, one packet carries 113") != nullptr);
+	std::printf("    push: needs %u bytes (request %u), one packet leaves %u; buffer still %u bytes\n",
+				(unsigned)Wide.Len, (unsigned)Request, (unsigned)Pushed.Arg(),
+				(unsigned)RenderSvc.Store.Length(0));
+	CHECK_EQ(RenderSvc.Store.Length(0), 0);
+
+	// The widest Poly one packet does carry: 12 points, 108 bytes, a 111-byte request.
+	const uint32_t Edge[24] = {1u << 16, 1u << 16, 3u << 16, 1u << 16, 5u << 16, 1u << 16,
+							   7u << 16, 1u << 16, 7u << 16, 3u << 16, 7u << 16, 5u << 16,
+							   7u << 16, 7u << 16, 5u << 16, 7u << 16, 3u << 16, 7u << 16,
+							   1u << 16, 7u << 16, 1u << 16, 5u << 16, 1u << 16, 3u << 16};
+	const Ins Widest = MakePoly((uint32_t)RenderMaskOp::Replace, Edge, 12);
+	CHECK_EQ(Widest.Len, 108);
+	CHECK_EQ((uint16_t)(RenderPushHeader + Widest.Len), 111);
+	PushHandle(0, 0, Widest);
+	CHECK_EQ(RenderSvc.Store.Length(0), 108);
+}
+
+// 14. The service's request budget IS the packet's payload: exactly MAX_PAYLOAD_SIZE bytes pass
+//     the length check, one byte more is refused by name with both numbers.
+static void TestRequestBudgetIsThePacket()
+{
+	Case("the service's request budget is the packet's payload, and a request of exactly that many bytes is accepted");
+	Fresh();
+	CHECK(CreateBuffer(0).Success());
+	CHECK_EQ((uint16_t)RenderRequestMax, (uint16_t)MAX_PAYLOAD_SIZE);
+	CHECK_EQ((uint16_t)MAX_PAYLOAD_SIZE, 116);
+	CHECK_EQ(RenderWriteContentMax, 110);
+
+	// A write's 6-byte header plus 110 content bytes is exactly 116: accepted, and staged.
+	uint8_t Content[RenderWriteContentMax];
+	memset(Content, 0, sizeof(Content));
+	const Reply Accepted = WriteRange(0, 0, 116, 0, Content, RenderWriteContentMax);
+	CHECK(Accepted.Success());
+	CHECK_EQ(RenderSvc.Store.Length(0), 0); // staged, applied when the rest of 116 bytes arrives
+
+	// One byte more than the packet carries is refused by name, with the request's length and
+	// the packet's payload as the reason's two numbers.
+	const Reply Refused = WriteRangeClaim(0, 0, 116, 0, Content, RenderWriteContentMax, 117);
+	CHECK(Refused.Failed());
+	CHECK_EQ(Refused.Reason(), (uint8_t)RenderStoreRefusal::RequestLong);
+	CHECK_EQ(Refused.Arg(), 116);
+	CHECK(strstr(LastLog, "117 bytes, one packet carries 116") != nullptr);
+	std::printf("    boundary: a %u-byte request accepted, a %u-byte request refused (packet payload %u)\n",
+				(unsigned)(RenderWriteHeader + RenderWriteContentMax), 117u,
+				(unsigned)MAX_PAYLOAD_SIZE);
+}
+
+// 15. A Read of 100 bytes in one request answers with 100 bytes: the reply is one packet too.
+static void TestReadOfOneHundred()
+{
+	Case("a Read of 100 bytes in one request answers with 100 bytes");
+	Fresh();
+	CHECK(CreateBuffer(1).Success());
+	// 26 Nops: 104 bytes, written whole in a 110-byte request.
+	uint8_t Record[104];
+	for (uint16_t I = 0; I < 26; ++I)
+	{
+		const uint16_t Handle = (uint16_t)((I + 1) * RenderHandleStep);
+		Record[I * 4 + 0] = (uint8_t)RenderOpcode::Nop;
+		Record[I * 4 + 1] = 0;
+		Record[I * 4 + 2] = (uint8_t)(Handle & 0xFF);
+		Record[I * 4 + 3] = (uint8_t)(Handle >> 8);
+	}
+	const Reply Written = WriteRange(1, 0, 104, 0, Record, 104);
+	CHECK(Written.Success());
+	CHECK_EQ(RenderSvc.Store.Length(1), 104);
+
+	const Reply Out = ReadRange(1, 0, 100);
+	CHECK(Out.Success());
+	CHECK_EQ(Out.Len, 100);
+	CHECK(memcmp(Out.Payload, Record, 100) == 0);
+
+	// The answer's own ceiling is the packet: 117 bytes is refused by name, naming 116.
+	const Reply TooLong = ReadRange(1, 0, 117);
+	CHECK(TooLong.Failed());
+	CHECK_EQ(TooLong.Reason(), (uint8_t)RenderStoreRefusal::ReadTooLong);
+	CHECK_EQ(TooLong.Arg(), 116);
+	CHECK(strstr(LastLog, "117 bytes, one packet carries 116") != nullptr);
+	std::printf("    read 100 -> %u bytes, byte for byte; read 117 -> refused (one packet carries %u)\n",
+				(unsigned)Out.Len, (unsigned)TooLong.Arg());
+}
+
 int main()
 {
 	std::printf("== native render service tests (buffers, editing by handle, .RD_XX files) ==\n");
@@ -727,6 +922,10 @@ int main()
 	TestFragmentedWrite();
 	TestList();
 	TestPushTooLarge();
+	TestPolyOfThreePointsPushes();
+	TestPushTooWide();
+	TestRequestBudgetIsThePacket();
+	TestReadOfOneHundred();
 	std::printf("== %d cases, %d checks, %d failures ==\n", cases, checks, failures);
 	return failures == 0 ? 0 : 1;
 }

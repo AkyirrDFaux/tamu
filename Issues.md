@@ -3124,14 +3124,18 @@ else claims `0x06`: the script opcodes `0x8300-0x8303` live in a script file's o
 not in the command space. Closing it is a Docs edit (the table row
 `| [Render](Services/Render.md) | ... | 0x0600-0x0608 |`), which only the parent makes.
 
-## The render service's Push cannot carry a wide instruction (2026-12-11, card t_6522134f)
+## The render service's Push carries one packet's instruction, not a service budget (2026-12-11, card t_d4fcf33c)
 
-The doc's Push carries the instruction inline after 3 bytes of addressing, inside this service's
-32-byte payload budget, so the widest instruction it can express is 28 bytes (6 operand words).
-`Poly` with three points is 8 words (36 bytes) and cannot be pushed at all: the request is
-refused by name (`RequestLong`, 5-byte refusal) rather than split by a second envelope the doc
-does not describe. Every opcode the doc lists fits under 28 bytes except a `Poly` above two
-points, so a stack holding one must be written as a whole buffer (CID 2, which is fragmented) or
-saved and loaded as a `.RD_XX` file. Closing it means the doc stating a Push form that carries a
-fragment index, or a `Poly` point ceiling of two.
+Earlier the same day (t_6522134f) this entry said Push was capped at 28 bytes by "this service's
+32-byte payload budget". That premise was wrong: 32 was a number the card handed the worker, not
+the packet's or the bus's limit, and the worker wrote it down as the service's own ceiling. The
+ceiling is the packet's payload, `MAX_PAYLOAD_SIZE` = 116 bytes, and the service now derives every
+form from it: a write's content is 116 - 6 = 110 bytes, a push's instruction is 116 - 3 = 113
+bytes (`firmware/src/Core/Services/Render.h`). A three-point `Poly` - a 36-byte instruction, a
+39-byte request - pushes, decodes and draws. The widest `Poly` one packet carries is 12 points
+(a 108-byte instruction, a 111-byte request); 13 points is 116 bytes and needs a 119-byte
+request, so it is refused by name (`InstructionTooLong`: "116 bytes, one packet carries 113").
+A reply is one packet too: `Read` answers up to 116 bytes in one request, and a longer read is
+refused by name (`ReadTooLong`) rather than clamped - giving `Read` the fragment mechanism is a
+separate piece of work, not a second budget.
 

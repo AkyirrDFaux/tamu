@@ -12,9 +12,10 @@
 // presumes. Nothing else claims it: the script opcodes 0x8300-0x8303 live in the script file's own
 // opcode space, not in the command space.
 //
-// **The payload budget is 32 bytes**, which is this service's own ceiling and not the packet's
-// 116: every request is a fixed header plus at most one instruction's worth of bytes, and a write
-// is fragmented across packets rather than made to fit one. Little endian throughout.
+// **A request is as long as the packet's payload and no shorter.** The ceiling is the packet's own
+// MAX_PAYLOAD_SIZE (Core/Functions/Packet.h: 116 bytes); the service states no budget of its own.
+// What a form's variable part gets is that constant less the form's own header - a read's, a
+// write's and a push's headers are counted below. Little endian throughout.
 //
 //   CID 0 List    request  -                                    reply [index u8][length u16][count u16]...
 //   CID 1 Read    request  [index u8][offset u16][length u16]    reply [content] (length bytes)
@@ -27,11 +28,12 @@
 //   CID 7 Save    request  [index u8]                            reply success flag
 //   CID 8 Load    request  [index u8]                            reply success flag
 //
-// A write's header is 6 bytes, so one packet carries 26 bytes of content; a range longer than that
-// is carried by fragments 0, 1, 2 ... of the SAME [offset, length], each with its own content, and
-// the write is applied when the last byte of `length` has arrived. A fragment that repeats the one
-// before it is a retransmission and is applied nothing, which is why the fragment index is in every
-// packet (the storage service's write stream states the same thing in the same shape).
+// A write's header is 6 bytes, so one packet carries MAX_PAYLOAD_SIZE - 6 = 110 bytes of content;
+// a range longer than that is carried by fragments 0, 1, 2 ... of the SAME [offset, length], each
+// with its own content, and the write is applied when the last byte of `length` has arrived. A
+// fragment that repeats the one before it is a retransmission and is applied nothing, which is why
+// the fragment index is in every packet (the storage service's write stream states the same thing
+// in the same shape).
 //
 // **A refusal is FLAG_FAIL with the reason, named on the wire** as [reason u8][arg u16][handle u16]
 // - 5 bytes, `reason` being a RenderStoreRefusal value, so a client can tell "no buffer is free"
@@ -40,10 +42,13 @@
 // read at all is refused the same way (RequestShort/RequestLong) rather than dropped: a silent
 // handler is indistinguishable from a dead device.
 //
-// **Push carries one packet's worth of instruction**: 3 bytes of addressing leave 29, so the
-// largest instruction a Push can carry is 28 bytes (6 operand words). A wider one (Poly with three
-// points is 8 words, 36 bytes) cannot be expressed by the doc's Push at all - it is refused by name
-// rather than carried by a second, invented envelope, and the handoff reports the gap.
+// **Push carries one packet's worth of instruction, and that is the packet's limit, not a budget**:
+// 3 bytes of addressing (index u8 + behind u16) leave MAX_PAYLOAD_SIZE - 3 = 113 bytes for the
+// instruction, whose own header is the first 4 of them. The widest Poly is 12 points - 2 + 2 * 12
+// operand words, 108 bytes with its header, a 111-byte request - because 13 points is 116 bytes
+// and needs a 119-byte request. A wider instruction is refused by name (InstructionTooLong) and
+// the refusal says how many bytes it needs and how many one packet carries; it is never clamped
+// and never carried by a second, invented envelope.
 
 #include "Core/Functions/Packet.h"
 #include "Core/Functions/Log.h"
@@ -64,13 +69,18 @@ enum class RenderCid : uint8_t
 	Load = 8,
 };
 
-// This service's payload ceiling (bytes), and the content each packet form has left after its own
-// header: a write's is 6, a push's is 3 (index u8 + behind u16).
-#define RenderPayloadBudget 32
+// The request budget is the packet's payload, MAX_PAYLOAD_SIZE (116 bytes): the service adds no
+// ceiling of its own. Each form's own header is what it takes before the variable part, so a
+// write's content is 116 - 6 = 110 bytes and a push's instruction is 116 - 3 = 113 bytes.
+#define RenderRequestMax MAX_PAYLOAD_SIZE
 #define RenderWriteHeader 6
-#define RenderWriteContentMax (RenderPayloadBudget - RenderWriteHeader)
+#define RenderWriteContentMax (RenderRequestMax - RenderWriteHeader)
+// Push's addressing: [index u8][behind u16], then the instruction (its header and operands).
 #define RenderPushHeader 3
-#define RenderPushContentMax (RenderPayloadBudget - RenderPushHeader)
+#define RenderPushContentMax (RenderRequestMax - RenderPushHeader)
+// A reply is one packet too: a Read answers the packet's payload at most, so a longer read is the
+// fragment mechanism's business and is refused by name until the service has one (see the handoff).
+#define RenderReadReplyMax MAX_PAYLOAD_SIZE
 // Read, Write and Pull request headers, and the shortest request each CID can carry.
 #define RenderReadRequest 5
 #define RenderPullRequest 3
@@ -170,16 +180,19 @@ inline bool RenderService::Handle(const PacketFrame &Frame)
 		const uint8_t Index = P[0];
 		const uint16_t Offset = RenderRequestHalf(P, 1);
 		const uint16_t Length = RenderRequestHalf(P, 3);
-		if (Length > RenderPayloadBudget)
+		// The request is 5 bytes whatever it asks for; the answer is what has to fit one packet.
+		// A longer read needs the fragment mechanism, which this service does not use yet, so it
+		// is refused by name with the packet's payload as the reason's second number.
+		if (Length > RenderReadReplyMax)
 		{
 			Refusal.Reason = RenderStoreRefusal::ReadTooLong;
 			Refusal.Index = Index;
 			Refusal.Bytes = Length;
-			Refusal.Arg = RenderPayloadBudget;
+			Refusal.Arg = RenderReadReplyMax;
 			Fail(Frame, Cid, Refusal);
 			return true;
 		}
-		uint8_t Out[RenderPayloadBudget];
+		uint8_t Out[RenderReadReplyMax];
 		uint16_t Got = 0;
 		if (!Store.Read(Index, Offset, Length, Out, &Got, Refusal))
 		{
@@ -200,11 +213,11 @@ inline bool RenderService::Handle(const PacketFrame &Frame)
 			Fail(Frame, Cid, Refusal);
 			return true;
 		}
-		if (Len > RenderPayloadBudget)
+		if (Len > RenderRequestMax)
 		{
 			Refusal.Reason = RenderStoreRefusal::RequestLong;
 			Refusal.Bytes = Len;
-			Refusal.Arg = RenderPayloadBudget;
+			Refusal.Arg = RenderRequestMax;
 			Fail(Frame, Cid, Refusal);
 			return true;
 		}
@@ -234,11 +247,16 @@ inline bool RenderService::Handle(const PacketFrame &Frame)
 			Fail(Frame, Cid, Refusal);
 			return true;
 		}
-		if (Len > RenderPayloadBudget)
+		// The instruction is everything after the addressing, and it has to fit one packet. Say
+		// how many bytes it needs and how many one packet's payload leaves for it; a request that
+		// claims more bytes than the packet carries is refused from the length alone.
+		const uint16_t InsLen = (uint16_t)(Len - RenderPushHeader);
+		if (InsLen > RenderPushContentMax)
 		{
-			Refusal.Reason = RenderStoreRefusal::RequestLong;
-			Refusal.Bytes = Len;
-			Refusal.Arg = RenderPayloadBudget;
+			Refusal.Reason = RenderStoreRefusal::InstructionTooLong;
+			Refusal.Index = P[0];
+			Refusal.Bytes = InsLen;
+			Refusal.Arg = RenderPushContentMax;
 			Fail(Frame, Cid, Refusal);
 			return true;
 		}
