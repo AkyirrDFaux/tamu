@@ -5,7 +5,7 @@ library;
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'device_db.dart';
+import 'device_capabilities.dart';
 import 'diagnostics.dart';
 import 'protocol.dart';
 import 'request_channel.dart';
@@ -341,9 +341,10 @@ class StorageClient {
   final int deviceId;
 
   /// The target's capability bits when the caller already has them (a test, a sweep that just
-  /// read the identity). Null means "ask the app's device database", which is where every page's
-  /// client gets them from - the sweep that fills it runs on connect, so a live device is known
-  /// before any file is read.
+  /// read the identity). Null means "ask the app's device database" through
+  /// `deviceCapabilitiesOf` - the database is Flutter-bound and this library is not, so the one
+  /// fact crosses that seam (`core/device_capabilities.dart`). The sweep that fills it runs on
+  /// connect, so a live device is known before any file is read.
   final int? _statedCapabilities;
 
   StorageClient({required this.deviceId, int? capabilities})
@@ -351,9 +352,7 @@ class StorageClient {
 
   /// The device's capability bits (firmware `Enums.h`), or 0 when the device is not known yet.
   int get capabilities =>
-      _statedCapabilities ??
-      DeviceDatabase.instance.byId(deviceId)?.capabilities ??
-      0;
+      _statedCapabilities ?? deviceCapabilitiesOf(deviceId);
 
   /// True when the device STATES the storage range form (Docs/Services/Storage.md: "A device
   /// states whether it carries this form in its capabilities"). A requester that does not find

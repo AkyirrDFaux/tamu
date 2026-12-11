@@ -21,7 +21,7 @@ library;
 import 'dart:typed_data';
 
 import 'diagnostics.dart';
-import 'device_db.dart';
+import 'device_capabilities.dart';
 import 'protocol.dart';
 import 'render_file.dart';
 import 'request_channel.dart';
@@ -420,7 +420,9 @@ class RenderClient {
   final int deviceId;
 
   /// The target's capability bits when the caller already has them (a test, a restore that just
-  /// read the identity). Null means "ask the app's device database", like [StorageClient].
+  /// read the identity). Null means "ask the app's device database" through
+  /// `deviceCapabilitiesOf`, the Flutter-free seam the database installs itself on
+  /// (`core/device_capabilities.dart`) - like [StorageClient].
   final int? _statedCapabilities;
 
   RenderClient({required this.deviceId, int? capabilities})
@@ -428,7 +430,7 @@ class RenderClient {
 
   /// The device's capability bits (firmware `Enums.h`), or 0 when the device is not known yet.
   int get capabilities =>
-      _statedCapabilities ?? DeviceDatabase.instance.byId(deviceId)?.capabilities ?? 0;
+      _statedCapabilities ?? deviceCapabilitiesOf(deviceId);
 
   /// True when the device STATES the render service. A device that does not is never asked: its
   /// answer to a render request is not a refusal, it never had the service.
