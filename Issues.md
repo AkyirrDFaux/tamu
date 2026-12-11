@@ -3139,3 +3139,19 @@ A reply is one packet too: `Read` answers up to 116 bytes in one request, and a 
 refused by name (`ReadTooLong`) rather than clamped - giving `Read` the fragment mechanism is a
 separate piece of work, not a second budget.
 
+## The strip's white channel is in the display's buffer but not on the wire (2026-12-11, card t_4032e555)
+
+`Docs/Services/Render.md:211` and `Docs/Modules and Blocks/LED Display.md:26` state the scanout
+converts the pixel to **RGBW** - `w = min(r, g, b)` with the three channels reduced by it, "the rule
+the panel's white LED needs" - and the display now produces exactly that: its strip buffer is one
+`ColourClass` per LED whose four bytes are R, G, B and W after a frame
+(`firmware/src/Blocks/Vysi1Draw.h`, `Scanout`). The chain never receives the fourth byte. The
+bit-bang driver sends **24 bits per pixel in GRB order**
+(`firmware/src/Devices/Tamu_v2.0A/LED.h`, `SendParallel`: `uint8_t Data[3] = {Green, Red, Blue}`),
+and `Docs/Devices.md` names no strip part, so nothing in the tree says whether the panel is a
+4-channel (RGBW) chain at all. If it is, the driver has to send 32 bits per pixel
+- a third longer per frame, which moves every frame-time figure the panel's ceiling is argued in
+(30 us/px -> 40 us/px, 4096 px 123 ms -> 164 ms); if it is not, `W` is discarded at the latch and
+the neutral-white rule buys nothing. The rig card decides which, and the driver change belongs with
+that measurement rather than with the display block.
+

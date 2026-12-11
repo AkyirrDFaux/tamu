@@ -17,9 +17,9 @@
 #   register_read_test.cpp  a row with no bytes is unreadable - a read of it fails the access
 #                     (REGISTER), it is not an empty value whose type then complains (the read-side
 #                     ValueReadable, Core/Functions/MemoryTypes.h)
-#   vysi_render_kind_test.cpp  the real Vysi1Render.h: a render part is classified by its field's
-#                     key-0 dictionary marker (kind 1 geometry / 2 texture), so a field whose marker
-#                     was created by an empty host write applies and one without a marker does not
+#   vysi_display_test.cpp  the real Vysi1Draw.h: a display draws the render buffer field 2 names,
+#                     through the layout's LED table, and a canvas of the wrong size is refused by
+#                     name rather than scaled
 #   lease_test.cpp    the requester row's lifetime and install/keepalive cadence (Core/Services/
 #                     SubscriptionsLease.h): rows are never dropped on time, an unanswered install
 #                     retries at SUB_RETRY_MS, capped at 5, then the keepalive, and an answer
@@ -106,10 +106,6 @@ for SPEED in "-DOPTIMIZE_SPEED" ""; do
     # validates with it.
     echo "### native RX-keep tests (a reply kept across a transmit), $label"
     build_run "rxkeep_${SPEED:+speed}" "bus_rx_keep_test.cpp" $SPEED
-    echo
-
-    echo "### native geometry tests (LED display mask shapes), $label"
-    build_run "geometry_${SPEED:+speed}" "geometry_test.cpp" $SPEED
     echo
 done
 
@@ -440,7 +436,7 @@ echo
 echo "### source guard: no layout is pre-loaded - each panel's map is the file its register names"
 VYSI_MAIN_SRC="src/Devices/Tamu_v2.0A/Main.h"
 VYSI_LAYOUT_SRC="src/Blocks/Vysi1Layout.h"
-VYSI_RENDER_SRC="src/Blocks/Vysi1Render.h"
+VYSI_DRAW_SRC="src/Blocks/Vysi1Draw.h"
 vysi_fail=0
 
 if grep -q 'LoadDefaultLayout' "$VYSI_LAYOUT_SRC"; then
@@ -479,66 +475,45 @@ if [ "$(grep -c 'memcpy(A.Layout, Cells' "$VYSI_LAYOUT_SRC")" != 1 ] ||
 fi
 
 # The live arrays change in ONE place (Adopt), reached from ClearLayout (which frees them and installs
-# nothing), AdoptLayout (which InstallMap ends in, the loader's own commit step) and Refit (which
-# re-carves them for a new part count, carrying the map across). One allocation site for the whole
-# block, in MakeArrays, and NONE in the render path: Render() must never allocate.
+# nothing) and AdoptLayout (which InstallMap ends in, the loader's own commit step). One allocation
+# site for the whole block, in MakeArrays, and NONE in the draw path: Render() must never allocate.
 if [ "$(grep -c '^        if (Buffer)$' "$VYSI_LAYOUT_SRC")" != 1 ] ||
    [ "$(grep -c '^        Adopt(Empty);' "$VYSI_LAYOUT_SRC")" != 1 ] ||
-   [ "$(grep -c '^        Adopt(A);' "$VYSI_LAYOUT_SRC")" != 2 ] ||
+   [ "$(grep -c '^        Adopt(A);' "$VYSI_LAYOUT_SRC")" != 1 ] ||
    [ "$(grep -c 'AdoptLayout(A,' "$VYSI_LAYOUT_SRC")" != 1 ]; then
-    echo "FAIL $VYSI_LAYOUT_SRC: the live arrays must change only in Adopt(), from ClearLayout, AdoptLayout"
-    echo "      (AdoptLayout reached by InstallMap, the one commit step) and Refit (a part-count change)"
+    echo "FAIL $VYSI_LAYOUT_SRC: the live arrays must change only in Adopt(), from ClearLayout and"
+    echo "      AdoptLayout (reached by InstallMap, the one commit step)"
     vysi_fail=1
 fi
 if [ "$(grep -c 'malloc(Bytes)' "$VYSI_LAYOUT_SRC")" != 1 ] ||
-   grep -q 'malloc' "$VYSI_RENDER_SRC"; then
-    echo "FAIL $VYSI_LAYOUT_SRC / $VYSI_RENDER_SRC: the panel's block is allocated once, in MakeArrays, on a layout"
-    echo "      load or a part-count change only - the render path must never allocate"
+   grep -q 'malloc' "$VYSI_DRAW_SRC"; then
+    echo "FAIL $VYSI_LAYOUT_SRC / $VYSI_DRAW_SRC: the panel's block is allocated once, in MakeArrays, on a"
+    echo "      layout load only - the draw path must never allocate"
+    vysi_fail=1
+fi
+# One allocation site, one caller: a map load. Anything else would allocate inside a frame or on a
+# write nobody asked for.
+make_arrays=$(grep -c 'MakeArrays(' "$VYSI_LAYOUT_SRC" || true)
+if [ "$make_arrays" != 2 ]; then
+    echo "FAIL $VYSI_LAYOUT_SRC: MakeArrays must be declared once and called once (InstallMap, a map"
+    echo "      load) - found $make_arrays reference(s)"
     vysi_fail=1
 fi
 
-# t_982875fe: the parts-per-picture limit is the PICTURE's, with one named ceiling. Pinned on the
-# source because the numbers live in a header the tests cannot link:
-#   - exactly one part ceiling (MaxFields = 64), and the old fixed-width cache (MaxCachedFields, the
-#     buffer it filled and the clamp that silently dropped parts) is gone for good;
-#   - the per-part arrays are POINTERS into the panel's block, not fixed-size members, so their
-#     length is the fitted count;
-#   - the count comes from the block (ListFields with a zero cap = "how many", no buffer), and Render
-#     lists into a CEILING-wide buffer with no clamp after it - a shorter buffer is what truncated.
-if ! grep -q 'static const uint32_t MaxFields = 64;' "$VYSI_LAYOUT_SRC"; then
-    echo "FAIL $VYSI_LAYOUT_SRC: MaxFields is no longer 64 - re-argue the ceiling's RAM cost and update"
-    echo "      test/native/vysi_parts_test.cpp"
+# The parameter path is GONE (owner, 2026-12-11): the display draws the buffer field 2 names, so a
+# geometry/texture walk, the shape and texture enums it used, or its per-part mask cache coming back
+# would be the old block under a new name.
+if grep -qE 'GeometryKey|Geometries|GeometryOperation|TextureKey|Textures2D|ShapeAlpha|GeoMask|EnsureFields|Refit' \
+        "$VYSI_LAYOUT_SRC" "$VYSI_DRAW_SRC"; then
+    echo "FAIL $VYSI_LAYOUT_SRC / $VYSI_DRAW_SRC: the parameter path is back (a geometry/texture walk or"
+    echo "      its per-part cache) - the picture is the render buffer now"
     vysi_fail=1
 fi
-if grep -qE '^[^/]*(MaxCachedFields|Fields\[MaxFields\])' "$VYSI_LAYOUT_SRC" "$VYSI_RENDER_SRC" ||
-   grep -qE '^[^/]*Count = MaxFields' "$VYSI_RENDER_SRC"; then
-    echo "FAIL $VYSI_LAYOUT_SRC / $VYSI_RENDER_SRC: the fixed-width part cache is back (a constant-sized"
-    echo "      field list, or a clamp after ListFields) - a picture over it would lose parts in silence"
-    vysi_fail=1
-fi
-if [ "$(grep -c 'uint8_t \*CachedFields = nullptr;' "$VYSI_LAYOUT_SRC")" != 2 ] ||
-   [ "$(grep -c 'uint32_t \*CachedFieldStamp = nullptr;' "$VYSI_LAYOUT_SRC")" != 2 ] ||
-   [ "$(grep -c 'uint8_t \*CachedFieldKind = nullptr;' "$VYSI_LAYOUT_SRC")" != 2 ] ||
-   [ "$(grep -c 'uint8_t \*CachedFieldOp = nullptr;' "$VYSI_LAYOUT_SRC")" != 2 ] ||
-   grep -qE '^[^/]*CachedField[A-Za-z]*\[' "$VYSI_LAYOUT_SRC"; then
-    echo "FAIL $VYSI_LAYOUT_SRC: the per-part arrays must be pointers into the panel's block (declared in"
-    echo "      Arrays and in the panel, sized by the fitted count), never a fixed-size member"
-    vysi_fail=1
-fi
-if [ "$(grep -c 'ListFields(nullptr, 0)' "$VYSI_LAYOUT_SRC")" != 1 ] ||
-   [ "$(grep -c 'Block->ListFields(Listed, MaxFields)' "$VYSI_RENDER_SRC")" != 1 ]; then
-    echo "FAIL: the part count must be asked of the block (FieldCount: ListFields with a zero cap) and"
-    echo "      Render must list into a ceiling-wide buffer - a fitted-width call would be a cap again"
-    vysi_fail=1
-fi
-# One allocation site, two callers: the map load (InstallMap) and the fit (Refit, reached only from
-# EnsureFields). Anything else would allocate inside a frame or on a write nobody asked for.
-make_arrays=$(grep -c 'MakeArrays(' "$VYSI_LAYOUT_SRC" || true)
-if [ "$make_arrays" != 3 ] ||
-   [ "$(grep -c 'Refit(' "$VYSI_LAYOUT_SRC")" != 2 ]; then
-    echo "FAIL $VYSI_LAYOUT_SRC: MakeArrays must be called only by InstallMap (a map load) and Refit"
-    echo "      (a part-count change), and Refit only from EnsureFields - found $make_arrays MakeArrays,"
-    echo "      $(grep -c 'Refit(' "$VYSI_LAYOUT_SRC" || true) Refit references"
+# ... and the frame really comes from the store: the named index is looked up there, and the canvas
+# it executes into is the layout's size (never the block's own idea of a picture).
+if [ "$(grep -c 'RenderSvc.Store' "$VYSI_DRAW_SRC")" != 1 ] ||
+   [ "$(grep -c 'RenderCanvasBegin(Picture, Rgba(), Coverage(), Lw, Lh, OffsetAffine())' "$VYSI_DRAW_SRC")" != 1 ]; then
+    echo "FAIL $VYSI_DRAW_SRC: a frame must execute the render store's buffer into the layout-sized canvas"
     vysi_fail=1
 fi
 
@@ -1018,16 +993,16 @@ build_run "valueshape_das" "value_shape_test.cpp" -DNUMBER_ONLY_32BIT -DSCALAR_O
 echo
 
 # The register layout that assumed the 28-byte matrix prefix: the Vysi register's 2x3 Offset is a
-# 24-byte cell block, so RenderBlock sits at 24 and LayoutFile at 28, and the entry's TYPE is the
-# matrix's own code. Pinned on the source because Vysi1Layout.h pulls the register bus and cannot
-# be linked on the host (the header's static_asserts fail the build as well).
+# 24-byte cell block, so Render Buffer Index sits at 24 and LayoutFile at 28, and the entry's TYPE
+# is the matrix's own code. Pinned on the source because Vysi1Layout.h pulls the register bus and
+# cannot be linked on the host (the header's static_asserts fail the build as well).
 echo "### source guard: a 2x3 matrix field is 24 B and the register behind it shifted"
 LAYOUT_H="src/Blocks/Vysi1Layout.h"
 shape_fail=0
 if [ "$(grep -c 'sizeof(Matrix<2, 3>) == 24' "$LAYOUT_H")" != 1 ] ||
-   [ "$(grep -c 'offsetof(Vysi1Persistent, RenderBlock) == 24' "$LAYOUT_H")" != 1 ] ||
+   [ "$(grep -c 'offsetof(Vysi1Persistent, RenderBuffer) == 24' "$LAYOUT_H")" != 1 ] ||
    [ "$(grep -c 'offsetof(Vysi1Persistent, LayoutFile) == 28' "$LAYOUT_H")" != 1 ]; then
-    echo "FAIL $LAYOUT_H: the 2x3 Offset matrix must be 24 B, putting RenderBlock at 24 and LayoutFile at 28"
+    echo "FAIL $LAYOUT_H: the 2x3 Offset matrix must be 24 B, putting RenderBuffer at 24 and LayoutFile at 28"
     shape_fail=1
 fi
 if [ "$(grep -c 'MakeFieldKey(1, 0), 0,  {Matrix<2, 3>::TypeCode(), sizeof(Matrix<2, 3>), ValuePersistent}' "$LAYOUT_H")" != 1 ]; then
@@ -1038,7 +1013,7 @@ if grep -qE 'DataType::(Vector|Matrix), sizeof' src/Blocks/*.h; then
     echo "FAIL src/Blocks: a register row still declares the bare Vector/Matrix family base - a field states its shape"
     shape_fail=1
 fi
-[ $shape_fail = 0 ] && echo "PASS: the 2x3 matrix field is 24 B, RenderBlock/LayoutFile sit at 24/28, and every register row states its shape"
+[ $shape_fail = 0 ] && echo "PASS: the 2x3 matrix field is 24 B, RenderBuffer/LayoutFile sit at 24/28, and every register row states its shape"
 fail=$((fail + shape_fail))
 echo
 
@@ -1079,53 +1054,31 @@ echo "### native storage backup-write tests (a stuck store reclaims or still sav
 build_run "storagebackup" "storage_backup_test.cpp" -DBOARD_DAS_v0_1 -DSTORAGE_FLASH_SIZE=512 -DSTORAGE_BLOCK_SIZE=64 -DMEMORY_BACKUP_CAP=128
 echo
 
-# t_2da784f0, renderer half: the REAL Blocks/Vysi1Render.h is compiled here (unmodified) over a real
-# DynamicBlockDescriptor, with the four device-layer symbols its headers reference but the render path
-# never calls (DeviceStatus/TxFrame/DispatchPacket/DeviceLog) stubbed. It pins the two facts the card
-# needs measured rather than read:
-#   - a field whose key-0 row was created by an EMPTY host write (a Geometry/Texture ValueInfo with
-#     Size 0, no value bytes) is classified kind 1 / kind 2 and its geometry/texture APPLY;
-#   - with those key-0 rows gone - the measured rig symptom - the fields are still listed and
-#     classified 0, the overlay is never applied and the picture shows through.
-# A block whose key-0 rows already exist must read the same in both passes (fields 0/1 keep their
-# kind), and re-sending an existing marker must change nothing (a restore is idempotent).
+# The LED display draws a render buffer (Docs/Modules and Blocks/LED Display.md, "Rendering"). The
+# REAL Blocks/Vysi1Draw.h runs here over a real layout cell table, with the REAL RenderStore
+# (Render/RenderStore.h) behind it, and only the device-layer symbols its headers reference
+# (DeviceStatus/TxFrame/DispatchPacket/DeviceLog/TimeFromBoot) stubbed. The cases are the card's:
+# the buffer field 2 names is drawn, index -1 draws nothing and is not an error, a canvas whose
+# pixel count disagrees with the layout is refused BY NAME rather than scaled, Offset is the
+# transform every execution begins at (a rotated Offset turns the picture, ResetTransform returns
+# to it), Brightness scales the strip and not the picture, a 0xFFFF cell writes no LED, and the
+# same buffer drawn twice writes the same bytes. The picture the card asks to be quoted is dumped
+# cell by cell - canvas RGBA -> strip R G B W - so the scanout is visible rather than asserted.
 # -Wno-unused-function: MemoryDynamic.h's file helpers are static and unused in a TU that only
 # drives the block model - they warn under -Werror without being reachable here.
-echo "### native Vysi render-kind tests (a created key-0 marker is classified, a missing one is not)"
-build_run "vysirender" "vysi_render_kind_test.cpp" -DUSE_DYNAMIC_BLOCKS -Wno-unused-function
+echo "### native Vysi display tests (the buffer field 2 names: scanout, refusals, determinism)"
+build_run "vysidisplay" "vysi_display_test.cpp" -DUSE_DYNAMIC_BLOCKS -Wno-unused-function
 echo
 
-# t_a706d64a: the render mask cache is per PART, not per block. A write to one render part (the
-# emote script rewrites the lid/iris keys while it animates) must not cost the other parts' shape
-# passes, and a write that re-sends a part's own bytes must cost nothing at all - while the frames
-# stay exactly what a full rebuild produces. "Recomputed" is observed with a sentinel written into
-# each GeoMask slot: a slot the renderer rebuilt no longer holds it.
-echo "### native Vysi render-cache tests (only a changed part's mask is recomputed)"
-build_run "vysicache" "vysi_render_cache_test.cpp" -DUSE_DYNAMIC_BLOCKS -Wno-unused-function
-echo
-
-# t_e7962e46: no display size limitation. The per-LED arrays are ONE heap block per panel, sized from
-# the layout file (highest index + 1) and allocated only when a layout loads - so a 16x16 panel costs
-# its 8 B per pixel + 2 B per cell on the heap and nothing in .bss, two panels are independent, an
-# over-ceiling index keeps the previous layout, and a heap refusal leaves the panel on the map it
-# had. The per-part rows are fitted to the render block's own count (no block yet = no rows; two
-# parts = two rows), which is what t_982875fe's test below pins in earnest. `malloc` is redirected
-# inside the test, which is what makes the refusal path runnable on the host. The frame-time model
-# the ceiling is quoted in (30 us per pixel, blocking) is printed here too.
+# t_e7962e46: no display size limitation. The panel's arrays are ONE heap block per panel, sized
+# from the layout file (its highest LED index + 1, its cell count, and the canvas those cells need)
+# and allocated only when a layout loads - so a 16x16 panel costs 4 B per LED + 7 B per cell on the
+# heap and nothing in .bss, two panels are independent, an over-ceiling index keeps the previous
+# layout, and a heap refusal leaves the panel on the map it had. `malloc` is redirected inside the
+# test, which is what makes the refusal path runnable on the host. The frame-time model the ceiling
+# is quoted in (30 us per pixel, blocking) is printed here too.
 echo "### native Vysi panel-sizing tests (heap per layout, ceiling, independence, heap refusal, frame time)"
 build_run "vysipanel" "vysi_panel_test.cpp" -DUSE_DYNAMIC_BLOCKS -Wno-unused-function
-echo
-
-# t_982875fe: no parts-per-display limit. The per-part arrays (mask rows + index/kind/op/stamp) are
-# carved from the panel's one heap block for the count the RENDER BLOCK reports (ListFields with a
-# zero cap), so a 21-part picture gets 21 slots and a 3-part one gets 3. The card's acceptance is
-# measured here: 20 single-cell parts + a fill render as 20 distinct lit cells (the old fixed
-# 12-part cache drew 12 masks and dropped the colour, i.e. a black frame - measured by compiling
-# .pio/probe/old_parts.cpp against HEAD's headers), a render pass allocates nothing, and a 65-part
-# block is refused BY NAME (TooManyFields) with the previous frame still lit, byte for byte. The
-# per-part cost (1 B per pixel + 7 B of state = 263 B at 256 px) is printed as arithmetic.
-echo "### native Vysi parts tests (per-block field sizing, 21 parts render, ceiling refusal by name)"
-build_run "vysiparts" "vysi_parts_test.cpp" -DUSE_DYNAMIC_BLOCKS -Wno-unused-function
 echo
 
 echo "### native BLE Settings tests (Just Works vs passkey policy, and the block table's offsets)"
@@ -3397,10 +3350,14 @@ if [ -z "$SESSION_TEST_LINE" ] || [ -z "$RENDER_LINE" ] || [ -z "$SEND_LINE" ] |
     echo "FAIL $SESSION_MAIN: the main loop must ask the session first and render/latch only when it is not live"
     session_ok=1
 fi
-# (6) after a hold the frame-rate EMA is rebaselined, not fed the whole session as one period.
-if [ "$(grep -c 'if (FrameHeld)' "$SESSION_MAIN")" != 1 ] ||
-   ! sed -n '/if (FrameHeld)/,/^            }/p' "$SESSION_MAIN" | grep -q 'LastFrameUs = 0;'; then
-    echo "FAIL $SESSION_MAIN: the first frame after a hold must rebaseline the frame-rate EMA"
+# (6) the refresh rate is the DISPLAY's own measurement, over the frames it actually writes, and a
+# gap longer than a second (a held frame) rebaselines instead of being averaged in as one period.
+# The main loop no longer keeps an EMA of its own.
+if grep -q 'FpsEma' "$SESSION_MAIN" ||
+   [ "$(grep -c 'MeasureFrame' "src/Blocks/Vysi1Draw.h")" != 2 ] ||
+   ! grep -q 'PeriodMs <= 1000' "src/Blocks/Vysi1Draw.h"; then
+    echo "FAIL $SESSION_MAIN / src/Blocks/Vysi1Draw.h: the refresh rate must be measured by the display"
+    echo "      over written frames, rebaselining after a gap over a second"
     session_ok=1
 fi
 [ $session_ok = 0 ] && echo "PASS: a passthrough flash session holds the LED frame, and a dead session times out in 30 s"

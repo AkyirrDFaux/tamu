@@ -330,13 +330,13 @@ ScriptMgmt.BootLoad();     // loads the SCR_XXX files flagged load-on-boot into 
             Name[8] = '\0';
             for (int i = 7; i >= 0 && (Name[i] == ' ' || Name[i] == '\0'); i--)
                 Name[i] = '\0';
-            // The panel's pixel count, its fitted part count and the heap block those bought: the
-            // three figures that say what the fitted panel costs (Vysi1Display::BytesPerLed = 8 B per
-            // pixel + 1 B per fitted part, then 7 B of state per part, then 2 B per layout cell).
-            ESP_LOGI("INIT", "layout %u '%s': %s, %u px, %u part(s), %u B", (unsigned)(Panel + 1), Name,
+            // The panel's pixel count, its cell count and the heap block those bought: the figures
+            // that say what a fitted panel costs (Vysi1Display::PanelBytes = 4 B per LED + 2 B per
+            // layout cell + 5 B per cell of canvas).
+            ESP_LOGI("INIT", "layout %u '%s': %s, %u px, %u cell(s), %u B", (unsigned)(Panel + 1), Name,
                      Vysi1LayoutFile::ResultName(Applied), (unsigned)Disp.LedCount,
-                     (unsigned)Disp.SlotCapacity,
-                     (unsigned)Vysi1Display::PanelBytes(Disp.LedCount, Disp.LayoutCells, Disp.SlotCapacity));
+                     (unsigned)Disp.LayoutCells,
+                     (unsigned)Vysi1Display::PanelBytes(Disp.LedCount, Disp.LayoutCells));
         }
     }
 if (!AppInterface.Connected) { ESP_LOGI("INIT","b3 appif"); }
@@ -500,11 +500,10 @@ LED.Setup();
             }
         }
 
-        // Render the configured render blocks (Vysi1Display, driven by the LEDDisplay
-        // static block's Brightness/Offset/RenderBlock fields) and send both LED strips
-        // (pins 0,3) IN PARALLEL, tracking each display's achieved refresh rate (FPS,
-        // averaged) in its Read-Only Refresh Rate field. The FPS reflects the FULL frame
-        // period (loop start to loop start), i.e. the display's real update rate.
+        // Render the render buffer each display names (Vysi1Display, driven by the LEDDisplay
+        // static block's Brightness/Offset/Render Buffer Index fields) and send both LED strips
+        // (pins 0,3) IN PARALLEL. Each display measures its own Refresh Rate, over the frames it
+        // actually writes - the block owns that arithmetic now (Blocks/Vysi1Draw.h).
         //
         // A flash session HOLDS the frame (card t_ad936ecc). The WS2812 output is bit-banged
         // inside a critical section, so a frame masks interrupts for its whole length and that
@@ -514,15 +513,10 @@ LED.Setup();
         // no dim, no power change - and the pass answers the ladder in its own time. The session
         // is entered by the first ANSWERED ladder command and left on the jump or after
         // KPtSessionIdleMs without an answered one (Core/Services/Device.h); the first pass after
-        // that renders the CURRENT state, so a block the session changed is applied then, never
+        // that renders the CURRENT state, so a buffer the session changed is applied then, never
         // replayed.
         ResetTraceMark(RESET_TRACE_SITE_LOOP_DISPLAY, TimeFromBoot());
-        static bool FrameHeld = false; // the frame was held on the previous pass
-        if (DeviceSvc.BootloaderSessionActive())
-        {
-            FrameHeld = true;
-        }
-        else
+        if (!DeviceSvc.BootloaderSessionActive())
         {
         Display1.Render();
         Display2.Render();
@@ -537,31 +531,6 @@ LED.Setup();
         ResetTraceMark(RESET_TRACE_SITE_LOOP_SEND, TimeFromBoot());
         if (Display1.LedCount > 0 || Display2.LedCount > 0)
             LED.SendParallel(Display1.Buffer, Display1.LedCount, Display2.Buffer, Display2.LedCount);
-        {
-            // FPS EMA weights (alpha = 0.1) in 16.16 fixed point; the pair sums to exactly
-            // 1.0 so the average does not drift.
-            static const Number FpsEmaNew = Number::FromRaw(6554);          // 0.1
-            static const Number FpsEmaKeep = Number::FromRaw(65536 - 6554); // 0.9
-            static int64_t LastFrameUs = 0;
-            // The first frame after a session hold: no frame was produced while the session was
-            // live, so the period since the last one is the whole session. Rebaseline instead of
-            // reporting a frame rate the panel never had; the EMA then measures real frames.
-            if (FrameHeld)
-            {
-                FrameHeld = false;
-                LastFrameUs = 0;
-            }
-            if (LastFrameUs != 0)
-            {
-                // FPS = 1e6 / period_us, kept in 16.16 fixed point (no float).
-                int64_t PeriodUs = LoopStart - LastFrameUs;
-                if (PeriodUs <= 0) PeriodUs = 1;
-                Number Inst = Number::FromRaw((int32_t)((1000000LL << 16) / PeriodUs));
-                Display1.Vol.RefreshRate = Display1.Vol.RefreshRate * FpsEmaKeep + Inst * FpsEmaNew;
-                Display2.Vol.RefreshRate = Display2.Vol.RefreshRate * FpsEmaKeep + Inst * FpsEmaNew;
-            }
-            LastFrameUs = LoopStart;
-        }
         }
 
         // Poll the bus again after the LED bit-bang (which masks interrupts for ~6 ms):

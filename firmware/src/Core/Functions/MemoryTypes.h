@@ -149,13 +149,11 @@ inline const char *ValueShapeRefusal(const ValueInfo &Info)
 // value write is therefore gated on this: refuse a 0-length value and leave the target as it was.
 static inline bool ValueUpdateApplicable(uint8_t Len) { return Len != 0; }
 
-// Dictionary marker rows. A render part (a Geometry or Texture dictionary) lives at a field whose
-// key-0 row carries the dictionary's TYPE and NO value of its own (Blocks/Render.h
-// GeometryKey::Dictionary / TextureKey::Dictionary); Docs/Data Formats.md adds the generic 0x0100
-// UnknownKeyed. The renderer reads that row alone to classify the field (Blocks/Vysi1Render.h:
-// ValueInfoType(GetKey(Field, 0).Meta.Type)), so a field appended to a live block by a host write is
-// invisible until such a row can be CREATED - and the zero-length gate above refuses every empty
-// write, which is why a setup restore could not append a renderable part.
+// Dictionary marker rows. A dictionary field lives at a field whose key-0 row carries the
+// dictionary's TYPE and NO value of its own; Docs/Data Formats.md adds the generic 0x0100
+// UnknownKeyed. Such a row is how a field appended to a live block by a host write becomes
+// visible at all - and the zero-length gate above refuses every empty write, which is why a setup
+// restore could not append one until ValueMarkerCreatable() carved out exactly this case.
 static inline bool ValueIsDictionaryType(uint16_t Type) {
     switch (ValueInfoType(Type)) {
     case (uint16_t)DataType::UnknownKeyed:
