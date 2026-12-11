@@ -1099,7 +1099,15 @@ class RestorePlan {
             item.issue = 'Not a core';
           }
         case RestoreKind.file:
-          // Every device has storage files, so there is nothing to gate on.
+          // Every device has storage files, so there is nothing to gate on - except a render
+          // buffer's own file. `.RD_XX` is the render service's (Docs/Services/Render.md
+          // "Initialisation"), and a device whose cap word does not state that service has no
+          // stack to put the bytes into: the row is left alone and says which device it is,
+          // rather than writing a picture nothing on the device can draw.
+          if (isRenderBufferFile(item.file!.name) &&
+              target.capabilities & Capability.render == 0) {
+            item.issue = renderServiceAbsenceText;
+          }
           break;
       }
     }
@@ -5865,6 +5873,33 @@ Future<RestoreReport> applyRestorePlan(
           () => StorageClient(deviceId: target.id),
         );
         if (item.file!.name == '.TABLE') break;
+        if (isRenderBufferFile(item.file!.name)) {
+          // A render buffer travels as a FILE in the archive (`.RD_XX`, exactly as `.DN_` and
+          // `.DI` do) but it is written as a STACK: writing the file alone leaves the display
+          // drawing whatever it had until the next power cut, so `restoreBuffer` creates the
+          // buffer, writes every byte as one operation and saves the file back - which is what
+          // makes a fresh device show the same picture.
+          final render = RenderClient(
+            deviceId: target.id,
+            capabilities: target.capabilities,
+          );
+          final restored = await render.restoreBuffer(
+            renderFileIndex(item.file!.name)!,
+            item.file!.bytes,
+          );
+          done(
+            restored.ok,
+            item,
+            fault: render.trace.fault,
+            meaning: restored.refusal != null
+                ? 'the device refused it: ${restored.refusal!.text}, so it '
+                      'keeps the picture it had'
+                : 'the buffer did not land, so the display keeps the picture it '
+                      'had',
+            clientReason: restored.fault,
+          );
+          break;
+        }
         try {
           // A raw `SCR_XXX` is a script too: its image did not parse, so it travels as bytes, but
           // the slot that holds it runs whatever this write put there. Measure the same way the

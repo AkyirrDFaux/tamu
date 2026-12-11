@@ -7,6 +7,7 @@ import '../core/connection.dart';
 import '../core/device_backup.dart';
 import '../core/dynamic_names.dart' show DynamicBlockNames;
 import '../core/register_client.dart';
+import '../core/render_client.dart' show renderServiceAbsenceText;
 import '../core/render_dict.dart'
     show
         geometryDictType,
@@ -49,6 +50,14 @@ class RegisterPage extends StatefulWidget {
   final int deviceId;
   final bool hasDynamicMemory;
 
+  /// Whether the device states the render service (`Capability.render`).
+  ///
+  /// A device whose `cap` word lacks it has no render buffers: the display block's field 2 then
+  /// names a stack nothing on the device can show or edit, and the tree says so ONCE, with that
+  /// consequence, instead of leaving the row silently blank. The tree itself still works - every
+  /// other field is the register's as usual.
+  final bool hasRenderService;
+
   /// Test seam: the refresh paths only run on a live link
   /// (`ConnectionManager.instance.isConnected`), which a widget test cannot fake. Defaults to
   /// the real manager.
@@ -65,6 +74,7 @@ class RegisterPage extends StatefulWidget {
     super.key,
     required this.deviceId,
     this.hasDynamicMemory = true,
+    this.hasRenderService = true,
     this.isConnected,
     this.clientFactory,
     this.unsaved,
@@ -1149,6 +1159,37 @@ class _RegisterPageState extends State<RegisterPage>
     );
   }
 
+  /// One sentence for a device whose `cap` word lacks the render service: its display blocks
+  /// still name a buffer (field 2 is the register's, as always), but the stack that buffer holds
+  /// cannot be shown or changed, and saying so once is the difference between "an older device"
+  /// and "a stack that is empty".
+  Widget _noRenderServiceNote(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      color: kSurfaceAlt,
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: Insets.row,
+        child: Row(
+          children: [
+            const Icon(
+              Icons.layers_clear_outlined,
+              color: kTextMuted,
+              size: IconSize.md,
+            ),
+            const SizedBox(width: Spacing.sm),
+            Expanded(
+              child: Text(
+                renderServiceAbsenceText,
+                style: theme.textTheme.bodySmall?.copyWith(color: kTextMuted),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   /// `HH:MM:SS`, so a stale tree carries the time it was read.
   static String _clock(DateTime t) =>
       '${t.hour.toString().padLeft(2, '0')}:'
@@ -1260,6 +1301,7 @@ class _RegisterPageState extends State<RegisterPage>
 
     final children = <Widget>[
       if (_error != null) _staleBanner(context),
+      if (!widget.hasRenderService) _noRenderServiceNote(context),
       for (final i in fixed) _blockCard(context, i, blocks[i]),
     ];
 

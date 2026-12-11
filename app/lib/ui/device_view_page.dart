@@ -317,6 +317,8 @@ class _DeviceViewPageState extends State<DeviceViewPage>
                           hasDynamicMemory:
                               entry.capabilities & Capability.dynamicMemory !=
                               0,
+                          hasRenderService:
+                              entry.capabilities & Capability.render != 0,
                         ),
                       ),
                       // The .DI controls layer (core/di_file.dart): the controls a device's own

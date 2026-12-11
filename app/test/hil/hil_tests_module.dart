@@ -118,7 +118,7 @@ final List<HilTest> moduleTests = <HilTest>[
         expect(
           renderBlock!.meta.dataType,
           DataType.integer,
-          reason: 'Render Block Index is signed',
+          reason: 'Render Buffer Index is signed',
         );
         expect(renderBlock.meta.persistent, isTrue);
 

@@ -29,6 +29,8 @@ import 'hex_bytes.dart';
 import 'name_fold.dart';
 import 'protocol.dart';
 import 'register_client.dart';
+import 'render_client.dart';
+import 'render_file.dart';
 import 'request_channel.dart';
 import 'script_client.dart';
 import 'script_compiler.dart';

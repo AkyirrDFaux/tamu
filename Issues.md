@@ -3193,3 +3193,26 @@ The closure is a Docs edit - `Render.md:159`'s sentence and four rows plus three
 `Script.md` - which only the parent makes, after Akyirr approves it. The app's compiler carries no
 entry for these opcodes either (`app/lib/core/script_instructions.dart` stops at `Nop`), so the
 language form is an app-lane card once the numbers exist.
+
+## The render service has no capability bit (2026-12-11, card t_cb99286d)
+
+`Docs/Code Style.md:11` and `Docs/App/Device View.md:17` both say a service is offered per device
+"by capability flags", and `Docs/Services/Render.md` assigns the render service its command block
+(`0x0600-0x0608`), its `.RD_XX` file and its refusals - but no capability. The firmware's own
+`Capabilities` word (`firmware/src/Core/Types/Enums.h`) agrees: it stops at
+`StorageRange = 1u << 10`, so there is no bit for a device to state, and `Tamu_v2.0A/Main.h`
+advertises none for the `RenderSvc` it compiles in. The app's
+card needs one ("a device whose `cap` word lacks the render service is named once, with the
+consequence"), so `app/lib/core/types.dart` now states `Capability.render = 1u << 11` - appended
+after the last bit exactly as `StorageRange` was, so no existing bit moves - and
+`render_client.dart` gates on it.
+
+**The consequence until the firmware sets it: every deployed device reads as "no render service".**
+A core that carries the service advertises no bit for it, so the register screen prints the absence
+sentence once (`renderServiceAbsenceText`) and a restore leaves its `.RD_XX` rows alone rather than
+writing a picture the device cannot draw. Nothing about the request path is wrong; only the
+statement is missing.
+
+Two edits, both outside the app lane and both for the parent after Akyirr approves: `Render.md`
+states the capability (one sentence beside the service table, naming the bit), and the firmware's
+`Capabilities` word gains `Render = 1u << 11` with the device's own `Main.h` advertising it. The app half is in the tree and needs no change once the bit is real.

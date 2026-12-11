@@ -154,7 +154,11 @@ const _accGyrFields = [
 const _vysiDisplayFields = [
   FieldInfo('Brightness', unit: '%', min: 0, max: 100, step: 1),
   FieldInfo('Offset', transform: true), // 2x3 transformation
-  FieldInfo('Render Block Index'),
+  // Field 2 is an index into the RENDER BUFFERS, not a block of parameters
+  // (Docs/Modules and Blocks/LED Display.md: "Index of the render buffer this display draws; -1
+  // draws nothing"). The wire type did not change with the name: `DataType::Index`, 4 bytes,
+  // signed, -1 = no picture - the buffer itself is the render service's (render_client.dart).
+  FieldInfo('Render Buffer Index'),
   FieldInfo('Layout File Name', maxChars: 8), // char[8] on the wire
   FieldInfo('Refresh Rate', unit: 'FPS'),
 ];

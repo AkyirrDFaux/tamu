@@ -199,7 +199,7 @@
      "size": 24
     },
     {
-     "field": "Render Block Index",
+     "field": "Render Buffer Index",
      "fieldIndex": 2,
      "key": "Key 0",
      "keyIndex": 0,
@@ -259,7 +259,7 @@
      "size": 24
     },
     {
-     "field": "Render Block Index",
+     "field": "Render Buffer Index",
      "fieldIndex": 2,
      "key": "Key 0",
      "keyIndex": 0,
