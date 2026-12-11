@@ -16,7 +16,7 @@ not the other way around.
 | Path | What it holds |
 | --- | --- |
 | `firmware/` | The firmware for every supported device, in PlatformIO environments |
-| `app/` | The Flutter companion app for Linux and Android |
+| `app/` | The Flutter companion app for Linux, Android and Windows |
 | `Docs/` | The specification vault (Obsidian markdown), the source of truth |
 | `test/` | The hardware-test entry point and its direct protocol client |
 

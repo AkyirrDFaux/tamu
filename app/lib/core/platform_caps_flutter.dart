@@ -18,7 +18,9 @@ bool get isMobile =>
     (defaultTargetPlatform == TargetPlatform.android ||
         defaultTargetPlatform == TargetPlatform.iOS);
 
-/// USB serial links are a Linux desktop feature per the docs (Windows is
-/// "Do not implement yet"; macOS is not a listed target).
+/// USB serial links are a desktop feature: the docs list USB for Linux and for
+/// Windows (macOS is not a listed target).
 bool get supportsUsb =>
-    !kIsWeb && defaultTargetPlatform == TargetPlatform.linux;
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.linux ||
+     defaultTargetPlatform == TargetPlatform.windows);

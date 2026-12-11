@@ -20,8 +20,8 @@ not firmware engineers, the raw values one level down for those who are.
 | Linux   | BLE, USB         |
 | Windows | BLE, USB         |
 
-Per `Docs/App/General Info.md`. Linux and Android are the builds in use; the
-Windows runner is an unmodified Flutter scaffold.
+Per `Docs/App/General Info.md`. All three build from this tree; on Windows the
+app is the stock Flutter runner and a core shows up as a COM port.
 
 ## Running
 
@@ -48,6 +48,18 @@ through the app's own clients:
 
 `test/README.md` at the repo root covers the categories, the port discovery and
 the logs.
+
+## Windows notes
+
+    cd app
+    flutter build windows --release
+
+The build needs Visual Studio Build Tools with the "Desktop development with
+C++" workload, and Developer Mode (Flutter creates plugin symlinks). The
+artifact is the whole `build/windows/x64/runner/Release` folder - `tamuapp.exe`
+plus its DLLs and `data/` - not a single file. USB links go through the COM port
+the core enumerates on; only one process can hold it, so close a running
+`tamuapp.exe` before testing the port another way.
 
 ## Layout
 

@@ -17,4 +17,4 @@ bool get isMobile => Platform.isAndroid || Platform.isIOS;
 
 /// USB serial links are a Linux desktop feature per the docs (Windows is
 /// "Do not implement yet"; macOS is not a listed target).
-bool get supportsUsb => Platform.isLinux;
+bool get supportsUsb => Platform.isLinux || Platform.isWindows;
