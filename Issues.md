@@ -3194,3 +3194,23 @@ statement is missing.
 Two edits, both outside the app lane and both for the parent after Akyirr approves: `Render.md`
 states the capability (one sentence beside the service table, naming the bit), and the firmware's
 `Capabilities` word gains `Render = 1u << 11` with the device's own `Main.h` advertising it. The app half is in the tree and needs no change once the bit is real.
+
+## The render page's two app-side rules the doc leaves open (2026-12-11, card t_b1d9ed81)
+
+`Docs/Modules and Blocks/LED Display.md` says a display "refuses to draw a buffer whose size
+disagrees with the layout rather than scaling it" and `Render.md` says the same of `Scanout`. A
+stack, however, states no size at all ("no instruction states how many elements it carries"), so
+the app's compound preview can only take the buffer's pixel count from a display: it uses the
+FIRST display that names the buffer, in register order, and names any other display whose layout
+differs as refused. That is a rule the doc does not state, and the page implements it rather than
+scaling or dropping silently.
+
+The second is the `Offset`'s direction. `Render.md` says "execution begins with the transform at
+the display's `Offset`", i.e. the device applies it to the buffer's geometry before rasterising
+into the panel; `LED Display.md` calls the same field "a transformation that defines the 0,0 screen
+position and the default rotation". The app's compound view reads it as a placement and transforms
+EACH PANEL'S PIXELS by it, so two panels read as one picture and a rotated panel reads as rotated.
+The two readings differ by an inversion of the transform, and nothing on the rig can settle it
+without a multi-display measurement. The doc should state, in one sentence, whether a positive
+translation moves a display's panel to the right in the shared screen space or moves the buffer's
+contents to the right inside its panel.
