@@ -3172,28 +3172,48 @@ The app's compiler still carries no entry for the four opcodes
 (`app/lib/core/script_instructions.dart`'s Service rows stop at `ReportInfo`), so the language form
 and the app-lane emission are a card for the app lane, as the card says.
 
-## The render service has no capability bit (2026-12-11, card t_cb99286d)
+## The render capability has no row in the doc (2026-12-11, cards t_cb99286d, t_690cff00)
 
 `Docs/Code Style.md:11` and `Docs/App/Device View.md:17` both say a service is offered per device
 "by capability flags", and `Docs/Services/Render.md` assigns the render service its command block
 (`0x0600-0x0608`), its `.RD_XX` file and its refusals - but no capability. The firmware's own
-`Capabilities` word (`firmware/src/Core/Types/Enums.h`) agrees: it stops at
-`StorageRange = 1u << 10`, so there is no bit for a device to state, and `Tamu_v2.0A/Main.h`
-advertises none for the `RenderSvc` it compiles in. The app's
-card needs one ("a device whose `cap` word lacks the render service is named once, with the
-consequence"), so `app/lib/core/types.dart` now states `Capability.render = 1u << 11` - appended
-after the last bit exactly as `StorageRange` was, so no existing bit moves - and
-`render_client.dart` gates on it.
+`Capabilities` word (`firmware/src/Core/Types/Enums.h`) stopped at `StorageRange = 1u << 10`, so
+there was no bit for a device to state. The app's card needs one ("a device whose `cap` word lacks
+the render service is named once, with the consequence"), so `app/lib/core/types.dart` states
+`Capability.render = 1u << 11` - appended after the last bit exactly as `StorageRange` was, so no
+existing bit moves - and `render_client.dart` gates on it.
 
-**The consequence until the firmware sets it: every deployed device reads as "no render service".**
-A core that carries the service advertises no bit for it, so the register screen prints the absence
-sentence once (`renderServiceAbsenceText`) and a restore leaves its `.RD_XX` rows alone rather than
-writing a picture the device cannot draw. Nothing about the request path is wrong; only the
-statement is missing.
+**The firmware half is in the tree** (card t_690cff00, `392d666`): `Capabilities::Render = 1u << 11`
+and `Tamu_v2.0A/Main.h` advertises it under `USE_RENDER`. Measured on the rig: the same core read
+`capability 0x000007d9` before and `0x00000fd9` after, and the app's own upload plan went from
+13/14 items with `file .RD_00` unresolved to "items=14/14 to write, 0 unresolved" (the stack then
+read back byte for byte).
 
-Two edits, both outside the app lane and both for the parent after Akyirr approves: `Render.md`
-states the capability (one sentence beside the service table, naming the bit), and the firmware's
-`Capabilities` word gains `Render = 1u << 11` with the device's own `Main.h` advertising it. The app half is in the tree and needs no change once the bit is real.
+**What is still missing is the doc sentence.** `Render.md` never names the bit, so the number
+exists in `Enums.h` and in the app and nowhere in the specification. The parent adds, beside the
+service table, one sentence: the render service is stated by capability bit `1u << 11`.
+
+## The drift ticks slower on the device than the archive states (2026-12-11, card t_690cff00)
+
+`xmas/scripts/1_snowflake_drift.txt` ticks when a `delay(10)` sample of the script's own `time()`
+passes `Speed`, and the archive's `Setup.md` reports "ticks land 300..310 ms apart (the first 310:
+`Speed` plus one 10 ms sample)" - but that was measured through the interpreter on the host
+(`tools/xmas_sway_host.py`). On the core at `392d666`, with the buffer read over `0x0601` and the
+angle taken from the root `Transform`'s six words:
+
+```
+Speed 100  : 1 degree every 0.21 s
+Speed 300  : 1 degree every 0.42 s
+Speed 1000 : 1 degree every 1.05 s
+```
+
+and at `Sway` 20 (one tick per degree) the swing ran +20 deg to -20 deg in 16.7 s for 40 ticks,
+0.4175 s a tick. So each tick costs about 0.1 s more than `Speed` on the device - the pass's own
+work sits inside the sample interval, and `delay(10)` samples far more coarsely there than on the
+host. Consequence: the 36-tick swing at the default `Speed` 300 is ~15 s on the panel, not the
+~11 s the script's and the archive's own sentences state. The numbers are a measurement, not a
+fault the card could name; whichever lane owns the script's timing should either state the
+device's figure or find where the pass loses the ~0.1 s.
 
 ## The render page's two app-side rules the doc leaves open (2026-12-11, card t_b1d9ed81)
 
