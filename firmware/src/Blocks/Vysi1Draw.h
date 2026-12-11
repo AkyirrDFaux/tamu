@@ -9,8 +9,9 @@
 //
 //   Render()   decodes the named buffer, executes it into the canvas the layout's size, and scans
 //              the canvas out through the layout's LED table.
-//   Scanout()  the canvas -> strip step: composite over black, convert to RGBW, apply Brightness,
-//              and write only the LEDs the layout names.
+//   Scanout()  the canvas -> strip step: composite over black, apply Brightness, and write the
+//              three channels to only the LEDs the layout names. The strip is three-channel; the
+//              buffer stays RGBA8888 and its alpha still composites over black.
 //
 // Nothing here allocates: the canvas belongs to the panel's heap block, the handle table is the
 // render store's own workspace, and the coverage mask is the other half of the canvas.
@@ -45,10 +46,11 @@ inline RenderAffine Vysi1Display::OffsetAffine() const
 // LED Display.md, "Size").
 //
 // Every other rule is the doc's scanout paragraph: the pixel is composited over black (its alpha
-// resolved into its channels), converted to RGBW with w = min(r, g, b) and the three channels
-// reduced by it, scaled by Brightness against the layout's own ceiling, and written to the LED the
-// layout's table names for that cell. A cell carrying 0xFFFF drives no LED and is left alone - the
-// strip keeps what it had there, which is black because the frame was cleared before this.
+// resolved into its channels), scaled by Brightness against the layout's own ceiling, and written
+// to the LED the layout's table names for that cell. The strip is three-channel - there is no
+// white LED to move a neutral colour into - so the resolved R, G and B ARE what the pixel shows. A
+// cell carrying 0xFFFF drives no LED and is left alone - the strip keeps what it had there, which
+// is black because the frame was cleared before this.
 inline Vysi1Show Vysi1Display::Scanout(const uint8_t *Rgba, uint32_t Pixels)
 {
     if (Rgba == nullptr || Pixels != (uint32_t)Lw * Lh || Pixels > LayoutCells)
@@ -75,21 +77,15 @@ inline Vysi1Show Vysi1Display::Scanout(const uint8_t *Rgba, uint32_t Pixels)
         // Over black: a channel's contribution is its own alpha, so a half-transparent red is half
         // a red LED rather than a red LED at full duty.
         const uint32_t Alpha = Pixel[3];
-        uint32_t Red = ((uint32_t)Pixel[0] * Alpha + 127) / 255;
-        uint32_t Green = ((uint32_t)Pixel[1] * Alpha + 127) / 255;
-        uint32_t Blue = ((uint32_t)Pixel[2] * Alpha + 127) / 255;
-        // RGBW: the white LED takes the smallest channel and the three channels lose exactly what
-        // it takes, so a neutral grey becomes a white level instead of three tinted ones and the
-        // coloured parts keep their tint.
-        uint32_t White = Red < Green ? Red : Green;
-        if (Blue < White)
-            White = Blue;
-        Red -= White;
-        Green -= White;
-        Blue -= White;
+        const uint32_t Red = ((uint32_t)Pixel[0] * Alpha + 127) / 255;
+        const uint32_t Green = ((uint32_t)Pixel[1] * Alpha + 127) / 255;
+        const uint32_t Blue = ((uint32_t)Pixel[2] * Alpha + 127) / 255;
+        // Three channels, no split: the strip is RGB, and the driver sends Green, Red and Blue per
+        // pixel. Extracting a white component here would subtract it from all three and then have
+        // nowhere to send it - a neutral colour would reach the strip as black.
         // Brightness scales each channel HERE, at the strip: the picture is already drawn.
         Buffer[Led] = ColourClass((uint8_t)((Red * Scale) >> 8), (uint8_t)((Green * Scale) >> 8),
-                                  (uint8_t)((Blue * Scale) >> 8), (uint8_t)((White * Scale) >> 8));
+                                  (uint8_t)((Blue * Scale) >> 8), 0);
     }
     return Vysi1Show::Drawn;
 }

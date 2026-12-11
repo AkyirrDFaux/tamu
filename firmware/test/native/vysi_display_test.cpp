@@ -12,6 +12,7 @@
 //   - a display with index -1 draws nothing and is not an error
 //   - a buffer whose size disagrees with the layout is refused by name
 //   - Offset is the transform a stack begins at, so a rotated Offset rotates the picture
+//   - the scanout arithmetic: three channels, so a neutral colour stays neutral
 //   - brightness scales the strip's channels and not the buffer
 //   - a missing LED in the layout is left alone
 //   - the same buffer drawn twice writes the same bytes
@@ -193,7 +194,7 @@ static uint32_t LitLeds(const Vysi1Display &D)
     return Lit;
 }
 
-// One cell's picture and the strip byte it produced, side by side: what the conversion did is the
+// One cell's picture and the strip bytes it produced, side by side: what the scanout did is the
 // difference between the two halves of the line.
 static void DumpCell(const Vysi1Display &D, uint32_t Cell)
 {
@@ -204,12 +205,13 @@ static void DumpCell(const Vysi1Display &D, uint32_t Cell)
         std::printf(" -> no LED      canvas %3u %3u %3u %3u\n", (unsigned)Pixel[0], (unsigned)Pixel[1],
                     (unsigned)Pixel[2], (unsigned)Pixel[3]);
     else
-        std::printf(" -> LED %2u  canvas %3u %3u %3u %3u -> strip %3u %3u %3u %3u (wire GRB %3u %3u %3u)\n",
+        std::printf(" -> LED %2u  canvas %3u %3u %3u %3u -> strip %3u %3u %3u  (wire GRB %3u %3u %3u; the "
+                    "fourth byte %3u is not sent)\n",
                     (unsigned)Led, (unsigned)Pixel[0], (unsigned)Pixel[1], (unsigned)Pixel[2],
                     (unsigned)Pixel[3], (unsigned)D.Buffer[Led].Red, (unsigned)D.Buffer[Led].Green,
-                    (unsigned)D.Buffer[Led].Blue, (unsigned)D.Buffer[Led].Alpha,
-                    (unsigned)D.Buffer[Led].Green, (unsigned)D.Buffer[Led].Red,
-                    (unsigned)D.Buffer[Led].Blue);
+                    (unsigned)D.Buffer[Led].Blue, (unsigned)D.Buffer[Led].Green,
+                    (unsigned)D.Buffer[Led].Red, (unsigned)D.Buffer[Led].Blue,
+                    (unsigned)D.Buffer[Led].Alpha);
 }
 
 int main()
@@ -344,9 +346,51 @@ int main()
     CHECK_EQ(LitLeds(Other), 2u);
     std::printf("ResetTransform: patch at (2,2) and the reset one at (0,2), not at (2,0)\n");
 
-    // ---- case 5: brightness scales the strip's channels and not the buffer ----------------------
-    // A colour with all three channels lit, so the RGBW reduction is visible in the arithmetic:
-    // (200,120,60) -> w 60 -> (140,60,0) before brightness.
+    // ---- case 5: the scanout arithmetic, channel for channel ------------------------------------
+    // The panel is 8x4 with a 255 ceiling and Brightness 100 %, so the scanout's scale is the
+    // identity and what the canvas holds is what the strip is written. The strip is THREE-channel:
+    // the fourth byte is not transmitted, so a neutral colour must survive as three equal channels
+    // instead of being split into a white level (which nothing sends) and black.
+    //
+    // The four pixels are the card's: a neutral white, a neutral grey, a pure-ish blue, and a
+    // half-transparent red - the last one pinning the alpha rule, which is unchanged: compositing
+    // over black halves each channel.
+    struct ScanoutCase
+    {
+        const char *Name;
+        uint8_t Pixel[4];
+        uint8_t Strip[3];
+    };
+    static const ScanoutCase Arithmetic[] = {
+        {"white 255,255,255", {255, 255, 255, 255}, {255, 255, 255}},
+        {"grey 128,128,128", {128, 128, 128, 255}, {128, 128, 128}},
+        {"blue 40,100,255", {40, 100, 255, 255}, {40, 100, 255}},
+        {"half-transparent red 255,0,0,128", {255, 0, 0, 128}, {128, 0, 0}},
+    };
+    for (const ScanoutCase &Case : Arithmetic)
+    {
+        memset(Panel.Rgba(), 0, Panel.Pixels() * 4); // black: only cell (0,0) carries the pixel
+        memcpy(Panel.Rgba(), Case.Pixel, 4);
+        CHECK(Panel.Scanout(Panel.Rgba(), Panel.Pixels()) == Vysi1Show::Drawn);
+        const ColourClass &Out = Panel.Buffer[WireOf(0, 0, PanelW)];
+        CHECK_EQ(Out.Red, Case.Strip[0]);
+        CHECK_EQ(Out.Green, Case.Strip[1]);
+        CHECK_EQ(Out.Blue, Case.Strip[2]);
+        CHECK_EQ(Out.Alpha, 0); // no fourth channel goes on the wire
+        CHECK_EQ(Panel.Rgba()[0], Case.Pixel[0]); // the canvas is the input: untouched
+        CHECK_EQ(Panel.Rgba()[3], Case.Pixel[3]);
+        CHECK_EQ(Panel.Buffer[WireOf(1, 0, PanelW)].Red, 0); // its neighbour was black
+        CHECK_EQ(Panel.Buffer[WireOf(1, 0, PanelW)].Green, 0);
+        CHECK_EQ(Panel.Buffer[WireOf(1, 0, PanelW)].Blue, 0);
+        std::printf("%-32s canvas %3u %3u %3u %3u -> strip %3u %3u %3u (fourth byte %u, not sent)\n",
+                    Case.Name, (unsigned)Case.Pixel[0], (unsigned)Case.Pixel[1],
+                    (unsigned)Case.Pixel[2], (unsigned)Case.Pixel[3], (unsigned)Out.Red,
+                    (unsigned)Out.Green, (unsigned)Out.Blue, (unsigned)Out.Alpha);
+    }
+
+    // ---- case 6: brightness scales the strip's channels and not the buffer ----------------------
+    // A colour with all three channels lit, so a channel the old RGBW split would have moved into
+    // the white component is visible in the arithmetic: (200,120,60) stays (200,120,60) at 100 %.
     Buf Tone;
     Fill(Tone, 16, Rgba(200, 120, 60, 255));
     Put(Store, 3, Tone); // (buffer 3 was the ResetTransform buffer, on the other panel)
@@ -354,10 +398,10 @@ int main()
     VolA.Brightness = 100;
     CHECK(Panel.Render() == Vysi1Show::Drawn);
     const uint32_t Led0 = WireOf(0, 0, PanelW);
-    CHECK_EQ(Panel.Buffer[Led0].Red, 140);
-    CHECK_EQ(Panel.Buffer[Led0].Green, 60);
-    CHECK_EQ(Panel.Buffer[Led0].Blue, 0);
-    CHECK_EQ(Panel.Buffer[Led0].Alpha, 60); // the white channel
+    CHECK_EQ(Panel.Buffer[Led0].Red, 200);
+    CHECK_EQ(Panel.Buffer[Led0].Green, 120);
+    CHECK_EQ(Panel.Buffer[Led0].Blue, 60);
+    CHECK_EQ(Panel.Buffer[Led0].Alpha, 0); // no white channel to carry
     static uint8_t CanvasCopy[Vysi1Display::MaxLeds * 4];
     memcpy(CanvasCopy, Panel.Rgba(), Panel.Pixels() * 4);
     static uint8_t Body[RenderMaxBytes];
@@ -366,21 +410,19 @@ int main()
 
     VolA.Brightness = 50;
     CHECK(Panel.Render() == Vysi1Show::Drawn);
-    CHECK_EQ(Panel.Buffer[Led0].Red, 70);   // half of 140
-    CHECK_EQ(Panel.Buffer[Led0].Green, 30); // half of 60
-    CHECK_EQ(Panel.Buffer[Led0].Blue, 0);
-    CHECK_EQ(Panel.Buffer[Led0].Alpha, 30);
+    CHECK_EQ(Panel.Buffer[Led0].Red, 100);  // half of 200
+    CHECK_EQ(Panel.Buffer[Led0].Green, 60); // half of 120
+    CHECK_EQ(Panel.Buffer[Led0].Blue, 30);  // half of 60
+    CHECK_EQ(Panel.Buffer[Led0].Alpha, 0);
     CHECK(memcmp(CanvasCopy, Panel.Rgba(), Panel.Pixels() * 4) == 0); // the picture itself is untouched
     CHECK_EQ(Store.Length(3), BodyLen);                           // ... and so is the buffer
     CHECK(memcmp(Body, Store.Buffer(3), BodyLen) == 0);
-    std::printf("brightness 100 -> strip %u %u %u %u; 50 -> %u %u %u %u; canvas and buffer unchanged\n",
+    std::printf("brightness 100 -> strip 200 120  60; 50 -> strip %u %u %u; canvas and buffer unchanged\n",
                 (unsigned)Panel.Buffer[Led0].Red, (unsigned)Panel.Buffer[Led0].Green,
-                (unsigned)Panel.Buffer[Led0].Blue, (unsigned)Panel.Buffer[Led0].Alpha,
-                (unsigned)Panel.Buffer[Led0].Red * 2, (unsigned)Panel.Buffer[Led0].Green * 2,
-                (unsigned)Panel.Buffer[Led0].Blue * 2, (unsigned)Panel.Buffer[Led0].Alpha * 2);
+                (unsigned)Panel.Buffer[Led0].Blue);
     VolA.Brightness = 100;
 
-    // ---- case 6: a missing LED in the layout is left alone --------------------------------------
+    // ---- case 7: a missing LED in the layout is left alone --------------------------------------
     // A 4x2 panel whose cells 1 and 5 drive no LED. White fills the whole canvas, so a dark LED
     // there can only be the map's 0xFFFF being respected.
     uint16_t Gap[8] = {0, Vysi1LayoutFile::Unused, 2, 3, 4, Vysi1LayoutFile::Unused, 6, 7};
@@ -395,8 +437,10 @@ int main()
     CHECK_EQ(Other.Rgba()[0 * 4 + 0], 255); // the canvas is white everywhere...
     CHECK_EQ(Other.Rgba()[1 * 4 + 0], 255); // ... including the cell whose LED is missing
     CHECK_EQ(Other.Rgba()[1 * 4 + 3], 255);
-    CHECK_EQ(Other.Buffer[0].Alpha, 255);   // w = min(255,255,255): the white channel carries it
-    CHECK_EQ(Other.Buffer[0].Red, 0);
+    CHECK_EQ(Other.Buffer[0].Red, 255);   // white keeps all three channels: nothing is subtracted
+    CHECK_EQ(Other.Buffer[0].Green, 255);
+    CHECK_EQ(Other.Buffer[0].Blue, 255);
+    CHECK_EQ(Other.Buffer[0].Alpha, 0);     // ... and no fourth channel is produced
     CHECK_EQ(Other.Buffer[1].Alpha, 0);     // LED 1 is named by no cell: untouched
     CHECK_EQ(Other.Buffer[1].Red, 0);
     CHECK_EQ(Other.Buffer[5].Alpha, 0);     // ... and so is LED 5
@@ -424,24 +468,29 @@ int main()
     CHECK(Panel.Render() == Vysi1Show::Drawn);
 
     std::printf("  picture: 8x4, Brightness 100 %%, layout limit 255 -> scanout is the identity\n");
-    std::printf("  canvas = RGBA8888 (rows packed), strip = R G B W, wire = the driver's GRB order\n");
+    std::printf("  canvas = RGBA8888 (rows packed), strip = R G B (a fourth byte exists and is not sent),\n");
+    std::printf("  wire = the driver's GRB order\n");
     for (uint32_t Cell = 0; Cell < Panel.Pixels(); Cell++)
         DumpCell(Panel, Cell);
 
-    // The conversion is visible in the numbers, not just in the printout: the background's grey
-    // leaves the three channels empty and arrives as the white channel alone, and the sparkle is
-    // pure white for the same reason.
+    // The arithmetic is visible in the numbers, not just in the printout: the background's grey
+    // arrives as three equal channels (it used to leave them empty and put a white level in a
+    // fourth one), and the sparkle is pure white on all three.
     CHECK_EQ(Panel.Rgba()[(0 * PanelW + 0) * 4 + 0], 30); // the background's canvas pixel is grey
-    CHECK_EQ(Panel.Buffer[WireOf(0, 0, PanelW)].Red, 0);  // ... and the strip carries no colour
-    CHECK_EQ(Panel.Buffer[WireOf(0, 0, PanelW)].Alpha, 30);
-    CHECK_EQ(Panel.Buffer[WireOf(3, 1, PanelW)].Alpha, 255); // the sparkle
-    CHECK_EQ(Panel.Buffer[WireOf(3, 1, PanelW)].Red, 0);
-    // Inside the ellipse the ramp's near end keeps its red and gives up its two smaller channels.
-    CHECK(Panel.Rgba()[(2 * PanelW + 4) * 4 + 1] > 60);     // green in the canvas
-    CHECK_EQ(Panel.Buffer[WireOf(4, 2, PanelW)].Green, 0);   // ... and none in the strip
-    CHECK(Panel.Buffer[WireOf(4, 2, PanelW)].Red > 100);     // its red survives the reduction
+    CHECK_EQ(Panel.Buffer[WireOf(0, 0, PanelW)].Red, 30);   // ... and the strip carries it
+    CHECK_EQ(Panel.Buffer[WireOf(0, 0, PanelW)].Green, 30);
+    CHECK_EQ(Panel.Buffer[WireOf(0, 0, PanelW)].Blue, 30);
+    CHECK_EQ(Panel.Buffer[WireOf(0, 0, PanelW)].Alpha, 0);  // the fourth byte is not transmitted
+    CHECK_EQ(Panel.Buffer[WireOf(3, 1, PanelW)].Red, 255);  // the sparkle
+    CHECK_EQ(Panel.Buffer[WireOf(3, 1, PanelW)].Green, 255);
+    CHECK_EQ(Panel.Buffer[WireOf(3, 1, PanelW)].Blue, 255);
+    // Inside the ellipse the ramp's near end is opaque, so all three channels reach the strip as
+    // the canvas holds them - nothing is moved into a white channel.
+    CHECK(Panel.Rgba()[(2 * PanelW + 4) * 4 + 1] > 60); // green in the canvas
+    CHECK_EQ(Panel.Buffer[WireOf(4, 2, PanelW)].Green, Panel.Rgba()[(2 * PanelW + 4) * 4 + 1]);
+    CHECK(Panel.Buffer[WireOf(4, 2, PanelW)].Red > 100); // its red stays
 
-    // ---- case 7: the same buffer drawn twice writes the same bytes ------------------------------
+    // ---- case 8: the same buffer drawn twice writes the same bytes ------------------------------
     static ColourClass First[Vysi1Display::MaxLeds];
     for (uint16_t i = 0; i < Panel.LedCount; i++)
         First[i] = Panel.Buffer[i];

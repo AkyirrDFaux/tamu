@@ -23,5 +23,5 @@ The display draws the buffer that field 2 names, and nothing else. There is no p
 
 - **Size.** The buffer is one pixel per layout cell, so the layout's width and height are the buffer's width and height, and the display refuses to draw a buffer whose size disagrees with the layout rather than scaling it.
 - **Offset is the starting transform.** Every execution begins with the transform at `Offset`, which is what `ResetTransform` returns to; it is the display's placement and rotation, not an instruction in the buffer.
-- **Scanout.** The buffer's RGBA pixel is composited over black, converted to RGBW, and written through the layout's LED table to the strip. Brightness scales each channel at this point, not in the buffer.
+- **Scanout.** The buffer's RGBA pixel is composited over black and written through the layout's LED table to the strip. The strip is three-channel; the buffer stays RGBA8888 and its alpha still composites over black. Brightness scales each channel at this point, not in the buffer.
 - **Refresh rate** is measured over the frames the display actually writes, so a paused buffer shows the rate the display is free to run at.

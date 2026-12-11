@@ -205,8 +205,8 @@ public:
     // 5]. All null while the panel has no map: an unloaded panel owns no memory at all.
     //
     // Buffer is the strip: one ColourClass per LED the layout addresses, in chain order. After a
-    // scanout its four bytes are R, G, B and W - the buffer's alpha is resolved there, so the
-    // fourth byte is the white channel the RGBW conversion produces.
+    // scanout its bytes are R, G and B - the buffer's alpha is resolved there - and the fourth byte
+    // is 0: the strip is three-channel, so nothing puts it on the wire.
     ColourClass *Buffer = nullptr;
     // The panel's map: Lw x Lh cells, row first, each the LED index that cell drives or
     // Vysi1LayoutFile::Unused. This is the scanout's only source of geometry: nothing in a picture

@@ -205,10 +205,10 @@ Mask operations combine coverage values: `Replace` copies, `Add` saturates the s
 
 There is no separate anti-aliasing stage: the edge width is the only thing that softens a boundary, and a hard edge is what `edge = 0` asks for. That keeps the picture deterministic and lets the host harness compare buffers byte for byte.
 #### Paint
-- The buffer is **RGBA8888**, one pixel per layout cell, rows packed with no padding. Alpha is stored, because a picture is composed in layers and the layers have to survive to the scanout.
+- The buffer is **RGBA8888**, one pixel per layout cell, rows packed with no padding. `A` is **alpha: opacity, the inverse of transparency** — 255 is fully opaque, 0 fully transparent. Alpha is stored, because a picture is composed in layers and the layers have to survive to the scanout.
 - A colouring op carries either one RGBA colour or two plus an `extent`; its weight at a pixel is `a = colour_alpha * cov / 255`, with `cov` from the mask.
 - The blend is **source-over** on the whole buffer: `dst = src*a + dst*(255-a)`, per channel including alpha, `dst_alpha = a + dst_alpha*(255-a)/255`.
-- The strip's **RGBA to RGBW** conversion happens at scanout, not in the buffer: the buffer is composited over black (alpha resolved), then `w = min(r, g, b)` with the three channels reduced by `w` - the rule the panel's white LED needs to show a neutral white without tinting the coloured parts.
+- **Scanout is three channels.** The strip is three-channel; the buffer stays RGBA8888 and its alpha still composites over black, so the resolved r, g and b are what the strip receives at scanout, not in the buffer. There is no RGBW conversion.
 - A shape wholly outside the panel paints nothing. A shape that straddles an edge is clipped **per scanline** - the span is intersected with the panel, never rejected.
 #### Determinism
 The same list executed against the same starting buffer produces the **same bytes**, always. That is the property the host harness tests, and the reason the semantics above are stated rather than left to the implementation.
