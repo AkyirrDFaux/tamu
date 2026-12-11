@@ -537,6 +537,30 @@ bool scriptIsWholeDecimal(ScriptToken token) => scriptWholeIntValue(token) != nu
 int? scriptWholeIntValue(ScriptToken token) =>
     token.kind == ScriptTokenKind.decimal ? int.tryParse(token.text) : null;
 
+/// The buffer index a render word's head names: `r0` is buffer 0, and `r` followed by anything
+/// else is no head at all (null).
+///
+/// The render space's spelling is `@r<index>.<handle>.<word>` (`Script Language.md:27`), and this
+/// is the one place the head is read, so the parser and the compile's "no block is named
+/// `r<number>`" rule cannot disagree about which names belong to it.
+int? scriptRenderIndex(String name) {
+  if (name.length < 2 || !name.startsWith('r')) return null;
+  return scriptDigitRun(name.substring(1));
+}
+
+/// [text] as a non-negative whole number, or null when it is not a run of decimal digits.
+///
+/// A render word's three numbers are written as digits, so `scriptWholeIntValue` (which reads a
+/// token) cannot answer for the halves of one decimal token: `8.2` is ONE token whose two numbers
+/// the point splits.
+int? scriptDigitRun(String text) {
+  if (text.isEmpty) return null;
+  for (final unit in text.codeUnits) {
+    if (unit < 0x30 || unit > 0x39) return null;
+  }
+  return int.tryParse(text);
+}
+
 /// The value of a decimal or hex token, fraction included, so `1.5` stays a `number`.
 num scriptNumberValue(ScriptToken token) {
   if (token.kind == ScriptTokenKind.hex) {

@@ -63,6 +63,7 @@ import 'script_draft.dart';
 import 'script_emitter.dart';
 import 'script_frontend.dart' show parseScriptText;
 import 'script_instructions.dart';
+import 'script_lexer.dart' show scriptRenderIndex;
 import 'script_optimizer.dart';
 import 'script_value_types.dart';
 import 'types.dart';
@@ -164,6 +165,11 @@ enum ScriptCompileFault {
   /// states no conversion from it, so the assignment is refused by kind, naming both types, rather
   /// than inventing one (card t_e3198576).
   unknownAssign(ScriptRefusalCode.bindingType, 'SCRIPT_COMPILE_UNKNOWN_ASSIGN'),
+
+  /// A written block name is `r` followed by a buffer index, which is the render space's own head
+  /// (`@r0.8.2`, `Script Language.md:27`). One spelling would then name two addresses, so the
+  /// compile refuses the block by name rather than leaving the parse to pick a space.
+  renderBlockName(ScriptRefusalCode.binding, 'SCRIPT_COMPILE_RENDER_BLOCK_NAME'),
 
   /// The call graph has a cycle; the format has no recursion (`Script.md:32`).
   recursion(ScriptRefusalCode.encoding, 'SCRIPT_COMPILE_RECURSION'),

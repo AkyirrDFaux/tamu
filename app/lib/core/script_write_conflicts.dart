@@ -363,6 +363,10 @@ ScriptWriter scriptWriterOf(ScriptWriterSource source) {
           for (final arm in selection.cases) {
             walk(arm.body);
           }
+        // A render word is an address of the render space's own (`@r0.8.2`), never a Register
+        // field, so a store into one writes no field this analysis tracks.
+        case ScriptRenderWordStore():
+          break;
         default:
           break;
       }

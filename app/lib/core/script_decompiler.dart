@@ -145,6 +145,18 @@ const Map<String, String> scriptOpcodeForms = {
   'Log': '',
   'ReadField': '',
   'WriteField': '',
+  // A render word is the address section's second space (`@r0.8.2`, Script Language.md:27), and
+  // its read and write are the two forms the text compile lowers one level down to these rows.
+  'RenderRead': '',
+  'RenderWrite': '',
+  'RenderPush':
+      'the language addresses a render instruction\'s operand word and no more: `@r0.8.2` reads '
+      'and writes a word of an instruction that is already there, and inserting or removing an '
+      'instruction has no spelling (Script Language.md "Aliases")',
+  'RenderPull':
+      'the language addresses a render instruction\'s operand word and no more: `@r0.8.2` reads '
+      'and writes a word of an instruction that is already there, and inserting or removing an '
+      'instruction has no spelling (Script Language.md "Aliases")',
   'Nop':
       'the language has no empty statement: every statement it states lowers to an instruction of '
       'its own (Script Language.md:145-152), so nothing compiles to `Nop`',
@@ -3129,6 +3141,10 @@ class _Synthesis {
         return _readField(index, instruction);
       case 'WriteField':
         return _writeField(index, instruction);
+      case 'RenderRead':
+        return _renderRead(index);
+      case 'RenderWrite':
+        return _renderWrite(index);
       case 'If':
         // A value-producing `If` is a `&&`/`||` operand, not a statement: the compiler states
         // both as branches that leave one 0-or-1 value (`Script Language.md:120`), and
@@ -3340,6 +3356,50 @@ class _Synthesis {
     _line('$target = ${value.text}');
     return null;
   }
+
+  /// `RenderRead` (`Script.md:167`): the buffer index, the handle and the operand word are popped,
+  /// index deepest, and the word they address is pushed.
+  ///
+  /// The three numbers are the text's own address words, pushed by the compile as literals in
+  /// that order, and the value is `@r0.8.2` - the form the read was written as. They must be
+  /// literals: a body that computed an address word has no written address, and inventing one
+  /// would be a text that compiles to other bytes.
+  _BuildRefusal? _renderRead(int index) {
+    final address = _renderAddress();
+    if (address == null) return _renderAddressRefusal(index);
+    stack.add(_Value(address));
+    return null;
+  }
+
+  /// `RenderWrite` (`Script.md:168`): index, handle, word offset and value are popped, index
+  /// deepest, so the value comes off first and the address words follow.
+  _BuildRefusal? _renderWrite(int index) {
+    final value = _pop();
+    final address = _renderAddress();
+    if (address == null) return _renderAddressRefusal(index);
+    _line('$address = ${value.text}');
+    return null;
+  }
+
+  /// `@r<index>.<handle>.<word>` from the three words the stack holds, or null when one of them
+  /// is not a whole number the text can state.
+  String? _renderAddress() {
+    final word = _pop();
+    final handle = _pop();
+    final buffer = _pop();
+    final wordAt = int.tryParse(word.text);
+    final handleAt = int.tryParse(handle.text);
+    final bufferAt = int.tryParse(buffer.text);
+    if (wordAt == null || handleAt == null || bufferAt == null) return null;
+    return '@r$bufferAt.$handleAt.$wordAt';
+  }
+
+  _BuildRefusal _renderAddressRefusal(int index) => _refuseAt(
+    index,
+    'a render access whose buffer index, handle and operand word are not three whole numbers: '
+    'the language addresses a render word by position (`@r0.8.2`, Script Language.md:27), and a '
+    'computed address has no written form',
+  );
 
   /// The `colour(r, g, b, a)` spelling of a colour cell's word: R is the lowest byte, then G, B, A
   /// (`Script Language.md:79`), which is the order `_colourCall` encodes.
@@ -3940,6 +4000,10 @@ int _consumed(ScriptInstruction instruction) {
     case 'PushConst':
     case 'ReadField':
       return 0;
+    case 'RenderRead':
+      return 3;
+    case 'RenderWrite':
+      return 4;
     case 'Absolute':
     case 'Negate':
     case 'Not':
@@ -3982,9 +4046,11 @@ int _produced(String mnemonic) {
     case 'PushImm':
     case 'PushConst':
     case 'ReadField':
+    case 'RenderRead':
     case 'Absolute':
     case 'Negate':
     case 'Not':
+    case 'RenderWrite':
     case 'IntToNumber':
     case 'NumberToInt':
     case 'ToBool':

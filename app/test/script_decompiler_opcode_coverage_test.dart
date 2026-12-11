@@ -52,8 +52,9 @@ void main() {
   final pending = scriptOpcodePending.keys.toSet();
 
   test('the two compilers emit $emitted opcodes and every one has a verdict', () {
-    // The count is quoted in the handoff: a new emission raises it.
-    expect(emitted.length, 36);
+    // The count is quoted in the handoff: a new emission raises it. 38 since the render word's
+    // read and write joined the language (cards t_536edf39's compiler half, t_49e897e0).
+    expect(emitted.length, 38);
     final missing = emitted.difference({...stated, ...unrecoverable, ...pending});
     expect(
       missing,

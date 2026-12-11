@@ -25,6 +25,8 @@ type           = scalar-type | matrix-type | IDENT
 scalar-type    = "number" | "index" | "bool" | "colour" | "uint32" | "unknown" | "vector" "<" NUMBER ">"
 matrix-type    = "matrix" "<" NUMBER "," NUMBER ">"
 register       = "@" ( IDENT ( "[" NUMBER "]" )? | NUMBER ) "." ( IDENT | NUMBER ) ( "." ( IDENT | NUMBER ) )?
+address        = register | render-word
+render-word    = "@" "r" NUMBER "." NUMBER "." NUMBER
 
 block          = INDENT statement+ DEDENT
 statement      = variable | assignment | field-store | results-assignment | call-statement
@@ -32,7 +34,7 @@ statement      = variable | assignment | field-store | results-assignment | call
                | "break" eol | "return" expressions? eol
                | "yield" eol | "end" eol
 assignment     = lvalue "=" expression eol
-field-store    = register "=" expression eol
+field-store    = address "=" expression eol
 increment      = IDENT ( "++" | "--" ) eol
 results-assignment = "(" target ( "," target )+ ")" "=" call eol
 target         = lvalue | "_"
@@ -58,7 +60,7 @@ multiplicative = unary ( ( "*" | "/" | ".*" | "./" ) unary )*
 unary          = ( "-" | "!" ) unary | postfix
 postfix        = primary subscript*
 primary        = literal | "(" expression ")" | call | member-call | bracketed
-               | struct-literal | qualified
+               | struct-literal | qualified | render-word
 call           = qualified "(" arguments? ")"
 member-call    = IDENT "." IDENT "(" arguments? ")"
 arguments      = expression ( "," expression )*
@@ -69,7 +71,7 @@ bracketed      = "[" expression ( "," expression )* "]"
 literal        = NUMBER | HEX | "true" | "false"
 ```
 
-A line that begins with a type is a `variable` declaration, wherever it sits. A line that begins with a name is an alias when the token after the name is `:=`, an assignment when it is `=`, and a call when it is `(`. A line that begins with `@` stores to the field it names. `variable` is the one production in both `declaration` and `statement`, because a block declares a variable as the top level does.
+A line that begins with a type is a `variable` declaration, wherever it sits. A line that begins with a name is an alias when the token after the name is `:=`, an assignment when it is `=`, and a call when it is `(`. A line that begins with `@` stores to the address it names. `variable` is the one production in both `declaration` and `statement`, because a block declares a variable as the top level does.
 ### Types
 | Type | Cells | The cells hold |
 | ---- | ----- | -------------- |
@@ -94,6 +96,8 @@ A struct's fields are the scalar types, so no struct holds another. A bracketed 
 A script's inputs and outputs are links to fields that already exist: the aliases it declares, `x := @Block.Field`. There is no script-owned row to write and none to create, so a value the script needs is a field someone declared, and a script that wants one names it.
 
 The field is written one way, `@` then the block, the field and an optional key, and each component is a name or a number: `@Left_Eye.Pupil.Size` names the block, the field and a dictionary key, `@Left_Eye.10` writes the field by its number, and `@1008.1.5.4` writes every level. A static block is `Type[instance]`, as `@PWM[0].Duty` writes it, and a dynamic block is its own name; the numeric route mirrors the block index, `type.instance.field.key`, the levels of the address the register holds. The key may be omitted where the field holds one value. A name never begins with a numeral: a component that starts with a digit is an index, so a name that starts with one is refused at load, naming it, and that is what keeps the two routes unambiguous. Both routes end at the same address, so a text is portable between two setups with the same layout. A store needs no alias at all: `@Block.Field = value` writes the field where the line stands.
+
+The register is one of two spaces `@` addresses. The other is an operand word of a render instruction: `@r<index>.<handle>.<word>`, so `@r0.8.2` is buffer 0, the instruction whose handle is 8, and its operand word 2 ([Render](Render.md), "Editing and Script Access"). A render word is one cell and its type is `unknown`, because the instruction's opcode is what makes the word an angle, a colour or a length: `w = @r0.8.2` reads the word into `w`, and `@r0.8.2 = 0.5` writes one. A `number` literal there is Q16.16, which is the renderer's own fixed point, and any value is written as its own cell. There is no alias for a render word: an alias names a Register field, while a render word has a position, and which instruction stands at that position is the buffer's contents. The compile is handed no buffer, so what it cannot check is not refused: an index, a handle or a word offset the buffer does not hold is a `LINK` fault when the instruction runs, and the text that names it compiles. A block may not be named `r` followed by a number, because that head is the render space's and `@r0` would then name two addresses.
 
 The names in `@Name.Path` are the register's own: a block's name, its fields' names and a dictionary's key names, as the register states them. For a dynamic block those names live in the block's `.DN_` file, which is register-owned information the app reads and the firmware never loads, and the field map is the authority for everything else. A name the register does not state is not a name: the value is then addressed by its number.
 

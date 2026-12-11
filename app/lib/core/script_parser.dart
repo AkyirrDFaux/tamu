@@ -208,7 +208,17 @@ class _ScriptParser {
       ':=',
       '`:=` between the alias\'s name and the field it names (Script Language.md:92)',
     );
-    final field = _field(cursor);
+    final address = _address(cursor);
+    if (address.field == null) {
+      _failAtLine(
+        cursor,
+        'an alias names a Register field, and ${address.render!.written} is one operand word of '
+        'a render instruction: a render word is written where it is used, as `x = '
+        '${address.render!.written}` or `${address.render!.written} = value` '
+        '(Script Language.md:92,96)',
+      );
+    }
+    final field = address.field!;
     final defaultValue = cursor.match('=') ? _expression(cursor) : null;
     _finish(cursor);
     _at++;
@@ -221,7 +231,99 @@ class _ScriptParser {
     );
   }
 
-  /// `register = "@" block "." field ( "." key )?` (owner, 2026-12-06).
+  /// An `@` address: a register field or a render word (`Script Language.md:27,96`).
+  ///
+  /// The two spaces do not overlap in kind: a register address names a block, a render word's
+  /// head is `r` followed by the buffer index. The whole form is
+  /// `@r<index>.<handle>.<word>`, three numbers, so a register address whose block is NAMED
+  /// `r<number>` and whose field and key are both numbers is the one spelling the two would
+  /// share - and the compile refuses a block of that name (the language doc says so), which
+  /// keeps this route total.
+  ({ScriptFieldRef? field, ScriptRenderWord? render}) _address(_Line cursor) {
+    final at = cursor.peek();
+    if (at == null || !at.isSymbol('@')) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        at ?? _lineEnd(cursor),
+        'a field is written `@Block.Field`, `@Type[0].Field` or `@type.instance.field.key` '
+        '(Script Language.md:96)',
+      );
+    }
+    cursor.take();
+    final first = cursor.peek();
+    if (first == null) {
+      _fail(
+        ScriptDiagnostics.unexpectedToken,
+        _lineEnd(cursor),
+        '`@` names a field: `@Block.Field`, `@Type[0].Field` or `@type.instance.field.key` '
+        '(Script Language.md:96)',
+      );
+    }
+    if (first.kind == ScriptTokenKind.identifier) {
+      final index = scriptRenderIndex(first.text);
+      if (index != null) {
+        final word = _renderWord(cursor, index);
+        if (word != null) return (field: null, render: word);
+      }
+    }
+    return (field: _field(cursor, at), render: null);
+  }
+
+  /// `"." NUMBER "." NUMBER` after `r<index>`: the instruction's handle and its operand word.
+  ///
+  /// Three numbers or none: a text that is not exactly `r<n>.<n>.<n>` rewinds the cursor and is
+  /// read as a register address to a block of that name, which the compile then refuses (no block
+  /// may be named `r<number>`). That is what keeps `@r0.Pupil` - a name, not a number - out of
+  /// the render space.
+  ///
+  /// The lexical pass reads `8.2` as one decimal, because a decimal's fraction is part of the
+  /// number (`Script Language.md:7`), so the handle and the word usually arrive as ONE token and
+  /// are split at the point.
+  ScriptRenderWord? _renderWord(_Line cursor, int index) {
+    final start = cursor._at;
+    cursor.take();
+    final first = cursor.match('.') ? cursor.peek() : null;
+    final handle = first == null ? null : _renderNumber(first);
+    if (first == null || handle == null) {
+      cursor._at = start;
+      return null;
+    }
+    cursor.take();
+    final point = first.text.indexOf('.');
+    if (point >= 0) {
+      final word = _renderNumber(first, after: point + 1);
+      if (word == null) _renderForm(first);
+      return ScriptRenderWord(index, handle, word);
+    }
+    if (!cursor.match('.')) _renderForm(first);
+    final last = cursor.peek();
+    final word = last == null ? null : _renderNumber(last);
+    if (last == null || word == null) _renderForm(last ?? first);
+    cursor.take();
+    return ScriptRenderWord(index, handle, word);
+  }
+
+  /// The whole number [token] states - its integer part, or the part when [after] points past the
+  /// point - or null when it is not a run of digits.
+  int? _renderNumber(ScriptToken token, {int after = 0}) {
+    final text = after == 0 ? token.text : token.text.substring(after);
+    final point = text.indexOf('.');
+    return scriptDigitRun(point < 0 ? text : text.substring(0, point));
+  }
+
+  /// A `r<index>` address whose handle and word are not two whole numbers: named, because the
+  /// text is in the render space's spelling and the register space is not what it meant.
+  Never _renderForm(ScriptToken at) {
+    _fail(
+      ScriptDiagnostics.unexpectedToken,
+      at,
+      'a render word is `@r<index>.<handle>.<word>` - three numbers: the buffer index, the '
+      'instruction\'s handle and the operand word (`@r0.8.2`, Script Language.md:27)',
+    );
+  }
+
+  /// `register = "@" block "." field ( "." key )?` (owner, 2026-12-06), read with the `@` already
+  /// taken by [_address].
   ///
   /// Three routes to one address, and any component may take either route independently:
   ///  * a block's own NAME - `@LeftEye.Pupil.Size`, `@LeftEye.5.Size`;
@@ -238,17 +340,7 @@ class _ScriptParser {
   /// arrives as one token and is split at the point here. A single decimal directly after `@`
   /// states no block instance, and the numeric route is `type.instance.field.key`, so it is
   /// refused rather than read as the older two-number `@type.field` (card t_10773674).
-  ScriptFieldRef _field(_Line cursor) {
-    final at = cursor.peek();
-    if (at == null || !at.isSymbol('@')) {
-      _fail(
-        ScriptDiagnostics.unexpectedToken,
-        at ?? _lineEnd(cursor),
-        'a field is written `@Block.Field`, `@Type[0].Field` or `@type.instance.field.key` '
-        '(Script Language.md:96)',
-      );
-    }
-    cursor.take();
+  ScriptFieldRef _field(_Line cursor, ScriptToken at) {
     final first = cursor.peek();
     if (first == null) {
       _fail(
@@ -563,11 +655,25 @@ class _ScriptParser {
   }
 
   /// `field-store = register "=" expression` (`Script Language.md:96`): a store with no alias.
-  ScriptFieldStore _fieldStore(_Line cursor) {
-    final field = _field(cursor);
+  ///
+  /// A render word is an address of the second space and stores the same way:
+  /// `@r0.8.2 = sway` (`Script Language.md:96`, the render-word paragraph).
+  ScriptStatement _fieldStore(_Line cursor) {
+    final at = cursor.peek();
+    final address = _address(cursor);
     _expectSymbol(cursor, '=', '`=` before the stored expression');
     final value = _expression(cursor);
     _finish(cursor);
+    final render = address.render;
+    if (render != null) {
+      return ScriptRenderWordStore(
+        at!.line,
+        at.column,
+        word: render,
+        value: value,
+      );
+    }
+    final field = address.field!;
     return ScriptFieldStore(
       field.line,
       field.column,
@@ -1569,6 +1675,21 @@ class _ScriptParser {
     }
     if (token.isSymbol('[')) return _bracket(cursor);
     if (token.isSymbol('{')) return _structLiteral(cursor);
+    if (token.isSymbol('@')) {
+      // A render word is read where it stands: `x = @r0.8.2` (`Script Language.md:96`). A
+      // Register field is read through an alias, so the plain form stays refused here.
+      final address = _address(cursor);
+      final word = address.render;
+      if (word == null) {
+        _fail(
+          ScriptDiagnostics.unexpectedToken,
+          token,
+          'a Register field is read through an alias (`x := @Block.Field`, then `x`), and a '
+          'render word is read where it stands: `@r0.8.2` (Script Language.md:92,96)',
+        );
+      }
+      return ScriptRenderWordRead(token.line, token.column, word);
+    }
     _fail(
       ScriptDiagnostics.unexpectedToken,
       token,

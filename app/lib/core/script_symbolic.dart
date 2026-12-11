@@ -512,6 +512,7 @@ class _Projection {
     if (node is ScriptFunctionDecl) return ScriptSymbolicRowKind.function;
     if (node is ScriptVarDecl) return ScriptSymbolicRowKind.variable;
     if (node is ScriptFieldStore) return ScriptSymbolicRowKind.fieldStore;
+    if (node is ScriptRenderWordStore) return ScriptSymbolicRowKind.fieldStore;
     if (node is ScriptAssign) return ScriptSymbolicRowKind.assign;
     if (node is ScriptResultAssign) return ScriptSymbolicRowKind.resultAssign;
     if (node is ScriptCallStmt) return ScriptSymbolicRowKind.call;
@@ -538,6 +539,7 @@ class _Projection {
       consider(node.field);
       consider(node.value);
     }
+    if (node is ScriptRenderWordStore) consider(node.value);
     if (node is ScriptConstDecl) consider(node.value);
     if (node is ScriptVarDecl) consider(node.initializer);
     if (node is ScriptStructDecl) {
@@ -670,6 +672,10 @@ class _Projection {
       _fieldAtom(node.field, rowIndex);
       visit(node.value);
     }
+    // A render word is an atom-less address for now: the view edits a value at a literal or a
+    // `@Block.Field` name, and `@r0.8.2` is neither (`Script Language.md:27`). The row still
+    // shows the line, exactly as an expression form this walker does not know does.
+    if (node is ScriptRenderWordStore) visit(node.value);
     if (node is ScriptAliasDecl) _fieldAtom(node.field, rowIndex);
     if (node is ScriptConstDecl) visit(node.value);
     if (node is ScriptVarDecl) visit(node.initializer);

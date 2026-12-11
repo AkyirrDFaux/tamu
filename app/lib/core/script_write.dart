@@ -332,6 +332,7 @@ bool _itemIsALine(ScriptCompileFault fault) => switch (fault) {
   ScriptCompileFault.missingKeyName ||
   ScriptCompileFault.nameOnNonDictionary ||
   ScriptCompileFault.missingConstant ||
+  ScriptCompileFault.renderBlockName ||
   ScriptCompileFault.loopWithoutBackEdge => true,
   _ => false,
 };

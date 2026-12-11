@@ -179,6 +179,10 @@ class _ScriptPrinter {
       );
       return;
     }
+    if (statement is ScriptRenderWordStore) {
+      _line(depth, '${statement.word.written} = ${_expression(statement.value)}');
+      return;
+    }
     if (statement is ScriptVarDecl) {
       _line(depth, _variable(statement));
       return;
@@ -323,6 +327,7 @@ class _ScriptPrinter {
 
   String _bare(ScriptExpression expression) {
     if (expression is ScriptLiteral) return _literal(expression);
+    if (expression is ScriptRenderWordRead) return expression.word.written;
     if (expression is ScriptNameRef) return expression.text;
     if (expression is ScriptCall) {
       final arguments = expression.arguments
