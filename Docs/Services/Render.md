@@ -174,6 +174,8 @@ The service carries the same four plus create, delete, save, load and **list**. 
 
 A buffer is addressed by **index**, the same number a display block names, so a client never has to know which block draws which buffer.
 
+A **write larger than one packet's payload** carries its own fragment index, because offset and length are already in every packet: `[index u8][offset u16][length u16][fragment index u8][content ...]`. The renderer applies a write as one operation regardless of how many packets carried it, so a reader never sees a half-written instruction.
+
 A write past the buffer, a handle that does not exist, a word offset past an instruction's operands, and a push that would exceed the buffer are each refused **by name**, with the shortfall or the offending handle, and the stack is left as it was.
 ### Limits
 Each limit is a named ceiling, refused by name when exceeded, never clamped.
@@ -184,6 +186,7 @@ Each limit is a named ceiling, refused by name when exceeded, never clamped.
 | `RenderHandleStep` | 16 | Insertion gap. |
 | `RenderMaxHandles` | 65 535 | The handle space, exclusive of zero. |
 | `RenderMaxEdge` | 4 | Mask edge width, in cells. |
+| `RenderMaxBuffers` | 4 | Buffers that can exist at once, each up to `RenderMaxBytes`; a fifth `Create` is refused by name. |
 
 The byte ceiling is the binding one: a list is refused when it does not fit, whatever it holds.
 ### Semantics
