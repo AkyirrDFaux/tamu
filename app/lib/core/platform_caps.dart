@@ -1,7 +1,7 @@
 /// Platform capability predicates.
 ///
 /// Target matrix (Docs/App/General info.md): Android = BLE, Linux = BLE + USB,
-/// Windows = not yet. These read Flutter's [defaultTargetPlatform] instead of
+/// Windows = BLE + USB. These read Flutter's [defaultTargetPlatform] instead of
 /// `dart:io`'s `Platform`, so widget/unit tests can switch platforms through
 /// `debugDefaultTargetPlatformOverride`.
 library;
@@ -18,7 +18,10 @@ bool get isMobile =>
     (defaultTargetPlatform == TargetPlatform.android ||
         defaultTargetPlatform == TargetPlatform.iOS);
 
-/// USB serial links are a Linux desktop feature per the docs (Windows is
-/// "Do not implement yet"; macOS is not a listed target).
-bool get supportsUsb =>
-    !kIsWeb && defaultTargetPlatform == TargetPlatform.linux;
+/// USB serial links are a desktop feature: the docs list USB for Linux and for
+/// Windows (macOS is not a listed target).
+bool get supportsUsb {
+  if (kIsWeb) return false;
+  return defaultTargetPlatform == TargetPlatform.linux ||
+      defaultTargetPlatform == TargetPlatform.windows;
+}

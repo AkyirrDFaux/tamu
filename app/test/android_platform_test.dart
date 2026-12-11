@@ -31,6 +31,11 @@ void main() {
     expect(isMobile, isFalse);
     expect(supportsUsb, isTrue);
 
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    expect(isAndroid, isFalse);
+    expect(isMobile, isFalse);
+    expect(supportsUsb, isTrue);
+
     debugDefaultTargetPlatformOverride = null;
   });
 
