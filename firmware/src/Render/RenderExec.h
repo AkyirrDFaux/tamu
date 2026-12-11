@@ -20,6 +20,7 @@
 // the transformed edges.
 
 #include <cstdint>
+#include <cstring>
 
 #include "Core/Types/Number.h"
 #include "Render/RenderDefs.h"
@@ -183,9 +184,16 @@ static inline void RenderCanvasBegin(RenderCanvas &C, uint8_t *Rgba, uint8_t *Co
 
 // --- coverage --------------------------------------------------------------------------------
 
-// cov = clamp(255 * d / edge) with d the signed distance to the boundary, so the ramp runs
-// inward from the edge and a pixel exactly on it is half covered. edge = 0 is a hard step taken
-// at the pixel centre, which is what makes the picture comparable byte for byte.
+// The ramp, for a cell that is INSIDE a shape: cov = clamp(255 * d / edge), 255 once the cell is
+// `edge` (or more) deep, so the ramp runs inward from the boundary and a pixel exactly on it is
+// half covered. `edge = 0` never reaches here - that is a hard step taken at the pixel centre,
+// which is what makes the picture comparable byte for byte.
+//
+// Membership is the caller's, and that is the point of this signature: a cell that is outside a
+// shape has coverage 0 whether the shape carries an edge (its signed distance is negative) or not
+// (the hard step answers 0), so an outside cell never needs a distance at all. The mask is one bit
+// wherever membership already decides it; only the band - the cells within `edge` of the boundary,
+// which are exactly the cells that reach this function - pays for the graded value.
 //
 // The clamps come BEFORE the multiply, and that is not a micro-optimisation: 255 << 16 times a
 // distance of 129 cells overflows int32, so the old order (multiply, then clamp) read the wrapped
@@ -193,14 +201,12 @@ static inline void RenderCanvasBegin(RenderCanvas &C, uint8_t *Rgba, uint8_t *Co
 // at all in its interior, which is the opposite of "a shape that straddles an edge is clipped per
 // scanline, never rejected". With 0 < d < edge here, 255 * d is at most 255 * 4 cells (the decode
 // refuses an edge above RenderMaxEdge), 66.8 M, and cannot overflow.
-static inline uint8_t RenderShapeCoverage(bool Inside, Number Distance, Number Edge)
+static inline uint8_t RenderInsideCoverage(Number Distance, Number Edge)
 {
-	if (Edge.Value <= 0)
-		return Inside ? 255 : 0;
 	if (Distance.Value <= 0)
 		return 0;
 	if (Distance.Value >= Edge.Value)
-		return 255;
+		return RenderCoverageIncluded;
 	const Number Cov = (Number(255) * Distance) / Edge;
 	return (uint8_t)Cov.RoundToInt();
 }
@@ -238,6 +244,147 @@ static inline void RenderMaskInvert(RenderCanvas &C)
 		C.Coverage[I] = (uint8_t)(255 - C.Coverage[I]);
 }
 
+// --- the instruction's own reach ---------------------------------------------------------------
+//
+// A shape covers nothing outside its own extent, and reaches no further than `edge` past it - the
+// ramp runs inward from the boundary, so a cell more than `edge` outside the box the shape spans is
+// outside the shape by more than the ramp can travel. Bounding the walk to that box is what stops
+// a 1.4-cell mark from paying for every cell of a 16x16 panel, and it is not an approximation: the
+// cells it leaves out are written exactly as the empty shape is (0 under Replace and Intersect,
+// "leave the mask alone" under Add, Cut and Xor), and every cell it walks is evaluated by the same
+// arithmetic it always was.
+//
+// The extent is in the shape's own units and is mapped through the transform - the axis-aligned box
+// around the transformed corners, so a rotated shape's window is its rotated box's own bounds. A
+// shape whose reach is the whole panel (a half plane, a parabola, a noise field, a fill) has no
+// bounded extent and is walked whole.
+struct RenderExtent
+{
+	bool Bounded = false;
+	Number MinX = 0, MinY = 0, MaxX = 0, MaxY = 0;
+};
+
+static inline void RenderExtentAdd(RenderExtent &E, Number X, Number Y)
+{
+	if (!E.Bounded)
+	{
+		E.Bounded = true;
+		E.MinX = E.MaxX = X;
+		E.MinY = E.MaxY = Y;
+		return;
+	}
+	if (X < E.MinX)
+		E.MinX = X;
+	if (X > E.MaxX)
+		E.MaxX = X;
+	if (Y < E.MinY)
+		E.MinY = Y;
+	if (Y > E.MaxY)
+		E.MaxY = Y;
+}
+
+// The cells a walk visits, half open: [X0, X1) x [Y0, Y1). The panel's own size is the default.
+struct RenderWindow
+{
+	uint16_t X0 = 0, X1 = 0, Y0 = 0, Y1 = 0;
+};
+
+static inline void RenderWindowAll(const RenderCanvas &C, RenderWindow &W)
+{
+	W.X0 = 0;
+	W.Y0 = 0;
+	W.X1 = C.Width;
+	W.Y1 = C.Height;
+}
+
+static inline bool RenderWindowIsAll(const RenderCanvas &C, const RenderWindow &W)
+{
+	return W.X0 == 0 && W.Y0 == 0 && W.X1 >= C.Width && W.Y1 >= C.Height;
+}
+
+// floor and ceil of a Q16.16 value in whole cells, rounding outward: the window may hold a cell too
+// many (it is then evaluated and found to be the empty shape) but never one too few.
+static inline int32_t RenderCellFloor(Number V)
+{
+	return V.Value >= 0 ? (V.Value >> 16) : -(((-V.Value) + 0xFFFF) >> 16);
+}
+
+static inline int32_t RenderCellCeil(Number V)
+{
+	return V.Value >= 0 ? ((V.Value + 0xFFFF) >> 16) : -((-V.Value) >> 16);
+}
+
+// The panel cells a local extent reaches: its four corners through the transform, the box around
+// them, widened by `edge` plus one cell (the ramp's width, and the pixel centre's half cell), and
+// then clipped to the panel. A cell centre lies in the box exactly when its cell index does, up to
+// the outward rounding, so the window is a superset of the cells the shape can touch.
+static inline void RenderWindowOf(const RenderCanvas &C, const RenderAffine &M, Number Edge,
+								  const RenderExtent &E, RenderWindow &W)
+{
+	if (!E.Bounded)
+	{
+		RenderWindowAll(C, W);
+		return;
+	}
+	const Number Wide = Number::FromRaw((Edge.Value > 0 ? Edge.Value : 0) + (1 << 16));
+	const Number Lx[4] = {E.MinX, E.MaxX, E.MinX, E.MaxX};
+	const Number Ly[4] = {E.MinY, E.MinY, E.MaxY, E.MaxY};
+	Number LoX = 0, HiX = 0, LoY = 0, HiY = 0;
+	for (uint8_t I = 0; I < 4; ++I)
+	{
+		const Number Px = M.M00 * Lx[I] + M.M01 * Ly[I] + M.M02;
+		const Number Py = M.M10 * Lx[I] + M.M11 * Ly[I] + M.M12;
+		if (I == 0 || Px < LoX)
+			LoX = Px;
+		if (I == 0 || Px > HiX)
+			HiX = Px;
+		if (I == 0 || Py < LoY)
+			LoY = Py;
+		if (I == 0 || Py > HiY)
+			HiY = Py;
+	}
+	const int32_t X0 = RenderCellFloor(LoX - Wide) - 1;
+	const int32_t Y0 = RenderCellFloor(LoY - Wide) - 1;
+	const int32_t X1 = RenderCellCeil(HiX + Wide) + 1;
+	const int32_t Y1 = RenderCellCeil(HiY + Wide) + 1;
+	W.X0 = (uint16_t)(X0 < 0 ? 0 : X0);
+	W.Y0 = (uint16_t)(Y0 < 0 ? 0 : Y0);
+	W.X1 = (uint16_t)(X1 > (int32_t)C.Width ? C.Width : X1);
+	W.Y1 = (uint16_t)(Y1 > (int32_t)C.Height ? C.Height : Y1);
+}
+
+// The cells a bounded walk leaves out carry the empty shape's coverage: 0 under Replace (the shape
+// IS the mask) and 0 under Intersect (the lesser of the mask and nothing), while Add, Cut and Xor
+// combine nothing onto the mask and so leave it exactly as it was. A window over the whole panel
+// leaves nothing out.
+static inline void RenderMaskClearAway(RenderCanvas &C, RenderMaskOp Op, const RenderWindow &W)
+{
+	if (Op != RenderMaskOp::Replace && Op != RenderMaskOp::Intersect)
+		return;
+	if (RenderWindowIsAll(C, W))
+		return;
+	if (Op == RenderMaskOp::Replace)
+	{
+		// The walk overwrites every cell it visits, so the mask can start empty everywhere.
+		std::memset(C.Coverage, 0, (uint32_t)C.Width * C.Height);
+		return;
+	}
+	// Intersect keeps what the mask already holds inside the window, so only the cells the walk
+	// does not visit are written: the rows above and below it whole, and both ends of the rows it
+	// spans.
+	for (uint16_t Y = 0; Y < W.Y0; ++Y)
+		std::memset(C.Coverage + (uint32_t)Y * C.Width, 0, C.Width);
+	for (uint16_t Y = W.Y1; Y < C.Height; ++Y)
+		std::memset(C.Coverage + (uint32_t)Y * C.Width, 0, C.Width);
+	for (uint16_t Y = W.Y0; Y < W.Y1; ++Y)
+	{
+		uint8_t *Row = C.Coverage + (uint32_t)Y * C.Width;
+		std::memset(Row, 0, W.X0);
+		if (W.X1 < C.Width)
+			std::memset(Row + W.X1, 0, (uint32_t)C.Width - W.X1);
+	}
+}
+
 // --- shapes ----------------------------------------------------------------------------------
 //
 // Each shape walks the panel's pixel centres, asks where the centre lies in the shape's own space
@@ -251,34 +398,29 @@ static inline Number RenderPixelCentre(uint16_t Cell)
 }
 
 static inline void RenderMaskRect(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
-								  Number Edge, Number Width, Number Height)
+								  Number Edge, Number Width, Number Height, const RenderWindow &W)
 {
 	const Number HalfX = Width / 2;
 	const Number HalfY = Height / 2;
-	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	for (uint16_t Y = W.Y0; Y < W.Y1; ++Y)
 	{
 		const Number Py = RenderPixelCentre(Y);
-		for (uint16_t X = 0; X < C.Width; ++X)
+		for (uint16_t X = W.X0; X < W.X1; ++X)
 		{
 			const Number Px = RenderPixelCentre(X);
 			const Number Qx = L.A * Px + L.B * Py + L.C;
 			const Number Qy = L.D * Px + L.E * Py + L.F;
 			const Number Dx = abs(Qx) - HalfX;
 			const Number Dy = abs(Qy) - HalfY;
-			const bool Inside = Dx.Value <= 0 && Dy.Value <= 0;
-			Number Distance;
-			if (Inside)
-			{
-				// Nearest edge, positive inward: min(hx - |qx|, hy - |qy|).
-				Distance = -(Dx > Dy ? Dx : Dy);
-			}
-			else
-			{
-				const Number Ox = Dx.Value > 0 ? Dx : Number(0);
-				const Number Oy = Dy.Value > 0 ? Dy : Number(0);
-				Distance = -RenderLength(Ox, Oy);
-			}
-			const uint8_t Shape = RenderShapeCoverage(Inside, Distance * L.Scale, Edge);
+			// Membership first. Inside, the nearest edge is min(hx - |qx|, hy - |qy|) and needs no
+			// root at all; outside, the coverage is 0 whatever the distance would have been, so the
+			// square root an outside cell used to pay for is not computed - and on a panel mostly
+			// made of outside cells that was every root this shape took.
+			uint8_t Shape = 0;
+			if (Dx.Value <= 0 && Dy.Value <= 0)
+				Shape = Edge.Value <= 0
+							? RenderCoverageIncluded
+							: RenderInsideCoverage((-(Dx > Dy ? Dx : Dy)) * L.Scale, Edge);
 			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
 			Pixel = RenderMaskCombine(Pixel, Shape, Op);
 		}
@@ -286,20 +428,23 @@ static inline void RenderMaskRect(RenderCanvas &C, const RenderLocalMap &L, Rend
 }
 
 static inline void RenderMaskEllipse(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
-									 Number Edge, Number RadiusX, Number RadiusY)
+									 Number Edge, Number RadiusX, Number RadiusY,
+									 const RenderWindow &W)
 {
 	if (RadiusX.Value <= 0 || RadiusY.Value <= 0)
 		return;
 	const Number MinRadius = RadiusX < RadiusY ? RadiusX : RadiusY;
-	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	for (uint16_t Y = W.Y0; Y < W.Y1; ++Y)
 	{
 		const Number Py = RenderPixelCentre(Y);
-		for (uint16_t X = 0; X < C.Width; ++X)
+		for (uint16_t X = W.X0; X < W.X1; ++X)
 		{
 			const Number Px = RenderPixelCentre(X);
 			const Number Qx = (L.A * Px + L.B * Py + L.C) / RadiusX;
 			const Number Qy = (L.D * Px + L.E * Py + L.F) / RadiusY;
-			// Normalised radius: 1 exactly on the boundary, so the ramp crosses it at 1.
+			// Normalised radius: 1 exactly on the boundary, so the ramp crosses it at 1. It is also
+			// the membership test, so a cell outside the shape pays for one root and stops there -
+			// its coverage is 0 whatever the distance to the boundary would have been.
 			const Number Radius = RenderLength(Qx, Qy);
 			uint8_t Shape = 0;
 			if (Radius.Value <= Number(1).Value)
@@ -319,7 +464,8 @@ static inline void RenderMaskEllipse(RenderCanvas &C, const RenderLocalMap &L, R
 				const Number Distance = Gradient.Value > 0
 					? ((Number(1) - Radius) * Radius) / Gradient
 					: MinRadius;
-				Shape = RenderShapeCoverage(true, Distance * L.Scale, Edge);
+				Shape = Edge.Value <= 0 ? RenderCoverageIncluded
+										: RenderInsideCoverage(Distance * L.Scale, Edge);
 			}
 			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
 			Pixel = RenderMaskCombine(Pixel, Shape, Op);
@@ -386,26 +532,39 @@ static inline Number RenderSegmentDistance(const uint8_t *Buffer, uint16_t First
 
 static inline void RenderMaskPoly(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
 								  Number Edge, const uint8_t *Buffer, uint16_t FirstWord,
-								  uint16_t Points)
+								  uint16_t Points, const RenderWindow &W)
 {
-	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	for (uint16_t Y = W.Y0; Y < W.Y1; ++Y)
 	{
 		const Number Py = RenderPixelCentre(Y);
-		for (uint16_t X = 0; X < C.Width; ++X)
+		for (uint16_t X = W.X0; X < W.X1; ++X)
 		{
 			const Number Px = RenderPixelCentre(X);
 			const Number Qx = L.A * Px + L.B * Py + L.C;
 			const Number Qy = L.D * Px + L.E * Py + L.F;
+			// Membership first, because it is the cheap half: the winding walk is integer
+			// cross-products, while the distance the ramp needs costs a division and a root per
+			// edge - and an outside cell has coverage 0 without either of them.
 			const bool Inside = RenderPolyWinding(Buffer, FirstWord, Points, Qx, Qy);
-			Number Nearest = 0;
-			for (uint16_t I = 0; I < Points; ++I)
+			uint8_t Shape = 0;
+			if (Inside)
 			{
-				const Number D = RenderSegmentDistance(Buffer, FirstWord, Points, I, Qx, Qy);
-				if (I == 0 || D < Nearest)
-					Nearest = D;
+				if (Edge.Value <= 0)
+				{
+					Shape = RenderCoverageIncluded;
+				}
+				else
+				{
+					Number Nearest = 0;
+					for (uint16_t I = 0; I < Points; ++I)
+					{
+						const Number D = RenderSegmentDistance(Buffer, FirstWord, Points, I, Qx, Qy);
+						if (I == 0 || D < Nearest)
+							Nearest = D;
+					}
+					Shape = RenderInsideCoverage(Nearest * L.Scale, Edge);
+				}
 			}
-			const Number Distance = Inside ? Nearest : -Nearest;
-			const uint8_t Shape = RenderShapeCoverage(Inside, Distance * L.Scale, Edge);
 			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
 			Pixel = RenderMaskCombine(Pixel, Shape, Op);
 		}
@@ -552,12 +711,12 @@ static inline bool RenderCurveNext(RenderCurveWalk &W, Number &FromX, Number &Fr
 
 static inline void RenderMaskCurve(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
 								   Number Edge, const uint8_t *Buffer, uint16_t FirstWord,
-								   uint16_t Points)
+								   uint16_t Points, const RenderWindow &W)
 {
-	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	for (uint16_t Y = W.Y0; Y < W.Y1; ++Y)
 	{
 		const Number Py = RenderPixelCentre(Y);
-		for (uint16_t X = 0; X < C.Width; ++X)
+		for (uint16_t X = W.X0; X < W.X1; ++X)
 		{
 			const Number Px = RenderPixelCentre(X);
 			const Number Qx = L.A * Px + L.B * Py + L.C;
@@ -583,9 +742,13 @@ static inline void RenderMaskCurve(RenderCanvas &C, const RenderLocalMap &L, Ren
 					Any = true;
 				}
 			}
+			// The chain's side and its distance come out of the same walk, so the membership is
+			// free here; the coverage is not, and only an inside cell has any of it.
 			const bool Inside = Side > 0;
-			const uint8_t Shape = RenderShapeCoverage(Inside, (Inside ? Nearest : -Nearest) * L.Scale,
-													  Edge);
+			uint8_t Shape = 0;
+			if (Inside)
+				Shape = Edge.Value <= 0 ? RenderCoverageIncluded
+										: RenderInsideCoverage(Nearest * L.Scale, Edge);
 			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
 			Pixel = RenderMaskCombine(Pixel, Shape, Op);
 		}
@@ -961,7 +1124,12 @@ static inline void RenderMaskHalfPlane(RenderCanvas &C, const RenderLocalMap &L,
 			const Number Px = RenderPixelCentre(X);
 			const Number Qy = L.D * Px + L.E * Py + L.F;
 			const bool Inside = Qy.Value >= 0;
-			const uint8_t Shape = RenderShapeCoverage(Inside, Qy * L.Scale, Edge);
+			// The local y IS the signed distance, so membership and the ramp are the same number:
+			// an outside cell is negative and stops at 0, the band ramps, and only a cell `edge`
+			// or more inside answers 255.
+			const uint8_t Shape = Inside
+				? (Edge.Value <= 0 ? RenderCoverageIncluded : RenderInsideCoverage(Qy * L.Scale, Edge))
+				: 0;
 			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
 			Pixel = RenderMaskCombine(Pixel, Shape, Op);
 		}
@@ -996,11 +1164,24 @@ static inline void RenderMaskParabola(RenderCanvas &C, const RenderLocalMap &L, 
 			const Number Qy = L.D * Px + L.E * Py + L.F;
 			const Number Gap = Qy - K * Qx * Qx;
 			const bool Inside = OpensPositive ? Gap.Value >= 0 : Gap.Value <= 0;
-			Number Distance = Flat ? abs(Qy)
-								   : RenderParabolaNearest(K, Number(0), Pitch, First, Last, Qx, Qy);
-			if (!Inside)
-				Distance = -Distance;
-			const uint8_t Shape = RenderShapeCoverage(Inside, Distance * L.Scale, Edge);
+			// The gap's sign is the membership; the sampled distance is only the ramp's, so a
+			// cell outside the curve (or one inside it with no edge to ramp) never walks the
+			// sampled polyline at all.
+			uint8_t Shape = 0;
+			if (Inside)
+			{
+				if (Edge.Value <= 0)
+				{
+					Shape = RenderCoverageIncluded;
+				}
+				else
+				{
+					const Number Distance = Flat
+						? abs(Qy)
+						: RenderParabolaNearest(K, Number(0), Pitch, First, Last, Qx, Qy);
+					Shape = RenderInsideCoverage(Distance * L.Scale, Edge);
+				}
+			}
 			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
 			Pixel = RenderMaskCombine(Pixel, Shape, Op);
 		}
@@ -1044,15 +1225,30 @@ static inline void RenderMaskDualParabola(RenderCanvas &C, const RenderLocalMap 
 			const Number LeftGap = Qy - K * (Qx + Half) * (Qx + Half);  // apex at -separation/2
 			const bool InRight = OpensPositive ? RightGap.Value >= 0 : RightGap.Value <= 0;
 			const bool InLeft = OpensPositive ? LeftGap.Value >= 0 : LeftGap.Value <= 0;
-			const Number RightDistance = RenderParabolaNearest(K, Half, Pitch, First, Last, Qx, Qy);
-			const Number LeftDistance = RenderParabolaNearest(K, -Half, Pitch, First, Last, Qx, Qy);
-			const Number RightSigned = InRight ? RightDistance : -RightDistance;
-			const Number LeftSigned = InLeft ? LeftDistance : -LeftDistance;
-			// min(-right, -left): positive exactly where neither cup holds the point, and the
-			// near boundary's distance where it does.
-			const Number Distance = -((RightSigned > LeftSigned) ? RightSigned : LeftSigned);
+			// The lens is the region inside neither cup, so two sign tests settle membership; the
+			// sampled distances are the ramp's alone and are taken only for a cell in the lens.
 			const bool Inside = !InRight && !InLeft;
-			const uint8_t Shape = RenderShapeCoverage(Inside, Distance * L.Scale, Edge);
+			uint8_t Shape = 0;
+			if (Inside)
+			{
+				if (Edge.Value <= 0)
+				{
+					Shape = RenderCoverageIncluded;
+				}
+				else
+				{
+					const Number RightDistance =
+						RenderParabolaNearest(K, Half, Pitch, First, Last, Qx, Qy);
+					const Number LeftDistance =
+						RenderParabolaNearest(K, -Half, Pitch, First, Last, Qx, Qy);
+					// min(-right, -left): the near boundary's distance, positive in the lens.
+					const Number RightSigned = -RightDistance;
+					const Number LeftSigned = -LeftDistance;
+					const Number Distance =
+						-((RightSigned > LeftSigned) ? RightSigned : LeftSigned);
+					Shape = RenderInsideCoverage(Distance * L.Scale, Edge);
+				}
+			}
 			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
 			Pixel = RenderMaskCombine(Pixel, Shape, Op);
 		}
@@ -1141,6 +1337,47 @@ static inline void RenderPaintRamp(RenderCanvas &C, const RenderLocalMap &L, uin
 
 // --- dispatch --------------------------------------------------------------------------------
 
+// The extent a shape states for itself, read out of the instruction that carries it: a rectangle's
+// half width and half height, an ellipse's two radii, a polygon's or a chain's own points. These
+// are the shapes whose reach is a bounded box in their own space; the rest - a half plane, a
+// parabola and its dual, an outline band, a points glyph, a noise field - reach the whole panel or
+// an extent only the mask knows, so their extent stays unbounded and they are walked whole.
+static inline void RenderShapeExtent(uint8_t Opcode, const uint8_t *Buffer, uint16_t Operand,
+									 uint16_t Words, RenderExtent &E)
+{
+	if (Opcode == (uint8_t)RenderOpcode::Rect)
+	{
+		const Number HalfX = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8))) / 2;
+		const Number HalfY = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 12))) / 2;
+		RenderExtentAdd(E, -HalfX, -HalfY);
+		RenderExtentAdd(E, -HalfX, HalfY);
+		RenderExtentAdd(E, HalfX, -HalfY);
+		RenderExtentAdd(E, HalfX, HalfY);
+	}
+	else if (Opcode == (uint8_t)RenderOpcode::Ellipse)
+	{
+		const Number RadiusX = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8)));
+		const Number RadiusY = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 12)));
+		RenderExtentAdd(E, -RadiusX, -RadiusY);
+		RenderExtentAdd(E, -RadiusX, RadiusY);
+		RenderExtentAdd(E, RadiusX, -RadiusY);
+		RenderExtentAdd(E, RadiusX, RadiusY);
+	}
+	else if (Opcode == (uint8_t)RenderOpcode::Poly)
+	{
+		const uint16_t Points = (uint16_t)((Words - 2) / 2);
+		for (uint16_t I = 0; I < Points; ++I)
+		{
+			Number X, Y;
+			RenderPolyPoint(Buffer, (uint16_t)(Operand + 8), I, X, Y);
+			RenderExtentAdd(E, X, Y);
+		}
+	}
+	// A Curve states no extent, and that is not an omission: its points bound the boundary, not
+	// the region - an open chain's inside is the whole side of it, which reaches the panel's
+	// edge however short the chain is - so its walk is the panel.
+}
+
 static inline RenderMaskOp RenderMaskOpOf(uint32_t Operand)
 {
 	return (RenderMaskOp)(uint8_t)(Operand & 0xFF);
@@ -1193,23 +1430,40 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 			C.LastShapeOpcode = Opcode;
 			C.LastShapeOffset = Offset;
 			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
+			const uint16_t Words = Buffer[Offset + 1];
+			RenderExtent Extent;
+			RenderShapeExtent(Opcode, Buffer, Operand, Words, Extent);
 			if (Opcode == (uint8_t)RenderOpcode::Rect)
 			{
 				const Number Width = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8)));
 				const Number Height = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 12)));
-				RenderMaskRect(C, Local, Mode, Edge, Width, Height);
+				RenderWindow Window;
+				RenderWindowOf(C, C.Transform, Edge, Extent, Window);
+				RenderMaskClearAway(C, Mode, Window);
+				RenderMaskRect(C, Local, Mode, Edge, Width, Height, Window);
 			}
 			else if (Opcode == (uint8_t)RenderOpcode::Ellipse)
 			{
 				const Number RadiusX = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8)));
 				const Number RadiusY = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 12)));
-				RenderMaskEllipse(C, Local, Mode, Edge, RadiusX, RadiusY);
+				// A radius of nothing is an ellipse that covers nothing AND touches nothing - not
+				// even under Replace, whose empty shape would otherwise clear the mask - so it is
+				// skipped before the walk would have been windowed.
+				if (RadiusX.Value > 0 && RadiusY.Value > 0)
+				{
+					RenderWindow Window;
+					RenderWindowOf(C, C.Transform, Edge, Extent, Window);
+					RenderMaskClearAway(C, Mode, Window);
+					RenderMaskEllipse(C, Local, Mode, Edge, RadiusX, RadiusY, Window);
+				}
 			}
 			else
 			{
-				const uint16_t Words = Buffer[Offset + 1];
 				const uint16_t Points = (uint16_t)((Words - 2) / 2);
-				RenderMaskPoly(C, Local, Mode, Edge, Buffer, (uint16_t)(Operand + 8), Points);
+				RenderWindow Window;
+				RenderWindowOf(C, C.Transform, Edge, Extent, Window);
+				RenderMaskClearAway(C, Mode, Window);
+				RenderMaskPoly(C, Local, Mode, Edge, Buffer, (uint16_t)(Operand + 8), Points, Window);
 			}
 			break;
 		}
@@ -1325,7 +1579,12 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 			C.LastShapeOffset = Offset;
 			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
 			const uint16_t Points = RenderCurvePoints(Buffer[Offset + 1]);
-			RenderMaskCurve(C, Local, Mode, Edge, Buffer, (uint16_t)(Operand + 8), Points);
+			RenderExtent Extent;
+			RenderShapeExtent(Opcode, Buffer, Operand, Buffer[Offset + 1], Extent);
+			RenderWindow Window;
+			RenderWindowOf(C, C.Transform, Edge, Extent, Window);
+			RenderMaskClearAway(C, Mode, Window);
+			RenderMaskCurve(C, Local, Mode, Edge, Buffer, (uint16_t)(Operand + 8), Points, Window);
 			break;
 		}
 		case (uint8_t)RenderOpcode::Nop:
