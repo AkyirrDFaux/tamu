@@ -681,6 +681,15 @@ echo "### native script VM harness (real Load + Tick over eight programs)"
 build_run "script_vm" "script_vm_test.cpp" -DUSE_SCRIPTS -DSTORAGE_FLASH_SIZE=8192 -DSTORAGE_BLOCK_SIZE=256
 echo
 
+# t_536edf39: the four render editing instructions (Script.md, Service 0x9000-0x9300). They are the
+# script machine's, and they reach the render store's four operations by buffer index, handle and
+# operand-word offset - never a byte address. The store and the picture are the real ones
+# (Render/RenderStore.h, Render/RenderRun.h), so a refused edit is checked byte for byte and a
+# write that lands is checked as pixels.
+echo "### native script render editing tests (0x9000-0x9300 over the real store)"
+build_run "script_render" "script_render_test.cpp" -DUSE_SCRIPTS -DSTORAGE_FLASH_SIZE=16384 -DSTORAGE_BLOCK_SIZE=256
+echo
+
 # t_e1a8b109: the script registry became a pointer table (a LoadedScript allocated per loaded
 # slot) instead of a 42,024 B .bss array, and the per-line 4-byte loop stamp became one bit per
 # line. Both are representation-only changes, so nothing else fails if a later edit re-adds a

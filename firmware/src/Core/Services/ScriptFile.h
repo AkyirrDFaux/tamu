@@ -423,6 +423,8 @@ enum ScrOp : uint8_t {
     ScrOpLoadScript = 0x87, ScrOpUnloadScript = 0x88,
     ScrOpStart = 0x89, ScrOpStop = 0x8A, ScrOpPause = 0x8B, ScrOpResume = 0x8C,
     ScrOpError = 0x8D, ScrOpReportInfo = 0x8E,
+    ScrOpRenderRead = 0x90, ScrOpRenderWrite = 0x91, ScrOpRenderPush = 0x92,
+    ScrOpRenderPull = 0x93,
 
     ScrOpDrop = 0xC0, ScrOpPush = 0xC1, ScrOpStore = 0xC2, ScrOpPushConst = 0xC3,
     ScrOpPushImm = 0xC4, ScrOpCopy = 0xC5, ScrOpPushN = 0xC6, ScrOpPullN = 0xC7,
@@ -534,6 +536,14 @@ inline bool ScrOpParamKind(uint8_t Op, ScrParam &Kind) {
         case ScrOpResume: Kind = ScrParamNone; return true;
         case ScrOpError: Kind = ScrParamLiteral; return true;
         case ScrOpReportInfo: Kind = ScrParamNone; return true;
+
+        // The render editing operations (Script.md, the Service rows 0x9000-0x9300): a read, a
+        // write and a pull carry no parameter, and a push carries the instruction's operand-word
+        // count. The buffer index, the handle and the word offset are stack cells, not parameters.
+        case ScrOpRenderRead: Kind = ScrParamNone; return true;
+        case ScrOpRenderWrite: Kind = ScrParamNone; return true;
+        case ScrOpRenderPush: Kind = ScrParamCount; return true;
+        case ScrOpRenderPull: Kind = ScrParamNone; return true;
 
         case ScrOpDrop: Kind = ScrParamNone; return true;
         case ScrOpPush: Kind = ScrParamCell; return true;

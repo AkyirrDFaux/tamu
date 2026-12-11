@@ -326,7 +326,7 @@ static void TestOpcodeCoverage() {
         CHECK_EQ(Accepted, Handled);
         if (Accepted) ++assigned;
     }
-    CHECK_EQ(assigned, 68); // the instruction table's 68 rows (CallLib is the Flow row 0x47)
+    CHECK_EQ(assigned, 72); // the instruction table's 72 rows (CallLib is the Flow row 0x47)
 }
 
 //---- 2. n-ary arithmetic -----------------------------------------------------

@@ -3156,43 +3156,21 @@ the neutral-white rule buys nothing. The rig card decides which, and the driver 
 that measurement rather than with the display block.
 
 
-## Render.md names four script opcodes that Script.md never gave the script machine (2026-12-11, card t_536edf39)
+## Script.md's render rows name a `LINK` fault the fault table does not carry (2026-12-11, card t_536edf39)
 
-`Docs/Services/Render.md:159` says "**Script opcodes `0x8300-0x8303`** are the script machine's,
-not the renderer's: they exist so a script can reach these four". `Docs/Services/Script.md`
-does not carry them, in three separate ways, and the card that would have put `RenderRead`,
-`RenderWrite`, `RenderPush` and `RenderPull` in the VM stopped at its own acceptance gate rather
-than inventing the rows:
+`Docs/Services/Script.md:167-170` (commit `df2322d`) names `LINK` as the fault of `RenderRead`,
+`RenderWrite` and `RenderPush`, and its other fault (`OPERAND` on a push that does not fit) is the
+existing code 3. The fault table (`Script.md:376-386`) defines codes 0-10 and has no `LINK` row, so
+the firmware implements the named fault as code 11 (`SCR_ERR_LINK`,
+`firmware/src/Core/Services/ScriptInterp.h`) - the first free code, chosen because the rows name the
+fault and the machine must fault with a number. The closure is one table row in Script.md, which
+only the parent makes:
 
-1. **No row names them.** The Service rows of Script.md's instruction table run `0x8000` `Log`,
-   `0x8100` `ReadField`, `0x8200` `WriteField`, and then nothing until `0x8400` `Nop`
-   (`Script.md:153-156`). There is no `Render` row in the table and no occurrence of the word
-   anywhere in Script.md.
-2. **`0x8300` is a retired number.** `Script.md:211` assigns Service `0x83` to "The previous state
-   instruction", and `Script.md:109` states that "An opcode number keeps its value reserved when it
-   is retired and is never reused". So the first of the four is not free either.
-3. **`0x8301-0x8303` cannot be opcodes.** `Script.md:91` fixes the opcode word as the opcode byte
-   in bits 15-8 with 0 in bits 7-0, and `ScrOpcodeWordWellFormed` (`Core/Services/ScriptFile.h`)
-   enforces it at load. Measured through the loader's own predicates in a scratch probe built with
-   the suite's flags: `0x8300` well-formed but unassigned;
-   `0x8301`, `0x8302`, `0x8303` not well-formed; `0x8400`, `0x8500`, `0x8600` assigned;
-   `0x8F00` well-formed and unassigned.
+`| 11 | `SCRIPT_ERR_LINK` | The buffer index, the handle or the operand-word offset is not one a render buffer holds, or the handle an instruction was to be inserted behind is not there. |`
 
-The free space in the Service category is bytes `0x8F`-`0x9F` (everything `0x80`-`0x8E` is taken
-or retired, and the category ends at `0x9F`), so the four can be `0x8F00`, `0x9000`, `0x9100`,
-`0x9200`. The rows also have to state the operand shape the card assumes, and `Script.md:91` makes
-that a decision: an instruction is exactly two words, one opcode and one parameter, so three
-operands (buffer index, handle, operand-word offset) cannot be parameters - they are stack cells,
-popped deepest first, and each row's `Pop`/`Push` must say so. The refusals the card wants "by
-name" are three fault codes the fault table (`Script.md:370-382`, codes 0-10) does not have:
-a handle that is not in the buffer, an operand-word offset that leaves its instruction, and a
-push past `RenderMaxBytes`. Proposed: `SCRIPT_ERR_HANDLE` = 11, `SCRIPT_ERR_WORD` = 12,
-`SCRIPT_ERR_RENDER` = 13, each with the offending buffer index and handle in the fault record.
-
-The closure is a Docs edit - `Render.md:159`'s sentence and four rows plus three fault codes in
-`Script.md` - which only the parent makes, after Akyirr approves it. The app's compiler carries no
-entry for these opcodes either (`app/lib/core/script_instructions.dart` stops at `Nop`), so the
-language form is an app-lane card once the numbers exist.
+The app's compiler still carries no entry for the four opcodes
+(`app/lib/core/script_instructions.dart`'s Service rows stop at `ReportInfo`), so the language form
+and the app-lane emission are a card for the app lane, as the card says.
 
 ## The render service has no capability bit (2026-12-11, card t_cb99286d)
 

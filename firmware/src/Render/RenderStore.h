@@ -35,6 +35,7 @@
 #include <cstring>
 
 #include "Core/Functions/Storage.h"
+#include "Core/Services/RenderEdit.h"
 #include "Render/RenderDecode.h"
 
 // The file's own header: a u16 length in front of the bytes it counts.
@@ -528,6 +529,53 @@ public:
 		return true;
 	}
 
+	// Read one operand word of the instruction that carries `Handle`. The word offset counts
+	// 32-bit operands from the first one after the instruction's 4-byte header, so a script never
+	// forms a byte address. An offset at or past the instruction's own operand count is refused
+	// with OffsetPastOperands, naming the handle and the count.
+	bool ReadOperand(uint8_t Index, uint16_t Handle, uint16_t Word, uint32_t *Value,
+					 RenderStoreRefusalInfo &Refusal)
+	{
+		Refusal = RenderStoreRefusalInfo();
+		*Value = 0;
+		uint16_t Start = 0, Words = 0;
+		if (!OperandPlace(Index, Handle, Word, Start, Words, Refusal))
+			return false;
+		*Value = RenderWord(Bytes[Index], (uint16_t)(Start + 4u + 4u * (uint32_t)Word));
+		return true;
+	}
+
+	// Write one operand word of the instruction that carries `Handle`, by the same offset. The
+	// write is ONE operation: the four bytes are stamped, the buffer is decoded again, and the old
+	// word is put back if the stack the write made is not a valid one - so a refused write leaves
+	// the buffer byte for byte as it was (the same guarantee the fragmented service write gives by
+	// staging). A fragmented write already open on this buffer is dropped, because its staged copy
+	// no longer describes the live bytes.
+	bool WriteOperand(uint8_t Index, uint16_t Handle, uint16_t Word, uint32_t Value,
+					  RenderStoreRefusalInfo &Refusal)
+	{
+		Refusal = RenderStoreRefusalInfo();
+		uint16_t Start = 0, Words = 0;
+		if (!OperandPlace(Index, Handle, Word, Start, Words, Refusal))
+			return false;
+		const uint16_t At = (uint16_t)(Start + 4u + 4u * (uint32_t)Word);
+		const uint32_t Old = RenderWord(Bytes[Index], At);
+		Bytes[Index][At + 0] = (uint8_t)(Value & 0xFFu);
+		Bytes[Index][At + 1] = (uint8_t)((Value >> 8) & 0xFFu);
+		Bytes[Index][At + 2] = (uint8_t)((Value >> 16) & 0xFFu);
+		Bytes[Index][At + 3] = (uint8_t)((Value >> 24) & 0xFFu);
+		if (!DecodeLive(Index, Refusal))
+		{
+			Bytes[Index][At + 0] = (uint8_t)(Old & 0xFFu);
+			Bytes[Index][At + 1] = (uint8_t)((Old >> 8) & 0xFFu);
+			Bytes[Index][At + 2] = (uint8_t)((Old >> 16) & 0xFFu);
+			Bytes[Index][At + 3] = (uint8_t)((Old >> 24) & 0xFFu);
+			return RefuseDecode(Refusal, Index);
+		}
+		CancelWrite(Index);
+		return true;
+	}
+
 	// How many instructions a buffer holds - the count List answers beside the length.
 	bool Count(uint8_t Index, uint16_t *Instructions, RenderStoreRefusalInfo &Refusal)
 	{
@@ -658,6 +706,42 @@ public:
 	}
 
 private:
+	// Where one operand word lives: the instruction that carries `Handle` starts at `Start` and
+	// declares `Words` operands. Shared by ReadOperand and WriteOperand so a read and a write accept
+	// exactly the same places, and each refusal names what was wrong: an index with no buffer, a
+	// handle no instruction carries, or a word offset past the instruction's operands.
+	bool OperandPlace(uint8_t Index, uint16_t Handle, uint16_t Word, uint16_t &Start,
+					  uint16_t &Words, RenderStoreRefusalInfo &Refusal)
+	{
+		Start = 0;
+		Words = 0;
+		if (!Exists(Index))
+			return RefuseIndex(Refusal, Index);
+		if (!DecodeLive(Index, Refusal))
+			return false;
+		const int16_t At = FindHandle(Handle);
+		if (At < 0)
+		{
+			Refusal.Reason = RenderStoreRefusal::HandleUnknown;
+			Refusal.Index = Index;
+			Refusal.Handle = Handle;
+			return false;
+		}
+		Start = Table.Entries[At].Offset;
+		Words = Bytes[Index][Start + 1];
+		if (Word >= Words)
+		{
+			Refusal.Reason = RenderStoreRefusal::OffsetPastOperands;
+			Refusal.Index = Index;
+			Refusal.Handle = Handle;
+			Refusal.Offset = (uint32_t)Start + 4u + 4u * (uint32_t)Word;
+			Refusal.Bytes = 4;
+			Refusal.Arg = Words;
+			return false;
+		}
+		return true;
+	}
+
 	static bool RefuseIndex(RenderStoreRefusalInfo &Refusal, uint8_t Index)
 	{
 		Refusal.Reason = RenderStoreRefusal::IndexUnknown;
@@ -845,3 +929,85 @@ private:
 		return true;
 	}
 };
+
+// The four script editing instructions, bound to the store: ScrWorld::Render in
+// Core/Services/ScriptInterp.h. Each is the store operation the doc's rows name, by buffer index,
+// handle and operand-word offset. `Index`, `Handle` and `Word` arrive as cells, so a value the
+// operand's own space cannot hold is refused exactly like one the buffer does not carry - the
+// store is never handed a narrowed value that aliases a different instruction.
+//
+// A refusal's Cause is the instruction table's own name: SCR_RENDER_LINK for an index, handle or
+// offset the buffer does not hold (and for a push whose `behind` handle is not there), and
+// SCR_RENDER_OPERAND when the pushed instruction does not fit the buffer or does not decode. A
+// pull that finds nothing is not a refusal - the row answers 0 and names no fault.
+inline bool RenderEdit(RenderStore &Store, uint8_t Op, uint32_t Index, uint32_t Handle,
+					   uint32_t Word, uint32_t Value, const uint8_t *Instruction, uint16_t Length,
+					   uint32_t *Out, uint8_t &Cause)
+{
+	Cause = SCR_RENDER_OK;
+	*Out = 0;
+	if (Index > 0xFFu)
+	{
+		Cause = SCR_RENDER_LINK; // no buffer can be allocated at a number this wide
+		return false;
+	}
+	const uint8_t Slot = (uint8_t)Index;
+	RenderStoreRefusalInfo Refusal;
+	switch ((ScrRenderOp)Op)
+	{
+	case ScrRenderRead:
+	case ScrRenderWrite:
+		if (Handle > 0xFFFFu || Word > 0xFFFFu)
+		{
+			Cause = SCR_RENDER_LINK;
+			return false;
+		}
+		if ((ScrRenderOp)Op == ScrRenderRead)
+		{
+			if (!Store.ReadOperand(Slot, (uint16_t)Handle, (uint16_t)Word, Out, Refusal))
+			{
+				Cause = SCR_RENDER_LINK;
+				return false;
+			}
+			return true;
+		}
+		if (!Store.WriteOperand(Slot, (uint16_t)Handle, (uint16_t)Word, Value, Refusal))
+		{
+			Cause = SCR_RENDER_LINK;
+			return false;
+		}
+		*Out = 1;
+		return true;
+
+	case ScrRenderPush:
+	{
+		if (Handle > 0xFFFFu)
+		{
+			Cause = SCR_RENDER_LINK;
+			return false;
+		}
+		uint16_t NewHandle = 0;
+		if (!Store.Push(Slot, (uint16_t)Handle, Instruction, Length, &NewHandle, Refusal))
+		{
+			// The `behind` handle is the only shape refusal the fault column calls LINK; a size or
+			// decode refusal is the instruction the buffer cannot take, which is OPERAND.
+			Cause = (Refusal.Reason == RenderStoreRefusal::HandleUnknown)
+						? SCR_RENDER_LINK
+						: SCR_RENDER_OPERAND;
+			return false;
+		}
+		*Out = NewHandle;
+		return true;
+	}
+
+	case ScrRenderPull:
+		if (Handle > 0xFFFFu)
+			return true; // nothing carries that handle, so nothing was removed: answer 0
+		if (!Store.Pull(Slot, (uint16_t)Handle, Refusal))
+			return true; // "0 when the handle was not there" - the row names no fault
+		*Out = 1;
+		return true;
+	}
+	Cause = SCR_RENDER_LINK;
+	return false;
+}
