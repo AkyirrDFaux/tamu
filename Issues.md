@@ -3155,3 +3155,41 @@ and `Docs/Devices.md` names no strip part, so nothing in the tree says whether t
 the neutral-white rule buys nothing. The rig card decides which, and the driver change belongs with
 that measurement rather than with the display block.
 
+
+## Render.md names four script opcodes that Script.md never gave the script machine (2026-12-11, card t_536edf39)
+
+`Docs/Services/Render.md:159` says "**Script opcodes `0x8300-0x8303`** are the script machine's,
+not the renderer's: they exist so a script can reach these four". `Docs/Services/Script.md`
+does not carry them, in three separate ways, and the card that would have put `RenderRead`,
+`RenderWrite`, `RenderPush` and `RenderPull` in the VM stopped at its own acceptance gate rather
+than inventing the rows:
+
+1. **No row names them.** The Service rows of Script.md's instruction table run `0x8000` `Log`,
+   `0x8100` `ReadField`, `0x8200` `WriteField`, and then nothing until `0x8400` `Nop`
+   (`Script.md:153-156`). There is no `Render` row in the table and no occurrence of the word
+   anywhere in Script.md.
+2. **`0x8300` is a retired number.** `Script.md:211` assigns Service `0x83` to "The previous state
+   instruction", and `Script.md:109` states that "An opcode number keeps its value reserved when it
+   is retired and is never reused". So the first of the four is not free either.
+3. **`0x8301-0x8303` cannot be opcodes.** `Script.md:91` fixes the opcode word as the opcode byte
+   in bits 15-8 with 0 in bits 7-0, and `ScrOpcodeWordWellFormed` (`Core/Services/ScriptFile.h`)
+   enforces it at load. Measured through the loader's own predicates in a scratch probe built with
+   the suite's flags: `0x8300` well-formed but unassigned;
+   `0x8301`, `0x8302`, `0x8303` not well-formed; `0x8400`, `0x8500`, `0x8600` assigned;
+   `0x8F00` well-formed and unassigned.
+
+The free space in the Service category is bytes `0x8F`-`0x9F` (everything `0x80`-`0x8E` is taken
+or retired, and the category ends at `0x9F`), so the four can be `0x8F00`, `0x9000`, `0x9100`,
+`0x9200`. The rows also have to state the operand shape the card assumes, and `Script.md:91` makes
+that a decision: an instruction is exactly two words, one opcode and one parameter, so three
+operands (buffer index, handle, operand-word offset) cannot be parameters - they are stack cells,
+popped deepest first, and each row's `Pop`/`Push` must say so. The refusals the card wants "by
+name" are three fault codes the fault table (`Script.md:370-382`, codes 0-10) does not have:
+a handle that is not in the buffer, an operand-word offset that leaves its instruction, and a
+push past `RenderMaxBytes`. Proposed: `SCRIPT_ERR_HANDLE` = 11, `SCRIPT_ERR_WORD` = 12,
+`SCRIPT_ERR_RENDER` = 13, each with the offending buffer index and handle in the fault record.
+
+The closure is a Docs edit - `Render.md:159`'s sentence and four rows plus three fault codes in
+`Script.md` - which only the parent makes, after Akyirr approves it. The app's compiler carries no
+entry for these opcodes either (`app/lib/core/script_instructions.dart` stops at `Nop`), so the
+language form is an app-lane card once the numbers exist.
