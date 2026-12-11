@@ -3113,3 +3113,25 @@ instruction 6, measured with and without the register's type maps). The akyirr s
 every local call there takes at least one parameter - so the parameter path was pinned and the
 empty-frame path was not.
 
+## The Command ID Table has no row for the render service (2026-12-11, card t_6522134f)
+
+`Docs/Services/Render.md:161` says the service's command range "is assigned in Command ID Table",
+but that table stops at Script `0x0500-0x0507`: there is no Render row and no `0x06` block. The
+service is therefore served on the next free block - service type `0x06`, commands
+`0x0600-0x0608` in the doc's table order (List, Read, Write, Push, Pull, Create, Delete, Save,
+Load), `firmware/src/Core/Services/Render.h` - the block the doc's sentence presumes. Nothing
+else claims `0x06`: the script opcodes `0x8300-0x8303` live in a script file's own opcode space,
+not in the command space. Closing it is a Docs edit (the table row
+`| [Render](Services/Render.md) | ... | 0x0600-0x0608 |`), which only the parent makes.
+
+## The render service's Push cannot carry a wide instruction (2026-12-11, card t_6522134f)
+
+The doc's Push carries the instruction inline after 3 bytes of addressing, inside this service's
+32-byte payload budget, so the widest instruction it can express is 28 bytes (6 operand words).
+`Poly` with three points is 8 words (36 bytes) and cannot be pushed at all: the request is
+refused by name (`RequestLong`, 5-byte refusal) rather than split by a second envelope the doc
+does not describe. Every opcode the doc lists fits under 28 bytes except a `Poly` above two
+points, so a stack holding one must be written as a whole buffer (CID 2, which is fragmented) or
+saved and loaded as a `.RD_XX` file. Closing it means the doc stating a Push form that carries a
+fragment index, or a `Poly` point ceiling of two.
+
