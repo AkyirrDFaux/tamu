@@ -105,11 +105,15 @@ static inline bool RenderDecode(const uint8_t *Buffer, uint32_t Given, uint32_t 
 		}
 
 		// The named limits that a decoder can see: a mask edge wider than RenderMaxEdge. mode is
-		// operand word 0 and edge word 1 for Rect, Ellipse, Poly and HalfPlane, so the one check
-		// covers every instruction that carries an edge. Outline's second word is a width, not an
-		// edge - a band wider than the ceiling is a wider band, not a runaway ramp - so it has none.
+		// operand word 0 and edge word 1 for Rect, Ellipse, Poly, HalfPlane, Parabola,
+		// DualParabola and Curve, so the one check covers every instruction that carries an edge.
+		// Outline's second word is a width, not an edge - a band wider than the ceiling is a
+		// wider band, not a runaway ramp - so it has none.
 		if (Opcode == (uint8_t)RenderOpcode::Rect || Opcode == (uint8_t)RenderOpcode::Ellipse ||
-			Opcode == (uint8_t)RenderOpcode::Poly || Opcode == (uint8_t)RenderOpcode::HalfPlane)
+			Opcode == (uint8_t)RenderOpcode::Poly || Opcode == (uint8_t)RenderOpcode::HalfPlane ||
+			Opcode == (uint8_t)RenderOpcode::Parabola ||
+			Opcode == (uint8_t)RenderOpcode::DualParabola ||
+			Opcode == (uint8_t)RenderOpcode::Curve)
 		{
 			const int32_t Edge = (int32_t)RenderWord(Buffer, (uint16_t)(Offset + 8));
 			if (Edge > (RenderMaxEdge << 16))
@@ -117,6 +121,26 @@ static inline bool RenderDecode(const uint8_t *Buffer, uint32_t Given, uint32_t 
 				Refusal.Reason = RenderRefusal::EdgeTooWide;
 				Refusal.Offset = (uint32_t)Offset;
 				Refusal.Edge = Edge;
+				return false;
+			}
+		}
+
+		// A Curve's last point may not be a control point: `kind = 1` states "the control point of
+		// the segment that follows", and the last point has no segment after it. That is the
+		// operand count disagreeing with the opcode's own statement rather than a new refusal -
+		// the count is a whole number of points, but the chain they spell has no end.
+		if (Opcode == (uint8_t)RenderOpcode::Curve)
+		{
+			const uint16_t Points = RenderCurvePoints(Words);
+			// mode and edge are two words, then (x, y, kind) per point: the last point's kind is
+			// at its own word 2.
+			const uint16_t KindOffset = (uint16_t)(Offset + 4 + 8 + 12 * (Points - 1) + 8);
+			if ((RenderWord(Buffer, KindOffset) & 0xFF) == 1)
+			{
+				Refusal.Reason = RenderRefusal::OperandCount;
+				Refusal.Offset = (uint32_t)Offset;
+				Refusal.Opcode = Opcode;
+				Refusal.GotWords = Words;
 				return false;
 			}
 		}

@@ -4,11 +4,10 @@
 // between (Docs/Services/Render.md, "Semantics").
 //
 // Three categories: transformation (Transform, ResetTransform), masking (ResetMask, Rect, Ellipse,
-// Poly, Outline, Points, Noise, HalfPlane) and colouring (Fill, BlendLinear, BlendRadial). The
-// opcodes the doc lists but this phase leaves out (Parabola, DualParabola, Curve, Nop) are not in
-// the dispatch: the decoder refuses them as unknown before execution is reached. The mask set is
-// otherwise complete, so `RenderMaskParabola` (the split HalfPlane is the k = 0 case of) is reached
-// only by the native test that proves the two limits agree.
+// Poly, Curve, Outline, Points, Noise, HalfPlane, Parabola, DualParabola) and colouring (Fill,
+// BlendLinear, BlendRadial), with Nop as the control slot that executes and changes nothing. Every
+// opcode Docs/Services/Render.md lists is in the dispatch, so the decoder refuses only what the
+// doc does not describe.
 //
 // Fixed point throughout: every operand and every intermediate is Q16.16 (Number), the coverage
 // is one byte and the picture is RGBA8888. Nothing here allocates - the RGBA buffer and the
@@ -145,8 +144,8 @@ struct RenderCanvas
 	uint16_t Height = 0;
 	RenderAffine Transform;      // the current transform
 	RenderAffine DisplayOffset;  // where every execution begins and ResetTransform returns
-	// The last Rect/Ellipse/Poly this execution rasterised, which is what Outline reads. Only the
-	// instruction's opcode and its byte offset in the buffer are kept, and the operands are read
+	// The last Rect/Ellipse/Poly/Curve this execution rasterised, which is what Outline reads. Only
+	// the instruction's opcode and its byte offset in the buffer are kept, and the operands are read
 	// back from there when the Outline runs: the band is that shape's own boundary, not a copy of
 	// its numbers, so the two cannot drift apart. 0 (no shape yet) is not an opcode.
 	uint8_t LastShapeOpcode = 0;
@@ -413,6 +412,186 @@ static inline void RenderMaskPoly(RenderCanvas &C, const RenderLocalMap &L, Rend
 	}
 }
 
+// The unsigned distance from a point to a straight edge, in the shape's own units: the
+// perpendicular when the foot of it lies on the edge, the distance to the nearer end when it does
+// not. The foot is tested without dividing - the projection's dot product against the squared
+// length is a sign test - and the perpendicular is a cross product over the edge's length, which is
+// why a horizontal edge's distance is exactly the vertical gap.
+static inline Number RenderEdgeDistance(Number Ax, Number Ay, Number Bx, Number By, Number Px,
+										Number Py)
+{
+	const Number Ex = Bx - Ax;
+	const Number Ey = By - Ay;
+	const Number LengthSq = Ex * Ex + Ey * Ey;
+	if (LengthSq.Value == 0)
+		return RenderLength(Px - Ax, Py - Ay);
+	const Number Along = (Px - Ax) * Ex + (Py - Ay) * Ey;
+	if (Along.Value < 0)
+		return RenderLength(Px - Ax, Py - Ay);
+	if (Along.Value > LengthSq.Value)
+		return RenderLength(Px - Bx, Py - By);
+	Number Cross = Ex * (Py - Ay) - Ey * (Px - Ax);
+	if (Cross.Value < 0)
+		Cross = -Cross;
+	const Number Length = RenderSqrt(LengthSq);
+	return Length.Value > 0 ? Cross / Length : RenderLength(Px - Ax, Py - Ay);
+}
+
+// --- the curve chain ---------------------------------------------------------------------------
+//
+// A Curve is an open quadratic chain: `(x, y, kind)` per point in the shape's own units, with
+// `kind = 1` marking the point as the control point of the segment that follows it - so the chain
+// runs point, [control], point, [control], point ... and stops at the last point rather than
+// closing. Nothing is stored: the chain is read out of the instruction's operands as it is walked,
+// the same way a Poly's points are, so a curve costs no memory on the render path.
+//
+// A quadratic segment is flattened into RenderCurveSteps chords and the distance is measured to
+// those chords - the doc's "measured to the nearest edge segment" - at a step finer than the panel's
+// cell pitch for every panel this tree has (16 cells across, 64 in the harness). The inside is the
+// left of the direction of travel, decided by the same cross product the winding pass calls "to the
+// left of the edge", so a chain and the same chain reversed are the two halves of the panel.
+#define RenderCurveSteps 8
+
+struct RenderCurveWalk
+{
+	const uint8_t *Buffer = nullptr;
+	uint16_t FirstWord = 0; // the first point's x word
+	uint16_t Points = 0;
+	uint16_t Start = 0;     // the point the current segment starts at
+	uint8_t Step = 0;       // the chord within the current segment
+	bool Quadratic = false; // the current segment carries a control point
+	bool Done = true;
+	Number Ax, Ay;          // the segment's start
+	Number Cx, Cy;          // its control point (equal to the end when it has none)
+	Number Bx, By;          // its end
+};
+
+// One point of the chain: its two coordinates and its kind.
+static inline void RenderCurvePoint(const uint8_t *Buffer, uint16_t FirstWord, uint16_t Index,
+									Number &X, Number &Y, uint32_t &Kind)
+{
+	const uint16_t At = (uint16_t)(FirstWord + 12 * Index);
+	X = Number::FromRaw((int32_t)RenderWord(Buffer, At));
+	Y = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(At + 4)));
+	Kind = RenderWord(Buffer, (uint16_t)(At + 8)) & 0xFF;
+}
+
+// The segment that starts at point Start: its end is the next point, unless that point is marked as
+// a control point, in which case it shapes the segment and the end is the point after it.
+static inline void RenderCurveLoad(RenderCurveWalk &W)
+{
+	Number NextX, NextY;
+	uint32_t Kind = 0;
+	RenderCurvePoint(W.Buffer, W.FirstWord, W.Start, W.Ax, W.Ay, Kind);
+	RenderCurvePoint(W.Buffer, W.FirstWord, (uint16_t)(W.Start + 1), NextX, NextY, Kind);
+	W.Bx = NextX;
+	W.By = NextY;
+	W.Cx = NextX;
+	W.Cy = NextY;
+	W.Quadratic = false;
+	if (Kind == 1 && (uint32_t)W.Start + 2 < W.Points)
+	{
+		uint32_t EndKind = 0;
+		RenderCurvePoint(W.Buffer, W.FirstWord, (uint16_t)(W.Start + 2), W.Bx, W.By, EndKind);
+		W.Quadratic = true;
+	}
+	W.Step = 0;
+}
+
+static inline void RenderCurveBegin(RenderCurveWalk &W, const uint8_t *Buffer, uint16_t FirstWord,
+									uint16_t Points)
+{
+	W.Buffer = Buffer;
+	W.FirstWord = FirstWord;
+	W.Points = Points;
+	W.Start = 0;
+	W.Done = Points < 2;
+	if (!W.Done)
+		RenderCurveLoad(W);
+}
+
+// The point at parameter T along the current segment: a straight interpolation when the segment has
+// no control point, and de Casteljau's two interpolations when it has one.
+static inline void RenderCurveAt(const RenderCurveWalk &W, Number T, Number &X, Number &Y)
+{
+	if (!W.Quadratic)
+	{
+		X = W.Ax + (W.Bx - W.Ax) * T;
+		Y = W.Ay + (W.By - W.Ay) * T;
+		return;
+	}
+	const Number Px = W.Ax + (W.Cx - W.Ax) * T;
+	const Number Py = W.Ay + (W.Cy - W.Ay) * T;
+	const Number Qx = W.Cx + (W.Bx - W.Cx) * T;
+	const Number Qy = W.Cy + (W.By - W.Cy) * T;
+	X = Px + (Qx - Px) * T;
+	Y = Py + (Qy - Py) * T;
+}
+
+// The next chord of the chain in the shape's own units; false when the chain has run out.
+static inline bool RenderCurveNext(RenderCurveWalk &W, Number &FromX, Number &FromY, Number &ToX,
+								   Number &ToY)
+{
+	if (W.Done)
+		return false;
+	const Number T0 = Number::FromRaw((int32_t)(((uint32_t)W.Step << 16) / RenderCurveSteps));
+	const Number T1 = Number::FromRaw((int32_t)((((uint32_t)W.Step + 1) << 16) / RenderCurveSteps));
+	RenderCurveAt(W, T0, FromX, FromY);
+	RenderCurveAt(W, T1, ToX, ToY);
+	if (++W.Step >= RenderCurveSteps)
+	{
+		// The segment is flattened: the next one starts where this one ended.
+		W.Start = (uint16_t)(W.Start + (W.Quadratic ? 2 : 1));
+		if ((uint32_t)W.Start + 1 >= W.Points)
+			W.Done = true;
+		else
+			RenderCurveLoad(W);
+	}
+	return true;
+}
+
+static inline void RenderMaskCurve(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
+								   Number Edge, const uint8_t *Buffer, uint16_t FirstWord,
+								   uint16_t Points)
+{
+	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	{
+		const Number Py = RenderPixelCentre(Y);
+		for (uint16_t X = 0; X < C.Width; ++X)
+		{
+			const Number Px = RenderPixelCentre(X);
+			const Number Qx = L.A * Px + L.B * Py + L.C;
+			const Number Qy = L.D * Px + L.E * Py + L.F;
+			RenderCurveWalk Walk;
+			RenderCurveBegin(Walk, Buffer, FirstWord, Points);
+			Number FromX, FromY, ToX, ToY;
+			Number Nearest = 0;
+			int32_t Side = 0;
+			bool Any = false;
+			while (RenderCurveNext(Walk, FromX, FromY, ToX, ToY))
+			{
+				const Number Distance = RenderEdgeDistance(FromX, FromY, ToX, ToY, Qx, Qy);
+				if (!Any || Distance < Nearest)
+				{
+					// The side comes from the nearest chord, and it is the winding pass's own
+					// cross product: (B - A) x (P - A) > 0 is "to the left of the edge".
+					const Number Ex = ToX - FromX;
+					const Number Ey = ToY - FromY;
+					const Number Cross = Ex * (Qy - FromY) - Ey * (Qx - FromX);
+					Side = Cross.Value > 0 ? 1 : (Cross.Value < 0 ? -1 : 0);
+					Nearest = Distance;
+					Any = true;
+				}
+			}
+			const bool Inside = Side > 0;
+			const uint8_t Shape = RenderShapeCoverage(Inside, (Inside ? Nearest : -Nearest) * L.Scale,
+													  Edge);
+			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
+			Pixel = RenderMaskCombine(Pixel, Shape, Op);
+		}
+	}
+}
+
 // --- the rest of the masking category ----------------------------------------------------------
 
 // The boundary distance a band is measured against: how far a point lies from a segment, in the
@@ -464,6 +643,7 @@ static inline void RenderMaskOutline(RenderCanvas &C, const RenderLocalMap &L, R
 	const bool BandExists = ShapeOpcode != 0 && Width.Value > 0;
 	Number HalfX = 0, HalfY = 0, RadiusX = 0, RadiusY = 0, MinRadius = 0;
 	uint16_t Points = 0;
+	bool Chain = false;
 	if (BandExists && ShapeOpcode == (uint8_t)RenderOpcode::Rect)
 	{
 		HalfX = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(ShapeOperand + 8))) / 2;
@@ -481,6 +661,13 @@ static inline void RenderMaskOutline(RenderCanvas &C, const RenderLocalMap &L, R
 	{
 		const uint16_t Words = Buffer[(uint16_t)(ShapeOffset + 1)];
 		Points = (uint16_t)((Words - 2) / 2);
+	}
+	else if (BandExists && ShapeOpcode == (uint8_t)RenderOpcode::Curve)
+	{
+		// A Curve's chain, not a Poly's closed loop: the band follows the same points, but the
+		// last one is not joined to the first.
+		Points = RenderCurvePoints(Buffer[(uint16_t)(ShapeOffset + 1)]);
+		Chain = Points >= 2;
 	}
 
 	for (uint16_t Y = 0; Y < C.Height; ++Y)
@@ -512,6 +699,25 @@ static inline void RenderMaskOutline(RenderCanvas &C, const RenderLocalMap &L, R
 				// The same normalised radius the ellipse itself is filled by: 1 is the boundary.
 				const Number Radius = RenderLength(Qx / RadiusX, Qy / RadiusY);
 				Covered = abs((Number(1) - Radius) * MinRadius).Value <= LocalHalf.Value;
+			}
+			else if (BandExists && Chain)
+			{
+				// The chain's own chords, open: the doc's "Curve then Outline is a curved line of
+				// a stated width".
+				RenderCurveWalk Walk;
+				RenderCurveBegin(Walk, Buffer, (uint16_t)(ShapeOperand + 8), Points);
+				Number FromX, FromY, ToX, ToY, Nearest = 0;
+				bool Any = false;
+				while (RenderCurveNext(Walk, FromX, FromY, ToX, ToY))
+				{
+					const Number D = RenderSegmentSquareDistance(FromX, FromY, ToX, ToY, Qx, Qy);
+					if (!Any || D < Nearest)
+					{
+						Nearest = D;
+						Any = true;
+					}
+				}
+				Covered = Any && Nearest.Value <= LocalHalf.Value;
 			}
 			else if (BandExists && Points != 0)
 			{
@@ -641,13 +847,106 @@ static inline void RenderMaskNoise(RenderCanvas &C, RenderMaskOp Op, uint8_t Kin
 	}
 }
 
-// --- the splitting shapes --------------------------------------------------------------------
+// --- the curved splitters --------------------------------------------------------------------
 //
-// HalfPlane and Parabola are one primitive: the inside is the side the curve opens toward, the
-// concave one, so k = 0 - the parabola flattened to the x axis - is the half plane. HalfPlane
-// carries its own opcode because the common case should not pay for a curvature operand, but the
-// two are written out separately here and the native test compares their coverage pixel for pixel,
-// which is the doc's claim that they "can never disagree about a limit" made measurable.
+// HalfPlane, Parabola and DualParabola are the straight split and its two curved forms: the inside
+// is the side the curve opens toward, the concave one, so k = 0 - the parabola flattened to the x
+// axis - is the half plane. HalfPlane carries its own opcode because the common case should not pay
+// for a curvature operand, but the two are written out separately here and the native test compares
+// their coverage pixel for pixel, which is the doc's claim that they "can never disagree about a
+// limit" made measurable.
+//
+// A parabola has no closed-form distance to its boundary, and the doc says how it is measured
+// instead: "measured against the curve sampled at the panel's cell pitch". The sampling below is
+// one sample per panel cell along the transform's x, which in the shape's own units is a pitch of
+// 1 / L.Scale - L.Scale being what turns a local distance into panel cells - on a grid anchored at
+// the transform's origin, and the boundary is the polyline through those samples: the distance is
+// the nearest point of that polyline, exactly as a Poly's is the nearest of its edges. Both
+// parabola opcodes sample the same way on the same grid, so a pair cannot disagree with the single
+// curve about where a boundary is. k = 0 is the one case with a closed form - the curve is the x
+// axis itself - and it takes it, which is what keeps it equal to HalfPlane to the bit; that is not
+// an approximation being special-cased, it is the limit the doc names.
+
+// One panel cell's worth of sample index, as a Q16.16 coordinate. The shift is done on the raw
+// value so a negative index is spelled out rather than shifted as a negative number.
+static inline Number RenderWhole(int32_t Value)
+{
+	return Number::FromRaw((int32_t)((uint32_t)Value << 16));
+}
+
+// floor(A / B) and ceil(A / B) for B > 0, on values that are already scaled alike: the sample grid
+// is indexed by whole cells, so the ends of the panel's own x range are rounded outward, never
+// toward zero.
+static inline int32_t RenderFloorDiv(int32_t A, int32_t B)
+{
+	const int32_t Quotient = A / B;
+	return (A % B != 0 && A < 0) ? Quotient - 1 : Quotient;
+}
+
+static inline int32_t RenderCeilDiv(int32_t A, int32_t B)
+{
+	const int32_t Quotient = A / B;
+	return (A % B != 0 && A > 0) ? Quotient + 1 : Quotient;
+}
+
+// A ceiling on the sampled walk, not a limit of the format: a panel-sized transform samples about
+// as many chords as the panel is wide, and this only keeps a transform that squashes one axis from
+// turning one instruction into a long walk.
+#define RenderParabolaMaxSamples 96
+
+// The sample grid: the panel's own local x range, one cell further out at each end so that no pixel
+// centre lies past the polyline's ends - its nearest point would then be an endpoint, and the
+// boundary would be the wrong curve.
+static inline void RenderParabolaGrid(const RenderCanvas &C, const RenderLocalMap &L, Number Pitch,
+									  int32_t &First, int32_t &Last)
+{
+	const Number Width = Number::FromRaw((int32_t)((uint32_t)C.Width << 16));
+	const Number Height = Number::FromRaw((int32_t)((uint32_t)C.Height << 16));
+	Number Min = L.C;
+	Number Max = Min;
+	Number X = L.A * Width + L.C;
+	if (X < Min)
+		Min = X;
+	else if (X > Max)
+		Max = X;
+	X = L.B * Height + L.C;
+	if (X < Min)
+		Min = X;
+	else if (X > Max)
+		Max = X;
+	X = L.A * Width + L.B * Height + L.C;
+	if (X < Min)
+		Min = X;
+	else if (X > Max)
+		Max = X;
+	First = RenderFloorDiv(Min.Value, Pitch.Value) - 1;
+	Last = RenderCeilDiv(Max.Value, Pitch.Value) + 1;
+	if (Last - First > RenderParabolaMaxSamples)
+		Last = First + RenderParabolaMaxSamples;
+}
+
+// The nearest point of the parabola y = k * (x - Offset)^2 sampled at the panel's cell pitch: the
+// nearest chord of the polyline through the samples at x = i * Pitch, First..Last. `Offset` is
+// where the curve's apex sits along local x, which is what the dual's two placements differ in;
+// the grid they are sampled on is the same for both.
+static inline Number RenderParabolaNearest(Number K, Number Offset, Number Pitch, int32_t First,
+										   int32_t Last, Number Qx, Number Qy)
+{
+	Number Ax = RenderWhole(First) * Pitch;
+	Number Ay = K * (Ax - Offset) * (Ax - Offset);
+	Number Best = 0;
+	for (int32_t I = First + 1; I <= Last; ++I)
+	{
+		const Number Bx = RenderWhole(I) * Pitch;
+		const Number By = K * (Bx - Offset) * (Bx - Offset);
+		const Number Distance = RenderEdgeDistance(Ax, Ay, Bx, By, Qx, Qy);
+		if (I == First + 1 || Distance < Best)
+			Best = Distance;
+		Ax = Bx;
+		Ay = By;
+	}
+	return Best;
+}
 
 // HalfPlane: everything on the transform's +y side of its x axis. The signed distance is the local
 // y itself, positive inward, so `edge` ramps coverage across the axis and nothing else softens it.
@@ -670,17 +969,23 @@ static inline void RenderMaskHalfPlane(RenderCanvas &C, const RenderLocalMap &L,
 }
 
 // Parabola: y = k * x^2, apex at the transform's origin and axis along its +y, inside the side it
-// opens toward. The signed distance is the vertical gap to the curve divided by the curve's own
-// slope factor sqrt(1 + (2kx)^2) - the perpendicular distance, since the vertical gap alone would
-// understate it away from the apex. At k = 0 the factor is exactly 1 and the signed distance is
-// exactly the local y: HalfPlane, to the bit.
-//
-// 0x18 is not in the dispatch yet (the doc's three curved splitters are a later phase), so nothing
-// but the native test reaches this with a non-zero k; it is written here because HalfPlane's
-// equivalence is only a fact about this function.
+// opens toward. A positive k opens toward +y and a negative one toward -y, so the side is the sign
+// of the gap between the point and the curve, and the distance to the boundary is the sampled one
+// described above. At k = 0 the gap is the local y itself and the distance is the half plane's own,
+// which is what makes the two agree to the bit.
 static inline void RenderMaskParabola(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
 									  Number Edge, Number K)
 {
+	const bool Flat = K.Value == 0;
+	const bool OpensPositive = K.Value >= 0;
+	// A transform whose scale rounds to zero has no pitch to sample at; it covers nothing, the same
+	// way a singular one does. k = 0 needs no pitch, so it never takes this path.
+	if (!Flat && L.Scale.Value <= 0)
+		return;
+	const Number Pitch = Flat ? Number(0) : Number(1) / L.Scale;
+	int32_t First = 0, Last = 0;
+	if (!Flat)
+		RenderParabolaGrid(C, L, Pitch, First, Last);
 	for (uint16_t Y = 0; Y < C.Height; ++Y)
 	{
 		const Number Py = RenderPixelCentre(Y);
@@ -690,9 +995,63 @@ static inline void RenderMaskParabola(RenderCanvas &C, const RenderLocalMap &L, 
 			const Number Qx = L.A * Px + L.B * Py + L.C;
 			const Number Qy = L.D * Px + L.E * Py + L.F;
 			const Number Gap = Qy - K * Qx * Qx;
-			const Number SlopeFactor = RenderSqrt(Number(1) + Number(4) * K * K * Qx * Qx);
-			const bool Inside = Gap.Value >= 0;
-			const Number Distance = SlopeFactor.Value == 0 ? Gap : Gap / SlopeFactor;
+			const bool Inside = OpensPositive ? Gap.Value >= 0 : Gap.Value <= 0;
+			Number Distance = Flat ? abs(Qy)
+								   : RenderParabolaNearest(K, Number(0), Pitch, First, Last, Qx, Qy);
+			if (!Inside)
+				Distance = -Distance;
+			const uint8_t Shape = RenderShapeCoverage(Inside, Distance * L.Scale, Edge);
+			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
+			Pixel = RenderMaskCombine(Pixel, Shape, Op);
+		}
+	}
+}
+
+// DualParabola: that parabola at +separation/2 and its mirror at -separation/2 along the transform's
+// x, and the inside is the lens between them - the region that is inside neither cup, so the
+// distance to its boundary is the nearer of the two (a point leaves the lens by crossing either
+// curve). `Invert` therefore keeps both cups: the two parabolas' own insides are exactly the
+// complement of the lens.
+//
+// separation = 0 is the degenerate case, and it is spelled out rather than approached: the lens
+// between a curve and itself is the curve's own other side, which is not the single parabola's
+// inside, so a zero separation IS the single parabola - the same function over the same canvas, and
+// so the same pixels by construction.
+static inline void RenderMaskDualParabola(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
+										  Number Edge, Number K, Number Separation)
+{
+	if (Separation.Value == 0)
+	{
+		RenderMaskParabola(C, L, Op, Edge, K);
+		return;
+	}
+	const bool OpensPositive = K.Value >= 0;
+	if (L.Scale.Value <= 0)
+		return;
+	const Number Pitch = Number(1) / L.Scale;
+	int32_t First = 0, Last = 0;
+	RenderParabolaGrid(C, L, Pitch, First, Last);
+	const Number Half = Separation / 2;
+	for (uint16_t Y = 0; Y < C.Height; ++Y)
+	{
+		const Number Py = RenderPixelCentre(Y);
+		for (uint16_t X = 0; X < C.Width; ++X)
+		{
+			const Number Px = RenderPixelCentre(X);
+			const Number Qx = L.A * Px + L.B * Py + L.C;
+			const Number Qy = L.D * Px + L.E * Py + L.F;
+			const Number RightGap = Qy - K * (Qx - Half) * (Qx - Half); // apex at +separation/2
+			const Number LeftGap = Qy - K * (Qx + Half) * (Qx + Half);  // apex at -separation/2
+			const bool InRight = OpensPositive ? RightGap.Value >= 0 : RightGap.Value <= 0;
+			const bool InLeft = OpensPositive ? LeftGap.Value >= 0 : LeftGap.Value <= 0;
+			const Number RightDistance = RenderParabolaNearest(K, Half, Pitch, First, Last, Qx, Qy);
+			const Number LeftDistance = RenderParabolaNearest(K, -Half, Pitch, First, Last, Qx, Qy);
+			const Number RightSigned = InRight ? RightDistance : -RightDistance;
+			const Number LeftSigned = InLeft ? LeftDistance : -LeftDistance;
+			// min(-right, -left): positive exactly where neither cup holds the point, and the
+			// near boundary's distance where it does.
+			const Number Distance = -((RightSigned > LeftSigned) ? RightSigned : LeftSigned);
+			const bool Inside = !InRight && !InLeft;
 			const uint8_t Shape = RenderShapeCoverage(Inside, Distance * L.Scale, Edge);
 			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
 			Pixel = RenderMaskCombine(Pixel, Shape, Op);
@@ -915,6 +1274,65 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 			RenderMaskHalfPlane(C, Local, Mode, Edge);
 			break;
 		}
+		case (uint8_t)RenderOpcode::Parabola:
+		{
+			const RenderMaskOp Mode = RenderMaskOpOf(RenderWord(Buffer, Operand));
+			if (Mode == RenderMaskOp::Invert)
+			{
+				RenderMaskInvert(C);
+				break;
+			}
+			RenderLocalMapPrepare(C.Transform, Local);
+			if (!Local.Valid)
+				break;
+			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
+			const Number K = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8)));
+			RenderMaskParabola(C, Local, Mode, Edge, K);
+			break;
+		}
+		case (uint8_t)RenderOpcode::DualParabola:
+		{
+			const RenderMaskOp Mode = RenderMaskOpOf(RenderWord(Buffer, Operand));
+			if (Mode == RenderMaskOp::Invert)
+			{
+				RenderMaskInvert(C);
+				break;
+			}
+			RenderLocalMapPrepare(C.Transform, Local);
+			if (!Local.Valid)
+				break;
+			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
+			const Number K = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8)));
+			const Number Separation =
+				Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 12)));
+			RenderMaskDualParabola(C, Local, Mode, Edge, K, Separation);
+			break;
+		}
+		case (uint8_t)RenderOpcode::Curve:
+		{
+			const RenderMaskOp Mode = RenderMaskOpOf(RenderWord(Buffer, Operand));
+			if (Mode == RenderMaskOp::Invert)
+			{
+				RenderMaskInvert(C);
+				break;
+			}
+			RenderLocalMapPrepare(C.Transform, Local);
+			if (!Local.Valid)
+				break;
+			// The doc's Outline list names Curve beside Rect, Ellipse and Poly, so the chain is
+			// "the last shape" while it is here.
+			C.LastShapeOpcode = Opcode;
+			C.LastShapeOffset = Offset;
+			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
+			const uint16_t Points = RenderCurvePoints(Buffer[Offset + 1]);
+			RenderMaskCurve(C, Local, Mode, Edge, Buffer, (uint16_t)(Operand + 8), Points);
+			break;
+		}
+		case (uint8_t)RenderOpcode::Nop:
+			// The reserved slot: it executes and changes nothing, and it is in the table like any
+			// other instruction, so an editor can turn it into a drawing op by writing its opcode
+			// and operands.
+			break;
 		case (uint8_t)RenderOpcode::Fill:
 			RenderPaintFill(C, RenderWord(Buffer, Operand));
 			break;

@@ -205,6 +205,58 @@ static uint32_t WriteMasks(uint8_t *Out)
 	return W.Len;
 }
 
+// The splitters picture, authored as bytes: a DualParabola lens with an open Curve over it, which
+// is the pair of curved masks the render stack gained last (0x18 Parabola, 0x19 DualParabola,
+// 0x1A Curve, 0x00 Nop). It is the buffer the card renders and looks at:
+//
+//	rows 0..8                 the lens between y = (x -/+ 6)^2 / 4 - the panel's whole upper half,
+//	                          with the two curves dipping to the centre line at x = 2 and x = 14
+//	rows 4..15, its own arc   an open quadratic chain from (-8, 6) through the control point
+//	                          (0, -8) to (8, 6), filled on its left of travel: the rows below it
+//	both                      a Nop in the middle of the buffer, which changes nothing
+static uint32_t WriteSplitters(uint8_t *Out)
+{
+	DemoWriter W;
+	W.Data = Out;
+	// 16: Transform - the frame's origin at the panel's centre.
+	W.Header(0x01, 6, 16);
+	W.Fixed(Fx(1));
+	W.Fixed(0);
+	W.Fixed(Fx(8));
+	W.Fixed(0);
+	W.Fixed(Fx(1));
+	W.Fixed(Fx(8));
+	// 32: DualParabola - y = x^2/4 twice, apexes eight cells either side, covering the lens between.
+	W.Header(0x19, 4, 32);
+	W.Fixed(0);        // mode Replace
+	W.Fixed(Fx(1));    // edge
+	W.Fixed(Fx(1) / 4); // k
+	W.Fixed(Fx(16));   // separation
+	// 48: Fill - the lens, translucent blue.
+	W.Header(0x20, 1, 48);
+	W.U32(0xC0FF0000u);
+	// 56: Nop - the reserved slot, in the middle of the buffer.
+	W.Header(0x00, 0, 56);
+	// 64: Curve - from the bottom-left, through the control point below the centre, to the
+	// bottom-right. (x, y, kind) per point.
+	W.Header(0x1A, 2 + 3 * 3, 64);
+	W.Fixed(0);         // mode Replace
+	W.Fixed(Fx(1));     // edge
+	W.Fixed(Fx(-8));
+	W.Fixed(Fx(6));
+	W.Fixed(0);
+	W.Fixed(0);
+	W.Fixed(Fx(-8));
+	W.Fixed(1);         // kind = 1: a control point for the segment that follows
+	W.Fixed(Fx(8));
+	W.Fixed(Fx(6));
+	W.Fixed(0);
+	// 88: Fill - the chain's own side (the rows below it), translucent green.
+	W.Header(0x20, 1, 88);
+	W.U32(0xC000FF00u);
+	return W.Len;
+}
+
 static bool ReadFile(const char *Path, uint32_t &OutLen)
 {
 	FILE *File = std::fopen(Path, "rb");
@@ -253,10 +305,16 @@ static void PpmPath(const char *BufferPath, char *Out, uint32_t Cap)
 int main(int Argc, char **Argv)
 {
 	if (Argc == 3 && (std::strcmp(Argv[1], "--write-demo") == 0 ||
-					  std::strcmp(Argv[1], "--write-masks") == 0))
+					  std::strcmp(Argv[1], "--write-masks") == 0 ||
+					  std::strcmp(Argv[1], "--write-splitters") == 0))
 	{
-		const bool Masks = std::strcmp(Argv[1], "--write-masks") == 0;
-		const uint32_t Len = Masks ? WriteMasks(SourceBytes) : WriteDemo(SourceBytes);
+		uint32_t Len = 0;
+		if (std::strcmp(Argv[1], "--write-masks") == 0)
+			Len = WriteMasks(SourceBytes);
+		else if (std::strcmp(Argv[1], "--write-splitters") == 0)
+			Len = WriteSplitters(SourceBytes);
+		else
+			Len = WriteDemo(SourceBytes);
 		FILE *File = std::fopen(Argv[2], "wb");
 		if (File == nullptr)
 		{
@@ -278,7 +336,8 @@ int main(int Argc, char **Argv)
 	{
 		std::printf("usage: render_harness <buffer-file> [width] [height]\n"
 					"       render_harness --write-demo <buffer-file>\n"
-					"       render_harness --write-masks <buffer-file>\n");
+					"       render_harness --write-masks <buffer-file>\n"
+					"       render_harness --write-splitters <buffer-file>\n");
 		return 2;
 	}
 

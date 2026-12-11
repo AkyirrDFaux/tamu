@@ -27,12 +27,11 @@
 #define RenderMaxHandles 65535
 #define RenderMaxEdge 4
 
-// Opcodes this phase implements. The doc lists more (Parabola 0x18, DualParabola 0x19, Curve 0x1A,
-// Nop 0x00) and they are deliberately absent: an opcode that is not in this table is unknown and
-// the buffer using it is refused by name, which is the correct behaviour until each one is built.
-// The masking category is otherwise complete.
+// The opcode set of Docs/Services/Render.md. Every opcode the doc lists is here: an opcode that
+// is not in this table is unknown and the buffer using it is refused by name.
 enum class RenderOpcode : uint8_t
 {
+	Nop = 0x00,           // - (a reserved slot a write may turn into a drawing op)
 	Transform = 0x01,     // matrix 2x3 (6 words), composes onto the current transform
 	ResetTransform = 0x02, // -
 	ResetMask = 0x10,     // -
@@ -43,6 +42,9 @@ enum class RenderOpcode : uint8_t
 	Points = 0x15,        // mode, cells (one word per cell, row high byte, column low)
 	Noise = 0x16,         // mode, kind, seed, threshold
 	HalfPlane = 0x17,     // mode, edge - the straight split
+	Parabola = 0x18,      // mode, edge, k - y = k * x^2, apex at the transform origin
+	DualParabola = 0x19,  // mode, edge, k, separation - the lens between two mirrored parabolas
+	Curve = 0x1A,         // mode, edge, (x, y, kind) per point - an open quadratic chain
 	Fill = 0x20,          // rgba8888
 	BlendLinear = 0x21,   // colour A, colour B, extent
 	BlendRadial = 0x22,   // colour A, colour B, extent
@@ -62,30 +64,36 @@ enum class RenderMaskOp : uint8_t
 // Coverage is one byte per pixel and "included everywhere" is the full value.
 #define RenderCoverageIncluded 255
 
-// The operand-word count an opcode states, or RenderArityUnknown when the opcode is not part of
-// this phase. Two opcodes are variable: Poly's count carries its point count and Points' carries
-// its cell count, so a length that is not a whole number of elements disagrees with the opcode
-// like any other.
+// The operand-word count an opcode states, or RenderArityUnknown when the opcode is not one of
+// the doc's. Three opcodes are variable: Poly's count carries its point count, Points' its cell
+// count and Curve's its point count, so a length that is not a whole number of elements disagrees
+// with the opcode like any other.
 #define RenderArityUnknown 0xFFFE
 #define RenderArityVariable 0xFFFF
 static inline uint16_t RenderOperandWords(uint8_t Opcode)
 {
 	switch (Opcode)
 	{
-	case (uint8_t)RenderOpcode::Transform:
-		return 6;
+	case (uint8_t)RenderOpcode::Nop:
 	case (uint8_t)RenderOpcode::ResetTransform:
 	case (uint8_t)RenderOpcode::ResetMask:
 		return 0;
+	case (uint8_t)RenderOpcode::Transform:
+		return 6;
 	case (uint8_t)RenderOpcode::Rect:
 	case (uint8_t)RenderOpcode::Ellipse:
 		return 4;
 	case (uint8_t)RenderOpcode::Poly:
 	case (uint8_t)RenderOpcode::Points:
+	case (uint8_t)RenderOpcode::Curve:
 		return RenderArityVariable;
 	case (uint8_t)RenderOpcode::Outline:
 	case (uint8_t)RenderOpcode::HalfPlane:
 		return 2;
+	case (uint8_t)RenderOpcode::Parabola:
+		return 3;
+	case (uint8_t)RenderOpcode::DualParabola:
+		return 4;
 	case (uint8_t)RenderOpcode::Noise:
 		return 4;
 	case (uint8_t)RenderOpcode::Fill:
@@ -110,13 +118,26 @@ static inline bool RenderPolyWordsValid(uint16_t Words)
 // Whether a variable opcode's declared count is a whole number of its elements. Points is one word
 // of mode followed by one word per cell and states no minimum: a Points naming no cell covers
 // nothing, which is exactly what its count says, so the count is read and never reinterpreted.
+// Curve is mode, edge and then (x, y, kind) per point, so its count is 2 + 3 * points; a chain of
+// a single point has no segment and covers nothing, and that too is what its count says.
 static inline bool RenderVariableWordsValid(uint8_t Opcode, uint16_t Words)
 {
 	if (Opcode == (uint8_t)RenderOpcode::Poly)
 		return RenderPolyWordsValid(Words);
 	if (Opcode == (uint8_t)RenderOpcode::Points)
 		return Words >= 1;
+	if (Opcode == (uint8_t)RenderOpcode::Curve)
+		return Words >= 5 && ((Words - 2) % 3) == 0;
 	return false;
+}
+
+// A Curve's points: how many the operand count carries. A chain's points are `kind = 1` for a
+// control point and anything else for a point the chain passes through, and a control point states
+// the segment that follows it - so a chain whose last point is a control point is a chain with a
+// segment that has no end, which the decoder refuses.
+static inline uint16_t RenderCurvePoints(uint16_t Words)
+{
+	return (uint16_t)((Words - 2) / 3);
 }
 
 // Why a buffer was refused. Each is named in the doc's "Initialisation" paragraph; HandleZero is
@@ -261,6 +282,10 @@ static inline uint32_t RenderRefusalText(const RenderRefusalInfo &Info, char *Ou
 		else if (Info.Opcode == (uint8_t)RenderOpcode::Points)
 		{
 			Text.PutText(" wants 1 + one word per cell, ");
+		}
+		else if (Info.Opcode == (uint8_t)RenderOpcode::Curve)
+		{
+			Text.PutText(" wants 2 + 3 * points words and a last point that is not a control, ");
 		}
 		else
 		{

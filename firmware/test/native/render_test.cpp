@@ -160,6 +160,44 @@ static void HalfPlane(Buf &Out, uint16_t Handle, RenderMaskOp Mode, int32_t Edge
 	Out.Fixed(Edge);
 }
 
+static void Parabola(Buf &Out, uint16_t Handle, RenderMaskOp Mode, int32_t Edge, int32_t K)
+{
+	Out.Header(RenderOpcode::Parabola, 3, Handle);
+	Out.Fixed((int32_t)(uint32_t)Mode);
+	Out.Fixed(Edge);
+	Out.Fixed(K);
+}
+
+static void DualParabola(Buf &Out, uint16_t Handle, RenderMaskOp Mode, int32_t Edge, int32_t K,
+						 int32_t Separation)
+{
+	Out.Header(RenderOpcode::DualParabola, 4, Handle);
+	Out.Fixed((int32_t)(uint32_t)Mode);
+	Out.Fixed(Edge);
+	Out.Fixed(K);
+	Out.Fixed(Separation);
+}
+
+// A chain's points as (x, y, kind) triples, the operands exactly as the format states them.
+static void Curve(Buf &Out, uint16_t Handle, RenderMaskOp Mode, int32_t Edge, const int32_t *Points,
+				  uint16_t Count)
+{
+	Out.Header(RenderOpcode::Curve, (uint8_t)(2 + 3 * Count), Handle);
+	Out.Fixed((int32_t)(uint32_t)Mode);
+	Out.Fixed(Edge);
+	for (uint16_t I = 0; I < Count; ++I)
+	{
+		Out.Fixed(Points[I * 3 + 0]);
+		Out.Fixed(Points[I * 3 + 1]);
+		Out.Fixed(Points[I * 3 + 2]);
+	}
+}
+
+static void Nop(Buf &Out, uint16_t Handle)
+{
+	Out.Header(RenderOpcode::Nop, 0, Handle);
+}
+
 static void Fill(Buf &Out, uint16_t Handle, uint32_t Rgba)
 {
 	Out.Header(RenderOpcode::Fill, 1, Handle);
@@ -356,10 +394,11 @@ static void TestUnknownOpcode()
 	CHECK(Contains(Refused(S), "0x99"));
 	CHECK(Contains(Refused(S), "offset 8"));
 
-	// The same for an opcode the doc lists and this phase does not implement.
+	// The same for an opcode the doc does not list at all: 0x1B is the gap the masking category
+	// leaves before the colouring one.
 	Buf Other;
 	Fill(Other, 16, RedOpaque);
-	Other.Header((RenderOpcode)0x18, 3, 32);
+	Other.Header((RenderOpcode)0x1B, 3, 32);
 	Other.Fixed(0);
 	Other.Fixed(0);
 	Other.Fixed(0);
@@ -367,7 +406,7 @@ static void TestUnknownOpcode()
 	CHECK(!T.Run(Other));
 	CHECK(T.Refusal.Reason == RenderRefusal::UnknownOpcode);
 	std::printf("    %s\n", Refused(T));
-	CHECK(Contains(Refused(T), "0x18"));
+	CHECK(Contains(Refused(T), "0x1B"));
 	CHECK(Contains(Refused(T), "offset 8"));
 }
 
@@ -868,9 +907,9 @@ static void TestNoiseThresholds()
 	CHECK(CoveredCells(H) < PanelPixels);
 }
 
-static void TestHalfPlaneIsParabolaAtZero()
+static void TestParabolaAgreesWithHalfPlane()
 {
-	Case("HalfPlane and Parabola at k = 0 agree pixel for pixel");
+	Case("Parabola at k = 0 agrees with HalfPlane pixel for pixel");
 	// A transform that moves and turns the axis, so the agreement is not a property of the
 	// identity: local (x, y) lands at panel (-y + 2, x + 4), so the local x axis is panel x = 2.
 	Buf Source;
@@ -878,55 +917,347 @@ static void TestHalfPlaneIsParabolaAtZero()
 	Rotate90(Source, 32);
 	Buf Split = Source;
 	HalfPlane(Split, 48, RenderMaskOp::Replace, Fx(2));
+	Buf Flat = Source;
+	Parabola(Flat, 48, RenderMaskOp::Replace, Fx(2), 0);
 
-	Scene S;
+	Scene S, P;
 	CHECK(S.Run(Split));
+	CHECK(P.Run(Flat));
 	CHECK_EQ(S.Cov(0, 0), 191); // 1.5 cells inside the axis, a 2-cell edge: 255 * 1.5 / 2
 	CHECK_EQ(S.Cov(1, 0), 64);  // half a cell inside: 255 * 0.5 / 2
 	CHECK_EQ(S.Cov(2, 0), 0);   // the other side
-	CHECK_EQ(S.Cov(7, 7), 0);
-
-	// The parabola rasteriser over the same canvas state, at k = 0 and the same edge: the doc's
-	// claim is that this is the same mask, so it must be the same bytes.
-	Scene P;
-	CHECK(P.RunCanvas(Source));
-	RenderLocalMap Local;
-	RenderLocalMapPrepare(P.Canvas.Transform, Local);
-	CHECK(Local.Valid);
-	RenderMaskParabola(P.Canvas, Local, RenderMaskOp::Replace, Number::FromRaw(Fx(2)), Number(0));
 	CHECK(memcmp(S.Coverage, P.Coverage, sizeof(S.Coverage)) == 0);
-	uint32_t NonZero = 0;
+
+	// The numbers: how many of the panel's cells agree, over a graded edge as well as a hard one,
+	// so a one-cell error in the distance would be counted.
+	uint32_t Same = 0, Lit = 0;
 	for (uint32_t I = 0; I < PanelPixels; ++I)
-		NonZero += S.Coverage[I] != 0 ? 1 : 0;
-	std::printf("    half plane and parabola k=0: %u of %u cells identical, %u of 64 with coverage\n",
-				(unsigned)PanelPixels, (unsigned)PanelPixels, (unsigned)NonZero);
+	{
+		Same += S.Coverage[I] == P.Coverage[I] ? 1 : 0;
+		Lit += S.Coverage[I] != 0 ? 1 : 0;
+	}
+	std::printf("    k = 0 against HalfPlane: %u of %u cells identical, %u of them with coverage\n",
+				(unsigned)Same, (unsigned)PanelPixels, (unsigned)Lit);
+	CHECK_EQ(Same, PanelPixels);
 }
 
-static void TestCurvedSplittersStillRefused()
+static void TestParabolaOpensTowardItsInside()
 {
-	Case("a buffer that uses Parabola is still refused, and the reason names the opcode and the offset");
-	// The three curved splitters and the control slot: each is a doc opcode this phase does not
-	// implement, so each is refused as unknown, by name, at its own offset.
-	const uint8_t Opcodes[] = {0x18, 0x19, 0x1A, 0x00};
-	const uint8_t Words[] = {3, 4, 4, 0};
-	for (uint8_t I = 0; I < 4; ++I)
+	Case("Parabola opens toward its inside, and Invert takes the other half");
+	// y = x^2 / 4 in the transform's frame, its apex on the panel's centre: a shallow cup opened
+	// toward +y, which is the panel's downward direction - so at the centre column the inside is
+	// everything below the apex, and at the panel's own columns it is only the bottom row, because
+	// the curve has climbed past the rows above it.
+	Buf Source;
+	Translate(Source, 16, Fx(4), Fx(4));
+	Parabola(Source, 32, RenderMaskOp::Replace, 0, Fx(1) / 4);
+	Scene S;
+	CHECK(S.Run(Source));
+	std::printf("    y = x^2/4, row y=4 coverage x=0..7:");
+	for (uint16_t X = 0; X < PanelW; ++X)
+		std::printf(" %u", (unsigned)S.Cov(X, 4));
+	std::printf("\n");
+	CHECK_EQ(S.Cov(4, 4), 255); // half a cell below the apex
+	CHECK_EQ(S.Cov(4, 3), 0);   // half a cell above it: the convex side
+	CHECK_EQ(S.Cov(0, 7), 255); // column 0: the curve is at y = 3.06, so the bottom row is inside
+	CHECK_EQ(S.Cov(0, 6), 0);   // and the row above it is outside
+	CHECK_EQ(S.Cov(3, 4), 255); // one column over, where the curve is still below the row
+	CHECK_EQ(S.Cov(7, 4), 0);   // the panel's own column: the curve is at 3.06 there
+	CHECK_EQ(CoveredCells(S), 20);
+	std::printf("    %u of %u cells covered\n", (unsigned)CoveredCells(S), (unsigned)PanelPixels);
+
+	// Invert flips the finished mask, so it takes the other half: the convex side, plus the mask's
+	// own state before the shape, which here is included everywhere.
+	Buf Flipped;
+	Translate(Flipped, 16, Fx(4), Fx(4));
+	Parabola(Flipped, 32, RenderMaskOp::Replace, 0, Fx(1) / 4);
+	Parabola(Flipped, 48, RenderMaskOp::Invert, 0, 0);
+	Scene T;
+	CHECK(T.Run(Flipped));
+	bool Complement = true;
+	for (uint32_t I = 0; I < PanelPixels; ++I)
+		Complement = Complement && T.Coverage[I] == (uint8_t)(255 - S.Coverage[I]);
+	CHECK(Complement);
+	CHECK_EQ(T.Cov(4, 4), 0);
+	CHECK_EQ(T.Cov(4, 3), 255);
+	CHECK_EQ(CoveredCells(T), PanelPixels - 20);
+}
+
+static void TestDualParabolaAtZeroSeparation()
+{
+	Case("DualParabola at separation 0 agrees with Parabola");
+	// The two curves coincide at separation 0, and the lens between a curve and itself is the
+	// curve's other side - so the degenerate separation is the single parabola, and the two must
+	// be the same bytes. Measured at a hard edge and at two graded ones.
+	const int32_t Edges[] = {0, Fx(1), Fx(2)};
+	for (int32_t Edge : Edges)
 	{
-		Buf Source;
-		Fill(Source, 16, RedOpaque);
-		Source.Header((RenderOpcode)Opcodes[I], Words[I], 32);
-		for (uint8_t W = 0; W < Words[I]; ++W)
-			Source.Fixed(0);
-		Scene S;
-		CHECK(!S.Run(Source));
-		CHECK(S.Refusal.Reason == RenderRefusal::UnknownOpcode);
-		std::printf("    %s\n", Refused(S));
-		char Name[8];
-		std::snprintf(Name, sizeof(Name), "0x%02X", (unsigned)Opcodes[I]);
-		CHECK(Contains(Refused(S), Name));
-		CHECK(Contains(Refused(S), "offset 8"));
-		// A refused buffer is never executed: the picture is the marker, untouched.
-		CHECK_EQ(S.Rgba[0], Scene::Marker);
+		Buf Single;
+		Translate(Single, 16, Fx(4), Fx(4));
+		Parabola(Single, 32, RenderMaskOp::Replace, Edge, Fx(1) / 4);
+		Buf Dual;
+		Translate(Dual, 16, Fx(4), Fx(4));
+		DualParabola(Dual, 32, RenderMaskOp::Replace, Edge, Fx(1) / 4, 0);
+
+		Scene S, D;
+		CHECK(S.Run(Single));
+		CHECK(D.Run(Dual));
+		uint32_t Different = 0;
+		for (uint32_t I = 0; I < PanelPixels; ++I)
+			Different += S.Coverage[I] != D.Coverage[I] ? 1 : 0;
+		std::printf("    edge %d: %u of %u cells differ, %u of them covered\n", (int)Edge,
+					(unsigned)Different, (unsigned)PanelPixels, (unsigned)CoveredCells(S));
+		CHECK_EQ(Different, 0);
+		// The same picture the parabola test measures at the same k: 20 cells, hard edged.
+		if (Edge == 0)
+			CHECK_EQ(CoveredCells(S), 20);
 	}
+}
+
+static void TestDualParabolaKeepsTheLens()
+{
+	Case("DualParabola keeps the lens between the pair, and Invert keeps both cups");
+	// y = x^2/4 twice, apexes two cells either side of the panel's centre, so the pair crosses at
+	// (0, 1) in the transform's frame. The inside is the region inside neither cup - above both
+	// curves - and Invert is exactly the cups' own insides, because the lens and the two cups
+	// partition the panel.
+	Buf Source;
+	Translate(Source, 16, Fx(4), Fx(4));
+	DualParabola(Source, 32, RenderMaskOp::Replace, 0, Fx(1) / 4, Fx(4));
+	Scene S;
+	CHECK(S.Run(Source));
+	for (uint16_t Y = 0; Y < PanelH; ++Y)
+	{
+		std::printf("    the lens, row y=%u coverage x=0..7:", (unsigned)Y);
+		for (uint16_t X = 0; X < PanelW; ++X)
+			std::printf(" %u", (unsigned)S.Cov(X, Y));
+		std::printf("\n");
+	}
+	// Column 0 is 3.5 cells left of the centre: the right-hand curve is 0.5625 there, so the lens
+	// reaches the cell below it (y = 0.5) and stops.
+	CHECK_EQ(S.Cov(0, 4), 255);
+	CHECK_EQ(S.Cov(0, 5), 0);
+	// Column 1 is 2.5 out, where that curve is 0.0625: the lens ends one row higher.
+	CHECK_EQ(S.Cov(1, 3), 255);
+	CHECK_EQ(S.Cov(1, 4), 0);
+	// The panel's own middle column sits over the crossing point at y = 1: the lens reaches down
+	// to it, and the rows below are inside the cups instead.
+	CHECK_EQ(S.Cov(4, 4), 255);
+	CHECK_EQ(S.Cov(4, 5), 0);
+	CHECK_EQ(CoveredCells(S), 36);
+
+	// Invert: the cups. Column 5 is over the right-hand apex (the curve is at 0.0625 there), so
+	// its rows 4..7 are that cup and the lens's own rows are not.
+	Buf Flipped;
+	Translate(Flipped, 16, Fx(4), Fx(4));
+	DualParabola(Flipped, 32, RenderMaskOp::Replace, 0, Fx(1) / 4, Fx(4));
+	DualParabola(Flipped, 48, RenderMaskOp::Invert, 0, 0, 0);
+	Scene T;
+	CHECK(T.Run(Flipped));
+	std::printf("    inverted (the cups), row y=4 coverage x=0..7:");
+	for (uint16_t X = 0; X < PanelW; ++X)
+		std::printf(" %u", (unsigned)T.Cov(X, 4));
+	std::printf("\n");
+	CHECK_EQ(T.Cov(5, 4), 255);
+	CHECK_EQ(T.Cov(5, 7), 255);
+	CHECK_EQ(T.Cov(5, 0), 0);
+	CHECK_EQ(T.Cov(0, 0), 0);   // still the lens above the left-hand curve
+	CHECK_EQ(T.Cov(0, 5), 255); // and the left-hand cup below it
+	CHECK_EQ(CoveredCells(T), PanelPixels - 36);
+}
+
+static void TestCurveInsideIsLeftOfTravel()
+{
+	Case("Curve's inside is to the left of travel, and reversing the chain inverts it");
+	// A straight chain across the panel along the transform's x. Travel is +x and the inside is
+	// the side the winding pass calls "to the left of the edge" - (B - A) x (P - A) > 0 - which
+	// with this panel's y downward is the +y half: the rows below the chain.
+	int32_t Across[] = {Fx(-4), Fx(0), 0, Fx(4), Fx(0), 0};
+	Buf Forward;
+	Translate(Forward, 16, Fx(4), Fx(4));
+	Curve(Forward, 32, RenderMaskOp::Replace, 0, Across, 2);
+	Scene S;
+	CHECK(S.Run(Forward));
+	CHECK_EQ(S.Cov(0, 4), 255);
+	CHECK_EQ(S.Cov(0, 3), 0);
+	CHECK_EQ(S.Cov(7, 7), 255);
+	CHECK_EQ(S.Cov(7, 0), 0);
+	CHECK_EQ(CoveredCells(S), 32); // the lower half
+	std::printf("    the chain at y = 0: %u cells covered, the +y half\n", (unsigned)CoveredCells(S));
+
+	// The same points, reversed: the travel is -x, so the inside is the other half of the panel.
+	int32_t Back[] = {Fx(4), Fx(0), 0, Fx(-4), Fx(0), 0};
+	Buf Reversed;
+	Translate(Reversed, 16, Fx(4), Fx(4));
+	Curve(Reversed, 32, RenderMaskOp::Replace, 0, Back, 2);
+	Scene R;
+	CHECK(R.Run(Reversed));
+	bool Complement = true;
+	for (uint32_t I = 0; I < PanelPixels; ++I)
+		Complement = Complement && R.Coverage[I] == (uint8_t)(255 - S.Coverage[I]);
+	CHECK(Complement);
+	CHECK_EQ(CoveredCells(R), 32);
+	CHECK_EQ(R.Cov(0, 0), 255);
+	CHECK_EQ(R.Cov(0, 7), 0);
+
+	// A quadratic segment, which is what a kind = 1 point is for: start (-4, 3), control (0, -3)
+	// and end (4, 3), so the chain arcs up through the middle of the panel. The control point's
+	// pull is what makes the middle inside: a straight start-to-end chain would sit at y = 3 and
+	// cover one row.
+	int32_t Arc[] = {Fx(-4), Fx(3), 0, Fx(0), Fx(-3), 1, Fx(4), Fx(3), 0};
+	Buf Curved;
+	Translate(Curved, 16, Fx(4), Fx(4));
+	Curve(Curved, 32, RenderMaskOp::Replace, 0, Arc, 3);
+	Scene A;
+	CHECK(A.Run(Curved));
+	std::printf("    the quadratic chain, column x=4 coverage y=0..7:");
+	for (uint16_t Y = 0; Y < PanelH; ++Y)
+		std::printf(" %u", (unsigned)A.Cov(4, Y));
+	std::printf("\n");
+	CHECK_EQ(A.Cov(4, 4), 255); // the panel centre, below the arc's own middle
+	CHECK_EQ(A.Cov(4, 3), 0);   // and above it
+	CHECK_EQ(A.Cov(0, 6), 255); // near the start the arc is at 2.3, so row 6 is below it
+	CHECK_EQ(A.Cov(0, 5), 0);
+	CHECK_EQ(A.Cov(7, 6), 255); // and the far end mirrors it
+	CHECK_EQ(A.Cov(7, 5), 0);
+
+	// The straight chain between the same two ends, for the control point's own contribution.
+	int32_t Flat[] = {Fx(-4), Fx(3), 0, Fx(4), Fx(3), 0};
+	Buf Straight;
+	Translate(Straight, 16, Fx(4), Fx(4));
+	Curve(Straight, 32, RenderMaskOp::Replace, 0, Flat, 2);
+	Scene B;
+	CHECK(B.Run(Straight));
+	CHECK_EQ(B.Cov(4, 4), 0);
+	CHECK_EQ(B.Cov(4, 7), 255);
+}
+
+static void TestCurvePointCounts()
+{
+	Case("a curve with an odd point count is not refused, but a kind = 1 final point is");
+	// Five points, none of them a control point: a polyline. An odd count is a whole number of
+	// points - the chain's length is its operand count, not a pairing - so nothing is refused.
+	int32_t Five[] = {Fx(-4), Fx(-2), 0, Fx(-2), Fx(-1), 0, Fx(0), Fx(0), 0,
+					  Fx(2),  Fx(-1), 0, Fx(4), Fx(-2), 0};
+	Buf Source;
+	Translate(Source, 16, Fx(4), Fx(4));
+	Curve(Source, 32, RenderMaskOp::Replace, 0, Five, 5);
+	Scene S;
+	CHECK(S.Run(Source));
+	CHECK(S.Refusal.Reason == RenderRefusal::None);
+	CHECK_EQ(S.Table.Count, 2);
+	CHECK(CoveredCells(S) > 0);
+	std::printf("    five points (odd): %u cells covered, no refusal\n", (unsigned)CoveredCells(S));
+
+	// Three points with the middle one a control point: also odd, and the control point is part
+	// of the chain's own description rather than a pairing artefact.
+	int32_t Three[] = {Fx(-4), Fx(2), 0, Fx(0), Fx(-2), 1, Fx(4), Fx(2), 0};
+	Buf Control;
+	Translate(Control, 16, Fx(4), Fx(4));
+	Curve(Control, 32, RenderMaskOp::Replace, 0, Three, 3);
+	Scene T;
+	CHECK(T.Run(Control));
+	CHECK(CoveredCells(T) > 0);
+
+	// A kind = 1 last point has no segment to shape: the count is a whole number of points, but
+	// the chain they spell has no end, and the refusal names the curve and the count rule.
+	int32_t Open[] = {Fx(-4), Fx(0), 0, Fx(4), Fx(0), 1};
+	Buf Bad;
+	Curve(Bad, 16, RenderMaskOp::Replace, 0, Open, 2);
+	Scene B;
+	CHECK(!B.Run(Bad));
+	CHECK(B.Refusal.Reason == RenderRefusal::OperandCount);
+	std::printf("    %s\n", Refused(B));
+	CHECK(Contains(Refused(B), "0x1A"));
+	CHECK(Contains(Refused(B), "2 + 3 * points"));
+	CHECK(Contains(Refused(B), "last point that is not a control"));
+	CHECK_EQ(B.Rgba[0], Scene::Marker); // a refused buffer is never executed
+
+	// A count that is not a whole number of points is the same refusal, without the kind rule.
+	Buf Ragged;
+	Ragged.Header(RenderOpcode::Curve, 6, 16);
+	for (uint8_t I = 0; I < 6; ++I)
+		Ragged.Fixed(0);
+	Scene G;
+	CHECK(!G.Run(Ragged));
+	CHECK(G.Refusal.Reason == RenderRefusal::OperandCount);
+	CHECK(Contains(Refused(G), "0x1A"));
+}
+
+static void TestNopChangesNothing()
+{
+	Case("Nop changes nothing: a buffer with and without one renders the same bytes");
+	Buf Plain;
+	Translate(Plain, 16, Fx(4), Fx(4));
+	Rect(Plain, 32, RenderMaskOp::Replace, Fx(1), Fx(4), Fx(4));
+	Fill(Plain, 48, RedOpaque);
+
+	// The same picture with a Nop between the rect and the fill: handle 40 sits between the two,
+	// so it is in the middle of the table as well as of the buffer.
+	Buf WithNop;
+	Translate(WithNop, 16, Fx(4), Fx(4));
+	Rect(WithNop, 32, RenderMaskOp::Replace, Fx(1), Fx(4), Fx(4));
+	Nop(WithNop, 40);
+	Fill(WithNop, 48, RedOpaque);
+
+	Scene A, B;
+	CHECK(A.Run(Plain));
+	CHECK(B.Run(WithNop));
+	CHECK_EQ(B.Table.Count, A.Table.Count + 1);
+	CHECK(memcmp(A.Rgba, B.Rgba, sizeof(A.Rgba)) == 0);
+	CHECK(memcmp(A.Coverage, B.Coverage, sizeof(A.Coverage)) == 0);
+
+	char HashA[65], HashB[65];
+	RenderSha256Hex(A.Rgba, sizeof(A.Rgba), HashA);
+	RenderSha256Hex(B.Rgba, sizeof(B.Rgba), HashB);
+	std::printf("    sha256 without %s\n    sha256 with    %s\n", HashA, HashB);
+	CHECK(strcmp(HashA, HashB) == 0);
+
+	// The reserved slot takes part in the table like any instruction - its own handle, its own
+	// offset, its opcode byte - which is what lets a write turn it into a drawing op later.
+	bool Found = false;
+	for (uint16_t I = 0; I < B.Table.Count; ++I)
+	{
+		if (B.Entries[I].Handle != 40)
+			continue;
+		Found = true;
+		CHECK_EQ(B.Entries[I].Offset, 48); // the transform is 28 bytes, the rect 20
+		CHECK_EQ(WithNop.Data[B.Entries[I].Offset], (uint8_t)RenderOpcode::Nop);
+	}
+	CHECK(Found);
+}
+
+static void TestAllFourNewOpcodes()
+{
+	Case("a buffer that draws with all four new opcodes decodes without a refusal");
+	// All four in one buffer: a Nop slot, a parabola, a dual parabola's lens, and a quadratic
+	// chain, each combining with the mask the way any masking instruction does.
+	int32_t Arc[] = {Fx(-4), Fx(3), 0, Fx(0), Fx(-3), 1, Fx(4), Fx(3), 0};
+	Buf Source;
+	Translate(Source, 16, Fx(4), Fx(4));
+	Nop(Source, 24);
+	Parabola(Source, 32, RenderMaskOp::Replace, Fx(1), Fx(1) / 4);
+	Fill(Source, 40, 0x800000FFu);
+	DualParabola(Source, 48, RenderMaskOp::Add, Fx(1), Fx(1) / 4, Fx(2));
+	Fill(Source, 56, 0x80FFFFFFu);
+	Curve(Source, 64, RenderMaskOp::Add, Fx(1), Arc, 3);
+	Fill(Source, 72, 0x8000FF00u);
+
+	Scene S;
+	CHECK(S.Run(Source));
+	CHECK(S.Refusal.Reason == RenderRefusal::None);
+	CHECK_EQ(S.Table.Count, 8);
+	const uint8_t Opcodes[] = {(uint8_t)RenderOpcode::Nop, (uint8_t)RenderOpcode::Parabola,
+							   (uint8_t)RenderOpcode::DualParabola, (uint8_t)RenderOpcode::Curve};
+	uint8_t Met = 0;
+	for (uint16_t I = 0; I < S.Table.Count; ++I)
+		for (uint8_t O = 0; O < 4; ++O)
+			if (Source.Data[S.Entries[I].Offset] == Opcodes[O])
+				++Met;
+	CHECK_EQ(Met, 4);
+	CHECK(CoveredCells(S) > 0);
+	std::printf("    four opcodes in one buffer: %u instructions in the table, %u cells covered\n",
+				(unsigned)S.Table.Count, (unsigned)CoveredCells(S));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1102,8 +1433,14 @@ int main()
 	TestPointsCountFromHeader();
 	TestNoiseDeterminism();
 	TestNoiseThresholds();
-	TestHalfPlaneIsParabolaAtZero();
-	TestCurvedSplittersStillRefused();
+	TestParabolaAgreesWithHalfPlane();
+	TestParabolaOpensTowardItsInside();
+	TestDualParabolaAtZeroSeparation();
+	TestDualParabolaKeepsTheLens();
+	TestCurveInsideIsLeftOfTravel();
+	TestCurvePointCounts();
+	TestNopChangesNothing();
+	TestAllFourNewOpcodes();
 	// t_6a119144, last so the cases above keep their numbers and their positions.
 	TestGradedEdgeLargerThanPanel();
 	TestEllipseEdgeIsIsotropic();

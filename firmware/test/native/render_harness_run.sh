@@ -62,10 +62,29 @@ if [ ! -s "$MASK_PPM" ]; then
     echo "FAIL: the harness wrote no PPM at $MASK_PPM"
     fail=1
 fi
-# A refusal is a refusal: the harness must name it and write nothing. 0x18 is Parabola, which is a
-# doc opcode this phase still refuses - so this is also the check that refusals still work.
+# The splitters picture: a DualParabola lens with an open Curve over it, and a Nop between them.
+# This is the card's picture - the two curved masks that completed the instruction set.
+SPLITTERS="$OUT/splitters.render"
+"$OUT/render_harness" --write-splitters "$SPLITTERS"
+SPLIT_FIRST=$("$OUT/render_harness" "$SPLITTERS" 16 16)
+SPLIT_SECOND=$("$OUT/render_harness" "$SPLITTERS" 16 16)
+echo "$SPLIT_FIRST"
+SPLIT_SHA=$(printf '%s\n' "$SPLIT_FIRST" | sed -n 's/^sha256 //p')
+SPLIT_SHA_SECOND=$(printf '%s\n' "$SPLIT_SECOND" | sed -n 's/^sha256 //p')
+SPLIT_PPM=$(printf '%s\n' "$SPLIT_FIRST" | sed -n 's/^ppm \([^ ]*\) .*/\1/p')
+if [ -z "$SPLIT_SHA" ] || [ "$SPLIT_SHA" != "$SPLIT_SHA_SECOND" ]; then
+    echo "FAIL: the splitters buffer gave two different pictures ($SPLIT_SHA vs $SPLIT_SHA_SECOND)"
+    fail=1
+fi
+if [ ! -s "$SPLIT_PPM" ]; then
+    echo "FAIL: the harness wrote no PPM at $SPLIT_PPM"
+    fail=1
+fi
+# A refusal is a refusal: the harness must name it and write nothing. 0x1B is not a doc opcode -
+# it is the gap the masking category leaves before the colouring one - so this is also the check
+# that refusals still work now that every opcode the doc lists executes.
 BAD="$OUT/unknown.render"
-printf '\x18\x03\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' > "$BAD"
+printf '\x1B\x03\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' > "$BAD"
 if "$OUT/render_harness" "$BAD" 16 16 > "$OUT/refused.txt" 2>&1; then
     echo "FAIL: a buffer with an unknown opcode was executed instead of refused"
     fail=1
