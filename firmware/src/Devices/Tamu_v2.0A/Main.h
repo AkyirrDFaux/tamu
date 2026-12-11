@@ -83,6 +83,11 @@ extern const DeviceType KDeviceType = DeviceType::Tamu_v2_0A;
 // opens a stream with FLAG_START (Docs/Services/Storage.md at 2c430a5). Stated here so a
 // requester can tell before asking - without the bit it must read from offset 0 with the
 // whole-file request, which this firmware still answers.
+//
+// Render: the render service (0x0600-0x0608, the display's instruction stack) is compiled in by
+// `-D USE_RENDER` in this env, so the device states the bit whenever the service is there - the
+// app asks for it before it reads, writes or restores a `.RD_XX`, and without it every device
+// read as "no render service" (Issues.md: the bit had no firmware side).
 extern const uint32_t KCapabilities = Capabilities::Core |
                                         Capabilities::Node |
                                         Capabilities::DynamicMemory |
@@ -90,7 +95,11 @@ extern const uint32_t KCapabilities = Capabilities::Core |
                                         Capabilities::AppInterface |
                                         Capabilities::SubscriptionRequest |
                                         Capabilities::SubscriptionProvide |
-                                        Capabilities::StorageRange;
+                                        Capabilities::StorageRange
+#ifdef USE_RENDER
+                                        | Capabilities::Render
+#endif
+                                        ;
 
 // Reads the factory MAC from eFuse as the 14-byte serial number (cached).
 //
