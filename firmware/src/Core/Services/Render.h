@@ -97,6 +97,14 @@ public:
 	// name rather than passed on).
 	bool Handle(const PacketFrame &Frame);
 
+	// Boot: every `.RD_XX` on the device is read into the buffer of its index, so the stack each
+	// display draws is a static thing already in place when the boot's last step starts the
+	// scripts (owner rule, 2026-12-11: "the static things have to load always first, scripts go
+	// last"). Returns how many buffers were restored. A file the store refuses is logged in its
+	// own words and leaves NO buffer live at that index - a refused stack is never executed, and
+	// the display draws nothing rather than a stack nobody asked for.
+	uint8_t BootLoad();
+
 private:
 	// Answers FLAG_FAIL with the refusal's wire form, and logs the same refusal as text once.
 	void Fail(const PacketFrame &Frame, uint8_t Cid, const RenderStoreRefusalInfo &Refusal);
@@ -129,6 +137,38 @@ inline void RenderService::Fail(const PacketFrame &Frame, uint8_t Cid,
 	char Text[160];
 	RenderStoreRefusalText(Refusal, Text, sizeof(Text));
 	DeviceLog("RENDER", "cid=%u %s", (unsigned)Cid, Text);
+}
+
+// The boot load (see the declaration): `Load` is the editing form - it reads the file OVER the
+// stack - so a file is first created into an empty buffer and then read into it. A file the store
+// refuses takes the buffer it created with it again, so the index stays free and the device never
+// claims a stack it does not hold; the log line is the store's own refusal text. Only an index
+// whose file is there is created at all: with no `.RD_XX` the buffer stays unused, which is the
+// doc's "a display with no file starts empty and draws nothing".
+inline uint8_t RenderService::BootLoad()
+{
+	uint8_t Restored = 0;
+	for (uint8_t Index = 0; Index < RenderMaxBuffers; ++Index)
+	{
+		char Name[8];
+		RenderStore::FileName(Index, Name);
+		if (Storage.FileExists(Name) == 0xFFFFFFFF)
+			continue;
+		RenderStoreRefusalInfo Refusal;
+		if (!Store.Create(Index, Refusal) || !Store.Load(Index, Refusal))
+		{
+			RenderStoreRefusalInfo Dropped;
+			Store.Delete(Index, Dropped);
+			char Text[160];
+			RenderStoreRefusalText(Refusal, Text, sizeof(Text));
+			DeviceLog("RENDER", "boot load refused: %s", Text);
+			continue;
+		}
+		Restored = (uint8_t)(Restored + 1);
+		DeviceLog("RENDER", "boot load buffer %u: %u B", (unsigned)Index,
+				  (unsigned)Store.Length(Index));
+	}
+	return Restored;
 }
 
 inline bool RenderService::Handle(const PacketFrame &Frame)

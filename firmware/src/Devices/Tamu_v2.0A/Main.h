@@ -315,8 +315,16 @@ if (!AppInterface.Connected) { ESP_LOGI("INIT","b2 backups"); }
     // prime its presence flag after `.SV` has been recalled (Enabled/SSID) and before the loop.
     WifiSettingsInit();
 #endif
-    ResetTraceMark(RESET_TRACE_SITE_SCRIPT, TimeFromBoot());
-ScriptMgmt.BootLoad();     // loads the SCR_XXX files flagged load-on-boot into their declared slots
+    ResetTraceMark(RESET_TRACE_SITE_LAYOUT, TimeFromBoot());
+    // ---- the static loads: the render stacks, then each panel's layout -------------------------
+    // Owner rule (2026-12-11): "the static things have to load always first, scripts go last".
+    // Both of these are static things a script reaches, so both are in place before the script
+    // boot load at the bottom of this task. The render stacks are loaded HERE, from their own
+    // `.RD_XX` files and not left to the app: a script that edits a stack (the xmas clock writes
+    // the root Transform) is started by the same boot, and its first write has to meet the buffer
+    // it edits. A file the store refuses leaves no buffer live and says so (Render.h BootLoad).
+if (!AppInterface.Connected) { ESP_LOGI("INIT","b2a render"); }
+    RenderSvc.BootLoad();
     // Each panel's map comes from the FILE its Layout File Name register names - the same load a
     // register write runs, done once here because the boot recall restores the field but does not
     // re-run its write trigger (owner rule, 2026-11-03: "No layout should be pre-loaded in the
@@ -326,7 +334,6 @@ ScriptMgmt.BootLoad();     // loads the SCR_XXX files flagged load-on-boot into 
     // the result, so a dark panel says why.
     {
         Vysi1Display *Panels[2] = {&Display1, &Display2};
-        ResetTraceMark(RESET_TRACE_SITE_LAYOUT, TimeFromBoot());
         for (uint32_t Panel = 0; Panel < 2; Panel++)
         {
             Vysi1Display &Disp = *Panels[Panel];
@@ -434,6 +441,18 @@ LED.Setup();
     // Re-register the provider side of any restored requester subscriptions now that the net is
     // settled and we have our bus address (the provider table is non-persistent per the docs).
     Subscriptions.ReRegister();
+
+    // ---- scripts last -------------------------------------------------------------------------
+    // Owner rule (2026-12-11): "the static things have to load always first, scripts go last".
+    // Every static thing a script can reach is in place by now - the register recalled from `.SV`
+    // (LoadAllBackups), the files, the render stacks from their `.RD_XX` files, the panel layouts,
+    // and the subscription tables just re-registered - so a run-on-load script's first write cannot
+    // meet a stack that is still on its way in. This order is the fix for the xmas clock's fault 11
+    // (LINK at instruction 117): its first `@r0.16.0 = c` ran before the buffer it edits existed.
+    // A refused write still faults the slot and the fault stays visible - this order keeps a good
+    // script from faulting on a boot; it does not swallow one that would.
+    ResetTraceMark(RESET_TRACE_SITE_SCRIPT, TimeFromBoot());
+    ScriptMgmt.BootLoad();     // loads the SCR_XXX files flagged load-on-boot into their declared slots
 
     // The SNDB lists the net's devices only: local devices with net 0, other cores with
     // their NetID.1. The core does not store itself - the app models the connected core as

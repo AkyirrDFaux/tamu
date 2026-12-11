@@ -71,8 +71,8 @@
 #define RESET_TRACE_SITE_TASK_START 3u  // ApplicationTask is about to be created
 #define RESET_TRACE_SITE_STORAGE 4u     // Storage.Init
 #define RESET_TRACE_SITE_BACKUPS 5u     // LoadAllBackups + the passkey / NVS recalls
-#define RESET_TRACE_SITE_SCRIPT 6u      // Script.BootLoad
-#define RESET_TRACE_SITE_LAYOUT 7u      // the panel layout files are read from storage
+#define RESET_TRACE_SITE_SCRIPT 6u      // Script.BootLoad - the boot's LAST load (scripts go last)
+#define RESET_TRACE_SITE_LAYOUT 7u      // the static file loads: the `.RD_XX` render stacks, then the panel layouts
 #define RESET_TRACE_SITE_APPIF 8u       // AppInterface.Init
 #define RESET_TRACE_SITE_BLE 9u         // AppBLEInit (the NimBLE host task is started here)
 #define RESET_TRACE_SITE_USB 10u        // AppUSBInit / the USB task

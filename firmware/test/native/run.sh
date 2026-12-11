@@ -659,6 +659,44 @@ fi
 fail=$((fail + MGMT_FAIL))
 echo
 
+# t_78bb065e (owner rule, 2026-12-11: "the static things have to load always first, scripts go
+# last"): the boot task must load every static thing a script can reach BEFORE the script boot
+# load starts the first slot, and the render stacks must be loaded from their own `.RD_XX` files
+# rather than left to the app. The xmas clock's first `@r0.16.0 = c` answered LINK (fault 11) at
+# instruction 117 because the buffer it edits was loaded AFTER the slot had already run, and a
+# refused write faults the slot for good - so the order is the fix, not a retry. Asserted on the
+# sources because the sequence lives in the device's own boot task, which no host test builds.
+echo "### source guard: the static loads (register, render stacks, layouts, subscriptions) precede every script"
+BOOT_MAIN="$ROOT/src/Devices/Tamu_v2.0A/Main.h"
+RENDER_H="$ROOT/src/Core/Services/Render.h"
+boot_fail=0
+boot_line() { grep -n -F -m1 -- "$1" "$BOOT_MAIN" | cut -d: -f1 || true; }
+B_REG=$(boot_line 'LoadAllBackups(); // restores')
+B_RENDER=$(boot_line 'RenderSvc.BootLoad();')
+B_LAYOUT=$(boot_line 'const Vysi1LayoutFile::Result Applied = ApplyLayoutFromStorage(Disp);')
+B_SUBS=$(boot_line 'Subscriptions.ReRegister();')
+B_SCRIPT=$(boot_line 'ScriptMgmt.BootLoad();')
+if [ -z "$B_REG" ] || [ -z "$B_RENDER" ] || [ -z "$B_LAYOUT" ] || [ -z "$B_SUBS" ] || [ -z "$B_SCRIPT" ]; then
+    echo "FAIL $BOOT_MAIN: a boot load is gone (register=$B_REG render=$B_RENDER layout=$B_LAYOUT subs=$B_SUBS script=$B_SCRIPT)"
+    boot_fail=1
+elif [ "$B_REG" -ge "$B_RENDER" ] || [ "$B_RENDER" -ge "$B_LAYOUT" ] ||
+     [ "$B_LAYOUT" -ge "$B_SUBS" ] || [ "$B_SUBS" -ge "$B_SCRIPT" ]; then
+    echo "FAIL $BOOT_MAIN: the boot loads are out of order (register=$B_REG render=$B_RENDER layout=$B_LAYOUT subs=$B_SUBS script=$B_SCRIPT) - scripts go last"
+    boot_fail=1
+fi
+# The render stacks are the device's own static load: one `.RD_XX` read per index, and a file the
+# store refuses is logged, never silently dropped (the owner must be able to see a refused stack).
+if [ "$(grep -c 'inline uint8_t RenderService::BootLoad()' "$RENDER_H")" != 1 ] ||
+   ! grep -q 'RenderStore::FileName(Index, Name)' "$RENDER_H" ||
+   ! grep -q 'Store.Load(Index, Refusal)' "$RENDER_H" ||
+   ! grep -q 'boot load refused' "$RENDER_H"; then
+    echo "FAIL $RENDER_H: the boot load must read each .RD_XX through the store's Load and name a refusal in the log"
+    boot_fail=1
+fi
+[ $boot_fail = 0 ] && echo "PASS: the register, the render stacks, the layouts and the subscriptions are loaded before the script boot load"
+fail=$((fail + boot_fail))
+echo
+
 # t_5fa3b72f: the golden corpus (firmware/test/corpus/) - hand-assembled SCR_XXX images with their
 # starting cells, fields and expected final cells/stack/state/log. This is the harness the app's
 # Dart test reads too; test/corpus/README.md states the schema. t_c8c7c154: images that link a
