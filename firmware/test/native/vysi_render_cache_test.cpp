@@ -224,6 +224,29 @@ int main() {
     CHECK(!SlotPoisoned(Observed, 1));
     std::printf("pass E: layout load -> every mask rebuilt\n");
 
+    // ---- pass F: a write THROUGH THE RESOLVED ADDRESS - the way a script's WriteField moves a
+    // part (one copy into the field's own bytes, Core/Services/ScriptInterp.h ScrOpWriteField).
+    // Nothing bumps the block's Generation on that path, so the part's CONTENT is the only thing
+    // that moved. The mask must be rebuilt anyway: a cache keyed on the generation alone would
+    // draw a still picture while the block's values changed.
+    Frames.Render();
+    ColourClass BeforeF[146];
+    SaveFrame(Frames, BeforeF);
+    KeyResult Addr = Block.GetKey(1, (uint8_t)GeometryKey::Size);
+    CHECK(Addr.DataPtr != nullptr);
+    CHECK_EQ(Addr.Meta.Size, sizeof(Number));
+    const uint32_t GenBeforeF = Block.Generation;
+    Number Shrunk = Number(2);
+    memcpy(Addr.DataPtr, &Shrunk, sizeof(Shrunk)); // ScrBytesFromCells' shape: a raw copy
+    CHECK_EQ(Block.Generation, GenBeforeF);        // the aliased write bumps nothing
+    PoisonSlots(Observed);
+    Observed.Render();
+    CHECK(!SlotPoisoned(Observed, 1)); // the part whose bytes moved was rebuilt
+    CHECK(SlotPoisoned(Observed, 0));  // ... and only that part
+    Frames.Render();
+    CHECK(!BufferEqual(Frames, BeforeF)); // the frame the panel gets really did change
+    std::printf("pass F: a write through the resolved address -> that part rebuilt, frame changed\n");
+
     Block.Release();
 
     std::printf("%d checks, %d failures\n", checks, failures);

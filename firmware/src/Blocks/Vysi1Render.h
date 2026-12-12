@@ -422,62 +422,62 @@ inline void Vysi1Display::Render()
             if (Off.Data[i].Value != CacheOffset[i]) { OffsetChanged = true; break; }
 
         // What a scene change (a layout load, a different render block, an Offset write) does: every
-        // part's mask depends on the shared transform, so all of them are rebuilt. A write to the
-        // block only invalidates the parts whose own dictionary content moved - the stamp below.
+        // part's mask depends on the shared transform, so all of them are rebuilt.
         const bool SceneChanged = !CacheValid || Block != CacheBlockPtr || OffsetChanged ||
                                   LayoutGen != CacheLayoutGen;
-        const bool BlockChanged = Block->Generation != CacheBlockGen;
-
-        if (SceneChanged || BlockChanged)
+        if (SceneChanged)
         {
             for (int i = 0; i < 6; i++)
                 CacheOffset[i] = Off.Data[i].Value;
             CacheBlockPtr = Block;
-            CacheBlockGen = Block->Generation;
             CacheLayoutGen = LayoutGen;
             CacheValid = true;
+        }
 
-            // Collect the block's distinct field indexes (the render "parts") and classify each once;
-            // the per-frame pass below reuses this instead of re-reading the type. `Listed` is the
-            // CEILING wide (the same bound EnsureFields refused above), not a cap on the picture: the
-            // count it returns is the slot count the arrays were fitted for, so nothing is cut off.
-            uint8_t Listed[MaxFields];
-            const uint16_t Count = (uint16_t)Block->ListFields(Listed, MaxFields);
-            if (Count > MaxFields)
-                return; // unreachable: EnsureFields fitted the slots to this block's count
+        // The parts are compared EVERY frame, on their own content stamp - never on the block's
+        // Generation. A script's WriteField stores into the field's own bytes through the address
+        // the loader resolved (Core/Services/ScriptInterp.h ScrOpWriteField: one copy into
+        // LinkAddr[i], no SetEntry), so nothing about the block moves for it; a generation-gated
+        // check never runs and the panel draws one cached canvas while the block's values change
+        // under it (t_22f04149, 2026-12-12). What a frame pays for comparing instead is ListFields
+        // over the block's table plus one FNV pass over each geometry part's few dozen bytes -
+        // against that part's whole per-LED shape pass, which is what a rebuild costs.
+        uint8_t Listed[MaxFields];
+        const uint16_t Count = (uint16_t)Block->ListFields(Listed, MaxFields);
+        if (Count > MaxFields)
+            return; // unreachable: EnsureFields fitted the slots to this block's count
 
-            // A field list whose slots kept their field index lets each part keep its cached mask.
-            // A part added or removed shifts the slots, so every mask is rebuilt for that pass.
-            bool SlotsKept = !SceneChanged && Count == CachedFieldCount;
-            for (uint16_t Fi = 0; SlotsKept && Fi < Count; Fi++)
-                if (CachedFields[Fi] != Listed[Fi]) SlotsKept = false;
+        // A field list whose slots kept their field index lets each part keep its cached mask.
+        // A part added or removed shifts the slots, so every mask is rebuilt for that pass.
+        bool SlotsKept = !SceneChanged && Count == CachedFieldCount;
+        for (uint16_t Fi = 0; SlotsKept && Fi < Count; Fi++)
+            if (CachedFields[Fi] != Listed[Fi]) SlotsKept = false;
 
-            for (uint16_t Fi = 0; Fi < Count; Fi++)
+        for (uint16_t Fi = 0; Fi < Count; Fi++)
+        {
+            const uint8_t Field = Listed[Fi];
+            CachedFields[Fi] = Field;
+            uint16_t TypeId = ValueInfoType(Block->GetKey(Field, 0).Meta.Type);
+            if (TypeId == (uint16_t)DataType::Geometry)
             {
-                const uint8_t Field = Listed[Fi];
-                CachedFields[Fi] = Field;
-                uint16_t TypeId = ValueInfoType(Block->GetKey(Field, 0).Meta.Type);
-                if (TypeId == (uint16_t)DataType::Geometry)
+                CachedFieldKind[Fi] = 1;
+                const uint32_t Stamp = FieldStamp(Block, Field);
+                if (!SlotsKept || Stamp != CachedFieldStamp[Fi])
                 {
-                    CachedFieldKind[Fi] = 1;
-                    const uint32_t Stamp = FieldStamp(Block, Field);
-                    if (!SlotsKept || Stamp != CachedFieldStamp[Fi])
-                    {
-                        RenderGeometryField(Block, Field, Fi);
-                        CachedFieldStamp[Fi] = Stamp;
-                        CachedFieldOp[Fi] = (uint8_t)Block->GetKeyValue<GeometryOperation>(
-                            Field, (uint8_t)GeometryKey::Operation, DataType::Enum,
-                            GeometryOperation::Replace);
-                    }
-                }
-                else
-                {
-                    CachedFieldKind[Fi] = (TypeId == (uint16_t)DataType::Texture) ? 2 : 0;
-                    CachedFieldStamp[Fi] = 0; // not a cached mask: nothing to compare
+                    RenderGeometryField(Block, Field, Fi);
+                    CachedFieldStamp[Fi] = Stamp;
+                    CachedFieldOp[Fi] = (uint8_t)Block->GetKeyValue<GeometryOperation>(
+                        Field, (uint8_t)GeometryKey::Operation, DataType::Enum,
+                        GeometryOperation::Replace);
                 }
             }
-            CachedFieldCount = Count;
+            else
+            {
+                CachedFieldKind[Fi] = (TypeId == (uint16_t)DataType::Texture) ? 2 : 0;
+                CachedFieldStamp[Fi] = 0; // not a cached mask: nothing to compare
+            }
         }
+        CachedFieldCount = Count;
     }
 
     // Textures apply into the LED buffer ("texture always clears the buffer and

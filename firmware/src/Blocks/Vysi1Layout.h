@@ -230,13 +230,14 @@ public:
     uint32_t LayoutGen = 0;
 
     DynamicBlockDescriptor *CacheBlockPtr = nullptr;
-    uint32_t CacheBlockGen = 0xFFFFFFFF;
     int32_t CacheOffset[6] = {0, 0, 0, 0, 0, 0};
     uint32_t CacheLayoutGen = 0xFFFFFFFF;
     bool CacheValid = false;
 
-    // Per-frame field classification, cached alongside the geometry mask and recomputed
-    // only when the block/offset/layout changes. Kind: 1 = geometry, 2 = texture, 0 = other.
+    // Per-frame field classification, rebuilt every frame alongside the geometry masks: a part's
+    // mask is recomputed only when its own stamp moved, but WHICH parts exist is read from the
+    // block each frame (a write through a resolved address moves no generation to gate that on).
+    // Kind: 1 = geometry, 2 = texture, 0 = other.
     // The arrays hold SlotCapacity entries - the count the render block reported when the panel's
     // block was carved - so they are exactly as long as the picture is.
     uint8_t *CachedFields = nullptr;    // slot -> the block's field index
