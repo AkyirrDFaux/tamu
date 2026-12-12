@@ -3113,3 +3113,25 @@ instruction 6, measured with and without the register's type maps). The akyirr s
 every local call there takes at least one parameter - so the parameter path was pinned and the
 empty-frame path was not.
 
+## E103 The stamp is a per-tree counter, so two trees on one baseline can mint the same version for different code (2026-12-12, card t_6c3b7cd5)
+
+`scripts/version.py` mints `YY.MM.DD.II` from a content hash, but the ITERATION is a counter seeded
+from the `version.json` committed in that tree: the first content change of a day mints iteration 1,
+whatever the content. Two worktrees branching from the same commit therefore both mint
+`26.12.12.1` for different code, each storing the correct hash - and the device reports only the
+stamp, so the register cannot tell the two images apart. Measured on master while reviewing
+`t_22f04149`: the pre-fix build in `.tmp/master-check` (@6b23767, old `Blocks/Vysi1Render.h`, hash
+`b799505b...`) and the fixed build in `.tmp/master-fix` (@53795ec, `0fc20502...`) both minted and
+reported `26.12.12.1` (`0x358C0001`), and flashing the fix moved nothing in the System block.
+
+The collision is not `Blocks` going unhashed - both trees' root lists already carried
+`firmware/src/Blocks`, and a one-line comment appended to `Blocks/Vysi1Gamma.h` moves the stamp
+with a rebuild (12.1 -> 12.2, `pio run` recompiling the component). What the same card did fix is
+the shape of the blind spot that `t_2b56b62c` found: `firmware/test/native/version_roots_guard.py`
+now derives the ESP-IDF image's source set from `src/CMakeLists.txt`'s glob minus its filters and
+fails when any of it is outside the target's hash (a header-only directory like `Render/` included),
+and Tamu_v2_0A hashes `firmware/dependencies.lock`, the only tracked description of the resolved
+(gitignored) `managed_components/`. Closing the rest means making the iteration content-derived (a
+hash prefix, losing "the iteration grows within a day") or giving the System block a hash field the
+app can read: today the hash lives only in `version.json`, on the build host, never on the device.
+

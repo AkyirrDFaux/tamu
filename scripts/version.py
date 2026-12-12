@@ -11,6 +11,17 @@ For firmware targets the shared `firmware/platformio.ini` is not hashed wholesal
 `[env]` section, the target's `[env:<name>]` section and the sections it extends, so editing an
 unrelated env (or the bootloader env) does not mint a version for this target.
 
+A target's `roots` must cover every directory whose content can reach that target's image, and
+`files` every single file that does. The hash is deliberately an over-approximation at directory
+granularity (a root is hashed whole, even where `#ifdef`s keep some of it out of a given build):
+a stamp that changes without an image change is harmless, while a stamp that stays the same across
+an image change is the bug this rule exists to prevent. Derive the roots from the build's own
+inputs - `src/CMakeLists.txt`'s source glob for the ESP-IDF targets, `build_src_filter` plus the
+include graph for the PlatformIO ones - never from the directory list alone. `Blocks/` and
+`Render/` are header-only and arrive through the include graph, so "no .cpp here" does not mean
+"not shipped". `test/native/version_roots_guard.py` fails a build-free check when a root or file
+that the build compiles is missing here, so the missing root is a red test, not a silent stamp.
+
 The version is the documented System-block shape YY:MM:DD:II (7 year + 4 month + 5 day + 16
 iteration bits; the same shape the firmware packs in Core/Services/RegisterRead.h). The state
 lives in `version.json` at the repo root: it is tracked in git and mutated in place on every
@@ -61,6 +72,12 @@ TARGETS = {
             "firmware/partitions.csv",
             "firmware/src/idf_component.yml",
             "firmware/sdkconfig.Tamu_v2_0A",
+            # `idf_component.yml` asks for ranges (h2zero/esp-nimble-cpp "^2.3.4"), so the
+            # resolved component - its content_hash included - is what this lock pins. The
+            # component's sources live in the gitignored managed_components/, i.e. they reach the
+            # image without being in the tree at all; the lock is the only tracked description of
+            # them, so a dependency bump moves the stamp too (t_6c3b7cd5).
+            "firmware/dependencies.lock",
         ],
         "exclude": [],
         "platformio_env": "Tamu_v2_0A",

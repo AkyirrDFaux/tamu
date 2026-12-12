@@ -2478,6 +2478,25 @@ if ! python3 "$ROOT/test/native/rtc_window_guard.py"; then
 fi
 echo
 
+# t_6c3b7cd5: a version stamp that ignores a directory is a firmware change that flashes
+# invisibly - the System block keeps reporting the old version, so the panel can carry a fix that
+# nothing distinguishes from the bug it fixes (t_22f04149 shipped exactly that: two source states,
+# one stamp, 26.12.12.1). version_roots_guard.py derives the ESP-IDF image's source set from
+# src/CMakeLists.txt's `GLOB_RECURSE src/*.*` minus its `EXCLUDE REGEX` filters, so a header-only
+# directory that reaches the image through the include graph alone (Blocks/, and Render/ on
+# render-stack) is checked as well, and requires the resolved component-manager dependency
+# (managed_components/ is gitignored, so nothing in the tree describes it) to be pinned by a
+# hashed firmware/dependencies.lock. A root or file that names nothing is refused too, so a
+# directory another branch owns cannot stand in as "covered" with a dead entry.
+# RED: with a firmware/src/Render/BusStat.h in the tree it fails with
+# `FAIL Tamu_v2_0A: firmware/src/Render/BusStat.h is compiled into the image ... but the target
+# does not hash it`; RED before its own fix, Tamu_v2_0A did not hash firmware/dependencies.lock.
+echo "### guard: every source file that reaches a versioned image is in that target's version hash"
+if ! python3 "$ROOT/test/native/version_roots_guard.py"; then
+    fail=$((fail + 1))
+fi
+echo
+
 # t_1381f097: the rail flags are computed in each device's sample loop (which pulls the chip
 # header and the block instances, so the host cannot link it). The predicate and the block layout
 # are covered by meas_rail_test.cpp; what remains is the WIRING, asserted on the source itself:
