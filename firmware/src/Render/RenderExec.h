@@ -85,13 +85,59 @@ static inline uint32_t RenderIsqrt64(uint64_t Value)
 	return (uint32_t)Result;
 }
 
+// floor(sqrt(sqrt)) for a 32-bit integer X: floor(sqrt(X)).
+static inline uint32_t RenderIsqrt32(uint32_t X)
+{
+	uint32_t Rem = X;
+	uint32_t Root = 0;
+	uint32_t Bit = (uint32_t)1 << 30;
+	while (Bit > Rem)
+		Bit >>= 2;
+	while (Bit != 0)
+	{
+		if (Rem >= Root + Bit)
+		{
+			Rem -= Root + Bit;
+			Root = (Root >> 1) + Bit;
+		}
+		else
+		{
+			Root >>= 1;
+		}
+		Bit >>= 2;
+	}
+	return Root;
+}
+
+// floor(sqrt((uint64_t)X << 16)) for a 32-bit X, exact: the low 8 bits of the root on top of
+// floor(sqrt(X)) << 8, settled by eight square comparisons. Bit for bit the same answer as
+// RenderIsqrt64 of the shifted value, at about a quarter of the cycles on a 32-bit target.
+static inline uint32_t RenderSqrtShift16(uint32_t X)
+{
+	if (X == 0)
+		return 0;
+	const uint32_t Y = RenderIsqrt32(X);
+	const uint32_t Hi = Y << 8;
+	const uint64_t Target = (uint64_t)X << 16;
+	uint32_t Lo = 0, Step = 128;
+	while (Step != 0)
+	{
+		const uint32_t Mid = Lo + Step;
+		const uint64_t S = (uint64_t)(Hi + Mid) * (uint64_t)(Hi + Mid);
+		if (S <= Target)
+			Lo = Mid;
+		Step >>= 1;
+	}
+	return Hi + Lo;
+}
+
 // sqrt of a Q16.16 value, in Q16.16. Negative input is 0 (there is no distance to take).
 static inline Number RenderSqrt(Number Value)
 {
 	if (Value.Value <= 0)
 		return Number(0);
 	// Value = v * 2^16, so sqrt(Value * 2^16) = sqrt(v) * 2^16.
-	return Number::FromRaw((int32_t)RenderIsqrt64((uint64_t)(uint32_t)Value.Value << 16));
+	return Number::FromRaw((int32_t)RenderSqrtShift16((uint32_t)Value.Value));
 }
 
 static inline Number RenderLength(Number X, Number Y)
@@ -105,18 +151,42 @@ static inline void RenderLocalMapPrepare(const RenderAffine &M, RenderLocalMap &
 	const Number Det = M.M00 * M.M11 - M.M01 * M.M10;
 	if (Det.Value == 0)
 		return;
-	const Number A = M.M11 / Det;
-	const Number B = -M.M01 / Det;
-	const Number D = -M.M10 / Det;
-	const Number E = M.M00 / Det;
+	// A unit determinant is the common case for the composed rotations/reflections in a
+	// picture: dividing by +-1.0 in 16.16 is an exact sign change, so the four 64-bit
+	// divisions (and the root of |det|, which is exactly 1.0) are skipped. Same values.
+	Number A, B, D, E, Scale;
+	if (Det.Value == 65536)
+	{
+		A = M.M11;
+		B = -M.M01;
+		D = -M.M10;
+		E = M.M00;
+		Scale = Number::FromRaw(65536);
+	}
+	else if (Det.Value == -65536)
+	{
+		A = -M.M11;
+		B = M.M01;
+		D = M.M10;
+		E = -M.M00;
+		Scale = Number::FromRaw(65536);
+	}
+	else
+	{
+		A = M.M11 / Det;
+		B = -M.M01 / Det;
+		D = -M.M10 / Det;
+		E = M.M00 / Det;
+		const Number AbsDet = Number::FromRaw(Det.Value < 0 ? -Det.Value : Det.Value);
+		Scale = RenderSqrt(AbsDet);
+	}
 	Out.A = A;
 	Out.B = B;
 	Out.C = -(A * M.M02 + B * M.M12);
 	Out.D = D;
 	Out.E = E;
 	Out.F = -(D * M.M02 + E * M.M12);
-	const Number AbsDet = Number::FromRaw(Det.Value < 0 ? -Det.Value : Det.Value);
-	Out.Scale = RenderSqrt(AbsDet);
+	Out.Scale = Scale;
 	Out.Valid = true;
 }
 
@@ -246,13 +316,13 @@ static inline void RenderMaskInvert(RenderCanvas &C)
 
 // --- the instruction's own reach ---------------------------------------------------------------
 //
-// A shape covers nothing outside its own extent, and reaches no further than `edge` past it - the
-// ramp runs inward from the boundary, so a cell more than `edge` outside the box the shape spans is
-// outside the shape by more than the ramp can travel. Bounding the walk to that box is what stops
-// a 1.4-cell mark from paying for every cell of a 16x16 panel, and it is not an approximation: the
-// cells it leaves out are written exactly as the empty shape is (0 under Replace and Intersect,
-// "leave the mask alone" under Add, Cut and Xor), and every cell it walks is evaluated by the same
-// arithmetic it always was.
+// A shape covers nothing outside its own extent, so a walk never reaches past the box the shape
+// spans: a cell whose centre does not map into that box is outside the shape by construction, and
+// an outside cell is written exactly as the empty shape is (0 under Replace and Intersect, "leave
+// the mask alone" under Add, Cut and Xor). Bounding the walk to that box is what stops a 1.4-cell
+// mark from paying for every cell of a 16x16 panel, and it is not an approximation: the cells it
+// leaves out are written exactly as the empty shape is, and every cell it walks is evaluated by
+// the same arithmetic it always was.
 //
 // The extent is in the shape's own units and is mapped through the transform - the axis-aligned box
 // around the transformed corners, so a rotated shape's window is its rotated box's own bounds. A
@@ -315,25 +385,37 @@ static inline int32_t RenderCellCeil(Number V)
 }
 
 // The panel cells a local extent reaches: its four corners through the transform, the box around
-// them, widened by `edge` plus one cell (the ramp's width, and the pixel centre's half cell), and
-// then clipped to the panel. A cell centre lies in the box exactly when its cell index does, up to
-// the outward rounding, so the window is a superset of the cells the shape can touch.
+// them, and then the cells whose CENTRE (cell + 1/2) can lie in that box, clipped to the panel:
+// X + 1/2 in [LoX, HiX] is X in [ceil(LoX - 1/2), floor(HiX - 1/2) + 1). It is the exact set of
+// cells that can be inside the shape: a cell centre in the shape means its local position is in
+// the extent box, so its panel position is in the box's image, which is inside the axis-aligned
+// box the corners span. Nothing outside this set can have nonzero coverage under any mask
+// operation, so the walk may leave it alone (RenderMaskClearAway writes the empty shape there
+// where Replace or Intersect needs it). `edge` does not widen it: the ramp runs inward from the
+// shape's boundary, so a cell outside the shape is 0 however close it is.
 static inline void RenderWindowOf(const RenderCanvas &C, const RenderAffine &M, Number Edge,
 								  const RenderExtent &E, RenderWindow &W)
 {
+	(void)Edge;
 	if (!E.Bounded)
 	{
 		RenderWindowAll(C, W);
 		return;
 	}
-	const Number Wide = Number::FromRaw((Edge.Value > 0 ? Edge.Value : 0) + (1 << 16));
-	const Number Lx[4] = {E.MinX, E.MaxX, E.MinX, E.MaxX};
-	const Number Ly[4] = {E.MinY, E.MinY, E.MaxY, E.MaxY};
+	const Number Half = Number::FromRaw(1 << 15);
+	const Number X0r = M.M00 * E.MinX, X1r = M.M00 * E.MaxX;
+	const Number Y0r = M.M01 * E.MinY, Y1r = M.M01 * E.MaxY;
+	const Number Ux0r = M.M10 * E.MinX, Ux1r = M.M10 * E.MaxX;
+	const Number Uy0r = M.M11 * E.MinY, Uy1r = M.M11 * E.MaxY;
+	const Number Pxs[4] = {X0r + Y0r + M.M02, X1r + Y0r + M.M02, X0r + Y1r + M.M02,
+						   X1r + Y1r + M.M02};
+	const Number Pys[4] = {Ux0r + Uy0r + M.M12, Ux1r + Uy0r + M.M12, Ux0r + Uy1r + M.M12,
+						   Ux1r + Uy1r + M.M12};
 	Number LoX = 0, HiX = 0, LoY = 0, HiY = 0;
 	for (uint8_t I = 0; I < 4; ++I)
 	{
-		const Number Px = M.M00 * Lx[I] + M.M01 * Ly[I] + M.M02;
-		const Number Py = M.M10 * Lx[I] + M.M11 * Ly[I] + M.M12;
+		const Number Px = Pxs[I];
+		const Number Py = Pys[I];
 		if (I == 0 || Px < LoX)
 			LoX = Px;
 		if (I == 0 || Px > HiX)
@@ -343,14 +425,18 @@ static inline void RenderWindowOf(const RenderCanvas &C, const RenderAffine &M, 
 		if (I == 0 || Py > HiY)
 			HiY = Py;
 	}
-	const int32_t X0 = RenderCellFloor(LoX - Wide) - 1;
-	const int32_t Y0 = RenderCellFloor(LoY - Wide) - 1;
-	const int32_t X1 = RenderCellCeil(HiX + Wide) + 1;
-	const int32_t Y1 = RenderCellCeil(HiY + Wide) + 1;
-	W.X0 = (uint16_t)(X0 < 0 ? 0 : X0);
-	W.Y0 = (uint16_t)(Y0 < 0 ? 0 : Y0);
-	W.X1 = (uint16_t)(X1 > (int32_t)C.Width ? C.Width : X1);
-	W.Y1 = (uint16_t)(Y1 > (int32_t)C.Height ? C.Height : Y1);
+	int32_t X0 = RenderCellCeil(LoX - Half);
+	int32_t Y0 = RenderCellCeil(LoY - Half);
+	int32_t X1 = RenderCellFloor(HiX - Half) + 1;
+	int32_t Y1 = RenderCellFloor(HiY - Half) + 1;
+	X0 = X0 < 0 ? 0 : (X0 > (int32_t)C.Width ? (int32_t)C.Width : X0);
+	Y0 = Y0 < 0 ? 0 : (Y0 > (int32_t)C.Height ? (int32_t)C.Height : Y0);
+	X1 = X1 < 0 ? 0 : (X1 > (int32_t)C.Width ? (int32_t)C.Width : X1);
+	Y1 = Y1 < 0 ? 0 : (Y1 > (int32_t)C.Height ? (int32_t)C.Height : Y1);
+	W.X0 = (uint16_t)X0;
+	W.Y0 = (uint16_t)Y0;
+	W.X1 = (uint16_t)X1;
+	W.Y1 = (uint16_t)Y1;
 }
 
 // The cells a bounded walk leaves out carry the empty shape's coverage: 0 under Replace (the shape
@@ -400,16 +486,41 @@ static inline Number RenderPixelCentre(uint16_t Cell)
 static inline void RenderMaskRect(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
 								  Number Edge, Number Width, Number Height, const RenderWindow &W)
 {
-	const Number HalfX = Width / 2;
-	const Number HalfY = Height / 2;
+	// Width / 2 as a Number division: the quotient truncates toward zero, and C++'s int32
+	// division by 2 has exactly the same semantics - but the compiler turns it into a shift
+	// and a sign fix instead of a 64-bit software division, which the setup used to pay twice
+	// per Rect (here and in RenderShapeExtent).
+	const Number HalfX = Number::FromRaw(Width.Value / 2);
+	const Number HalfY = Number::FromRaw(Height.Value / 2);
+	const bool IdentityZero = Op == RenderMaskOp::Add || Op == RenderMaskOp::Cut ||
+							  Op == RenderMaskOp::Xor;
+	// A cell whose mask already decides the combination needs no shape at all: Add saturates at
+	// 255 (255 + Shape clamps to 255 for every Shape), and Cut/Intersect leave 0 at 0. Skipping
+	// the cell is the same arithmetic as computing it and combining; the walk still advances.
+	const bool SkipSaturated = Op == RenderMaskOp::Add;
+	const bool SkipEmpty = Op == RenderMaskOp::Cut || Op == RenderMaskOp::Intersect;
+	const Number Px0 = RenderPixelCentre(W.X0);
+	const Number Py0 = RenderPixelCentre(W.Y0);
+	// The pixel centre advances by exactly 1.0 in a fixed point, and Number's multiply floors, so
+	// adding the affine coefficient per step is the same value the full product would give - the
+	// walk pays for one multiply per shape instead of one per cell. (floor(a*(p + k*2^16)/2^16) =
+	// floor(a*p/2^16) + a*k for any sign of a and k.)
+	Number QxRow = L.A * Px0 + L.B * Py0 + L.C;
+	Number QyRow = L.D * Px0 + L.E * Py0 + L.F;
 	for (uint16_t Y = W.Y0; Y < W.Y1; ++Y)
 	{
-		const Number Py = RenderPixelCentre(Y);
+		Number Qx = QxRow;
+		Number Qy = QyRow;
+		uint8_t *const Row = C.Coverage + (uint32_t)Y * C.Width;
 		for (uint16_t X = W.X0; X < W.X1; ++X)
 		{
-			const Number Px = RenderPixelCentre(X);
-			const Number Qx = L.A * Px + L.B * Py + L.C;
-			const Number Qy = L.D * Px + L.E * Py + L.F;
+			uint8_t &Pixel = Row[X];
+			if ((SkipSaturated && Pixel == RenderCoverageIncluded) || (SkipEmpty && Pixel == 0))
+			{
+				Qx += L.A;
+				Qy += L.D;
+				continue;
+			}
 			const Number Dx = abs(Qx) - HalfX;
 			const Number Dy = abs(Qy) - HalfY;
 			// Membership first. Inside, the nearest edge is min(hx - |qx|, hy - |qy|) and needs no
@@ -421,9 +532,18 @@ static inline void RenderMaskRect(RenderCanvas &C, const RenderLocalMap &L, Rend
 				Shape = Edge.Value <= 0
 							? RenderCoverageIncluded
 							: RenderInsideCoverage((-(Dx > Dy ? Dx : Dy)) * L.Scale, Edge);
-			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
-			Pixel = RenderMaskCombine(Pixel, Shape, Op);
+			// The empty shape combines onto the mask as the mask itself under Add, Cut and Xor;
+			// only Replace and Intersect (and an unknown operation, which is taken as Replace)
+			// write it out.
+			if (Shape != 0)
+				Pixel = RenderMaskCombine(Pixel, Shape, Op);
+			else if (!IdentityZero)
+				Pixel = 0;
+			Qx += L.A;
+			Qy += L.D;
 		}
+		QxRow += L.B;
+		QyRow += L.E;
 	}
 }
 
@@ -530,9 +650,277 @@ static inline Number RenderSegmentDistance(const uint8_t *Buffer, uint16_t First
 	return RenderLength(Px - (Ax + T * Ex), Py - (Ay + T * Ey));
 }
 
-static inline void RenderMaskPoly(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
-								  Number Edge, const uint8_t *Buffer, uint16_t FirstWord,
-								  uint16_t Points, const RenderWindow &W)
+
+// --- the polygon cache -------------------------------------------------------------------------
+//
+// A Poly carries its points as words in the instruction, so the plain walk reads them out of the
+// buffer again for every cell and every edge. The cache reads them once per instruction: the
+// vertices, the edge vectors, squared lengths and lengths. It is only taken for a polygon the
+// cheap bounds below can prove things about - 3..16 points, every coordinate in a guarded range
+// (so the 64-bit geometry and the 16.16 cross products cannot overflow), every edge at least
+// 0.25 cell long - and everything else keeps the plain walk, bit for bit.
+#define RenderPolyMaxCached 16
+#define RenderPolyCoordGuard (1 << 20) // raw Q16.16: 16 cells
+
+struct RenderPolyCache
+{
+	uint16_t Points = 0;
+	bool Fast = false;      // built and inside the guarded range
+	bool Convex = false;    // strictly convex, turns all of one sign
+	int8_t Orientation = 0; // +1 counter-clockwise, -1 clockwise, 0 not convex
+	int32_t MaxAbsCoord = 0;
+	int32_t MinLengthSq = 0;
+	Number MaxLength = 0;
+	uint32_t CrossThr[RenderPolyMaxCached]; // |cross| that proves the line is >= Threshold away
+	Number Ax[RenderPolyMaxCached];
+	Number Ay[RenderPolyMaxCached];
+	Number Ex[RenderPolyMaxCached];
+	Number Ey[RenderPolyMaxCached];
+	Number LengthSq[RenderPolyMaxCached];
+	Number Length[RenderPolyMaxCached];
+};
+
+static inline bool RenderPolyBuild(const uint8_t *Buffer, uint16_t FirstWord, uint16_t Points,
+								   RenderPolyCache &K)
+{
+	if (Points < 3 || Points > RenderPolyMaxCached)
+		return false;
+	K.Points = Points;
+	int32_t MaxAbs = 0;
+	for (uint16_t I = 0; I < Points; ++I)
+	{
+		Number X, Y;
+		RenderPolyPoint(Buffer, FirstWord, I, X, Y);
+		if (X.Value < -RenderPolyCoordGuard || X.Value > RenderPolyCoordGuard ||
+			Y.Value < -RenderPolyCoordGuard || Y.Value > RenderPolyCoordGuard)
+			return false;
+		K.Ax[I] = X;
+		K.Ay[I] = Y;
+		const int32_t Ax = X.Value < 0 ? -X.Value : X.Value;
+		const int32_t Ay = Y.Value < 0 ? -Y.Value : Y.Value;
+		if (Ax > MaxAbs)
+			MaxAbs = Ax;
+		if (Ay > MaxAbs)
+			MaxAbs = Ay;
+	}
+	K.MaxAbsCoord = MaxAbs;
+	int32_t MinLengthSq = 0;
+	Number MaxLength = 0;
+	for (uint16_t I = 0; I < Points; ++I)
+	{
+		const uint16_t J = (uint16_t)((I + 1) % Points);
+		const Number Ex = K.Ax[J] - K.Ax[I];
+		const Number Ey = K.Ay[J] - K.Ay[I];
+		const Number LengthSq = Ex * Ex + Ey * Ey;
+		// The distance bound's error budget is only worth carrying on edges of at least a quarter
+		// cell; shorter edges keep the plain walk.
+		if (LengthSq.Value < 4096)
+			return false;
+		K.Ex[I] = Ex;
+		K.Ey[I] = Ey;
+		K.LengthSq[I] = LengthSq;
+		// |Ex| + |Ey| is an exact upper bound on the edge's length, so the far test stays
+		// conservative without a per-edge square root in the build. (The bound is at most
+		// sqrt(2)x the true length; a shorter prove-far path would cost roots every shape.)
+		const int32_t AbsEx = Ex.Value < 0 ? -Ex.Value : Ex.Value;
+		const int32_t AbsEy = Ey.Value < 0 ? -Ey.Value : Ey.Value;
+		K.Length[I] = Number::FromRaw(AbsEx + AbsEy);
+		if (I == 0 || LengthSq.Value < MinLengthSq)
+			MinLengthSq = LengthSq.Value;
+		if (I == 0 || K.Length[I].Value > MaxLength.Value)
+			MaxLength = K.Length[I];
+	}
+	K.MinLengthSq = MinLengthSq;
+	K.MaxLength = MaxLength;
+	// Convexity by exact 64-bit geometry on the raw vertices: the guarded range keeps the products
+	// inside 64 bits, so this decides the polygon's true geometry, not a truncated one. Matching
+	// turn signs alone is not enough - a star polygon turns the same way at every vertex - so
+	// every vertex must also lie strictly on the interior side of every edge. That makes the
+	// polygon the intersection of its edges' half-planes, which is what the sign test relies on.
+	int64_t First = 0;
+	bool Convex = true;
+	for (uint16_t I = 0; I < Points && Convex; ++I)
+	{
+		const uint16_t J = (uint16_t)((I + 1) % Points);
+		const uint16_t L = (uint16_t)((I + 2) % Points);
+		const int64_t Vx0 = K.Ax[I].Value, Vy0 = K.Ay[I].Value;
+		const int64_t Vx1 = K.Ax[J].Value, Vy1 = K.Ay[J].Value;
+		const int64_t Vx2 = K.Ax[L].Value, Vy2 = K.Ay[L].Value;
+		const int64_t Turn = (Vx1 - Vx0) * (Vy2 - Vy1) - (Vy1 - Vy0) * (Vx2 - Vx1);
+		if (Turn == 0)
+			Convex = false;
+		else if (First == 0)
+			First = Turn;
+		else if ((Turn > 0) != (First > 0))
+			Convex = false;
+	}
+	for (uint16_t I = 0; I < Points && Convex; ++I)
+	{
+		const uint16_t J = (uint16_t)((I + 1) % Points);
+		const int64_t Ax = K.Ax[I].Value, Ay = K.Ay[I].Value;
+		const int64_t Ex = K.Ax[J].Value - Ax, Ey = K.Ay[J].Value - Ay;
+		for (uint16_t V = 0; V < Points; ++V)
+		{
+			if (V == I || V == J)
+				continue;
+			const int64_t Px = K.Ax[V].Value, Py = K.Ay[V].Value;
+			const int64_t Side = Ex * (Py - Ay) - Ey * (Px - Ax);
+			if (Side == 0 || ((Side > 0) != (First > 0)))
+			{
+				Convex = false;
+				break;
+			}
+		}
+	}
+	K.Convex = Convex;
+	K.Orientation = Convex ? (int8_t)(First > 0 ? 1 : -1) : 0;
+	K.Fast = true;
+	return true;
+}
+
+// The winding rule on the cached vertices: the plain walk's arithmetic, in the same order, so the
+// answer is the same bit for bit.
+static inline bool RenderPolyWindingCached(const RenderPolyCache &K, Number Px, Number Py)
+{
+	int32_t Winding = 0;
+	const uint16_t Points = K.Points;
+	for (uint16_t I = 0; I < Points; ++I)
+	{
+		const Number Ay = K.Ay[I];
+		const uint16_t J = (uint16_t)((I + 1) % Points);
+		const Number By = K.Ay[J];
+		if (Ay.Value <= Py.Value)
+		{
+			if (By.Value > Py.Value)
+			{
+				const Number Cross = K.Ex[I] * (Py - Ay) - (Px - K.Ax[I]) * K.Ey[I];
+				if (Cross.Value > 0)
+					++Winding;
+			}
+		}
+		else
+		{
+			if (By.Value <= Py.Value)
+			{
+				const Number Cross = K.Ex[I] * (Py - Ay) - (Px - K.Ax[I]) * K.Ey[I];
+				if (Cross.Value < 0)
+					--Winding;
+			}
+		}
+	}
+	return Winding != 0;
+}
+
+// Membership for a cached polygon. A strictly convex polygon is the intersection of its edges'
+// left half-planes, so the sign of every edge cross settles it - provided no cross sits so close
+// to zero that the 16.16 truncation could have moved its sign. That margin is 8 raw units; inside
+// it the exact winding walk answers instead, so the result is always the plain walk's own.
+static inline bool RenderPolyInside(const RenderPolyCache &K, Number Qx, Number Qy,
+									int32_t *CrossOut = nullptr)
+{
+	if (!K.Convex)
+		return RenderPolyWindingCached(K, Qx, Qy);
+	const int8_t S = K.Orientation;
+	bool Unsure = false;
+	for (uint16_t I = 0; I < K.Points; ++I)
+	{
+		const Number Cross = K.Ex[I] * (Qy - K.Ay[I]) - (Qx - K.Ax[I]) * K.Ey[I];
+		if (CrossOut != nullptr)
+			CrossOut[I] = Cross.Value;
+		if (Cross.Value > 8)
+		{
+			if (S < 0)
+				return false;
+		}
+		else if (Cross.Value < -8)
+		{
+			if (S > 0)
+				return false;
+		}
+		else
+		{
+			Unsure = true;
+		}
+	}
+	if (Unsure)
+		return RenderPolyWindingCached(K, Qx, Qy);
+	return true;
+}
+
+// The squared distance the plain walk's segment step ends in, without its root: the same T, clamp,
+// projection and squares in the same 16.16 arithmetic, so RenderSqrt of the smallest of these is
+// the plain walk's Nearest (the root is monotonic).
+static inline Number RenderPolySegmentX(const RenderPolyCache &K, uint16_t I, Number Qx, Number Qy)
+{
+	const Number Ax = K.Ax[I];
+	const Number Ay = K.Ay[I];
+	const Number Ex = K.Ex[I];
+	const Number Ey = K.Ey[I];
+	Number T = ((Qx - Ax) * Ex + (Qy - Ay) * Ey) / K.LengthSq[I];
+	if (T.Value < 0)
+		T = Number(0);
+	if (T.Value > Number(1).Value)
+		T = Number(1);
+	const Number Dx = Qx - (Ax + T * Ex);
+	const Number Dy = Qy - (Ay + T * Ey);
+	return Dx * Dx + Dy * Dy;
+}
+
+// Cheap proof that an edge's exact distance is at least `Threshold`: the true segment distance in
+// 64-bit integer arithmetic, with conservative truncations and a caller-supplied error budget
+// (which covers the 16.16 arithmetic's own drift from the true distance). False means "compute it
+// exactly", never "it is close": a false negative costs a division, a false positive would change
+// the picture, so every bound is rounded the safe way.
+static inline bool RenderPolyEdgeFar(const RenderPolyCache &K, uint16_t I, Number Qx, Number Qy,
+									 int64_t Threshold, bool HaveCross = false,
+									 int32_t KnownCross = 0)
+{
+	// Cheapest proof first, and the only one most edge/cell pairs need: the distance to the
+	// edge's infinite line is never larger than the distance to the segment, so if the line is
+	// far, so is the edge. The precomputed CrossThr is the |cross| that puts (|cross| - 2), the
+	// truncation-safe lower bound, at least Threshold * (Length + 8) / 2^16 - the same relation
+	// RenderPolyEdgeFar always used, but with the per-edge factor folded out of the cell loop.
+	const uint32_t LineThr = K.CrossThr[I];
+	if (LineThr != 0xFFFFFFFFu)
+	{
+		const int32_t C = HaveCross ? KnownCross
+									: (K.Ex[I] * (Qy - K.Ay[I]) - (Qx - K.Ax[I]) * K.Ey[I]).Value;
+		const uint32_t Cabs = C >= 0 ? (uint32_t)C : (uint32_t)(-(int64_t)C);
+		if (Cabs >= LineThr)
+			return true;
+	}
+	// The line is not provably far: decide which end of the edge is nearest, and prove the
+	// nearest end is far. An interior foot is left to the exact distance (false = compute it).
+	const int64_t Ux = (int64_t)Qx.Value - (int64_t)K.Ax[I].Value;
+	const int64_t Uy = (int64_t)Qy.Value - (int64_t)K.Ay[I].Value;
+	const int64_t Ex = (int64_t)K.Ex[I].Value;
+	const int64_t Ey = (int64_t)K.Ey[I].Value;
+	const int64_t Dot = Ux * Ex + Uy * Ey;
+	if (Dot > 0)
+	{
+		const int64_t LenSq = Ex * Ex + Ey * Ey;
+		if (Dot < LenSq)
+			return false;
+		const uint16_t J = (uint16_t)((I + 1) % K.Points);
+		const int64_t Vx = (int64_t)Qx.Value - (int64_t)K.Ax[J].Value;
+		const int64_t Vy = (int64_t)Qy.Value - (int64_t)K.Ay[J].Value;
+		const int64_t Ax = Vx < 0 ? -Vx : Vx;
+		const int64_t Ay = Vy < 0 ? -Vy : Vy;
+		if (Ax >= Threshold || Ay >= Threshold)
+			return true;
+		return Vx * Vx + Vy * Vy >= Threshold * Threshold;
+	}
+	const int64_t Ax = Ux < 0 ? -Ux : Ux;
+	const int64_t Ay = Uy < 0 ? -Uy : Uy;
+	if (Ax >= Threshold || Ay >= Threshold)
+		return true;
+	return Ux * Ux + Uy * Uy >= Threshold * Threshold;
+}
+
+// The plain walk: every cell in the window, the buffer read per point, the exact distance per edge.
+static inline void RenderMaskPolyPlain(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
+									   Number Edge, const uint8_t *Buffer, uint16_t FirstWord,
+									   uint16_t Points, const RenderWindow &W)
 {
 	for (uint16_t Y = W.Y0; Y < W.Y1; ++Y)
 	{
@@ -568,6 +956,168 @@ static inline void RenderMaskPoly(RenderCanvas &C, const RenderLocalMap &L, Rend
 			uint8_t &Pixel = C.Coverage[(uint32_t)Y * C.Width + X];
 			Pixel = RenderMaskCombine(Pixel, Shape, Op);
 		}
+	}
+}
+
+static inline void RenderMaskPoly(RenderCanvas &C, const RenderLocalMap &L, RenderMaskOp Op,
+								  Number Edge, const uint8_t *Buffer, uint16_t FirstWord,
+								  uint16_t Points, const RenderWindow &W)
+{
+	RenderPolyCache K;
+	if (!RenderPolyBuild(Buffer, FirstWord, Points, K))
+	{
+		RenderMaskPolyPlain(C, L, Op, Edge, Buffer, FirstWord, Points, W);
+		return;
+	}
+	const Number Px0 = RenderPixelCentre(W.X0);
+	const Number Py0 = RenderPixelCentre(W.Y0);
+	Number QxRow = L.A * Px0 + L.B * Py0 + L.C;
+	Number QyRow = L.D * Px0 + L.E * Py0 + L.F;
+	const int32_t SpanX = (int32_t)W.X1 - (int32_t)W.X0 - 1;
+	const int32_t SpanY = (int32_t)W.Y1 - (int32_t)W.Y0 - 1;
+	// The local coordinates of the walk's four corner centres: |Q| is linear in the cell, so its
+	// largest magnitude over the walked rectangle is at a corner.
+	const Number C00x = QxRow, C00y = QyRow;
+	const Number C10x = QxRow + L.A * SpanX, C10y = QyRow + L.D * SpanX;
+	const Number C01x = QxRow + L.B * SpanY, C01y = QyRow + L.E * SpanY;
+	const Number C11x = C10x + L.B * SpanY, C11y = C10y + L.E * SpanY;
+	int32_t MaxQ = 0;
+	{
+		const Number Cs[8] = {C00x, C00y, C10x, C10y, C01x, C01y, C11x, C11y};
+		for (int I = 0; I < 8; ++I)
+		{
+			const int32_t V = Cs[I].Value < 0 ? -Cs[I].Value : Cs[I].Value;
+			if (V > MaxQ)
+				MaxQ = V;
+		}
+	}
+	if (MaxQ > RenderPolyCoordGuard)
+	{
+		RenderMaskPolyPlain(C, L, Op, Edge, Buffer, FirstWord, Points, W);
+		return;
+	}
+	// The distance threshold that settles coverage 255 without a root: Nearest*Scale >= Edge
+	// (floor) holds from Nearest = ceil(Edge * 2^16 / Scale) on. Two more effects of the 16.16
+	// arithmetic have to be paid for before an edge can be called far:
+	//  - the projection can sit short of the true nearest point by the division/floor drift, and
+	//  - the final squares are floored: X = floor(dx^2 / 2^16) + floor(dy^2 / 2^16) loses up to
+	//    2 raw units of a raw Q16.16 squared distance, which is 2 * 2^16 raw^2 - a big deal when
+	//    the distance itself is a few thousandths of a cell (the band). So a true distance d only
+	//    guarantees a value V with V^2 >= d^2 - 2*2^16, and the threshold is raised by the
+	//    square root of that, plus the projection drift.
+	int64_t Threshold = 0;
+	bool UseBounds = false;
+	if (Edge.Value > 0 && L.Scale.Value > 0)
+	{
+		const int64_t Num = (int64_t)Edge.Value << 16;
+		const int64_t Thr = (Num + (int64_t)L.Scale.Value - 1) / (int64_t)L.Scale.Value;
+		const int64_t DeltaT = (int64_t)(262144 / (int64_t)K.MinLengthSq) + 1;
+		const int64_t DeltaMove =
+			((DeltaT * (int64_t)K.MaxLength.Value) / 65536 + 2) * 2 + 4;
+		const int64_t SqNeed = Thr * Thr + 131072;
+		const int64_t Root = (int64_t)RenderIsqrt64((uint64_t)SqNeed) + 1;
+		const int64_t Total = Root + DeltaMove + 2;
+		if (Thr > 0 && Thr <= (1 << 26) && Total <= (1 << 28))
+		{
+			Threshold = Total;
+			UseBounds = true;
+		}
+	}
+	for (uint16_t I = 0; I < K.Points; ++I)
+		K.CrossThr[I] = 0xFFFFFFFFu;
+	if (UseBounds)
+	{
+		for (uint16_t I = 0; I < K.Points; ++I)
+		{
+			// (|Cross| - 1) * 2^16 >= Threshold * Length  <=>  |Cross| >= ceil(...) + 1
+			const uint64_t Product = (uint64_t)Threshold * (uint64_t)K.Length[I].Value;
+			const uint64_t Qthr = (Product + 65535u) / 65536u;
+			if (Qthr < 0x7FFFFFFFull)
+				K.CrossThr[I] = (uint32_t)Qthr + 1u;
+		}
+	}
+	const bool IdentityZero = Op == RenderMaskOp::Add || Op == RenderMaskOp::Cut ||
+							  Op == RenderMaskOp::Xor;
+	const bool EdgeNoRamp = Edge.Value <= 0;
+	const bool ScaleZero = L.Scale.Value <= 0;
+	const bool SkipSaturated = Op == RenderMaskOp::Add;
+	const bool SkipEmpty = Op == RenderMaskOp::Cut || Op == RenderMaskOp::Intersect;
+	for (uint16_t Y = W.Y0; Y < W.Y1; ++Y)
+	{
+		Number Qx = QxRow;
+		Number Qy = QyRow;
+		uint8_t *const Row = C.Coverage + (uint32_t)Y * C.Width;
+		for (uint16_t X = W.X0; X < W.X1; ++X)
+		{
+			uint8_t &Pixel = Row[X];
+			if ((SkipSaturated && Pixel == RenderCoverageIncluded) || (SkipEmpty && Pixel == 0))
+			{
+				Qx += L.A;
+				Qy += L.D;
+				continue;
+			}
+			uint8_t Shape = 0;
+			int32_t CellCross[RenderPolyMaxCached];
+			const bool PolyIn = RenderPolyInside(K, Qx, Qy, K.Convex ? CellCross : nullptr);
+			const bool HaveCross = K.Convex && PolyIn;
+			if (PolyIn)
+			{
+				if (EdgeNoRamp)
+				{
+					Shape = RenderCoverageIncluded;
+				}
+				else if (ScaleZero)
+				{
+					Shape = 0; // Distance = Nearest * 0 = 0, which has no coverage
+				}
+				else if (UseBounds)
+				{
+					Number BestX = 0;
+					bool Any = false;
+					for (uint16_t I = 0; I < K.Points; ++I)
+					{
+						if (RenderPolyEdgeFar(K, I, Qx, Qy, Threshold, HaveCross,
+											   HaveCross ? CellCross[I] : 0))
+							continue;
+						const Number X2 = RenderPolySegmentX(K, I, Qx, Qy);
+						if (!Any || X2 < BestX)
+						{
+							BestX = X2;
+							Any = true;
+						}
+					}
+					if (!Any)
+					{
+						Shape = RenderCoverageIncluded; // every edge is at least Thr away
+					}
+					else
+					{
+						const Number Nearest = RenderSqrt(BestX);
+						Shape = RenderInsideCoverage(Nearest * L.Scale, Edge);
+					}
+				}
+				else
+				{
+					Number BestX = 0;
+					for (uint16_t I = 0; I < K.Points; ++I)
+					{
+						const Number X2 = RenderPolySegmentX(K, I, Qx, Qy);
+						if (I == 0 || X2 < BestX)
+							BestX = X2;
+					}
+					const Number Nearest = RenderSqrt(BestX);
+					Shape = RenderInsideCoverage(Nearest * L.Scale, Edge);
+				}
+			}
+			if (Shape != 0)
+				Pixel = RenderMaskCombine(Pixel, Shape, Op);
+			else if (!IdentityZero)
+				Pixel = 0;
+			Qx += L.A;
+			Qy += L.D;
+		}
+		QxRow += L.B;
+		QyRow += L.E;
 	}
 }
 
@@ -1309,8 +1859,39 @@ static inline uint8_t RenderRampPosition(Number Along, Number Extent)
 static inline void RenderPaintFill(RenderCanvas &C, uint32_t Colour)
 {
 	const uint32_t Pixels = (uint32_t)C.Width * C.Height;
+	const uint32_t ColourAlpha = (Colour >> 24) & 0xFF;
+	// The blend is the definition and a fully opaque colour under a full mask is its exact
+	// value, as is coverage 0: a = colour_alpha * cov / 255, so cov 0 gives a = 0 (dst unchanged)
+	// and colour_alpha = cov = 255 gives a = 255, 255 - a = 0 and every channel src. Those two
+	// cases are the bulk of every mask and save the four blends each cell would pay.
+	if (ColourAlpha == 255)
+	{
+		for (uint32_t I = 0; I < Pixels; ++I)
+		{
+			const uint8_t Cov = C.Coverage[I];
+			if (Cov == 0)
+				continue;
+			uint8_t *Pixel = &C.Rgba[I * 4];
+			if (Cov == 255)
+			{
+				Pixel[0] = (uint8_t)(Colour & 0xFF);
+				Pixel[1] = (uint8_t)((Colour >> 8) & 0xFF);
+				Pixel[2] = (uint8_t)((Colour >> 16) & 0xFF);
+				Pixel[3] = 255;
+				continue;
+			}
+			const uint32_t Alpha = ((uint32_t)ColourAlpha * Cov + 127) / 255;
+			const uint32_t Inverse = 255 - Alpha;
+			Pixel[0] = (uint8_t)(((Colour & 0xFF) * Alpha + Pixel[0] * Inverse + 127) / 255);
+			Pixel[1] = (uint8_t)((((Colour >> 8) & 0xFF) * Alpha + Pixel[1] * Inverse + 127) / 255);
+			Pixel[2] = (uint8_t)((((Colour >> 16) & 0xFF) * Alpha + Pixel[2] * Inverse + 127) / 255);
+			Pixel[3] = (uint8_t)(Alpha + (Pixel[3] * Inverse + 127) / 255);
+		}
+		return;
+	}
 	for (uint32_t I = 0; I < Pixels; ++I)
-		RenderBlendPixel(&C.Rgba[I * 4], Colour, C.Coverage[I]);
+		if (C.Coverage[I] != 0)
+			RenderBlendPixel(&C.Rgba[I * 4], Colour, C.Coverage[I]);
 }
 
 static inline void RenderPaintRamp(RenderCanvas &C, const RenderLocalMap &L, uint32_t ColourA,
@@ -1347,8 +1928,8 @@ static inline void RenderShapeExtent(uint8_t Opcode, const uint8_t *Buffer, uint
 {
 	if (Opcode == (uint8_t)RenderOpcode::Rect)
 	{
-		const Number HalfX = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8))) / 2;
-		const Number HalfY = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 12))) / 2;
+		const Number HalfX = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8)) / 2);
+		const Number HalfY = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 12)) / 2);
 		RenderExtentAdd(E, -HalfX, -HalfY);
 		RenderExtentAdd(E, -HalfX, HalfY);
 		RenderExtentAdd(E, HalfX, -HalfY);
@@ -1423,16 +2004,18 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 				RenderMaskInvert(C);
 				break;
 			}
-			RenderLocalMapPrepare(C.Transform, Local);
-			if (!Local.Valid)
-				break;
-			// This is now "the last shape" an Outline reads: the instruction, not its numbers.
-			C.LastShapeOpcode = Opcode;
-			C.LastShapeOffset = Offset;
 			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
 			const uint16_t Words = Buffer[Offset + 1];
 			RenderExtent Extent;
 			RenderShapeExtent(Opcode, Buffer, Operand, Words, Extent);
+			RenderLocalMapPrepare(C.Transform, Local);
+			if (!Local.Valid)
+			{
+				break;
+			}
+			// This is now "the last shape" an Outline reads: the instruction, not its numbers.
+			C.LastShapeOpcode = Opcode;
+			C.LastShapeOffset = Offset;
 			if (Opcode == (uint8_t)RenderOpcode::Rect)
 			{
 				const Number Width = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8)));
@@ -1479,7 +2062,9 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 			}
 			RenderLocalMapPrepare(C.Transform, Local);
 			if (!Local.Valid)
+			{
 				break;
+			}
 			const Number Width = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
 			RenderMaskOutline(C, Local, Mode, Width, Buffer, C.LastShapeOpcode,
 							  C.LastShapeOffset);
@@ -1523,7 +2108,9 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 			}
 			RenderLocalMapPrepare(C.Transform, Local);
 			if (!Local.Valid)
+			{
 				break;
+			}
 			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
 			RenderMaskHalfPlane(C, Local, Mode, Edge);
 			break;
@@ -1538,7 +2125,9 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 			}
 			RenderLocalMapPrepare(C.Transform, Local);
 			if (!Local.Valid)
+			{
 				break;
+			}
 			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
 			const Number K = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8)));
 			RenderMaskParabola(C, Local, Mode, Edge, K);
@@ -1554,7 +2143,9 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 			}
 			RenderLocalMapPrepare(C.Transform, Local);
 			if (!Local.Valid)
+			{
 				break;
+			}
 			const Number Edge = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 4)));
 			const Number K = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8)));
 			const Number Separation =
@@ -1572,7 +2163,9 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 			}
 			RenderLocalMapPrepare(C.Transform, Local);
 			if (!Local.Valid)
+			{
 				break;
+			}
 			// The doc's Outline list names Curve beside Rect, Ellipse and Poly, so the chain is
 			// "the last shape" while it is here.
 			C.LastShapeOpcode = Opcode;
@@ -1600,7 +2193,9 @@ static inline void RenderExecute(const uint8_t *Buffer, const RenderTable &Table
 		{
 			RenderLocalMapPrepare(C.Transform, Local);
 			if (!Local.Valid)
+			{
 				break;
+			}
 			const uint32_t ColourA = RenderWord(Buffer, Operand);
 			const uint32_t ColourB = RenderWord(Buffer, (uint16_t)(Operand + 4));
 			const Number Extent = Number::FromRaw((int32_t)RenderWord(Buffer, (uint16_t)(Operand + 8)));
