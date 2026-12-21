@@ -3268,23 +3268,3 @@ The two readings differ by an inversion of the transform, and nothing on the rig
 without a multi-display measurement. The doc should state, in one sentence, whether a positive
 translation moves a display's panel to the right in the shared screen space or moves the buffer's
 contents to the right inside its panel.
-
-## The Linux desktop build aborts in the engine's Impeller GLES backend (2026-12-21, card t_82dba3f9)
-
-`./app.sh` terminated by SIGABRT on the NVIDIA RTX 4050 / Wayland desktop with:
-
-```
-[ERROR:flutter/impeller/renderer/backend/gles/render_pass_gles.cc(525)] ... Could not create a complete framebuffer: GL_FRAMEBUFFER_UNSUPPORTED
-[FATAL:flutter/impeller/renderer/backend/gles/render_pass_gles.cc(1010)] Check failed: result. Must be able to encode GL commands without error.
-```
-
-The crash is inside the Flutter engine's Impeller OpenGLES backend, not in app code: the engine
-cannot create a complete GL framebuffer for a render pass and CHECK-fails. The app's Dart code has
-no `BackdropFilter`/`ImageFiltered`/`ShaderMask` usage that would request an offscreen pass. The
-Linux runner (`app/linux/runner/my_application.cc`) now sets
-`fl_dart_project_set_enable_impeller(project, FALSE);` right after `fl_dart_project_new()` - the
-documented Linux opt-out of Impeller (`https://docs.flutter.dev/perf/impeller`) - so the app draws
-with the Skia OpenGL renderer until the engine bug is fixed. With Impeller off the startup log no
-longer prints `Using the Impeller rendering backend (OpenGLESSDF)`; the window and behaviour are
-unchanged. For a no-rebuild test the same switch can be passed in the environment:
-`FLUTTER_ENGINE_SWITCHES=1 FLUTTER_ENGINE_SWITCH_1=enable-impeller=false ./app.sh`.
