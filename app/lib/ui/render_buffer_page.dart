@@ -75,36 +75,40 @@ class _RenderBufferPageState extends State<RenderBufferPage>
   @override
   Widget build(BuildContext context) {
     final open = _model.open;
+    final shown = open != null && open.index == widget.index ? open : null;
+    // Only the first read, when this buffer has nothing on screen yet, draws the full-page
+    // loading state; a refresh keeps the stack and the preview and puts the wait in the app bar.
+    final firstLoad = _loading && shown == null;
     return TamuPage(
       title: 'Buffer ${widget.index}',
       auto: this,
       onRefresh: _open,
       refreshing: _loading,
-      state: _loading ? StateKind.loading : null,
-      stateMessage: _loading ? 'Reading buffer ${widget.index}' : null,
+      state: firstLoad ? StateKind.loading : null,
+      stateMessage: firstLoad ? 'Reading buffer ${widget.index}' : null,
       actions: [
         IconButton(
           key: const ValueKey('render-save'),
-          tooltip: open == null
+          tooltip: shown == null
               ? 'Save the buffer'
-              : 'Save buffer ${open.index} to ${open.fileName}',
+              : 'Save buffer ${shown.index} to ${shown.fileName}',
           icon: const Icon(Icons.save_outlined),
-          onPressed: open == null || _busy ? null : () => _saveLoad(save: true),
+          onPressed: shown == null || _busy ? null : () => _saveLoad(save: true),
         ),
         IconButton(
           key: const ValueKey('render-load'),
-          tooltip: open == null
+          tooltip: shown == null
               ? 'Load the buffer'
-              : 'Load ${open.fileName} over buffer ${open.index}',
+              : 'Load ${shown.fileName} over buffer ${shown.index}',
           icon: const Icon(Icons.file_download_outlined),
-          onPressed: open == null || _busy ? null : () => _saveLoad(save: false),
+          onPressed: shown == null || _busy ? null : () => _saveLoad(save: false),
         ),
       ],
-      child: open == null
+      child: shown == null
           ? null
           : RenderBufferLayout(
-              stack: _stackPane(context, open),
-              preview: _previewPane(context, open),
+              stack: _stackPane(context, shown),
+              preview: _previewPane(context, shown),
             ),
     );
   }
