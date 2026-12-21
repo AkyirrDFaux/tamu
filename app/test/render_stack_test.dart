@@ -24,12 +24,12 @@ void main() {
 
     final transform = stack.byHandle(32)!;
     expect(transform.operands.map((o) => o.label), [
-      'a',
-      'b',
-      'translation x',
-      'c',
-      'd',
-      'translation y',
+      'm00',
+      'm01',
+      'tx',
+      'm10',
+      'm11',
+      'ty',
     ]);
     expect(transform.operands[2].text, '2');
     expect(transform.operands[5].text, '2');
@@ -39,9 +39,135 @@ void main() {
     expect(rect.operands.map((o) => '${o.label}=${o.text}'), [
       'mode=Replace',
       'edge=0',
-      'w=4',
-      'h=4',
+      'width=4',
+      'height=4',
     ]);
+  });
+
+  test('every opcode names its operands as the Render.md operand column does', () {
+    List<String> labelsOf(RenderOp op, List<int> words) {
+      final stack = RenderStack.decode([...renderInstruction(op, 16, words)]);
+      expect(stack.ok, isTrue, reason: '${op.name}: ${stack.fault?.sentence}');
+      return stack.byHandle(16)!.operands.map((o) => o.label).toList();
+    }
+
+    expect(labelsOf(RenderOp.nop, const []), isEmpty);
+    expect(labelsOf(RenderOp.resetTransform, const []), isEmpty);
+    expect(labelsOf(RenderOp.resetMask, const []), isEmpty);
+    expect(labelsOf(RenderOp.transform, transformWords()), [
+      'm00',
+      'm01',
+      'tx',
+      'm10',
+      'm11',
+      'ty',
+    ]);
+    expect(
+      labelsOf(RenderOp.rect, [
+        RenderMaskMode.replace,
+        fixedWord(0),
+        fixedWord(4),
+        fixedWord(4),
+      ]),
+      ['mode', 'edge', 'width', 'height'],
+    );
+    expect(
+      labelsOf(RenderOp.ellipse, [
+        RenderMaskMode.replace,
+        fixedWord(0),
+        fixedWord(2),
+        fixedWord(3),
+      ]),
+      ['mode', 'edge', 'radius x', 'radius y'],
+    );
+    expect(
+      labelsOf(RenderOp.poly, [
+        RenderMaskMode.replace,
+        fixedWord(0),
+        fixedWord(1),
+        fixedWord(1),
+        fixedWord(2),
+        fixedWord(2),
+        fixedWord(3),
+        fixedWord(3),
+      ]),
+      ['mode', 'edge', 'point 1', 'point 2', 'point 3'],
+    );
+    expect(
+      labelsOf(RenderOp.outline, [RenderMaskMode.replace, fixedWord(2)]),
+      ['mode', 'width'],
+    );
+    expect(
+      labelsOf(RenderOp.points, [
+        RenderMaskMode.add,
+        cellWord(1, 2),
+        cellWord(3, 4),
+      ]),
+      ['mode', 'cell 1', 'cell 2'],
+    );
+    expect(
+      labelsOf(RenderOp.noise, [
+        RenderMaskMode.intersect,
+        2,
+        7,
+        fixedWord(96),
+      ]),
+      ['mode', 'kind', 'seed', 'threshold'],
+    );
+    expect(
+      labelsOf(RenderOp.halfPlane, [RenderMaskMode.replace, fixedWord(0)]),
+      ['mode', 'edge'],
+    );
+    expect(
+      labelsOf(RenderOp.parabola, [
+        RenderMaskMode.replace,
+        fixedWord(0),
+        fixedWord(2),
+      ]),
+      ['mode', 'edge', 'curvature k'],
+    );
+    expect(
+      labelsOf(RenderOp.dualParabola, [
+        RenderMaskMode.replace,
+        fixedWord(0),
+        fixedWord(2),
+        fixedWord(1),
+      ]),
+      ['mode', 'edge', 'curvature k', 'separation'],
+    );
+    expect(
+      labelsOf(RenderOp.curve, [
+        RenderMaskMode.replace,
+        fixedWord(0),
+        fixedWord(0),
+        fixedWord(0),
+        0,
+        fixedWord(1),
+        fixedWord(1),
+        0,
+      ]),
+      ['mode', 'edge', 'point 1', 'point 2'],
+    );
+    expect(
+      labelsOf(RenderOp.fill, [colourWord(20, 178, 255, 255)]),
+      ['colour'],
+    );
+    expect(
+      labelsOf(RenderOp.blendLinear, [
+        colourWord(1, 2, 3, 255),
+        colourWord(4, 5, 6, 255),
+        fixedWord(5),
+      ]),
+      ['colour A', 'colour B', 'extent'],
+    );
+    expect(
+      labelsOf(RenderOp.blendRadial, [
+        colourWord(1, 2, 3, 255),
+        colourWord(4, 5, 6, 255),
+        fixedWord(5),
+      ]),
+      ['colour A', 'colour B', 'extent'],
+    );
   });
 
   test('a mask\'s mode is shown as its word, not as its number', () {
@@ -109,9 +235,9 @@ void main() {
     ]);
     final instruction = stack.byHandle(16)!;
     expect(instruction.matrix, [0, -1, 5.5, 1, 0, -2]);
-    expect(instruction.operands[2].label, 'translation x');
+    expect(instruction.operands[2].label, 'tx');
     expect(instruction.operands[2].text, '5.5');
-    expect(instruction.operands[5].label, 'translation y');
+    expect(instruction.operands[5].label, 'ty');
     expect(instruction.operands[5].text, '-2');
   });
 

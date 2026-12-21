@@ -222,7 +222,7 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.byType(RenderBufferPage), findsOneWidget);
       expect(find.byKey(const ValueKey('instruction-16')), findsOneWidget);
-      expect(find.text('handle 32 · Transform'), findsOneWidget);
+      expect(find.text('Transform · handle 32'), findsOneWidget);
       // The buffers list is the page underneath, not the page on screen.
       expect(find.text('BUFFERS'), findsNothing);
     },
@@ -342,15 +342,18 @@ void main() {
       await _openBufferZero(tester);
       expect(tester.takeException(), isNull);
       // Each instruction is its handle and its opcode name...
-      expect(find.text('handle 16 · ResetMask'), findsOneWidget);
-      expect(find.text('handle 32 · Transform'), findsOneWidget);
-      expect(find.text('handle 48 · Rect'), findsOneWidget);
-      expect(find.text('handle 64 · Fill'), findsOneWidget);
-      // ...and one chip per operand, with the meaning rather than the packed word.
+      expect(find.text('ResetMask · handle 16'), findsOneWidget);
+      expect(find.text('Transform · handle 32'), findsOneWidget);
+      expect(find.text('Rect · handle 48'), findsOneWidget);
+      expect(find.text('Fill · handle 64'), findsOneWidget);
+      // ...the secondary line written out: byte, opcode code, operand word count...
+      expect(find.text('byte 4 · opcode 0x01 · 6 words'), findsOneWidget);
+      expect(find.text('byte 32 · opcode 0x11 · 4 words'), findsOneWidget);
+      // ...and one pair per operand, named by the opcode rather than by its word index.
       expect(
         find.descendant(
           of: find.byKey(const ValueKey('operand-32-2')),
-          matching: find.text('translation x'),
+          matching: find.text('tx'),
         ),
         findsOneWidget,
       );
@@ -361,6 +364,16 @@ void main() {
         ),
         findsOneWidget,
       );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('operand-48-2')),
+          matching: find.text('width'),
+        ),
+        findsOneWidget,
+      );
+      // The repeated `word N` chip suffix is gone from the entry.
+      expect(find.text('word 1'), findsNothing);
+      expect(find.text('word 3'), findsNothing);
       // The buffer's file and counts are stated on its page.
       expect(find.text('INSTRUCTIONS'), findsOneWidget);
       expect(find.textContaining('.RD_00 · 80 byte(s)'), findsOneWidget);
@@ -434,7 +447,7 @@ void main() {
     await tester.tap(find.text('Push'));
     await _settle(tester);
     expect(bus.pushes.single.behind, 32);
-    expect(find.text('handle 112 · Nop'), findsOneWidget);
+    expect(find.text('Nop · handle 112'), findsOneWidget);
 
     // Pull: the button on handle 16's own entry pulls that handle.
     await tester.tap(find.byKey(const ValueKey('pull-16')));
@@ -447,6 +460,151 @@ void main() {
       [0, 16, 0],
     );
     expect(find.byKey(const ValueKey('instruction-16')), findsNothing);
+  });
+
+  testWidgets('a Transform entry shows its six words as two rows of three cells', (
+    tester,
+  ) async {
+    await _pump(
+      tester,
+      displays: const [_Display(instance: 0, buffer: 0)],
+      buffers: {0: renderPageStack()},
+    );
+    await _openBufferZero(tester);
+    expect(tester.takeException(), isNull);
+    final row0 = find.byKey(const ValueKey('matrix-32-0'));
+    final row1 = find.byKey(const ValueKey('matrix-32-1'));
+    expect(row0, findsOneWidget);
+    expect(row1, findsOneWidget);
+    // Row 1 holds m00, m01, tx; row 2 holds m10, m11, ty.
+    for (final word in [0, 1, 2]) {
+      expect(
+        find.descendant(
+          of: row0,
+          matching: find.byKey(ValueKey('operand-32-$word')),
+        ),
+        findsOneWidget,
+      );
+    }
+    for (final word in [3, 4, 5]) {
+      expect(
+        find.descendant(
+          of: row1,
+          matching: find.byKey(ValueKey('operand-32-$word')),
+        ),
+        findsOneWidget,
+      );
+    }
+    expect(
+      find.descendant(of: row0, matching: find.text('m00')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: row0, matching: find.text('tx')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: row1, matching: find.text('m11')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: row1, matching: find.text('ty')),
+      findsOneWidget,
+    );
+    // The cells of a row share a top edge; the second row sits below the first.
+    final m00 = tester.getTopLeft(find.byKey(const ValueKey('operand-32-0')));
+    final m01 = tester.getTopLeft(find.byKey(const ValueKey('operand-32-1')));
+    final tx = tester.getTopLeft(find.byKey(const ValueKey('operand-32-2')));
+    final m10 = tester.getTopLeft(find.byKey(const ValueKey('operand-32-3')));
+    expect(m01.dy, m00.dy);
+    expect(tx.dy, m00.dy);
+    expect(m10.dy, greaterThan(m00.dy));
+  });
+
+  testWidgets('the edit dialog names the word by its name and its 0-based index and byte', (
+    tester,
+  ) async {
+    await _pump(
+      tester,
+      displays: const [_Display(instance: 0, buffer: 0)],
+      buffers: {0: renderPageStack()},
+    );
+    await _openBufferZero(tester);
+    // Rect's width is word 2 (0-based) of 4, at byte 44 of the buffer.
+    await tester.tap(find.byKey(const ValueKey('operand-48-2')));
+    await tester.pump();
+    expect(
+      find.textContaining('width - word 2 of 4, at byte 44.'),
+      findsOneWidget,
+    );
+    final field = tester.widget<TextField>(
+      find.byKey(const ValueKey('render-word-field')),
+    );
+    expect(field.decoration?.labelText, 'width');
+    expect(
+      find.textContaining('`@r<index>.<handle>.<word>`'),
+      findsOneWidget,
+    );
+    // The picker reads `name = value` with the new names.
+    final picker = tester.widget<DropdownButton<int>>(
+      find.byKey(const ValueKey('render-word-pick')),
+    );
+    expect(
+      [
+        for (final item in picker.items!)
+          (item.child as Text).data,
+      ],
+      ['mode = Replace', 'edge = 0', 'width = 4', 'height = 4'],
+    );
+  });
+
+  testWidgets('the refresh button carries the autorefresh menu, and an interval re-reads the buffer', (
+    tester,
+  ) async {
+    final bus = await _pump(
+      tester,
+      displays: const [_Display(instance: 0, buffer: 0)],
+      buffers: {0: renderPageStack()},
+    );
+    // The buffers list keeps today's behaviour: it has no autorefresh refresh action.
+    expect(find.byTooltip('Refresh (hold for autorefresh)'), findsNothing);
+
+    await _openBufferZero(tester);
+    expect(tester.takeException(), isNull);
+    final refresh = find.byTooltip('Refresh (hold for autorefresh)');
+    expect(refresh, findsOneWidget);
+    int reads() =>
+        bus.renderRequests.where((r) => r.cid == RenderCid.read).length;
+
+    // Long-press opens the standard autorefresh menu.
+    await tester.longPress(refresh);
+    await tester.pumpAndSettle();
+    expect(find.text('Autorefresh'), findsOneWidget);
+    for (final label in ['Off', '0.5 s', '1 s', '2 s', '5 s', '10 s']) {
+      expect(find.text(label), findsOneWidget);
+    }
+
+    // Picking 2 s starts the timer; each tick re-reads the buffer.
+    await tester.tap(find.text('2 s'));
+    await tester.pumpAndSettle();
+    final before = reads();
+    await tester.pump(const Duration(seconds: 2));
+    await _settle(tester);
+    final afterFirstTick = reads();
+    expect(afterFirstTick, greaterThan(before));
+    await tester.pump(const Duration(seconds: 2));
+    await _settle(tester);
+    expect(reads(), greaterThan(afterFirstTick));
+
+    // Off stops it: no further reads.
+    final beforeOff = reads();
+    await tester.longPress(refresh);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Off'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 6));
+    await _settle(tester);
+    expect(reads(), beforeOff);
   });
 
   testWidgets('a mask\'s mode is shown as its word, not as its number', (
@@ -579,7 +737,7 @@ void main() {
       findsOneWidget,
     );
     // And the new instruction is in the list, at the handle the device answered.
-    expect(find.text('handle 112 · Nop'), findsOneWidget);
+    expect(find.text('Nop · handle 112'), findsOneWidget);
   });
 
   testWidgets('a buffer that fails to decode says which instruction and why', (

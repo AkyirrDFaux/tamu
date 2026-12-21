@@ -569,7 +569,7 @@ List<RenderOperand> renderOperands(RenderOp op, List<int> words) {
     case RenderOp.resetMask:
       break;
     case RenderOp.transform:
-      final labels = ['a', 'b', 'translation x', 'c', 'd', 'translation y'];
+      final labels = ['m00', 'm01', 'tx', 'm10', 'm11', 'ty'];
       for (var i = 0; i < 6 && i < words.length; i++) {
         add(
           labels[i],
@@ -581,19 +581,19 @@ List<RenderOperand> renderOperands(RenderOp op, List<int> words) {
     case RenderOp.rect:
       mode();
       edge();
-      cells(2, 'w');
-      cells(3, 'h');
+      cells(2, 'width');
+      cells(3, 'height');
     case RenderOp.ellipse:
       mode();
       edge();
-      cells(2, 'rx');
-      cells(3, 'ry');
+      cells(2, 'radius x');
+      cells(3, 'radius y');
     case RenderOp.poly:
       mode();
       edge();
       for (var i = 2; i + 1 < words.length; i += 2) {
         add(
-          'point ${(i - 2) ~/ 2}',
+          'point ${(i - 2) ~/ 2 + 1}',
           i,
           RenderOperandKind.distance,
           '(${_fixed(words[i].toSigned(32) / 65536)}, '
@@ -608,7 +608,14 @@ List<RenderOperand> renderOperands(RenderOp op, List<int> words) {
       for (var i = 1; i < words.length; i++) {
         final row = (words[i] >> 8) & 0xFF;
         final column = words[i] & 0xFF;
-        add('cell', i, RenderOperandKind.cell, '($column, $row)', row: row, column: column);
+        add(
+          'cell $i',
+          i,
+          RenderOperandKind.cell,
+          '($column, $row)',
+          row: row,
+          column: column,
+        );
       }
     case RenderOp.noise:
       mode();
@@ -626,11 +633,11 @@ List<RenderOperand> renderOperands(RenderOp op, List<int> words) {
     case RenderOp.parabola:
       mode();
       edge();
-      cells(2, 'k');
+      cells(2, 'curvature k');
     case RenderOp.dualParabola:
       mode();
       edge();
-      cells(2, 'k');
+      cells(2, 'curvature k');
       cells(3, 'separation');
     case RenderOp.curve:
       mode();
@@ -638,7 +645,7 @@ List<RenderOperand> renderOperands(RenderOp op, List<int> words) {
       for (var i = 2; i + 2 < words.length; i += 3) {
         final kind = words[i + 2] & 0xFF;
         add(
-          'point ${(i - 2) ~/ 3}',
+          'point ${(i - 2) ~/ 3 + 1}',
           i,
           RenderOperandKind.distance,
           '(${_fixed(words[i].toSigned(32) / 65536)}, '

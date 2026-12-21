@@ -40,7 +40,8 @@ class RenderBufferPage extends StatefulWidget {
   State<RenderBufferPage> createState() => _RenderBufferPageState();
 }
 
-class _RenderBufferPageState extends State<RenderBufferPage> {
+class _RenderBufferPageState extends State<RenderBufferPage>
+    with AutoRefreshMixin<RenderBufferPage> {
   RenderStackModel get _model => widget.model;
 
   bool _loading = true;
@@ -50,6 +51,12 @@ class _RenderBufferPageState extends State<RenderBufferPage> {
   void initState() {
     super.initState();
     _open();
+  }
+
+  @override
+  Future<void> onAutoRefresh() async {
+    if (_loading || _busy) return;
+    await _open();
   }
 
   Future<void> _open() async {
@@ -70,6 +77,7 @@ class _RenderBufferPageState extends State<RenderBufferPage> {
     final open = _model.open;
     return TamuPage(
       title: 'Buffer ${widget.index}',
+      auto: this,
       onRefresh: _open,
       refreshing: _loading,
       state: _loading ? StateKind.loading : null,
@@ -189,45 +197,29 @@ class _RenderBufferPageState extends State<RenderBufferPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'handle ${instruction.handle} · ${instruction.op.name}',
+                    '${instruction.op.name} · handle ${instruction.handle}',
                     style: theme.textTheme.titleSmall,
                   ),
                   const SizedBox(height: Spacing.hairline),
-                  Wrap(
-                    spacing: Spacing.md,
-                    runSpacing: Spacing.xs,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text(
-                        'byte ${instruction.offset}',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: kTextMuted,
-                        ),
-                      ),
-                      Text(
-                        '0x${instruction.op.code.toRadixString(16).padLeft(2, '0')}',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: kTextMuted,
-                        ),
-                      ),
-                      Text(
-                        '${instruction.words.length} operand word(s)',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: kTextMuted,
-                        ),
-                      ),
-                    ],
+                  Text(
+                    'byte ${instruction.offset} · opcode '
+                    '0x${instruction.op.code.toRadixString(16).padLeft(2, '0')}'
+                    ' · ${instruction.words.length} '
+                    '${instruction.words.length == 1 ? 'word' : 'words'}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: kTextMuted,
+                    ),
                   ),
+                  const SizedBox(height: Spacing.xs),
                   if (instruction.operands.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: Spacing.hairline),
-                      child: Text(
-                        'no operands',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: kTextMuted,
-                        ),
+                    Text(
+                      'no operands',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: kTextMuted,
                       ),
                     )
+                  else if (instruction.op == RenderOp.transform)
+                    _transformOperands(theme, instruction)
                   else
                     Wrap(
                       spacing: Spacing.sm,
@@ -238,7 +230,7 @@ class _RenderBufferPageState extends State<RenderBufferPage> {
                           word < instruction.operands.length;
                           word++
                         )
-                          _operandChip(theme, instruction, word),
+                          _operandField(theme, instruction, word),
                       ],
                     ),
                 ],
@@ -252,7 +244,33 @@ class _RenderBufferPageState extends State<RenderBufferPage> {
     );
   }
 
-  Widget _operandChip(
+  /// The Transform's six words as its 2x3 matrix: two rows of three cells.
+  Widget _transformOperands(ThemeData theme, RenderInstruction instruction) {
+    Widget row(int first, int index) => Wrap(
+      key: ValueKey('matrix-${instruction.handle}-$index'),
+      spacing: Spacing.sm,
+      runSpacing: Spacing.xs,
+      children: [
+        for (var word = first; word < first + 3; word++)
+          if (word < instruction.operands.length)
+            _operandField(theme, instruction, word),
+      ],
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        row(0, 0),
+        if (instruction.operands.length > 3) ...[
+          const SizedBox(height: Spacing.xs),
+          row(3, 1),
+        ],
+      ],
+    );
+  }
+
+  /// One operand as a name/value pair: the name muted and small above the value, tapped to edit
+  /// that word. The word index stays out of the entry - it belongs to the edit dialog.
+  Widget _operandField(
     ThemeData theme,
     RenderInstruction instruction,
     int word,
@@ -271,22 +289,25 @@ class _RenderBufferPageState extends State<RenderBufferPage> {
           color: kSubtleTint,
           borderRadius: Radii.tag,
         ),
-        child: Wrap(
-          spacing: Spacing.xs,
-          runSpacing: Spacing.hairline,
-          crossAxisAlignment: WrapCrossAlignment.center,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            if (operand.colour != null) _swatch(operand.colour!),
             Text(
               operand.label,
               style: theme.textTheme.bodySmall?.copyWith(color: kTextMuted),
             ),
-            Text(operand.text, style: theme.textTheme.bodyMedium),
-            Text(
-              'word ${word + 1}',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: kTextDisabled,
-              ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (operand.colour != null) ...[
+                  _swatch(operand.colour!),
+                  const SizedBox(width: Spacing.xs),
+                ],
+                Flexible(
+                  child: Text(operand.text, style: theme.textTheme.bodyMedium),
+                ),
+              ],
             ),
           ],
         ),
@@ -566,8 +587,9 @@ class _WordEditFormState extends State<_WordEditForm> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Word ${_word + 1} of ${instruction.words.length}, at byte '
-            '${instruction.wordOffset(_word)}. One write, applied as a whole.',
+            '${operand.label} - word $_word of ${instruction.words.length}, '
+            'at byte ${instruction.wordOffset(_word)}. One write, applied as '
+            'a whole.',
           ),
           if (instruction.operands.length > 1) ...[
             const SizedBox(height: Spacing.md),
