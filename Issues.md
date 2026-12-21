@@ -3206,6 +3206,27 @@ re-measured for it - no script is running on the rig now (the root `Transform` i
 move), so the swing's new duration is unverified; the measurement to take is the same angle-over-
 time read against this image.
 
+**Re-measured at the 16.5 ms pass** (2026-12-21, card t_973efa5b). The connected xmas core carries
+version stamp 26.12.11.10 (capability 0xfd9; the `render-stack` firmware commit `ed3ab7e`, branch
+HEAD `721bcfb`), and buffer 0 reads 2 644 B / 97 instructions, sha256 `0d5dacd5c0bfff9a40fa20a1107908ccfbe7ee2c5629cd420bed1bc78651cc3a` at rest, byte-identical to the 2 644 B tail of the
+archive's `ed3a143c833ec93cedf0a88f7cbe28a677190e4246cb1082ea95ac67085ef2bb` `.RD_00` (2 646 B with
+its length prefix). The root `Transform` read over `0x0601` with `Run = 1` and Sway 20 gave Speed 100
+106.39 ms/deg (N = 8 intervals, min 105.05, median 106.49, max 107.64), Speed 300 317.80 ms/deg (N = 8,
+min 314.41, median 317.90, max 320.53) and Speed 1000 1 022.60 ms/deg (N = 8, min 1 011.88,
+median 1 023.92, max 1 031.36): excess over `Speed` is 6.4 / 17.8 / 22.6 ms (mean 15.6 ms), against
+the 392d666 baseline's 0.21 / 0.42 / 1.05 s. Sway 20 at Speed 300 ran three 40-tick half-swings of
+12.721, 12.722 and 12.727 s (the +20 deg to -20 deg leg was the 12.722 s one; N = 3 half-swings, and
+169 tick intervals mean 318.08 ms, min 314.20, median 318.01, max 321.28) where 392d666 read 16.7 s /
+40 ticks; Sway 9 at Speed 300 gave five 18-tick half-swings of 5.720–5.722 s, so the 36-tick swing is
+11.44 s, not ~15 s. Tick intervals land on even multiples of the measured pass: 6 / 18 / 58 passes
+at 56.6–56.8 FPS (17.6–17.8 ms/pass) while polling every pass, which is why the excess depends on
+where `Speed` falls on the two-pass sample grid; a 20 Hz paced cross-check at 57.4–57.8 FPS
+(17.3–17.4 ms/pass) gave 100.25 / 311.36 / 1 010.59 ms/deg (N = 9 intervals each), 12.497 s per
+40-tick Sway 20 half-swing and 2 x 5.606 s per 36-tick Sway 9 swing. So the per-tick excess is now
+the pass (mean ~16 ms, range 0..two passes), and the 36-tick swing at Speed 300 is ~11.2–11.4 s, not
+~15 s. Logs: `firmware/.pio/probe/t_973efa5b_measure.log` and `t_973efa5b_measure_slow.log`; the rig
+was left at Run 0, settled exactly upright (`Transform` = 1, 0, 8, 0, 1, 8).
+
 ## The render page's two app-side rules the doc leaves open (2026-12-11, card t_b1d9ed81)
 
 `Docs/Modules and Blocks/LED Display.md` says a display "refuses to draw a buffer whose size
