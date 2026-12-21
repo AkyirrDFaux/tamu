@@ -477,7 +477,17 @@ class Tamu:
             return None, p.payload
         return p.payload[4:8], p.payload[8:]
 
-    def write_field(self, addr, block_type, inst, field, key, type_tag, value, flags=0):
+    def write_field(self, addr, block_type, inst, field, key, type_tag, value, flags=None):
+        """Register Write. When `flags` is omitted the live row's passive flags are read and
+        sent back unchanged: a CID 3 write replaces a dynamic row's whole descriptor
+        (DynamicBlockDescriptor::SetEntry), so the old flags=0 default silently cleared
+        Persistent on any existing row and moved its value out of the persistent `.DV` file
+        on the next Save All. A row that does not exist yet is still created with flags 0;
+        pass `flags` explicitly (e.g. `flags=0`) to override. A failed read raises before
+        anything is written rather than falling back to 0."""
+        if flags is None:
+            live_meta, _ = self.read_field(addr, block_type, inst, field, key)
+            flags = live_meta[3] if live_meta is not None else 0
         bi = block_info(block_type, inst, field, key)
         # ValueInfo: Type(16) | Size(8) | Flags(8). The key is not on the wire (it is in the
         # BlockInfo), so the 3rd byte is the value length and the 4th the passive flags.

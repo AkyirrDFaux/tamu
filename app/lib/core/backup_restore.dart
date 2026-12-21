@@ -391,6 +391,24 @@ int entryWriteType(bool isDynamic, BackupEntry entry, LiveEntry target) {
   return archiveEntryTypeCode(entry.type, entry.size, entry.value) ?? live.value;
 }
 
+/// The passive flag bits ONE value write carries, for the archive row [entry] and the live row
+/// [target] it addresses.
+///
+/// The firmware takes the whole `ValueInfo` a CID 3 write carries as the row's new descriptor:
+/// `DynamicBlockDescriptor::SetEntry` (`firmware/src/Core/Functions/MemoryBlocks.h`) stores
+/// `Info = Desc`, masks only the static-only Trigger bit, and moves the value between the
+/// persistent and volatile spaces when the Persistent bit differs (`RebuildSpaces`). A write
+/// carrying flags 0 therefore CLEARS a dynamic row's Persistent bit and drops its value out of
+/// `.DV_<hex2>` - and a restore that sent the live row's flags would re-assert exactly the damage
+/// an earlier flagless write left (measured on the rig 2026-12-21: `xmas Controls` rows read flags
+/// 0 while the archive declares `Persistent`, and the restore ended with `.DV_02` gone).
+///
+/// So a DYNAMIC row's flags are the archive's declared ones, like its type ([entryWriteType]):
+/// the archive is the state the restore asserts. A STATIC field's flags are the firmware's
+/// compile-time layout, so the live row's are the fact there and are kept.
+int entryWriteFlags(bool isDynamic, BackupEntry entry, LiveEntry target) =>
+    isDynamic ? flagsFromWords(entry.flags) : target.meta.flags;
+
 // ---------------------------------------------------------------------------
 // Restore plan
 // ---------------------------------------------------------------------------
@@ -5543,11 +5561,14 @@ Future<RestoreReport> applyRestorePlan(
         // the live row's for a static one - see [entryWriteType] for why the live type is not a
         // constraint on a dynamic row, and for why the live code is taken whole (a container's
         // shape is in it). It is the same choice `resolveEntryBytes` already made for the BYTES,
-        // so the two halves of one write cannot disagree.
+        // so the two halves of one write cannot disagree. The flags follow the same rule
+        // ([entryWriteFlags]): a dynamic row's Persistent bit is the archive's, never the live
+        // row's read-back, because a write carries the whole ValueInfo and a flags-0 write would
+        // clear that bit and drop the value out of `.DV_<hex2>`.
         final block = item.targetBlock!;
         final meta = ValueInfo(
           type: entryWriteType(block.isDynamic, item.entry!, item.targetEntry!),
-          flags: item.targetEntry!.meta.flags,
+          flags: entryWriteFlags(block.isDynamic, item.entry!, item.targetEntry!),
           key: item.targetEntry!.key,
           size: bytes.length,
         );
