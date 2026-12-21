@@ -55,6 +55,11 @@ static void my_application_activate(GApplication* application) {
   gtk_window_set_default_size(window, 1280, 720);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
+  // Impeller's OpenGLES backend fails framebuffer creation with
+  // GL_FRAMEBUFFER_UNSUPPORTED in render_pass_gles.cc on the NVIDIA desktop
+  // (the engine CHECK-fails -> SIGABRT). Use the Skia OpenGL renderer until
+  // the engine bug is fixed.
+  fl_dart_project_set_enable_impeller(project, FALSE);
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
 
