@@ -151,6 +151,26 @@ List<ScriptHighlightSpan> scriptHighlightSpans(String text) {
       inRegister = false;
       previousLine = token.line;
     }
+    // A render word is ONE address (`Script Language.md:27`): `@r<index>.<handle>.<word>` is
+    // painted as one span of the address kind, because its numbers are addresses and not number
+    // literals. The parser reads the same run (`script_parser.dart` `_renderWord`).
+    final renderEnd = _renderAddressEnd(tokens, index);
+    if (renderEnd != null) {
+      final last = tokens[renderEnd];
+      final lastOffset = _offsetOf(last, lineStarts);
+      if (lastOffset != null) {
+        spans.add(
+          ScriptHighlightSpan(
+            offset: offset,
+            length: lastOffset + last.text.length - offset,
+            kind: ScriptHighlightKind.alias,
+          ),
+        );
+        inRegister = false;
+        index = renderEnd;
+        continue;
+      }
+    }
     final next =
         index + 1 < tokens.length && tokens[index + 1].line == token.line
         ? tokens[index + 1]
@@ -173,6 +193,39 @@ List<ScriptHighlightSpan> scriptHighlightSpans(String text) {
   }
   spans.sort((a, b) => a.offset.compareTo(b.offset));
   return List.unmodifiable(spans);
+}
+
+/// The index of the last token of a render address that starts at [at], or null when the tokens
+/// there are not one.
+///
+/// The head is `@` followed by `r<digits>` ([scriptRenderIndex]); after it come `.` and a number
+/// for the handle and the word, the last pair possibly inside ONE decimal token (`8.2`, because
+/// the lexer reads a fraction as part of the number). A form being typed (`@r0`, `@r0.`) is
+/// still one address, so a head alone or a trailing dot counts.
+int? _renderAddressEnd(List<ScriptToken> tokens, int at) {
+  if (at + 1 >= tokens.length) return null;
+  final open = tokens[at];
+  if (!open.isSymbol('@')) return null;
+  final head = tokens[at + 1];
+  if (head.line != open.line || head.kind != ScriptTokenKind.identifier) return null;
+  if (scriptRenderIndex(head.text) == null) return null;
+  var end = at + 1;
+  while (end + 1 < tokens.length) {
+    final dot = tokens[end + 1];
+    if (dot.line != open.line || !dot.isSymbol('.')) break;
+    if (end + 2 < tokens.length &&
+        tokens[end + 2].line == open.line &&
+        tokens[end + 2].kind == ScriptTokenKind.decimal) {
+      end = end + 2;
+      continue;
+    }
+    if (end + 2 >= tokens.length || tokens[end + 2].line != open.line) {
+      // A trailing dot the writer is still typing.
+      end = end + 1;
+    }
+    break;
+  }
+  return end;
 }
 
 /// The kind of [token]; [next] is the token after it and [inRegister] says whether a `@` reference

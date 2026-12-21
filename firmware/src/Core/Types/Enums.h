@@ -29,6 +29,13 @@ namespace Capabilities {
     // offset 0 with the whole-file request it already knows rather than assume either shape.
     // Only a device whose read can stream a range carries it - the bus-only node does not.
     constexpr uint32_t StorageRange   = 1u << 10;
+    // The render service (Docs/Services/Render.md): the display's instruction stack - its buffers,
+    // their editing and the `.RD_XX` file - reached through the service's own command block
+    // (0x0600-0x0608). Appended after the last bit so no existing bit moves; the app names the
+    // same number (`app/lib/core/types.dart`, `Capability.render = 1u << 11`) and refuses to ask
+    // a device that does not state it. A device without the renderer compiled in (no USE_RENDER,
+    // i.e. the bus-only node) does not carry it.
+    constexpr uint32_t Render         = 1u << 11;
 }
 
 enum class TriggerType : uint8_t {

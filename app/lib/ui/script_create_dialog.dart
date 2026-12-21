@@ -7,7 +7,7 @@
 /// compile refuse the script by name.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/script_draft.dart';
 import '../core/script_file.dart';

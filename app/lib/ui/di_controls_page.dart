@@ -7,7 +7,7 @@
 /// view of them.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/connection.dart';
 import '../core/di_file.dart';

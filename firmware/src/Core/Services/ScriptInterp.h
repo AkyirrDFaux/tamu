@@ -73,6 +73,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "Core/Services/RenderEdit.h"
 #include "Core/Services/ScriptLoader.h"
 #include "Core/Services/ScriptPow.h"
 
@@ -94,6 +95,14 @@
 // covers the link's length - and that must be a named fault rather than a read of stale memory or
 // of a neighbour. The slot records the link, and the block and field it described.
 #define SCR_ERR_ACCESS 10
+
+// 11: the render editing operations' LINK fault (Script.md, the Service rows 0x9000-0x9300). The
+// buffer index, the handle or the operand-word offset is not one the store holds, or the handle
+// an instruction was to be inserted behind is not there. The fault record carries the instruction
+// word, so the app names the row; the offending index/handle/offset is a cell the script formed and
+// is not repeated in the record. Script.md's fault table does not carry this row yet (its codes
+// stop at 10); the number is the first free one, and the table row is the parent's to add.
+#define SCR_ERR_LINK 11
 
 // Why an access faulted. One reason is enough: the address table is filled only when the link
 // resolves, so a null address is exactly "no address to use" - the app reads the block and field
@@ -156,6 +165,12 @@ struct ScrWorld {
     void (*Log)(void *Ctx, uint32_t Code) = nullptr;
     uint8_t (*Verb)(void *Ctx, uint8_t Verb, uint32_t A, uint32_t B) = nullptr;
     void (*Info)(void *Ctx, const ScrSlot &S) = nullptr;
+    // Render: one editing operation on a render buffer (RenderEdit.h) - a read, a write, a push
+    // or a pull by index, handle and operand-word offset. True answers `Out` (the word, the new
+    // handle, or 1/0 for a pull); false names SCR_RENDER_LINK or SCR_RENDER_OPERAND in `Cause`,
+    // which the instruction turns into its fault. Null in a build with no renderer, where the
+    // four instructions fault NOT_IMPL like any other the build does not carry.
+    ScrRenderFn Render = nullptr;
 };
 
 // Why a dispatch ended.
@@ -222,6 +237,7 @@ inline bool ScrOpHandled(uint8_t Op) {
         case ScrOpLoadScript: case ScrOpUnloadScript:
         case ScrOpStart: case ScrOpStop: case ScrOpPause: case ScrOpResume:
         case ScrOpError: case ScrOpReportInfo:
+        case ScrOpRenderRead: case ScrOpRenderWrite: case ScrOpRenderPush: case ScrOpRenderPull:
         case ScrOpDrop: case ScrOpPush: case ScrOpStore: case ScrOpPushConst:
         case ScrOpPushImm: case ScrOpCopy: case ScrOpPushN: case ScrOpPullN:
         case ScrOpCopyFromConst:
@@ -879,6 +895,114 @@ inline ScrStop ScrDispatch(ScrSlot &S, uint32_t NowMs, const ScrWorld &W) {
             case ScrOpReportInfo:
                 if (W.Info) W.Info(W.Ctx, S);
                 break;
+
+            // ===== Render editing (Script.md, the Service rows 0x9000-0x9300) =====
+            // One instruction per operation, and the operation itself is the store's
+            // (Render/RenderStore.h): a buffer index, a handle and, for a read or a write, an
+            // operand WORD offset - never a byte address. Every operand is a stack cell, so a
+            // script can hold four buffer indexes and choose which one it feeds.
+            //
+            // A refusal is the machine's own fault: LINK when the index, the handle or the offset
+            // is not one the buffer holds (SCR_RENDER_LINK), OPERAND when a pushed instruction
+            // does not fit the buffer (SCR_RENDER_OPERAND). A stack the operands do not fit is
+            // STACK, and it faults before the store is touched, so nothing is half edited.
+            case ScrOpRenderRead: {
+                uint32_t Word = 0, Handle = 0, Index = 0;
+                Pop(Word);   // "the buffer index, the handle and the word offset are popped,
+                Pop(Handle); //  index deepest"
+                Pop(Index);
+                if (Err) break;
+                if (!W.Render) {
+                    Err = SCR_ERR_NOT_IMPL; // this build has no renderer (Script.md, the seam)
+                    break;
+                }
+                uint32_t Out = 0;
+                uint8_t Cause = SCR_RENDER_OK;
+                if (!W.Render(W.Ctx, (uint8_t)ScrRenderRead, Index, Handle, Word, 0, nullptr, 0,
+                              &Out, Cause)) {
+                    Err = (Cause == SCR_RENDER_OPERAND) ? SCR_ERR_OPERAND : SCR_ERR_LINK;
+                    break;
+                }
+                Push(Out);
+                break;
+            }
+            case ScrOpRenderWrite: {
+                uint32_t Value = 0, Word = 0, Handle = 0, Index = 0;
+                Pop(Value); // "index, handle, word offset and value are popped, index deepest"
+                Pop(Word);
+                Pop(Handle);
+                Pop(Index);
+                if (Err) break;
+                if (!W.Render) {
+                    Err = SCR_ERR_NOT_IMPL;
+                    break;
+                }
+                uint32_t Out = 0;
+                uint8_t Cause = SCR_RENDER_OK;
+                if (!W.Render(W.Ctx, (uint8_t)ScrRenderWrite, Index, Handle, Word, Value, nullptr,
+                              0, &Out, Cause)) {
+                    Err = (Cause == SCR_RENDER_OPERAND) ? SCR_ERR_OPERAND : SCR_ERR_LINK;
+                    break;
+                }
+                Push(1); // the row's one push: the write landed
+                break;
+            }
+            case ScrOpRenderPush: {
+                // The stack carries the index, the handle to insert behind, the instruction's
+                // header word and its `Count` operand words, the index deepest. The instruction
+                // bytes are [opcode u8][operand words u8][handle u16][operands] (Render.md,
+                // "Instruction Format"); the store assigns the handle, so the header's high word
+                // is not the script's to choose.
+                if ((uint32_t)Param + 3u > S.StackTop) {
+                    Err = SCR_ERR_STACK;
+                    break;
+                }
+                if (!W.Render) {
+                    Err = SCR_ERR_NOT_IMPL;
+                    break;
+                }
+                const uint32_t Base = (uint32_t)S.StackTop - (uint32_t)Param - 3u;
+                const uint32_t Index = S.Stack[Base];
+                const uint32_t Handle = S.Stack[Base + 1u];
+                uint8_t Ins[4u * (SCR_STACK_CELLS + 1u)];
+                for (uint32_t i = 0; i <= Param; ++i) {
+                    const uint32_t W = S.Stack[Base + 2u + i];
+                    Ins[4u * i + 0u] = (uint8_t)(W & 0xFFu);
+                    Ins[4u * i + 1u] = (uint8_t)((W >> 8) & 0xFFu);
+                    Ins[4u * i + 2u] = (uint8_t)((W >> 16) & 0xFFu);
+                    Ins[4u * i + 3u] = (uint8_t)((W >> 24) & 0xFFu);
+                }
+                uint32_t Out = 0;
+                uint8_t Cause = SCR_RENDER_OK;
+                const uint16_t Length = (uint16_t)(4u * (Param + 1u));
+                if (!W.Render(W.Ctx, (uint8_t)ScrRenderPush, Index, Handle, 0, 0, Ins, Length,
+                              &Out, Cause)) {
+                    Err = (Cause == SCR_RENDER_OPERAND) ? SCR_ERR_OPERAND : SCR_ERR_LINK;
+                    break;
+                }
+                S.StackTop = (uint8_t)Base; // the instruction and its addressing are consumed
+                Push(Out);                  // the handle the store allocated
+                break;
+            }
+            case ScrOpRenderPull: {
+                uint32_t Handle = 0, Index = 0;
+                Pop(Handle); // "the buffer index and the handle are popped"
+                Pop(Index);
+                if (Err) break;
+                if (!W.Render) {
+                    Err = SCR_ERR_NOT_IMPL;
+                    break;
+                }
+                uint32_t Out = 0;
+                uint8_t Cause = SCR_RENDER_OK;
+                // A pull that finds nothing is not a fault: the row answers 0. The store's own
+                // answer decides, so an unknown index and a missing handle read the same way.
+                if (!W.Render(W.Ctx, (uint8_t)ScrRenderPull, Index, Handle, 0, 0, nullptr, 0,
+                              &Out, Cause))
+                    Out = 0;
+                Push(Out ? 1u : 0u);
+                break;
+            }
 
             // ===== Stack ====================================================
             case ScrOpDrop: {

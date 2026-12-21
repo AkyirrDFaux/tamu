@@ -7,7 +7,7 @@
 /// row are each defined once, for the Scripts page, the editor and the dialogs.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../core/script_client.dart';

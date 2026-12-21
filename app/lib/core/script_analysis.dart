@@ -485,6 +485,10 @@ class _Analyzer {
       case ScriptFieldStore store:
         _checkUnknownFieldStore(store);
         _expression(store.value);
+      case ScriptRenderWordStore store:
+        // A render word holds `unknown`: any one cell's word goes in unchanged, so there is no
+        // unknown-into-typed check to make (`Script Language.md`, "Types").
+        _expression(store.value);
       case ScriptIf branch:
         for (final arm in branch.branches) {
           _condition(arm.condition);
@@ -1583,6 +1587,7 @@ class _Analyzer {
         case ScriptVarDecl():
         case ScriptAssign():
         case ScriptFieldStore():
+        case ScriptRenderWordStore():
         case ScriptResultAssign():
         case ScriptBreak():
         case ScriptReturn():
@@ -1657,6 +1662,8 @@ class _Analyzer {
       case ScriptCallStmt call:
         _callsInExpression(call.call, calls);
       case ScriptFieldStore store:
+        _callsInExpression(store.value, calls);
+      case ScriptRenderWordStore store:
         _callsInExpression(store.value, calls);
       case ScriptIf branch:
         for (final arm in branch.branches) {

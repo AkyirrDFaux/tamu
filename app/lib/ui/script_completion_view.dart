@@ -15,7 +15,7 @@
 /// and the caret lands after the inserted text.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/script_completion.dart';
 import '../core/script_correction.dart';
@@ -178,6 +178,8 @@ class ScriptCompletionView extends StatelessWidget {
     ScriptCompletionSite.subscript => 'an index of this value',
     ScriptCompletionSite.registerBlock => 'a block of the setup',
     ScriptCompletionSite.registerField => 'a field of the block before the dot',
+    ScriptCompletionSite.renderWord =>
+      'a render instruction\'s operand word (three numbers)',
     ScriptCompletionSite.aliasField => 'the field a `:=` links',
     ScriptCompletionSite.library || null => 'a library path',
     ScriptCompletionSite.comment || ScriptCompletionSite.literal =>
@@ -197,6 +199,10 @@ class ScriptCompletionView extends StatelessWidget {
     ScriptCompletionNotes.noSetup =>
       'The setup carries no block list, so no block or field can be offered without inventing '
           'one the device does not have.',
+    ScriptCompletionNotes.renderWord =>
+      'A render word is `@r<index>.<handle>.<word>` - three numbers naming a render instruction\'s '
+          'operand word. `@r<number>` is that address\'s head, never a block name, so no block is '
+          'offered here.',
     ScriptCompletionNotes.unknownSubject =>
       'The value before the dot has no type the setup states, so no member is legal to suggest.',
     ScriptCompletionNotes.noMember =>

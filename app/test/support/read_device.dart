@@ -28,26 +28,24 @@ enum ReadAnswer { whole, lost }
 /// as "the device said nothing usable" rather than as a lost reply.
 class ReadDevice extends FakeTolerantChannel {
   ReadDevice({
-    required List<int> table,
-    List<int>? script,
-    List<({String serial, int id})> nodes = const [],
+    required this.table,
+    this.script,
+    this.nodes = const [],
     this.tableAnswer = ReadAnswer.whole,
     this.slotsAnswer = ReadAnswer.whole,
     this.rosterAnswer = ReadAnswer.whole,
     this.loadFails = false,
     this.delay = Duration.zero,
-  }) : _table = table,
-       _script = script,
-       _nodes = nodes;
+  });
 
   /// The bytes a `.TABLE` read answers with: one record per file the device holds.
-  final List<int> _table;
+  final List<int> table;
 
   /// The bytes a `SCR_000` read answers with, or null when the device holds no such file.
-  final List<int>? _script;
+  final List<int>? script;
 
   /// The nodes a roster read reports.
-  final List<({String serial, int id})> _nodes;
+  final List<({String serial, int id})> nodes;
 
   /// The file table's answer - [ReadAnswer.lost] for a device that never answered. Mutable
   /// because a case flips it mid-run: the failed read's own Retry has to be answered.
@@ -89,8 +87,8 @@ class ReadDevice extends FakeTolerantChannel {
       }
       final name = StorageClient.unpadName(payload.sublist(0, 8));
       final bytes = switch (name) {
-        '.TABLE' => _table,
-        'SCR_000' => _script ?? const <int>[],
+        '.TABLE' => table,
+        'SCR_000' => script ?? const <int>[],
         _ => const <int>[],
       };
       if (bytes.isEmpty) {
@@ -115,7 +113,7 @@ class ReadDevice extends FakeTolerantChannel {
       if (rosterAnswer != ReadAnswer.whole) {
         throw StateError('the roster did not answer');
       }
-      return wholeReply(rosterBody(_nodes));
+      return wholeReply(rosterBody(nodes));
     }
     return const PacketResponse(payload: [], success: true, fail: false);
   }

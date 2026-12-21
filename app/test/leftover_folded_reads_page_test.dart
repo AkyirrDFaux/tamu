@@ -13,7 +13,7 @@
 ///     block has no table". Absent stays benign; failed and partial say so, with the re-read.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/fragment_reassembler.dart';
 import 'package:tamuapp/core/notice.dart';

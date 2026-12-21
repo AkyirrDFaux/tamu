@@ -7,7 +7,7 @@
 /// a row that moved.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/script_diagnostics.dart';
 import 'package:tamuapp/core/script_highlight.dart';
@@ -326,6 +326,48 @@ void main() {
       lessThan(16.0),
       reason: 'a keystroke must fit in a 60 fps frame: measured '
           '${perKeystrokeMs.toStringAsFixed(2)} ms',
+    );
+  });
+
+  test('@r0.8.2 is highlighted as one address, as @Panel.Frame is', () {
+    const renderDoc = 'unknown w = @r0.8.2\n';
+    final at = renderDoc.indexOf('@r0.8.2');
+    final renderSpans = scriptHighlightSpans(renderDoc);
+    final address = renderSpans
+        .where((span) => span.offset >= at && span.end <= at + 7)
+        .toList();
+    // ONE span over the whole address, of the address kind (`alias`), and no number-literal or
+    // punctuation span inside it: its numbers are addresses, not literals.
+    expect(
+      [for (final span in address) (span.offset, span.length, span.kind)],
+      [(at, 7, ScriptHighlightKind.alias)],
+    );
+    expect(renderDoc.substring(at, at + 7), '@r0.8.2');
+
+    // A register reference gets the same kind for its names: `@`, `.` punctuation, the block and
+    // the field both `alias` - the comparison the test is named for.
+    const registerDoc = 'lux := @Panel.Frame\n';
+    final registerAt = registerDoc.indexOf('@Panel.Frame');
+    final registerSpans = scriptHighlightSpans(
+      registerDoc,
+    ).where((span) => span.offset >= registerAt && span.end <= registerAt + 12);
+    expect(
+      [for (final span in registerSpans) span.kind],
+      [
+        ScriptHighlightKind.punctuation,
+        ScriptHighlightKind.alias,
+        ScriptHighlightKind.punctuation,
+        ScriptHighlightKind.alias,
+      ],
+    );
+    expect(
+      registerDoc.substring(registerAt + 1, registerAt + 6),
+      'Panel',
+    );
+    // The render address's kind is the register names' kind.
+    expect(
+      address.single.kind,
+      registerSpans.elementAt(1).kind,
     );
   });
 }

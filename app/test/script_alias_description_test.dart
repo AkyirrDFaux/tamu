@@ -13,7 +13,7 @@
 ///    numeric form (`block6.f2`), and with one they print `@Block.Field`.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/script_compiler.dart';
 import 'package:tamuapp/core/script_description.dart';

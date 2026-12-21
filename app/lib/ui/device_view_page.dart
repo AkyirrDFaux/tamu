@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/ble_security.dart' show hasBleSettingsBlock;
 import '../core/connection.dart';
@@ -15,6 +15,7 @@ import 'di_controls_page.dart';
 import 'formatters.dart';
 import 'log_page.dart';
 import 'register_page.dart';
+import 'render_buffers_page.dart';
 import 'scripts_page.dart';
 import 'sndb_page.dart';
 import 'storage_page.dart';
@@ -317,6 +318,8 @@ class _DeviceViewPageState extends State<DeviceViewPage>
                           hasDynamicMemory:
                               entry.capabilities & Capability.dynamicMemory !=
                               0,
+                          hasRenderService:
+                              entry.capabilities & Capability.render != 0,
                         ),
                       ),
                       // The .DI controls layer (core/di_file.dart): the controls a device's own
@@ -354,6 +357,20 @@ class _DeviceViewPageState extends State<DeviceViewPage>
                           Icons.code,
                           'Scripts',
                           () => ScriptsPage(
+                            deviceId: widget.deviceId,
+                            deviceName: entry.displayName,
+                          ),
+                        ),
+                      // The render service: a display's stack, its instruction list and the one
+                      // compound preview of every display that draws it. Gated on the device's own
+                      // capability word - a device that does not state the service is never asked
+                      // (Render.md "Service", `renderServiceAbsence`).
+                      if (entry.capabilities & Capability.render != 0)
+                        _serviceTile(
+                          context,
+                          Icons.grid_on,
+                          'Render',
+                          () => RenderBuffersPage(
                             deviceId: widget.deviceId,
                             deviceName: entry.displayName,
                           ),

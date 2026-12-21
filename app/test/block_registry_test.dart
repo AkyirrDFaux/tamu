@@ -43,10 +43,10 @@ void main() {
     expect(accGyr.fields[7].unit, isNull);
     expect(accGyr.fields[7].enumValues, isNull);
 
-    // LED Display: Brightness, Offset, Render index, Layout file, Refresh rate.
+    // LED Display: Brightness, Offset, Render buffer index, Layout file, Refresh rate.
     final display = blockInfoFor(BlockType.vysiDisplay)!;
     expect(display.fields.length, 5);
-    expect(display.fields[2].name, 'Render Block Index');
+    expect(display.fields[2].name, 'Render Buffer Index');
     expect(display.fields[3].name, 'Layout File Name');
     expect(display.fields[4].name, 'Refresh Rate');
 
@@ -150,4 +150,29 @@ void main() {
     expect(meas.field(99), isNull);
     expect(meas.field(-1), isNull);
   });
+
+  // The display's field 2 (Docs/Modules and Blocks/LED Display.md: "Index of the render buffer
+  // this display draws; -1 draws nothing"). The NAME changed with the render service - a display
+  // draws a stack of instructions, not a block of parameters - and the wire type did not: it is
+  // still `DataType::Index`, the 32-bit SIGNED index (firmware Blocks/Vysi1Layout.h field 2), so
+  // -1 is a value a reader must be able to tell from index 0.
+  test(
+    'the display\'s field 2 is called Render Buffer Index and is still a signed index',
+    () {
+      final display = blockInfoFor(BlockType.vysiDisplay)!;
+      expect(display.fields[2].name, 'Render Buffer Index');
+      expect(display.fields[2].name, isNot('Render Block Index'));
+      // No unit, no enum labels, no edit range, not a transform: it is one number, an index.
+      expect(display.fields[2].unit, isNull);
+      expect(display.fields[2].enumValues, isNull);
+      expect(display.fields[2].transform, isFalse);
+      expect(display.fields[2].min, isNull);
+      expect(display.fields[2].max, isNull);
+      expect(display.fields[2].secret, isFalse);
+      // The wire type the field keeps: a 4-byte signed index - the one type whose negative
+      // values are meaningful, which `Uint32` (0x0E) is not.
+      expect(DataType.integer.value, 0x05);
+      expect(DataType.integer.name, 'integer');
+    },
+  );
 }

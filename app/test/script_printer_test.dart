@@ -327,4 +327,15 @@ void main() {
       expect(printed, isNot(contains('--')));
     });
   });
+
+  test('the printer keeps @r0.8.2 as written', () {
+    const text =
+        'unknown sway = 0\n'
+        '@r0.8.2 = sway\n'
+        'sway = @r0.8.2\n';
+    final printed = printScript(parseValid(text));
+    expect(printed, text);
+    expect(printed, contains('@r0.8.2 = sway'));
+    expect(printed, contains('sway = @r0.8.2'));
+  });
 }

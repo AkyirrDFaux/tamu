@@ -6,7 +6,7 @@
 /// decoded file, never a second description of the same field.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/di_file.dart';
 import '../core/register_client.dart';

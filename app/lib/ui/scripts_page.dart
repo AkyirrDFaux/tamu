@@ -3,7 +3,7 @@
 /// inputs/outputs/variables/constants. The editor is opened per entry.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/backup_script.dart';
 import '../core/device_db.dart' show DeviceDatabase;

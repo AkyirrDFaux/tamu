@@ -3135,3 +3135,136 @@ and Tamu_v2_0A hashes `firmware/dependencies.lock`, the only tracked description
 hash prefix, losing "the iteration grows within a day") or giving the System block a hash field the
 app can read: today the hash lives only in `version.json`, on the build host, never on the device.
 
+## The Command ID Table has no row for the render service (2026-12-11, card t_6522134f)
+
+`Docs/Services/Render.md:161` says the service's command range "is assigned in Command ID Table",
+but that table stops at Script `0x0500-0x0507`: there is no Render row and no `0x06` block. The
+service is therefore served on the next free block - service type `0x06`, commands
+`0x0600-0x0608` in the doc's table order (List, Read, Write, Push, Pull, Create, Delete, Save,
+Load), `firmware/src/Core/Services/Render.h` - the block the doc's sentence presumes. Nothing
+else claims `0x06`: the script opcodes `0x8300-0x8303` live in a script file's own opcode space,
+not in the command space. Closing it is a Docs edit (the table row
+`| [Render](Services/Render.md) | ... | 0x0600-0x0608 |`), which only the parent makes.
+
+## The render service's Push carries one packet's instruction, not a service budget (2026-12-11, card t_d4fcf33c)
+
+Earlier the same day (t_6522134f) this entry said Push was capped at 28 bytes by "this service's
+32-byte payload budget". That premise was wrong: 32 was a number the card handed the worker, not
+the packet's or the bus's limit, and the worker wrote it down as the service's own ceiling. The
+ceiling is the packet's payload, `MAX_PAYLOAD_SIZE` = 116 bytes, and the service now derives every
+form from it: a write's content is 116 - 6 = 110 bytes, a push's instruction is 116 - 3 = 113
+bytes (`firmware/src/Core/Services/Render.h`). A three-point `Poly` - a 36-byte instruction, a
+39-byte request - pushes, decodes and draws. The widest `Poly` one packet carries is 12 points
+(a 108-byte instruction, a 111-byte request); 13 points is 116 bytes and needs a 119-byte
+request, so it is refused by name (`InstructionTooLong`: "116 bytes, one packet carries 113").
+A reply is one packet too: `Read` answers up to 116 bytes in one request, and a longer read is
+refused by name (`ReadTooLong`) rather than clamped - giving `Read` the fragment mechanism is a
+separate piece of work, not a second budget.
+
+## Script.md's render rows name a `LINK` fault the fault table does not carry (2026-12-11, card t_536edf39)
+
+`Docs/Services/Script.md:167-170` (commit `df2322d`) names `LINK` as the fault of `RenderRead`,
+`RenderWrite` and `RenderPush`, and its other fault (`OPERAND` on a push that does not fit) is the
+existing code 3. The fault table (`Script.md:376-386`) defines codes 0-10 and has no `LINK` row, so
+the firmware implements the named fault as code 11 (`SCR_ERR_LINK`,
+`firmware/src/Core/Services/ScriptInterp.h`) - the first free code, chosen because the rows name the
+fault and the machine must fault with a number. The closure is one table row in Script.md, which
+only the parent makes:
+
+`| 11 | `SCRIPT_ERR_LINK` | The buffer index, the handle or the operand-word offset is not one a render buffer holds, or the handle an instruction was to be inserted behind is not there. |`
+
+The app's compiler still carries no entry for the four opcodes
+(`app/lib/core/script_instructions.dart`'s Service rows stop at `ReportInfo`), so the language form
+and the app-lane emission are a card for the app lane, as the card says.
+
+## The render capability has no row in the doc (2026-12-11, cards t_cb99286d, t_690cff00)
+
+`Docs/Code Style.md:11` and `Docs/App/Device View.md:17` both say a service is offered per device
+"by capability flags", and `Docs/Services/Render.md` assigns the render service its command block
+(`0x0600-0x0608`), its `.RD_XX` file and its refusals - but no capability. The firmware's own
+`Capabilities` word (`firmware/src/Core/Types/Enums.h`) stopped at `StorageRange = 1u << 10`, so
+there was no bit for a device to state. The app's card needs one ("a device whose `cap` word lacks
+the render service is named once, with the consequence"), so `app/lib/core/types.dart` states
+`Capability.render = 1u << 11` - appended after the last bit exactly as `StorageRange` was, so no
+existing bit moves - and `render_client.dart` gates on it.
+
+**The firmware half is in the tree** (card t_690cff00, `392d666`): `Capabilities::Render = 1u << 11`
+and `Tamu_v2.0A/Main.h` advertises it under `USE_RENDER`. Measured on the rig: the same core read
+`capability 0x000007d9` before and `0x00000fd9` after, and the app's own upload plan went from
+13/14 items with `file .RD_00` unresolved to "items=14/14 to write, 0 unresolved" (the stack then
+read back byte for byte).
+
+**What is still missing is the doc sentence.** `Render.md` never names the bit, so the number
+exists in `Enums.h` and in the app and nowhere in the specification. The parent adds, beside the
+service table, one sentence: the render service is stated by capability bit `1u << 11`.
+
+## The drift ticks slower on the device than the archive states (2026-12-11, card t_690cff00)
+
+`xmas/scripts/1_snowflake_drift.txt` ticks when a `delay(10)` sample of the script's own `time()`
+passes `Speed`, and the archive's `Setup.md` reports "ticks land 300..310 ms apart (the first 310:
+`Speed` plus one 10 ms sample)" - but that was measured through the interpreter on the host
+(`tools/xmas_sway_host.py`). On the core at `392d666`, with the buffer read over `0x0601` and the
+angle taken from the root `Transform`'s six words:
+
+```
+Speed 100  : 1 degree every 0.21 s
+Speed 300  : 1 degree every 0.42 s
+Speed 1000 : 1 degree every 1.05 s
+```
+
+and at `Sway` 20 (one tick per degree) the swing ran +20 deg to -20 deg in 16.7 s for 40 ticks,
+0.4175 s a tick. So each tick costs about 0.1 s more than `Speed` on the device - the pass's own
+work sits inside the sample interval, and `delay(10)` samples far more coarsely there than on the
+host. Consequence: the 36-tick swing at the default `Speed` 300 is ~15 s on the panel, not the
+~11 s the script's and the archive's own sentences state. The numbers are a measurement, not a
+fault the card could name; whichever lane owns the script's timing should either state the
+device's figure or find where the pass loses the ~0.1 s.
+
+**The ~0.1 s was the frame** (card t_dd4847e9, `91634e1`): the pass was 104.4 ms, of which 93.8 ms
+was render-buffer execution, so one `delay(10)` sample cost 104 ms instead of 10. The mask rework
+cut execution to 6.2 ms and the pass to 16.5 ms (`display f4` on xmas: Refresh Rate 9.57 Hz ->
+60.1 Hz), which puts a tick's excess at ~16 ms rather than ~100. The tick figures above were not
+re-measured for it - no script is running on the rig now (the root `Transform` in buffer 0 does not
+move), so the swing's new duration is unverified; the measurement to take is the same angle-over-
+time read against this image.
+
+**Re-measured at the 16.5 ms pass** (2026-12-21, card t_973efa5b). The connected xmas core carries
+version stamp 26.12.11.10 (capability 0xfd9; the `render-stack` firmware commit `ed3ab7e`, branch
+HEAD `721bcfb`), and buffer 0 reads 2 644 B / 97 instructions, sha256 `0d5dacd5c0bfff9a40fa20a1107908ccfbe7ee2c5629cd420bed1bc78651cc3a` at rest, byte-identical to the 2 644 B tail of the
+archive's `ed3a143c833ec93cedf0a88f7cbe28a677190e4246cb1082ea95ac67085ef2bb` `.RD_00` (2 646 B with
+its length prefix). The root `Transform` read over `0x0601` with `Run = 1` and Sway 20 gave Speed 100
+106.39 ms/deg (N = 8 intervals, min 105.05, median 106.49, max 107.64), Speed 300 317.80 ms/deg (N = 8,
+min 314.41, median 317.90, max 320.53) and Speed 1000 1 022.60 ms/deg (N = 8, min 1 011.88,
+median 1 023.92, max 1 031.36): excess over `Speed` is 6.4 / 17.8 / 22.6 ms (mean 15.6 ms), against
+the 392d666 baseline's 0.21 / 0.42 / 1.05 s. Sway 20 at Speed 300 ran three 40-tick half-swings of
+12.721, 12.722 and 12.727 s (the +20 deg to -20 deg leg was the 12.722 s one; N = 3 half-swings, and
+169 tick intervals mean 318.08 ms, min 314.20, median 318.01, max 321.28) where 392d666 read 16.7 s /
+40 ticks; Sway 9 at Speed 300 gave five 18-tick half-swings of 5.720–5.722 s, so the 36-tick swing is
+11.44 s, not ~15 s. Tick intervals land on even multiples of the measured pass: 6 / 18 / 58 passes
+at 56.6–56.8 FPS (17.6–17.8 ms/pass) while polling every pass, which is why the excess depends on
+where `Speed` falls on the two-pass sample grid; a 20 Hz paced cross-check at 57.4–57.8 FPS
+(17.3–17.4 ms/pass) gave 100.25 / 311.36 / 1 010.59 ms/deg (N = 9 intervals each), 12.497 s per
+40-tick Sway 20 half-swing and 2 x 5.606 s per 36-tick Sway 9 swing. So the per-tick excess is now
+the pass (mean ~16 ms, range 0..two passes), and the 36-tick swing at Speed 300 is ~11.2–11.4 s, not
+~15 s. Logs: `firmware/.pio/probe/t_973efa5b_measure.log` and `t_973efa5b_measure_slow.log`; the rig
+was left at Run 0, settled exactly upright (`Transform` = 1, 0, 8, 0, 1, 8).
+
+## The render page's two app-side rules the doc leaves open (2026-12-11, card t_b1d9ed81)
+
+`Docs/Modules and Blocks/LED Display.md` says a display "refuses to draw a buffer whose size
+disagrees with the layout rather than scaling it" and `Render.md` says the same of `Scanout`. A
+stack, however, states no size at all ("no instruction states how many elements it carries"), so
+the app's compound preview can only take the buffer's pixel count from a display: it uses the
+FIRST display that names the buffer, in register order, and names any other display whose layout
+differs as refused. That is a rule the doc does not state, and the page implements it rather than
+scaling or dropping silently.
+
+The second is the `Offset`'s direction. `Render.md` says "execution begins with the transform at
+the display's `Offset`", i.e. the device applies it to the buffer's geometry before rasterising
+into the panel; `LED Display.md` calls the same field "a transformation that defines the 0,0 screen
+position and the default rotation". The app's compound view reads it as a placement and transforms
+EACH PANEL'S PIXELS by it, so two panels read as one picture and a rotated panel reads as rotated.
+The two readings differ by an inversion of the transform, and nothing on the rig can settle it
+without a multi-display measurement. The doc should state, in one sentence, whether a positive
+translation moves a display's panel to the right in the shared screen space or moves the buffer's
+contents to the right inside its panel.

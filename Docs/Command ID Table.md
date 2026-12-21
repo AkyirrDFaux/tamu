@@ -31,3 +31,4 @@ An index of every command ID, grouped by the section that owns it. The payloads 
 |  | Write File | 0x0306 |
 | [Subscriptions](Services/Subscriptions.md) | ... | 0x0400-0x0421 |
 | [Script](Services/Script.md) | ... | 0x0500-0x0507 |
+| [Render](Services/Render.md) | ... | 0x0600-0x0608 |

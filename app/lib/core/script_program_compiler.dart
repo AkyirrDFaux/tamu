@@ -1198,6 +1198,21 @@ class _ProgramFrontEnd {
   List<_BlockView> _resolveBlocks(ScriptFieldRef ref, int line, String what) {
     final name = ref.block;
     if (name != null) {
+      // The render space's head is `r` followed by the buffer index (`@r0.8.2`,
+      // `Script Language.md:27`), so a block of that name would make one spelling name two
+      // addresses. The compile refuses such a block by name instead of letting the parse decide
+      // which space a text meant.
+      final render = scriptRenderIndex(name);
+      if (render != null) {
+        throw ScriptCompileRefused(
+          ScriptCompileFault.renderBlockName,
+          line,
+          '$what, ${ref.writtenAt}, names the block "$name", and a block may not be named `r` '
+          'followed by the buffer index: that head is the render space\'s, where `@r$render.8.2` '
+          'is one operand word of a render instruction (Script Language.md "Aliases"), so the '
+          'name would name two addresses',
+        );
+      }
       final matches = blocksByName[foldScriptName(name)] ?? const <_BlockView>[];
       if (matches.length > 1) {
         throw ScriptCompileRefused(
@@ -1653,6 +1668,8 @@ class _ProgramFrontEnd {
         case ScriptAssign assign:
           _scanCalls(assign.value, into);
         case ScriptFieldStore store:
+          _scanCalls(store.value, into);
+        case ScriptRenderWordStore store:
           _scanCalls(store.value, into);
         case ScriptResultAssign assign:
           _scanCalls(assign.call, into);
@@ -2132,6 +2149,8 @@ class _ProgramEmitter {
         _assign(_target(assign.target, ctx), assign.value, ctx);
       case ScriptFieldStore store:
         _fieldStore(store, ctx);
+      case ScriptRenderWordStore store:
+        _renderWordStore(store, ctx);
       case ScriptResultAssign assign:
         _resultAssign(assign, ctx);
       case ScriptCallStmt call:
@@ -2205,6 +2224,34 @@ class _ProgramEmitter {
       literalParameter: _access(link, cells),
       fieldCells: cells,
     );
+  }
+
+  /// `@r0.8.2 = sway` (`Script Language.md:96`): one `RenderWrite` where the line stands.
+  ///
+  /// `RenderWrite` pops the buffer index, the handle, the operand word and the value, index
+  /// deepest (`Script.md:168`), so the three address words are pushed first and in that order and
+  /// the value goes on top. The address is the text's own three numbers, not a folded constant:
+  /// the renderer holds the buffer, and an index, a handle or an offset it does not hold is its
+  /// own `LINK` refusal at run time - the compile has no buffer to check them against.
+  ///
+  /// The value is one cell written as it stands: the word means what the instruction's opcode
+  /// makes it mean, so no type conversion happens on the way in (`unknown` is the type that says
+  /// exactly that).
+  void _renderWordStore(ScriptRenderWordStore store, _Ctx ctx) {
+    _pushRenderAddress(store.word);
+    _value(store.value, ctx);
+    _emit('RenderWrite');
+    // The row's one push is the status (`Script.md:168`) and the line ignores it, so the word is
+    // dropped where the statement stands rather than left on the stack.
+    _emit('Drop');
+  }
+
+  /// Pushes a render word's three address words, index deepest: what `RenderRead` and
+  /// `RenderWrite` pop (`Script.md:167-168`).
+  void _pushRenderAddress(ScriptRenderWord word) {
+    _pushLiteral(word.index);
+    _pushLiteral(word.handle);
+    _pushLiteral(word.word);
   }
 
   _ProgramSlot _local(ScriptVarDecl variable, _Ctx ctx) {
@@ -2779,6 +2826,13 @@ class _ProgramEmitter {
         _binaryValue(binary, ctx, want: want);
       case ScriptCall call:
         _callValue(call, ctx, want: want);
+      case ScriptRenderWordRead read:
+        // `RenderRead` pops the index, the handle and the operand word, index deepest, and pushes
+        // the word (`Script.md:167`). The word is one raw cell: `unknown`, because the
+        // instruction's opcode - which the text does not name here - is what makes it an angle, a
+        // colour or a length, so nothing converts it on the way out.
+        _pushRenderAddress(read.word);
+        _emit('RenderRead');
       case ScriptBracket():
         _refuse(
           expression.line,
@@ -3029,6 +3083,9 @@ class _ProgramEmitter {
       case ScriptCall call:
         final type = _callType(call, ctx);
         return type == null ? null : _programDataType(type);
+      case ScriptRenderWordRead():
+        // One raw cell whose own type the text does not state (card t_e3198576's `unknown`).
+        return DataType.none;
       case ScriptBracket():
         return DataType.vector;
       case ScriptStructLiteral():

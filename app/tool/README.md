@@ -60,3 +60,23 @@ Exit codes: 0 ok; 2 bad usage or bad archive; 3 no rig, or a device refused (wro
 
 `tool/rig_link.dart` is not a program: it is the plain-Dart serial link (framing, packet stream,
 reply reassembly, `libserialport` preload) that the rig tools share.
+
+## The render-word harness - a text through the firmware's own machine
+
+`tool/render_word_harness/` is one Dart generator and one C++ driver, and together they measure a
+script TEXT compiled by the app against the firmware's real script machine and real render store:
+`ScrLoad` reads the image the text compile wrote, `ScriptInterp` dispatches it, `RenderEdit`
+performs the write on `RenderStore`, and `RenderRun` draws the picture. It is how the render word
+(`@r<index>.<handle>.<word>`) is shown to change a picture, and how an address the buffer will not
+hold is shown to be the renderer's `LINK` at run time rather than a compile refusal:
+
+    cd app
+    dart run tool/render_word_harness/emit.dart
+    g++ -std=c++17 -O1 -DTAMU_INT32_IS_INT -DUSE_SCRIPTS -I ../firmware/src \
+        -I ../firmware/test/native tool/render_word_harness/run.cpp \
+        -o .dart_tool/hermes/renderword/run
+    .dart_tool/hermes/renderword/run
+
+The generator writes its three images to `.dart_tool/hermes/renderword/` (scratch), and the
+driver reads them from there, so run both from `app/`. It prints the buffer's bytes before and
+after, the coverage each draw produced, and the fault a bad word offset raises.

@@ -38,6 +38,9 @@
 #include "Core/Services/Register.h"       // BlockInfo -> metadata and data (RegisterResolve...)
 #include "Core/Services/ScriptManage.h"
 #include "Core/Services/ScriptReply.h" // the fragment cut the native suite drives
+#ifdef USE_RENDER
+#include "Core/Services/Render.h" // RenderSvc.Store: the buffers the display already draws
+#endif
 
 // `SCR_XXX` (7 chars, space-padded) <-> file id, the naming the app writes. Kept here rather than
 // borrowed from the previous format's service so the new path has no dependency on it.
@@ -86,6 +89,11 @@ public:
         Mgr.World.Generation = &ScriptDeviceService::WorldGeneration;
         Mgr.World.Log = &ScriptDeviceService::WorldLog;
         Mgr.World.Info = &ScriptDeviceService::WorldInfo;
+#ifdef USE_RENDER
+        // The render editing instructions (Script.md, Service 0x9000-0x9300): the script machine's
+        // four operations reach the store the display draws, by index, handle and operand word.
+        Mgr.World.Render = &ScriptDeviceService::WorldRender;
+#endif
     }
 
     ScriptManager Mgr;
@@ -212,6 +220,17 @@ private:
         DeviceLog("SCRIPT", "slot %u: state %u ip %u depth %u", (unsigned)S.Slot,
                   (unsigned)S.State, (unsigned)S.Ip, (unsigned)S.CallDepth);
     }
+#ifdef USE_RENDER
+    // The four render editing instructions (RenderEdit.h): one store, the one the render service
+    // owns, so a script edits the very buffer a display block draws.
+    static bool WorldRender(void *Ctx, uint8_t Op, uint32_t Index, uint32_t Handle, uint32_t Word,
+                            uint32_t Value, const uint8_t *Instruction, uint16_t Length,
+                            uint32_t *Out, uint8_t &Cause) {
+        (void)Ctx;
+        return RenderEdit(RenderSvc.Store, Op, Index, Handle, Word, Value, Instruction, Length, Out,
+                          Cause);
+    }
+#endif
 };
 
 // One instance per binary, in Core/Services/ (like Script, StorageSvc, Register).

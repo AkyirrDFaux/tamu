@@ -57,6 +57,7 @@ enum ServiceType {
   storage(0x03),
   subscriptions(0x04),
   script(0x05),
+  render(0x06),
   router(0x10);
 
   final int value;

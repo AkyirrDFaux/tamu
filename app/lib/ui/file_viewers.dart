@@ -14,7 +14,7 @@
 // text preview and a monospace cell that prints a struck value.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/block_registry.dart' show blockInfoFor;
 import '../core/device_backup.dart';

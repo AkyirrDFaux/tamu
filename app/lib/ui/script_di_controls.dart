@@ -11,7 +11,7 @@
 /// field a `.DI` control covers draws nothing at all.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/di_file.dart';
 import '../core/notice.dart';

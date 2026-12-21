@@ -20,7 +20,7 @@
 /// are the measurements that check both, not the decision.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/script_decompiler.dart' show ScriptDecompile;
 import '../core/script_readable.dart';

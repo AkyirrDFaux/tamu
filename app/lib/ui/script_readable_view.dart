@@ -18,7 +18,7 @@
 /// tappable: `named` and `rawOnly` carry no source line, so there is nothing to land on.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/script_disassembler.dart';
 import '../core/script_readable.dart';

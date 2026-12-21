@@ -79,7 +79,12 @@ enum class ServiceType : uint8_t
     LogHandler = 0x02,
     Storage = 0x03,
     Subscriptions = 0x04,
-    Script = 0x05
+    Script = 0x05,
+    // The renderer's block (Docs/Services/Render.md "Service"): its nine operations run
+    // 0x0600-0x0608. The block is the next free one after Script's; Docs/Command ID Table.md still
+    // needs its renderer row (the doc that assigns ranges), so the value lives here and in the
+    // service header until that row exists.
+    Render = 0x06
 };
 
 // Wire order per Docs/RSBus and Packets.md (top-to-bottom): CRC8 | Flags | Reserved(4) |

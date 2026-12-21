@@ -635,13 +635,12 @@ Open:
       substitutes for a replug). The bootloader cannot rewrite itself - `HandleWrite` refuses
       anything below `APP_BASE` by design - so every bootloader change costs an ISP session, and
       the board has no SWD header to fall back on.
-- [ ] **D3 - per-field geometry-mask versioning.** A write to an eye block bumps the block
-      generation and the renderer recomputes all 9 masks; the panel is at its cap (~127-132 FPS),
-      so not urgent. Needs a per-field invalidation token: a per-field version array, or comparing
-      the cached geometry inputs each frame and recomputing only the changed fields (host-checkable).
-      **Deferred to the display/rig batch.**
-- [ ] **Rig looks.** `Polygon`/`Star` after the `atan2` fix; a rounded `Square`/`Rectangle`
-      (eye-only; the evaluation scene sets no `Rounding`). Needs the display rig.
+- [x] **D3 / the rig-look shape fixes went with the parameter path (2026-12-11, t_4032e555).** The
+      display draws render buffers now: there is no per-field geometry mask to version and no
+      `Geometries` enum left to fix, so the per-part cache, `Polygon`/`Star` and the rounded
+      `Square`/`Rectangle` cases are not in the tree. A picture's shapes are the render stack's
+      instructions (Docs/Services/Render.md), and the rig run belongs to the card that rebuilds
+      xmas as a stack.
 - [ ] **E73 phone acceptance is outstanding (owner).** The device refuses an unbonded peer at the
       link now (firmware in the tree, image `26.10.29` iteration 6 flashed and verified), and case (c)
       - bonded phone, `Window 0`, no prompt - is measured on the rig. What has not been seen from a

@@ -651,6 +651,55 @@ const Map<int, ScriptInstructionInfo> scriptInstructionTable = {
     stackEffect: '0 → 0',
     meaning: "Logs the script's state and carries on.",
   ),
+  // Render editing (Script.md, the Service rows 0x9000-0x9300). The address is three cells on
+  // the stack - the buffer index, the handle and the operand word, index deepest - never a
+  // parameter word, so a script can choose the buffer with a value.
+  0x90: ScriptInstructionInfo(
+    opcode: 0x90,
+    category: ScriptInstructionCategory.service,
+    mnemonic: 'RenderRead',
+    parameterKind: ScriptParameterKind.none,
+    stackEffect: '3 → 1',
+    meaning:
+        'Reads one operand word of a render instruction; the buffer index, the handle and the '
+        'word offset are popped, index deepest, and the word is pushed.',
+    fault:
+        'LINK when the index, the handle or the offset is not one the buffer holds',
+  ),
+  0x91: ScriptInstructionInfo(
+    opcode: 0x91,
+    category: ScriptInstructionCategory.service,
+    mnemonic: 'RenderWrite',
+    parameterKind: ScriptParameterKind.none,
+    stackEffect: '4 → 1',
+    meaning:
+        'Writes one operand word; the buffer index, the handle, the word offset and the value '
+        'are popped, index deepest, and 1 is pushed. The renderer applies it as one operation.',
+    fault: 'LINK on a handle or an offset the buffer does not hold',
+  ),
+  0x92: ScriptInstructionInfo(
+    opcode: 0x92,
+    category: ScriptInstructionCategory.service,
+    mnemonic: 'RenderPush',
+    parameterKind: ScriptParameterKind.count,
+    stackEffect: 'count + 3 → 1',
+    meaning:
+        'Inserts an instruction behind a handle: the buffer index, the handle to insert behind '
+        '(0 is the front), then count words of the instruction itself, deepest first. The new '
+        'handle is pushed.',
+    fault:
+        'LINK on a missing handle; OPERAND when the instruction does not fit the buffer',
+  ),
+  0x93: ScriptInstructionInfo(
+    opcode: 0x93,
+    category: ScriptInstructionCategory.service,
+    mnemonic: 'RenderPull',
+    parameterKind: ScriptParameterKind.none,
+    stackEffect: '2 → 1',
+    meaning:
+        'Removes an instruction: the buffer index and the handle are popped, and 1 is pushed when '
+        'it was removed, 0 when the handle was not there.',
+  ),
   // Stack (category 6).
   0xC0: ScriptInstructionInfo(
     opcode: 0xC0,

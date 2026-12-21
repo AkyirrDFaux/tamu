@@ -366,6 +366,60 @@ class ScriptFieldStore extends ScriptStatement {
   final ScriptExpression value;
 }
 
+/// One operand word of a render instruction, as the text addresses it:
+/// `@r<index>.<handle>.<word>` - `@r0.8.2` is buffer 0, handle 8, operand word 2
+/// (`Script Language.md`, "Aliases": the address section's second space).
+///
+/// It is one cell, and it is read and written as a value: a read is the word the renderer holds,
+/// a write is the renderer's own one-step edit (`Script.md:167-168`, `RenderRead`/`RenderWrite`).
+/// The three numbers are the instruction's address in the buffer, so nothing here is a Register
+/// field: there is no alias, no key and no link, and the renderer answers `LINK` for an index, a
+/// handle or an offset it does not hold.
+class ScriptRenderWord {
+  const ScriptRenderWord(this.index, this.handle, this.word);
+
+  /// The buffer's index (`@r0` ...).
+  final int index;
+
+  /// The instruction's handle inside that buffer.
+  final int handle;
+
+  /// The operand word's offset from the instruction's first operand.
+  final int word;
+
+  /// `@r0.8.2`, the form the language writes.
+  String get written => '@r$index.$handle.$word';
+}
+
+/// A READ of a render word: `x = @r0.8.2` (`Script Language.md`, "Grammar" `primary`).
+///
+/// It is one cell of type `unknown`: the word means what the instruction's opcode makes it mean
+/// (an angle, a colour, a length), so the language states the raw cell and no type - exactly the
+/// statement `unknown` exists for, and the reason storing it into a typed name is
+/// [ScriptCompileFault.unknownAssign] rather than a guess.
+class ScriptRenderWordRead extends ScriptExpression {
+  const ScriptRenderWordRead(super.line, super.column, this.word);
+
+  final ScriptRenderWord word;
+}
+
+/// A STORE into a render word: `@r0.8.2 = sway` (`Script Language.md:96`, the field-store line).
+///
+/// The value is written as it stands, one cell: the renderer applies the word as one operation,
+/// so nothing is converted on the way in.
+class ScriptRenderWordStore extends ScriptStatement {
+  const ScriptRenderWordStore(
+    super.line,
+    super.column, {
+    required this.word,
+    required this.value,
+  });
+
+  final ScriptRenderWord word;
+
+  final ScriptExpression value;
+}
+
 /// `const type IDENT "=" constant-value` (`Script Language.md:16`).
 class ScriptConstDecl extends ScriptDeclaration {
   const ScriptConstDecl(

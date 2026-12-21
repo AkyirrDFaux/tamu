@@ -742,6 +742,17 @@ class Capability {
   /// request - the app must never send the range form to it.
   static const storageRange = 1 << 10;
 
+  /// The device carries the render service (Docs/Services/Render.md, firmware
+  /// `Core/Services/Render.h`): the nine operations that list, read, write, push, pull, create,
+  /// delete, save and load a display's render buffers. A device whose word lacks this bit has no
+  /// stack to inspect or edit, and the app says so once instead of showing an empty list
+  /// (`render_client.dart` `renderServiceAbsenceText`).
+  ///
+  /// Appended after the last bit, like [storageRange], so no existing bit moves. The firmware
+  /// states the same bit as `Capabilities::Render` (`firmware/src/Core/Types/Enums.h`), and
+  /// `Tamu_v2.0A` advertises it.
+  static const render = 1 << 11;
+
   static List<String> describe(int caps) {
     final names = <String>[];
     if (caps & core != 0) names.add('Core');
@@ -753,6 +764,7 @@ class Capability {
     if (caps & subscriptionProvide != 0) names.add('SubProv');
     if (caps & node != 0) names.add('Node');
     if (caps & storageRange != 0) names.add('Range');
+    if (caps & render != 0) names.add('Render');
     return names;
   }
 }

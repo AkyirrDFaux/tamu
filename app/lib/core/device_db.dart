@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 
 import 'app_active.dart';
 import 'connection.dart';
+import 'device_capabilities.dart';
 import 'device_identity.dart';
 import 'diagnostics.dart';
 import 'notifications.dart';
@@ -95,10 +96,27 @@ const List<Duration> devicePingBackoff = [
 /// as fast as before; only a device that missed pays for the re-sends, inside the same sweep.
 const int devicePingAttempts = 3;
 
-class DeviceDatabase extends ChangeNotifier {
+class DeviceDatabase extends ChangeNotifier implements DeviceCapabilitySource {
   DeviceDatabase._();
 
-  static final DeviceDatabase instance = DeviceDatabase._();
+  static final DeviceDatabase instance = _appInstance();
+
+  /// The app's database, installed as the source a client asks for a device's capability bits
+  /// (`core/device_capabilities.dart`). A client cannot import this library - it is a
+  /// `ChangeNotifier`, and a tool under `app/tool/` runs on a plain Dart VM - so the one fact it
+  /// needs travels through that interface instead.
+  ///
+  /// A [forTest] database does NOT install itself: a test that drives a sweep must not change
+  /// what the app's own clients read.
+  static DeviceDatabase _appInstance() {
+    final database = DeviceDatabase._();
+    deviceCapabilitySource = database;
+    return database;
+  }
+
+  /// The facts a `StorageClient`/`RenderClient` asks for when the caller stated no capabilities.
+  @override
+  int? capabilitiesOf(int deviceId) => _devices[deviceId]?.capabilities;
 
   /// A database that is not the app's singleton, so a test can drive a whole sweep through a
   /// fake channel without touching the app's state.
