@@ -14,7 +14,7 @@ library;
 
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/app_active.dart'
     show activeAppInterfaces, unknownAppInterfaceBits;

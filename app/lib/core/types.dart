@@ -748,10 +748,9 @@ class Capability {
   /// stack to inspect or edit, and the app says so once instead of showing an empty list
   /// (`render_client.dart` `renderServiceAbsenceText`).
   ///
-  /// Appended after the last bit, like [storageRange], so no existing bit moves. **The firmware
-  /// does not set it yet** (`firmware/src/Core/Types/Enums.h` stops at `StorageRange` and
-  /// `Tamu_v2.0A` advertises no render bit), and no doc assigns it: recorded in `Issues.md`, with
-  /// the parent owning both edits.
+  /// Appended after the last bit, like [storageRange], so no existing bit moves. The firmware
+  /// states the same bit as `Capabilities::Render` (`firmware/src/Core/Types/Enums.h`), and
+  /// `Tamu_v2.0A` advertises it.
   static const render = 1 << 11;
 
   static List<String> describe(int caps) {

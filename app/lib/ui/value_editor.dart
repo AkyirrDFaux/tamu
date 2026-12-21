@@ -16,7 +16,7 @@
 library;
 
 import 'dart:typed_data';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../core/block_registry.dart';
 import '../core/hex_bytes.dart';
 import '../core/transform_23.dart';

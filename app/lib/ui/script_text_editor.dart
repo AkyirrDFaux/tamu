@@ -12,7 +12,7 @@
 ///    ink, and every ink is a token from `theme.dart`, so a restyle is a palette change.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../core/script_diagnostics.dart';

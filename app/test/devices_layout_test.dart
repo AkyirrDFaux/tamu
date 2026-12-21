@@ -24,7 +24,7 @@
 // The measurements below are the supporting evidence; the decision per element
 // is the structural rule above, not the pixel sizes.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/device_db.dart';
 import 'package:tamuapp/core/types.dart';

@@ -79,11 +79,15 @@ holds the widgets.
 - BLE only, with runtime permissions requested on the first scan. Settings
   persist to `settings.json` in the app's private temp/cache directory on
   Android and in `~/.config/tamuapp/` on desktop.
-- Gradle 8.14 and the Kotlin tooling reject JDKs newer than 24 (Java 25/26 fail
-  inside Kotlin's `JavaVersion.parse`), so build with a JDK 17–24.
+- The Android build uses Gradle 9.5.0, AGP 9.3.1 and Kotlin 2.4.20 (Flutter
+  3.50.3's toolchain) and is verified with JDK 21
+  (`JAVA_HOME=/usr/lib/jvm/java-21-openjdk`); newer JDKs are untested.
+- `flutter_libserialport` 0.6.0's Android module is built through the shim in
+  `android/flutter_libserialport_shim/`: upstream's Gradle script predates
+  Gradle 9 / AGP 9 (`jcenter()`, AGP 8.7.0, removed DSL blocks).
 - Beta builds carry the application id `tamu.app.beta`
   (`applicationIdSuffix = ".beta"` in `android/app/build.gradle.kts`) so they
   install alongside a release build; debug and release share `tamu.app`, so
   installing one replaces the other.
 - Runtime BLE permissions come from `permission_handler` `^13.0.2`
-  (`pubspec.yaml`), resolved to 13.0.2 in `pubspec.lock`.
+  (`pubspec.yaml`), resolved to 13.1.1 in `pubspec.lock`.

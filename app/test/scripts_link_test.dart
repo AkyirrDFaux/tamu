@@ -7,7 +7,7 @@
 /// reached (Akyirr, 2026-11-05: "the script page error was about initial load failing").
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/protocol.dart';
 import 'package:tamuapp/core/request_channel.dart';

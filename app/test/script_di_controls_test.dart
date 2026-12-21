@@ -6,7 +6,7 @@
 /// `.DI` record over it, and quotes the control the view draws and the register write it makes.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/di_file.dart';
 import 'package:tamuapp/core/register_client.dart';

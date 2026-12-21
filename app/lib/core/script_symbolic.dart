@@ -183,8 +183,8 @@ class ScriptSymbolicDocument {
     required this.rows,
     required this.atoms,
     required this.lines,
-    required List<int> lineStarts,
-  }) : _lineStarts = lineStarts;
+    required this._lineStarts,
+  });
 
   /// Parses [text] and projects it.
   factory ScriptSymbolicDocument.parse(String text) {

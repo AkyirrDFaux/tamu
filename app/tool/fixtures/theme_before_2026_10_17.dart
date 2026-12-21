@@ -46,7 +46,7 @@
 /// fixture is never run, it is read as text by `tool/contrast.dart`.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 const Color kSurface = Color(0xFF353C3F);
 const Color kSurfaceAlt = Color(0xFF4F575C);

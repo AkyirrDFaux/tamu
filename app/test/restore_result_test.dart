@@ -11,7 +11,7 @@
 // The Copy action is measured through the platform clipboard channel, so "the text is copyable"
 // is asserted on the bytes that would reach the phone's clipboard, not on the button existing.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tamuapp/core/backup.dart';

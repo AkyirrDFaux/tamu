@@ -13,7 +13,7 @@
 /// `360x640` / `800x360` are the measurements that check it, not the decision.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/script_disassembler.dart';
 import 'theme.dart';

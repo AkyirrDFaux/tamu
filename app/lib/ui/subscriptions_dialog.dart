@@ -2,7 +2,7 @@
 /// (extracted from subscriptions_page.dart).
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/block_registry.dart' show blockInfoFor;
 import '../core/device_db.dart';

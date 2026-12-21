@@ -1,0 +1,61 @@
+// Shim project directory for flutter_libserialport 0.6.0's Android module, wired in from
+// settings.gradle.kts.
+//
+// Upstream's android/build.gradle cannot run under the toolchain Flutter 3.50.3 requires
+// (Gradle >= 9.3.1, AGP >= 9.1.1): it calls jcenter() (removed in Gradle 9), pins AGP 8.7.0 /
+// Kotlin 2.0.0 in its own buildscript, and uses the removed `lintOptions` / `kotlinOptions`
+// blocks. This mirrors the plugin's own build (same namespace, Kotlin source dir, CMake target
+// and sources) against this project's toolchain versions. The app is BLE-only on Android; the
+// module is compiled because Flutter still registers the plugin.
+def pluginDir = gradle.ext.flutterLibserialportSrc
+
+group 'org.sigrok.flutter_libserialport'
+version '0.5.0-SNAPSHOT'
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:9.3.1'
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.20'
+    }
+}
+
+rootProject.allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+apply plugin: 'com.android.library'
+apply plugin: 'kotlin-android'
+
+android {
+    namespace 'org.sigrok.flutter_libserialport'
+    compileSdk 37
+
+    sourceSets {
+        main.java.srcDirs += "${pluginDir}/src/main/kotlin"
+    }
+    defaultConfig {
+        minSdk 24
+    }
+    externalNativeBuild {
+        cmake {
+            path "${pluginDir}/libserialport/CMakeLists.txt"
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}

@@ -15,7 +15,7 @@
 /// and the caret lands after the inserted text.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/script_completion.dart';
 import '../core/script_correction.dart';
