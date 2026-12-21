@@ -49,6 +49,11 @@ enum ScriptCompletionSite {
   /// The field name of a `@Block.Field`, after `@Block.`.
   registerField,
 
+  /// A render instruction's operand word, after `@r<number>`: `@r0.8.2`
+  /// (`Script Language.md:27,96`). The render space is not the register space, so no block name
+  /// is offered here.
+  renderWord,
+
   /// The field a `:=` links, after the operator.
   aliasField,
 
@@ -95,6 +100,10 @@ abstract final class ScriptCompletionNotes {
   /// The setup carries no block list, so nothing about `@Block.Field` can be offered without
   /// inventing a field the device does not have (`Script Language.md:104`).
   static const noSetup = 'SCRIPT_COMPLETE_NO_SETUP';
+
+  /// A render word is three numbers (`@r<index>.<handle>.<word>`, `Script Language.md:27`), and
+  /// its head `@r<number>` is not a block name: nothing is offered, and the note says the form.
+  static const renderWord = 'SCRIPT_COMPLETE_RENDER_WORD';
 
   /// The subject's type is not known, so no member or operator is legal to suggest
   /// (`Script Language.md:137-144`).
@@ -224,6 +233,26 @@ ScriptCompletionResult scriptCompletionAt(
       break;
     }
   }
+  // The tokens already closed before the partial word; a caret at a token's start leaves that
+  // token out, because it is what is about to be written.
+  final before = <ScriptToken>[
+    for (final token in line?.tokens ?? const <ScriptToken>[])
+      if (starts[lineNumber - 1] + token.column - 1 + token.text.length <= start)
+        token,
+  ];
+
+  // `@r<index>.<handle>.<word>` is the render space's address (`Script Language.md:27,96`): its
+  // head is `r` and a number, never a block name, so no block is offered there - and a number
+  // inside the address is not a literal the language refuses to complete.
+  if (_isRenderAddressSite(before, partial)) {
+    return ScriptCompletionResult(
+      site: ScriptCompletionSite.renderWord,
+      start: start,
+      end: end,
+      note: ScriptCompletionNotes.renderWord,
+    );
+  }
+
   if (partial != null &&
       (partial.kind == ScriptTokenKind.decimal ||
           partial.kind == ScriptTokenKind.hex)) {
@@ -234,14 +263,6 @@ ScriptCompletionResult scriptCompletionAt(
       note: ScriptCompletionNotes.inLiteral,
     );
   }
-
-  // The tokens already closed before the partial word; a caret at a token's start leaves that
-  // token out, because it is what is about to be written.
-  final before = <ScriptToken>[
-    for (final token in line?.tokens ?? const <ScriptToken>[])
-      if (starts[lineNumber - 1] + token.column - 1 + token.text.length <= start)
-        token,
-  ];
 
   // `use` names a library, and the language has none.
   if (before.isNotEmpty && before.first.isName('use')) {
@@ -316,6 +337,41 @@ ScriptCompletionResult scriptCompletionAt(
 // -------------------------------------------------------------------------------------------------
 // The sites
 // -------------------------------------------------------------------------------------------------
+
+/// Whether the caret is in a render address: `@r<number>` followed by nothing else yet, a `.`,
+/// another number, or the head still being typed after the `@`.
+///
+/// The head is read by the lexer's own [scriptRenderIndex], the same reader the parser uses, so
+/// completion and the parser cannot disagree about which names belong to the render space. A
+/// register reference (`@Panel.Frame`) is not one, whatever the block is called.
+bool _isRenderAddressSite(List<ScriptToken> before, ScriptToken? partial) {
+  if (partial != null &&
+      partial.kind == ScriptTokenKind.identifier &&
+      scriptRenderIndex(partial.text) != null &&
+      before.isNotEmpty &&
+      before.last.isSymbol('@')) {
+    return true;
+  }
+  var at = -1;
+  for (var i = before.length - 1; i >= 0; i--) {
+    if (before[i].isSymbol('@')) {
+      at = i;
+      break;
+    }
+  }
+  if (at < 0) return false;
+  final after = before.sublist(at + 1);
+  if (after.isEmpty) return false;
+  final head = after.first;
+  if (head.kind != ScriptTokenKind.identifier ||
+      scriptRenderIndex(head.text) == null) {
+    return false;
+  }
+  if (after.length == 1) return true;
+  return after[1].isSymbol('.') ||
+      after[1].kind == ScriptTokenKind.decimal ||
+      after[1].kind == ScriptTokenKind.hex;
+}
 
 /// `@`, `@Block`, or `@Block.` - a register reference's own name form (`Script Language.md:96`).
 ///

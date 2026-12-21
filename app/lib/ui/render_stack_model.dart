@@ -186,6 +186,69 @@ class RenderStackModel {
     }
   }
 
+  /// The index a `Create` allocates: the first of `0..renderMaxBuffers-1` the last List did not
+  /// name, or null when every buffer is in use. Nothing is invented - the page sends this index
+  /// and shows whatever the device answers.
+  int? get nextFreeIndex {
+    final used = {for (final buffer in buffers) buffer.index};
+    for (var index = 0; index < renderMaxBuffers; index++) {
+      if (!used.contains(index)) return index;
+    }
+    return null;
+  }
+
+  /// `Create` buffer [index], then re-reads List so the page shows what the device reports.
+  ///
+  /// The list is never changed before the reply: a refused Create leaves it as it was, with the
+  /// device's own sentence in [notice].
+  Future<RenderReply?> createBuffer(int index) async {
+    notice = null;
+    noticeIsRefusal = false;
+    final reply = await render.create(index);
+    if (!reply.carriedOut) {
+      notice = _failureOf(reply);
+      noticeIsRefusal = true;
+      return reply;
+    }
+    final listed = await render.list();
+    if (listed.carriedOut) {
+      buffers = listed.buffers;
+    } else {
+      notice = listed.failureDetail ?? 'the device did not answer the buffers list';
+      noticeIsRefusal = true;
+      return reply;
+    }
+    notice = 'created buffer $index';
+    noticeIsRefusal = false;
+    return reply;
+  }
+
+  /// `Delete` buffer [index], then re-reads List so the buffer leaves the list because the device
+  /// no longer reports it.
+  ///
+  /// A refusal keeps the list as it was and states the device's own sentence in [notice].
+  Future<RenderReply?> deleteBuffer(int index) async {
+    notice = null;
+    noticeIsRefusal = false;
+    final reply = await render.delete(index);
+    if (!reply.carriedOut) {
+      notice = _failureOf(reply);
+      noticeIsRefusal = true;
+      return reply;
+    }
+    final listed = await render.list();
+    if (listed.carriedOut) {
+      buffers = listed.buffers;
+    } else {
+      notice = listed.failureDetail ?? 'the device did not answer the buffers list';
+      noticeIsRefusal = true;
+      return reply;
+    }
+    notice = 'deleted buffer $index';
+    noticeIsRefusal = false;
+    return reply;
+  }
+
   /// Reads the LED Display blocks' own rows: the offset, the buffer index and the layout name.
   Future<List<RenderDisplayRow>> _readDisplays() async {
     final types = await register.enumerateBlockTypes();

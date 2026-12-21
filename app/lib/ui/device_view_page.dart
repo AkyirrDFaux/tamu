@@ -15,7 +15,7 @@ import 'di_controls_page.dart';
 import 'formatters.dart';
 import 'log_page.dart';
 import 'register_page.dart';
-import 'render_stack_page.dart';
+import 'render_buffers_page.dart';
 import 'scripts_page.dart';
 import 'sndb_page.dart';
 import 'storage_page.dart';
@@ -370,7 +370,7 @@ class _DeviceViewPageState extends State<DeviceViewPage>
                           context,
                           Icons.grid_on,
                           'Render',
-                          () => RenderStackPage(
+                          () => RenderBuffersPage(
                             deviceId: widget.deviceId,
                             deviceName: entry.displayName,
                           ),

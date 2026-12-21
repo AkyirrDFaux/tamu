@@ -513,4 +513,42 @@ void main() {
       expect(result.labels, ['true', 'false']);
     });
   });
+
+  test('completion after @r0 does not offer block names', () {
+    // The setup carries blocks, so a register site would offer them - and the render space's head
+    // is `r` and a number (`Script Language.md:27`), never a block name.
+    for (final marked in [
+      'x = @r0|\n',
+      'x = @r0.|\n',
+      'x = @r0.8|\n',
+      'x = @r0.8.2|\n',
+    ]) {
+      final result = scriptCompletionAt(
+        marked.replaceFirst('|', ''),
+        marked.indexOf('|'),
+        setup: _setup,
+      );
+      expect(
+        result.site,
+        ScriptCompletionSite.renderWord,
+        reason: 'in $marked',
+      );
+      expect(result.labels, isEmpty, reason: 'in $marked');
+      expect(result.note, ScriptCompletionNotes.renderWord, reason: 'in $marked');
+      expect(
+        result.items,
+        isEmpty,
+        reason: 'no block or field is legal after the render head',
+      );
+    }
+    // A register reference at the same head is still the block site: `@Panel` is a block name.
+    const markedBlock = 'x = @Panel|\n';
+    final block = scriptCompletionAt(
+      markedBlock.replaceFirst('|', ''),
+      markedBlock.indexOf('|'),
+      setup: _setup,
+    );
+    expect(block.site, ScriptCompletionSite.registerBlock);
+    expect(block.labels, contains('Panel'));
+  });
 }
